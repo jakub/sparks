@@ -1,10 +1,22 @@
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::io::Cursor;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sparks_proto::pb;
 
 pub const MAX_PROMPT_CALLSIGNS: usize = 8;
+pub const PROMPT_BAND: &str = "airband";
+
+const HPF_HZ: f64 = 300.0;
+const LPF_HZ: f64 = 3_400.0;
+const TARGET_RMS: f64 = 0.125;
+const MAX_GAIN: f64 = 3.981_071_705_534_972;
+const CLAMP: f64 = 0.95;
+const KNEE: f64 = 0.8;
+
+const MAX_NO_SPEECH_PROB: f32 = 0.65;
+const MAX_COMPRESSION_RATIO: f32 = 2.4;
 
 const HALLUCINATIONS: &[&str] = &[
     "thank you for watching",
@@ -37,10 +49,14 @@ pub enum TranscriptSource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transcript {
-    pub text: String,
+    pub text: Option<String>,
     pub source: TranscriptSource,
     pub prompt: Option<String>,
+    pub prompt_callsigns: usize,
     pub filtered: bool,
+    pub latency_ms: Option<u64>,
+    pub avg_no_speech_prob: Option<f32>,
+    pub conditioned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +134,151 @@ pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32) -> Result<Vec<u8>, AsrError> {
     Ok(cursor.into_inner())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn butterworth(fc: f64, fs: f64, high_pass: bool) -> Self {
+        let w0 = 2.0 * PI * fc / fs;
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        let (b0, b1) = if high_pass {
+            ((1.0 + cos) / 2.0, -(1.0 + cos))
+        } else {
+            ((1.0 - cos) / 2.0, 1.0 - cos)
+        };
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b0 / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+fn soft_clamp(x: f64) -> f64 {
+    let m = x.abs();
+    if m <= KNEE {
+        x
+    } else {
+        x.signum() * (KNEE + (CLAMP - KNEE) * ((m - KNEE) / (CLAMP - KNEE)).tanh())
+    }
+}
+
+pub fn condition_radio_wav(wav_bytes: &[u8]) -> Result<Vec<u8>, AsrError> {
+    let audio_err = |e: hound::Error| AsrError::Audio(e.to_string());
+    let reader = hound::WavReader::new(Cursor::new(wav_bytes)).map_err(audio_err)?;
+    let spec = reader.spec();
+    if spec.channels != 1
+        || spec.bits_per_sample != 16
+        || spec.sample_format != hound::SampleFormat::Int
+    {
+        return Err(AsrError::Audio(format!(
+            "conditioning needs 16-bit mono PCM, got {}ch {}-bit {:?}",
+            spec.channels, spec.bits_per_sample, spec.sample_format
+        )));
+    }
+    if spec.sample_rate < 1_000 {
+        return Err(AsrError::Audio(format!(
+            "conditioning requires sample rate >= 1000 Hz, got {} Hz",
+            spec.sample_rate
+        )));
+    }
+    let fs = f64::from(spec.sample_rate);
+    let mut samples = reader
+        .into_samples::<i16>()
+        .map(|s| s.map(|v| f64::from(v) / 32_768.0))
+        .collect::<Result<Vec<f64>, _>>()
+        .map_err(audio_err)?;
+
+    let mut hpf = Biquad::butterworth(HPF_HZ, fs, true);
+    // Bilinear-transform biquads are only defined for fc < fs/2; 8 kHz telephony-rate
+    // clips keep the LPF (3.4 kHz < 4 kHz), anything at or below 6.8 kHz skips it.
+    let mut lpf = (LPF_HZ < fs / 2.0).then(|| Biquad::butterworth(LPF_HZ, fs, false));
+    for s in &mut samples {
+        let y = hpf.process(*s);
+        *s = lpf.as_mut().map_or(y, |f| f.process(y));
+    }
+
+    let rms = if samples.is_empty() {
+        0.0
+    } else {
+        (samples.iter().map(|s| s * s).sum::<f64>() / samples.len() as f64).sqrt()
+    };
+    let gain = if rms > f64::EPSILON {
+        (TARGET_RMS / rms).min(MAX_GAIN)
+    } else {
+        1.0
+    };
+
+    let out_spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: spec.sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut cursor = Cursor::new(Vec::with_capacity(wav_bytes.len()));
+    {
+        let mut w = hound::WavWriter::new(&mut cursor, out_spec).map_err(audio_err)?;
+        for s in samples {
+            let v = (soft_clamp(s * gain) * 32_767.0).round() as i16;
+            w.write_sample(v).map_err(audio_err)?;
+        }
+        w.finalize().map_err(audio_err)?;
+    }
+    Ok(cursor.into_inner())
+}
+
+pub fn prompt_for_band<S: AsRef<str>>(band: &str, callsigns: &[S]) -> Option<String> {
+    band.trim()
+        .eq_ignore_ascii_case(PROMPT_BAND)
+        .then(|| build_initial_prompt(callsigns))
+        .flatten()
+}
+
+pub fn prompt_for_band_with_count<S: AsRef<str>>(
+    band: &str,
+    callsigns: &[S],
+) -> (Option<String>, usize) {
+    if !band.trim().eq_ignore_ascii_case(PROMPT_BAND) {
+        return (None, 0);
+    }
+    let mut spoken: Vec<String> = Vec::new();
+    for c in callsigns {
+        if spoken.len() >= MAX_PROMPT_CALLSIGNS {
+            break;
+        }
+        if let Some(v) = sparks_proto::verbalize_callsign(c.as_ref())
+            && !spoken.contains(&v)
+        {
+            spoken.push(v);
+        }
+    }
+    let count = spoken.len();
+    let prompt = (!spoken.is_empty())
+        .then(|| format!("Air traffic control radio. Traffic: {}.", spoken.join(", ")));
+    (prompt, count)
+}
+
 pub fn build_initial_prompt<S: AsRef<str>>(callsigns: &[S]) -> Option<String> {
     let mut spoken: Vec<String> = Vec::new();
     for c in callsigns {
@@ -176,12 +337,96 @@ fn sentences(text: &str) -> Vec<&str> {
     out
 }
 
+fn is_prompt_echo(norm_no_dots: &str, prompt: &str) -> bool {
+    let p = normalize(prompt).replace('.', " ");
+    let p_clean = p.split_whitespace().collect::<Vec<_>>().join(" ");
+    if p_clean.is_empty() {
+        return false;
+    }
+    // Reject only when output echoes our prompt header or concatenates multiple prompted callsigns.
+    if norm_no_dots.contains("air traffic control radio") {
+        return true;
+    }
+    if norm_no_dots == p_clean {
+        return true;
+    }
+    if let Some((_, list)) = prompt.split_once("Traffic:") {
+        let items: Vec<String> = list
+            .split(',')
+            .map(|s| {
+                normalize(s)
+                    .replace('.', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        let matched = items
+            .iter()
+            .filter(|item| norm_no_dots.contains(item.as_str()))
+            .count();
+        let norm_words = norm_no_dots.split_whitespace().count();
+        let matched_words: usize = items
+            .iter()
+            .filter(|item| norm_no_dots.contains(item.as_str()))
+            .map(|item| item.split_whitespace().count())
+            .sum();
+        if matched >= 2 && norm_words <= matched_words + 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_repetition_loop(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 8 {
+        return false;
+    }
+    let mut streak = 1usize;
+    for pair in words.windows(2) {
+        if pair[0].eq_ignore_ascii_case(pair[1]) {
+            streak += 1;
+            if streak >= 5 {
+                return true;
+            }
+        } else {
+            streak = 1;
+        }
+    }
+    // Also detect repeated 2- or 3-word loops (>= 4 consecutive repeats).
+    for n in [2usize, 3] {
+        if words.len() >= n * 4 {
+            let mut reps = 1usize;
+            let mut i = n;
+            while i + n <= words.len() {
+                if words[i..i + n]
+                    .iter()
+                    .zip(&words[i - n..i])
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                {
+                    reps += 1;
+                    if reps >= 4 {
+                        return true;
+                    }
+                    i += n;
+                } else {
+                    reps = 1;
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn filter_hallucination(text: &str, prompt: Option<&str>) -> Option<String> {
     let mut kept: Vec<&str> = Vec::new();
     for sentence in sentences(text) {
         let n = normalize(sentence);
         let n = n.trim_end_matches('.').trim();
-        if n.is_empty() || HALLUCINATIONS.iter().any(|h| n.contains(h)) {
+        if n.is_empty() || HALLUCINATIONS.iter().any(|h| n.contains(h)) || has_repetition_loop(n) {
             continue;
         }
         kept.push(sentence.trim());
@@ -193,8 +438,12 @@ pub fn filter_hallucination(text: &str, prompt: Option<&str>) -> Option<String> 
         return None;
     }
     if let Some(p) = prompt {
-        let p = normalize(p);
-        if !p.is_empty() && (p.contains(norm) || norm.contains(p.trim_end_matches('.'))) {
+        let norm_no_dots = norm.replace('.', " ");
+        let norm_clean = norm_no_dots
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if is_prompt_echo(&norm_clean, p) {
             return None;
         }
     }
@@ -202,8 +451,78 @@ pub fn filter_hallucination(text: &str, prompt: Option<&str>) -> Option<String> 
 }
 
 #[derive(Debug, Deserialize)]
-struct WhisperResponse {
+struct WhisperSegment {
+    #[serde(default)]
     text: String,
+    #[serde(default)]
+    no_speech_prob: Option<f32>,
+    #[serde(default)]
+    compression_ratio: Option<f32>,
+    #[serde(default)]
+    avg_logprob: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WhisperResponse {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    segments: Option<Vec<WhisperSegment>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct GatedText {
+    text: String,
+    avg_no_speech_prob: Option<f32>,
+    dropped_segments: usize,
+}
+
+fn gate_segments(resp: WhisperResponse) -> GatedText {
+    let Some(segments) = resp.segments else {
+        return GatedText {
+            text: resp.text.trim().to_string(),
+            avg_no_speech_prob: None,
+            dropped_segments: 0,
+        };
+    };
+    if segments.is_empty() {
+        return GatedText {
+            text: String::new(),
+            avg_no_speech_prob: None,
+            dropped_segments: 0,
+        };
+    }
+    let probs: Vec<f32> = segments.iter().filter_map(|s| s.no_speech_prob).collect();
+    let avg = (!probs.is_empty()).then(|| probs.iter().sum::<f32>() / probs.len() as f32);
+    let mut dropped = 0usize;
+    let kept: Vec<&str> = segments
+        .iter()
+        .filter(|s| {
+            let no_speech_ok = s.no_speech_prob.is_none_or(|p| p <= MAX_NO_SPEECH_PROB);
+            let comp_ok = s
+                .compression_ratio
+                .is_none_or(|c| c <= MAX_COMPRESSION_RATIO);
+            let rep_ok = !has_repetition_loop(&s.text);
+            let keep = no_speech_ok && comp_ok && rep_ok;
+            if !keep {
+                dropped += 1;
+                tracing::debug!(
+                    no_speech_prob = ?s.no_speech_prob,
+                    compression_ratio = ?s.compression_ratio,
+                    avg_logprob = ?s.avg_logprob,
+                    "dropping low-quality whisper segment"
+                );
+            }
+            keep
+        })
+        .map(|s| s.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    GatedText {
+        text: kept.join("\n"),
+        avg_no_speech_prob: avg,
+        dropped_segments: dropped,
+    }
 }
 
 pub struct AsrClient {
@@ -233,53 +552,77 @@ impl AsrClient {
         &self,
         clip: &pb::VoiceClipEvent,
         audio: Option<&ClipAudio>,
+        band: &str,
         nearby_callsigns: &[String],
     ) -> Result<Option<Transcript>, AsrError> {
-        let prompt = build_initial_prompt(nearby_callsigns);
-        if let (Some(url), Some(audio)) = (&self.url, audio) {
-            let endpoint = if url.ends_with("/inference") {
-                url.clone()
-            } else {
-                format!("{url}/inference")
-            };
-            let file_name = match audio.artifact {
-                "audio.opus" => "audio.ogg",
-                other => other,
-            };
-            let part = reqwest::multipart::Part::bytes(audio.bytes.clone())
-                .file_name(file_name.to_string())
-                .mime_str(audio.content_type)?;
-            let mut form = reqwest::multipart::Form::new()
-                .part("file", part)
-                .text("temperature", "0.0")
-                .text("response_format", "json");
-            if let Some(p) = &prompt {
-                form = form.text("prompt", p.clone());
-            }
-            let resp = self.http.post(&endpoint).multipart(form).send().await?;
-            if !resp.status().is_success() {
-                return Err(AsrError::Status(resp.status().as_u16()));
-            }
-            let body: WhisperResponse = resp.json().await?;
-            let raw = body.text.trim().to_string();
-            return Ok(
-                filter_hallucination(&raw, prompt.as_deref()).map(|text| Transcript {
-                    filtered: text != raw,
-                    text,
-                    source: TranscriptSource::Whisper,
-                    prompt,
-                }),
-            );
-        }
         let pre = clip.precomputed_transcript.trim();
-        if pre.is_empty() {
-            return Ok(None);
+        if !pre.is_empty() {
+            let kept = filter_hallucination(pre, None);
+            let filtered = kept.as_deref() != Some(pre);
+            return Ok(Some(Transcript {
+                text: kept,
+                source: TranscriptSource::Precomputed,
+                prompt: None,
+                prompt_callsigns: 0,
+                filtered,
+                latency_ms: None,
+                avg_no_speech_prob: None,
+                conditioned: false,
+            }));
         }
-        Ok(filter_hallucination(pre, None).map(|text| Transcript {
-            filtered: text != pre,
-            text,
-            source: TranscriptSource::Precomputed,
-            prompt: None,
+        let (Some(url), Some(audio)) = (&self.url, audio) else {
+            return Ok(None);
+        };
+        let (prompt, prompt_callsigns) = prompt_for_band_with_count(band, nearby_callsigns);
+        let endpoint = if url.ends_with("/inference") {
+            url.clone()
+        } else {
+            format!("{url}/inference")
+        };
+        let file_name = match audio.artifact {
+            "audio.opus" => "audio.ogg",
+            other => other,
+        };
+        let (bytes, conditioned) = if audio.content_type == "audio/wav" {
+            match condition_radio_wav(&audio.bytes) {
+                Ok(b) => (b, true),
+                Err(err) => {
+                    tracing::warn!(event_id = %clip.event_id, error = %err, "radio conditioning failed; sending raw audio");
+                    (audio.bytes.clone(), false)
+                }
+            }
+        } else {
+            (audio.bytes.clone(), false)
+        };
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(file_name.to_string())
+            .mime_str(audio.content_type)?;
+        let mut form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("temperature", "0.0")
+            .text("response_format", "verbose_json");
+        if let Some(p) = &prompt {
+            form = form.text("prompt", p.clone());
+        }
+        let started = Instant::now();
+        let resp = self.http.post(&endpoint).multipart(form).send().await?;
+        if !resp.status().is_success() {
+            return Err(AsrError::Status(resp.status().as_u16()));
+        }
+        let body: WhisperResponse = resp.json().await?;
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let gated = gate_segments(body);
+        let kept = filter_hallucination(&gated.text, prompt.as_deref());
+        let filtered = gated.dropped_segments > 0 || kept.as_deref() != Some(gated.text.as_str());
+        Ok(Some(Transcript {
+            text: kept,
+            source: TranscriptSource::Whisper,
+            prompt,
+            prompt_callsigns,
+            filtered,
+            latency_ms: Some(latency_ms),
+            avg_no_speech_prob: gated.avg_no_speech_prob,
+            conditioned,
         }))
     }
 }
@@ -330,10 +673,30 @@ mod tests {
             ),
             Some("Southwest 1422, cleared to land runway 26.".into())
         );
-        let prompt = "Air traffic control radio. Traffic: Southwest one four two two.";
+        let prompt = "Air traffic control radio. Traffic: Southwest one four two two, American one two three four.";
+        // Echoing the prompt header or multiple prompted callsigns is dropped.
         assert_eq!(
-            filter_hallucination("Traffic: Southwest one four two two.", Some(prompt)),
+            filter_hallucination(
+                "Air traffic control radio. Traffic: Southwest one four two two.",
+                Some(prompt)
+            ),
             None
+        );
+        assert_eq!(
+            filter_hallucination(
+                "Southwest one four two two, American one two three four.",
+                Some(prompt)
+            ),
+            None
+        );
+        // Valid short ATC callsign check-ins and words MUST be kept!
+        assert_eq!(
+            filter_hallucination("Southwest one four two two.", Some(prompt)),
+            Some("Southwest one four two two.".into())
+        );
+        assert_eq!(
+            filter_hallucination("Go ahead.", Some(prompt)),
+            Some("Go ahead.".into())
         );
         assert!(
             filter_hallucination(
@@ -341,6 +704,11 @@ mod tests {
                 Some(prompt)
             )
             .is_some()
+        );
+        // Repetition loop without compression_ratio is also dropped.
+        assert_eq!(
+            filter_hallucination("roger that roger that roger that roger that", None),
+            None
         );
     }
 
@@ -351,13 +719,17 @@ mod tests {
             precomputed_transcript: "N623PD orbiting downtown".into(),
             ..Default::default()
         };
-        let t = client.transcribe(&clip, None, &[]).await.unwrap().unwrap();
+        let t = client
+            .transcribe(&clip, None, "airband", &[])
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(t.source, TranscriptSource::Precomputed);
-        assert_eq!(t.text, "N623PD orbiting downtown");
+        assert_eq!(t.text.as_deref(), Some("N623PD orbiting downtown"));
         let empty = pb::VoiceClipEvent::default();
         assert!(
             client
-                .transcribe(&empty, None, &[])
+                .transcribe(&empty, None, "airband", &[])
                 .await
                 .unwrap()
                 .is_none()
@@ -377,5 +749,153 @@ mod tests {
         let reader = hound::WavReader::new(Cursor::new(audio.bytes)).unwrap();
         assert_eq!(reader.spec().sample_rate, 16_000);
         assert_eq!(reader.len(), 3);
+    }
+
+    fn tone_wav(fs: u32, secs: f64, tones: &[(f64, f64)]) -> Vec<u8> {
+        let n = (f64::from(fs) * secs) as usize;
+        let pcm: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let t = i as f64 / f64::from(fs);
+                let v: f64 = tones
+                    .iter()
+                    .map(|(f, a)| a * (2.0 * PI * f * t).sin())
+                    .sum();
+                ((v * 32_767.0).round() as i16).to_le_bytes()
+            })
+            .collect();
+        pcm_to_wav(&pcm, fs).unwrap()
+    }
+
+    fn goertzel_amp(samples: &[f64], fs: f64, f: f64) -> f64 {
+        let (re, im) = samples
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, x)| {
+                let ph = 2.0 * PI * f * i as f64 / fs;
+                (re + x * ph.cos(), im - x * ph.sin())
+            });
+        2.0 * (re * re + im * im).sqrt() / samples.len() as f64
+    }
+
+    fn wav_window(bytes: &[u8], skip: usize, len: usize) -> Vec<f64> {
+        hound::WavReader::new(Cursor::new(bytes))
+            .unwrap()
+            .into_samples::<i16>()
+            .skip(skip)
+            .take(len)
+            .map(|s| f64::from(s.unwrap()) / 32_768.0)
+            .collect()
+    }
+
+    #[test]
+    fn conditioning_rejects_ctcss_and_hiss_but_keeps_voice() {
+        let fs = 16_000u32;
+        let tones = [(100.0, 0.25), (1_000.0, 0.25), (6_000.0, 0.25)];
+        let input = tone_wav(fs, 1.2, &tones);
+        let output = condition_radio_wav(&input).unwrap();
+        let spec = hound::WavReader::new(Cursor::new(&output)).unwrap().spec();
+        assert_eq!(
+            (spec.channels, spec.sample_rate, spec.bits_per_sample),
+            (1, fs, 16)
+        );
+
+        let skip = (fs / 10) as usize;
+        let len = fs as usize;
+        let a_in = wav_window(&input, skip, len);
+        let a_out = wav_window(&output, skip, len);
+        let ratio_db = |f: f64| {
+            20.0 * (goertzel_amp(&a_out, f64::from(fs), f) / goertzel_amp(&a_in, f64::from(fs), f))
+                .log10()
+        };
+        let voice = ratio_db(1_000.0);
+        let ctcss = voice - ratio_db(100.0);
+        let hiss = voice - ratio_db(6_000.0);
+        assert!(ctcss > 15.0, "CTCSS only {ctcss:.1} dB down");
+        assert!(hiss > 10.0, "hiss only {hiss:.1} dB down");
+
+        let out_rms = (a_out.iter().map(|s| s * s).sum::<f64>() / a_out.len() as f64).sqrt();
+        assert!((out_rms - TARGET_RMS).abs() < 0.02, "rms {out_rms}");
+        assert!(a_out.iter().all(|s| s.abs() <= CLAMP + 1e-3));
+    }
+
+    #[test]
+    fn conditioning_gain_is_clamped_for_quiet_noise() {
+        let input = tone_wav(16_000, 0.5, &[(1_000.0, 0.002)]);
+        let output = condition_radio_wav(&input).unwrap();
+        let s = wav_window(&output, 1_600, 6_000);
+        let peak = s.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        assert!(peak < 0.002 * MAX_GAIN * 1.05, "peak {peak}");
+    }
+
+    #[test]
+    fn verbose_json_segments_are_quality_gated() {
+        let body = r#"{
+            "text": "Southwest one four two two cleared to land. Thank you thank you thank you. Subscribe",
+            "segments": [
+                {"text": " Southwest one four two two cleared to land.", "no_speech_prob": 0.08, "compression_ratio": 1.4, "avg_logprob": -0.21},
+                {"text": " Thank you thank you thank you.", "no_speech_prob": 0.12, "compression_ratio": 3.1, "avg_logprob": null},
+                {"text": " Subscribe", "no_speech_prob": 0.85, "avg_logprob": -1.3}
+            ]
+        }"#;
+        let gated = gate_segments(serde_json::from_str(body).unwrap());
+        assert_eq!(gated.text, "Southwest one four two two cleared to land.");
+        assert_eq!(gated.dropped_segments, 2);
+        let avg = gated.avg_no_speech_prob.unwrap();
+        assert!((avg - (0.08 + 0.12 + 0.85) / 3.0).abs() < 1e-6);
+
+        // Explicit empty segments array (VAD dropped all speech) stays empty instead of falling back to text.
+        let vad_empty =
+            gate_segments(serde_json::from_str(r#"{"text": "ghost", "segments": []}"#).unwrap());
+        assert_eq!(vad_empty.text, "");
+
+        let plain = gate_segments(serde_json::from_str(r#"{"text": " Tower, N623PD. "}"#).unwrap());
+        assert_eq!(
+            plain,
+            GatedText {
+                text: "Tower, N623PD.".into(),
+                avg_no_speech_prob: None,
+                dropped_segments: 0,
+            }
+        );
+
+        // Low sample rate WAV is rejected instead of going NaN/unstable.
+        let low_fs = tone_wav(500, 0.2, &[(100.0, 0.2)]);
+        assert!(condition_radio_wav(&low_fs).is_err());
+    }
+
+    #[test]
+    fn prompt_only_biases_airband() {
+        let calls = ["SWA1422", "N623PD"];
+        let air = prompt_for_band("airband", &calls).unwrap();
+        assert!(air.contains("Southwest one four two two"));
+        assert!(prompt_for_band("noaa", &calls).is_none());
+        assert!(prompt_for_band("ham_2m", &calls).is_none());
+        assert!(prompt_for_band::<&str>("airband", &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn precomputed_transcript_wins_over_configured_asr() {
+        let client = AsrClient::new(Some("http://127.0.0.1:9".into()));
+        assert!(client.enabled());
+        let clip = pb::VoiceClipEvent {
+            precomputed_transcript: "Phoenix tower, Southwest one four two two".into(),
+            ..Default::default()
+        };
+        let audio = ClipAudio {
+            bytes: tone_wav(16_000, 0.1, &[(1_000.0, 0.3)]),
+            artifact: "audio.wav",
+            content_type: "audio/wav",
+        };
+        let t = client
+            .transcribe(&clip, Some(&audio), "airband", &["SWA1422".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.source, TranscriptSource::Precomputed);
+        assert_eq!(
+            t.text.as_deref(),
+            Some("Phoenix tower, Southwest one four two two")
+        );
+        assert_eq!((t.latency_ms, t.conditioned), (None, false));
     }
 }

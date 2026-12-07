@@ -13,6 +13,27 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
 
+  sparks-asr:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.asr
+      args:
+        WHISPER_BACKEND: "${SPARKS_WHISPER_BACKEND:-cpu}"
+    environment:
+      SPARKS_ASR_MODEL: "${SPARKS_ASR_MODEL:-ggml-small.en-q5_1.bin}"
+      SPARKS_VAD_ENABLED: "${SPARKS_VAD_ENABLED:-true}"
+      SPARKS_VAD_THRESHOLD: "${SPARKS_VAD_THRESHOLD:-0.45}"
+      SPARKS_ASR_THREADS: "${SPARKS_ASR_THREADS:-4}"
+    ports:
+      - "127.0.0.1:8081:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8081/health || curl -sf http://127.0.0.1:8081/ >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+    volumes:
+      - asr_models:/models
+
   sparks-core:
     build:
       context: .
@@ -20,6 +41,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      sparks-asr:
+        condition: service_started
     environment:
       RUST_LOG: info,sparks_core=debug
       DATABASE_URL: postgres://sparks:sparks-dev-password@postgres:5432/sparks
@@ -28,6 +51,7 @@ services:
       SPARKS_BLOB_DIR: /data/blobs
       SPARKS_WEB_DIR: /app/web
       SPARKS_PUBLIC_URL: http://127.0.0.1:8080
+      SPARKS_ASR_URL: http://sparks-asr:8081
       SPARKS_WEBHOOK_TARGETS: '{"local-sink":{"url":"http://127.0.0.1:8080/healthz","secret":"sparks-demo-hmac-secret"}}'
     ports:
       - "127.0.0.1:8080:8080"
@@ -53,3 +77,4 @@ services:
 volumes:
   pgdata:
   blobs:
+  asr_models:

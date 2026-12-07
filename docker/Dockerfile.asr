@@ -1,0 +1,48 @@
+FROM debian:bookworm-slim AS builder
+
+ARG WHISPER_BACKEND=cpu
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake git ca-certificates pkg-config \
+    && if [ "$WHISPER_BACKEND" = "vulkan" ]; then \
+         apt-get install -y --no-install-recommends libvulkan-dev glslc; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /src/whisper.cpp
+
+WORKDIR /src/whisper.cpp
+RUN EXTRA_FLAGS="" \
+    && if [ "$WHISPER_BACKEND" = "vulkan" ]; then EXTRA_FLAGS="-DGGML_VULKAN=1"; fi \
+    && cmake -B build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DWHISPER_BUILD_SERVER=ON \
+      -DWHISPER_BUILD_EXAMPLES=ON \
+      -DWHISPER_BUILD_TESTS=OFF \
+      -DGGML_NATIVE=OFF \
+      $EXTRA_FLAGS \
+    && cmake --build build --target whisper-server -j"$(nproc)"
+
+FROM debian:bookworm-slim
+
+ARG WHISPER_BACKEND=cpu
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl libgomp1 \
+    && if [ "$WHISPER_BACKEND" = "vulkan" ]; then \
+         apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers; \
+       fi \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -m sparks \
+    && mkdir -p /app /models \
+    && chown -R sparks:sparks /app /models
+
+WORKDIR /app
+COPY --from=builder /src/whisper.cpp/build/bin/whisper-server /app/whisper-server
+COPY docker/asr-entrypoint.sh /app/asr-entrypoint.sh
+RUN chmod +x /app/asr-entrypoint.sh
+
+USER sparks
+EXPOSE 8081
+ENTRYPOINT ["/app/asr-entrypoint.sh"]

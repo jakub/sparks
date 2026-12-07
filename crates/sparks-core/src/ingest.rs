@@ -125,18 +125,26 @@ impl Ingestor {
         let id = event_uuid(&clip.event_id)?;
         let ts = ms_to_datetime(clip.start_unix_ms);
         let audio = clip_audio(&clip).map_err(|e| IngestError::Audio(e.to_string()))?;
-        let location = self.state.fleet.receiver_location(&clip.receiver_id);
-        let callsigns: Vec<String> = self
-            .state
-            .orbit()
-            .active_flights(Utc::now(), location, crate::asr::MAX_PROMPT_CALLSIGNS)
-            .into_iter()
-            .map(|f| f.callsign)
-            .collect();
+        let band = band_or_infer(&clip.band, clip.freq_hz);
+        let needs_whisper = clip.precomputed_transcript.trim().is_empty()
+            && self.state.asr.enabled()
+            && audio.is_some();
+        let callsigns: Vec<String> =
+            if needs_whisper && band.trim().eq_ignore_ascii_case(crate::asr::PROMPT_BAND) {
+                let location = self.state.fleet.receiver_location(&clip.receiver_id);
+                self.state
+                    .orbit()
+                    .active_flights(Utc::now(), location, crate::asr::MAX_PROMPT_CALLSIGNS)
+                    .into_iter()
+                    .map(|f| f.callsign)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let (transcript, asr_error) = match self
             .state
             .asr
-            .transcribe(&clip, audio.as_ref(), &callsigns)
+            .transcribe(&clip, audio.as_ref(), &band, &callsigns)
             .await
         {
             Ok(t) => (t, None),
@@ -145,7 +153,6 @@ impl Ingestor {
                 (None, Some(err.to_string()))
             }
         };
-        let band = band_or_infer(&clip.band, clip.freq_hz);
         let mode = pb::DemodMode::try_from(clip.mode)
             .map(|m| m.as_str_name().to_string())
             .unwrap_or_default();
@@ -167,11 +174,14 @@ impl Ingestor {
             "duration_ms": clip.end_unix_ms.saturating_sub(clip.start_unix_ms).max(0),
             "audio_format": clip.audio_format,
             "transcript_source": transcript.as_ref().map(|t| t.source),
-            "asr_prompt_callsigns": transcript.as_ref().and_then(|t| t.prompt.as_ref()).map(|_| callsigns.len()),
+            "asr_prompt_callsigns": transcript.as_ref().map(|t| t.prompt_callsigns),
             "asr_filtered": transcript.as_ref().map(|t| t.filtered),
+            "asr_latency_ms": transcript.as_ref().and_then(|t| t.latency_ms),
+            "asr_avg_no_speech_prob": transcript.as_ref().and_then(|t| t.avg_no_speech_prob),
+            "asr_conditioned": transcript.as_ref().is_some_and(|t| t.conditioned),
             "asr_error": asr_error,
         });
-        obs.untrusted_rf_text = transcript.as_ref().map(|t| t.text.clone());
+        obs.untrusted_rf_text = transcript.as_ref().and_then(|t| t.text.clone());
         let artifacts = audio
             .map(|a| vec![(a.artifact.to_string(), a.bytes)])
             .unwrap_or_default();
@@ -186,7 +196,7 @@ impl Ingestor {
                 .add_bundle_members(bundle, &[(obs.ts, obs.id, "reflex_audio")])
                 .await?;
         }
-        if let Some(t) = &transcript {
+        if let Some(text) = transcript.as_ref().and_then(|t| t.text.as_deref()) {
             if let Err(err) = self
                 .state
                 .storage
@@ -202,14 +212,17 @@ impl Ingestor {
             let event = TriggerEvent::Transcript {
                 band: &band,
                 freq_hz: clip.freq_hz,
-                text: &t.text,
+                text,
             };
             let ctx = TriggerContext {
                 event: "keyword",
                 observation_id: Some(obs.id),
                 reflex_bundle_id: obs.reflex_bundle_id,
                 summary: json!({ "band": band, "freq_hz": clip.freq_hz, "snr_db": clip.snr_db, "receiver_id": clip.receiver_id }),
-                untrusted: vec![UntrustedRfContent::new("voice_transcript", t.text.clone())],
+                untrusted: vec![UntrustedRfContent::new(
+                    "voice_transcript",
+                    text.to_string(),
+                )],
                 dashboard_url: dashboard_url(
                     &self.state.config.public_url,
                     "take",
