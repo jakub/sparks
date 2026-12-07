@@ -1,0 +1,2907 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sparks_proto::{BandPolicy, pb};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+pub const HOP_DWELL: Duration = Duration::from_secs(5);
+pub const PREEMPT_COOLDOWN: Duration = Duration::from_secs(5);
+pub const RECONCILE_BACKOFF: Duration = Duration::from_secs(5);
+pub const CLIP_ALARM_PCT: f32 = 1.0;
+const SEARCH_NODE_BUDGET: usize = 200_000;
+const MAX_TARGETS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Priority {
+    #[serde(rename = "P1", alias = "p1")]
+    P1 = 1,
+    #[serde(rename = "P2", alias = "p2")]
+    P2 = 2,
+    #[serde(rename = "P3", alias = "p3")]
+    P3 = 3,
+    #[serde(rename = "P4", alias = "p4")]
+    P4 = 4,
+}
+
+impl Priority {
+    pub fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            1 => Some(Self::P1),
+            2 => Some(Self::P2),
+            3 => Some(Self::P3),
+            4 => Some(Self::P4),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    pub fn to_pb(self) -> pb::Priority {
+        match self {
+            Self::P1 => pb::Priority::P1Survey,
+            Self::P2 => pb::Priority::P2Standing,
+            Self::P3 => pb::Priority::P3Active,
+            Self::P4 => pb::Priority::P4Urgent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentionPolicy {
+    #[default]
+    Fail,
+    Hop,
+    PreemptLower,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchKind {
+    Pinned,
+    Profile,
+    BandWatch,
+    Survey,
+}
+
+impl WatchKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::Profile => "profile",
+            Self::BandWatch => "band_watch",
+            Self::Survey => "survey",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchStatus {
+    Active,
+    Paused,
+    Stopped,
+}
+
+impl WatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapMode {
+    Am,
+    Nfm,
+    #[serde(alias = "wfm")]
+    WfmMpx,
+    RawAdsb,
+    RawIq,
+}
+
+impl TapMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(s.to_ascii_lowercase())).ok()
+    }
+
+    pub fn to_pb(self) -> pb::DemodMode {
+        match self {
+            Self::Am => pb::DemodMode::Am,
+            Self::Nfm => pb::DemodMode::Nfm,
+            Self::WfmMpx => pb::DemodMode::WfmMpx,
+            Self::RawAdsb => pb::DemodMode::RawAdsb,
+            Self::RawIq => pb::DemodMode::RawIq,
+        }
+    }
+
+    pub fn notch_tolerant(self) -> bool {
+        matches!(self, Self::RawAdsb | Self::RawIq)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct NamedBand {
+    pub name: &'static str,
+    pub tag: &'static str,
+    pub start_hz: u64,
+    pub end_hz: u64,
+    pub mode: TapMode,
+    pub channel_bw_hz: u32,
+}
+
+pub const NAMED_BANDS: &[NamedBand] = &[
+    NamedBand {
+        name: "airband",
+        tag: "airband",
+        start_hz: 118_000_000,
+        end_hz: 137_000_000,
+        mode: TapMode::Am,
+        channel_bw_hz: 25_000,
+    },
+    NamedBand {
+        name: "ham:2m",
+        tag: "2m",
+        start_hz: 144_000_000,
+        end_hz: 148_000_000,
+        mode: TapMode::Nfm,
+        channel_bw_hz: 12_500,
+    },
+    NamedBand {
+        name: "ham:70cm",
+        tag: "70cm",
+        start_hz: 420_000_000,
+        end_hz: 450_000_000,
+        mode: TapMode::Nfm,
+        channel_bw_hz: 12_500,
+    },
+    NamedBand {
+        name: "ism:433",
+        tag: "ism433",
+        start_hz: 433_050_000,
+        end_hz: 434_790_000,
+        mode: TapMode::RawIq,
+        channel_bw_hz: 250_000,
+    },
+    NamedBand {
+        name: "ism:915",
+        tag: "ism915",
+        start_hz: 902_000_000,
+        end_hz: 928_000_000,
+        mode: TapMode::RawIq,
+        channel_bw_hz: 250_000,
+    },
+    NamedBand {
+        name: "adsb",
+        tag: "adsb",
+        start_hz: 1_089_000_000,
+        end_hz: 1_091_000_000,
+        mode: TapMode::RawAdsb,
+        channel_bw_hz: 2_000_000,
+    },
+    NamedBand {
+        name: "noaa",
+        tag: "noaa",
+        start_hz: 162_400_000,
+        end_hz: 162_550_000,
+        mode: TapMode::Nfm,
+        channel_bw_hz: 25_000,
+    },
+    NamedBand {
+        name: "marine",
+        tag: "marine",
+        start_hz: 156_000_000,
+        end_hz: 162_025_000,
+        mode: TapMode::Nfm,
+        channel_bw_hz: 25_000,
+    },
+    NamedBand {
+        name: "fm",
+        tag: "fm",
+        start_hz: 88_000_000,
+        end_hz: 108_000_000,
+        mode: TapMode::WfmMpx,
+        channel_bw_hz: 200_000,
+    },
+];
+
+pub fn named_band(name: &str) -> Option<&'static NamedBand> {
+    let n = name.trim().to_ascii_lowercase();
+    let first = n.split(':').next().unwrap_or(&n);
+    let last = n.rsplit(':').next().unwrap_or(&n);
+    NAMED_BANDS
+        .iter()
+        .find(|b| b.name == n || b.tag == n || b.tag == last || b.tag == first || b.name == first)
+}
+
+pub fn band_for_freq(freq_hz: u64) -> Option<&'static NamedBand> {
+    NAMED_BANDS
+        .iter()
+        .find(|b| (b.start_hz..=b.end_hz).contains(&freq_hz))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Target {
+    pub label: String,
+    pub freq_hz: u64,
+    pub bw_hz: u32,
+    pub mode: TapMode,
+    #[serde(default)]
+    pub dynamic_energy: bool,
+}
+
+impl Target {
+    pub fn lo(&self) -> i64 {
+        self.freq_hz as i64 - i64::from(self.bw_hz / 2)
+    }
+
+    pub fn hi(&self) -> i64 {
+        self.freq_hz as i64 + i64::from(self.bw_hz.div_ceil(2))
+    }
+}
+
+pub fn span_targets(prefix: &str, start_hz: u64, end_hz: u64, mode: TapMode) -> Vec<Target> {
+    if end_hz <= start_hz {
+        return Vec::new();
+    }
+    let span = end_hz - start_hz;
+    let slice = span.div_ceil(96).div_ceil(25_000) * 25_000;
+    let mut out = Vec::new();
+    let mut lo = start_hz;
+    while lo < end_hz {
+        let hi = (lo + slice).min(end_hz);
+        out.push(Target {
+            label: format!("{prefix} {:.3}-{:.3} MHz", lo as f64 / 1e6, hi as f64 / 1e6),
+            freq_hz: (lo + hi) / 2,
+            bw_hz: (hi - lo) as u32,
+            mode,
+            dynamic_energy: true,
+        });
+        lo = hi;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchSpec {
+    pub kind: WatchKind,
+    #[serde(default)]
+    pub band: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub site_tag: Option<String>,
+    pub targets: Vec<Target>,
+    #[serde(default)]
+    pub on_contention: ContentionPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Watch {
+    pub id: Uuid,
+    pub name: String,
+    pub priority: Priority,
+    pub status: WatchStatus,
+    pub spec: WatchSpec,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BusyInfo {
+    pub watch_id: Uuid,
+    pub priority: Priority,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverView {
+    pub caps: pb::ReceiverCapabilities,
+    pub connected: bool,
+    pub generation: u64,
+    pub busy: Option<BusyInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    width: i64,
+    notch: i64,
+    freq_min: i64,
+    freq_max: i64,
+}
+
+impl Geometry {
+    fn from_caps(caps: &pb::ReceiverCapabilities) -> Option<Self> {
+        let width = i64::from(caps.usable_bw_hz);
+        if width <= 0 || caps.freq_max_hz <= caps.freq_min_hz {
+            return None;
+        }
+        Some(Self {
+            width,
+            notch: i64::from(caps.dc_notch_hz).min(width),
+            freq_min: caps.freq_min_hz as i64,
+            freq_max: caps.freq_max_hz as i64,
+        })
+    }
+
+    fn sub_width(&self) -> i64 {
+        (self.width - self.notch) / 2
+    }
+
+    fn sample_rate_hz(&self) -> u32 {
+        (self.width * 6 / 5).min(u32::MAX as i64) as u32
+    }
+
+    fn covers(&self, left: i64, t: &Target) -> bool {
+        let (lo, hi) = (t.lo(), t.hi());
+        let right = left + self.width;
+        let center = left + self.width / 2;
+        if lo < self.freq_min
+            || hi > self.freq_max
+            || center < self.freq_min
+            || center > self.freq_max
+        {
+            return false;
+        }
+        if lo < left || hi > right {
+            return false;
+        }
+        if self.notch == 0 || t.mode.notch_tolerant() {
+            return true;
+        }
+        hi <= left + self.sub_width() || lo >= right - self.sub_width()
+    }
+
+    fn candidate_lefts(&self, t: &Target) -> Vec<i64> {
+        let mut lefts = vec![
+            t.lo(),
+            t.hi() - self.width,
+            self.freq_max - self.width / 2,
+            self.freq_min - self.width / 2,
+            t.freq_hz as i64 - self.width / 2,
+        ];
+        if self.notch > 0 {
+            lefts.push(t.lo() - (self.width - self.sub_width()));
+            lefts.push(t.hi() - self.sub_width());
+        }
+        lefts
+    }
+}
+
+pub fn band_compatible(caps: &pb::ReceiverCapabilities, band: Option<&str>) -> bool {
+    match band {
+        None => true,
+        Some(band) => {
+            caps.supported_bands.is_empty()
+                || caps
+                    .supported_bands
+                    .iter()
+                    .any(|s| s == band || s == "wideband" || s == "*")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    receiver: usize,
+    left: i64,
+    mask: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlannedWindow {
+    pub receiver_id: String,
+    pub center_freq_hz: u64,
+    pub sample_rate_hz: u32,
+    pub targets: Vec<usize>,
+    pub target_labels: Vec<String>,
+    pub dwell_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preempts_watch_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UncoveredTarget {
+    pub label: String,
+    pub freq_hz: u64,
+    pub bw_hz: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CoverageReport {
+    pub continuous_pct: f64,
+    pub scan_duty_cycle: f64,
+    pub assigned_receivers: Vec<String>,
+    pub uncovered_targets: Vec<UncoveredTarget>,
+    pub min_windows: usize,
+    pub exact: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Ok,
+    Degraded,
+    Contention,
+    Unsatisfiable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Blocker {
+    pub receiver_id: String,
+    pub watch_id: Uuid,
+    pub priority: Priority,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContentionOption {
+    pub on_contention: ContentionPolicy,
+    pub available: bool,
+    pub continuous_pct: f64,
+    pub scan_duty_cycle: f64,
+    pub preempts: Vec<Blocker>,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContentionResult {
+    pub status: String,
+    pub reason: String,
+    pub requested_policy: ContentionPolicy,
+    pub blockers: Vec<Blocker>,
+    pub options: Vec<ContentionOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CoveragePlan {
+    pub status: PlanStatus,
+    pub windows: Vec<PlannedWindow>,
+    pub report: CoverageReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contention: Option<ContentionResult>,
+}
+
+impl CoveragePlan {
+    pub fn empty(status: PlanStatus) -> Self {
+        Self {
+            status,
+            windows: Vec::new(),
+            report: CoverageReport::default(),
+            contention: None,
+        }
+    }
+
+    pub fn receiver_ids(&self) -> HashSet<&str> {
+        self.windows
+            .iter()
+            .map(|w| w.receiver_id.as_str())
+            .collect()
+    }
+}
+
+pub struct PlanRequest<'a> {
+    pub watch_id: Uuid,
+    pub priority: Priority,
+    pub band: Option<&'a str>,
+    pub site_tag: Option<&'a str>,
+    pub targets: &'a [Target],
+    pub on_contention: ContentionPolicy,
+}
+
+struct CoverSearch {
+    windows: Vec<usize>,
+    exact: bool,
+}
+
+fn popcount(m: u128) -> usize {
+    m.count_ones() as usize
+}
+
+fn greedy_cover(cands: &[Candidate], universe: u128, distinct: bool) -> Option<Vec<usize>> {
+    let mut uncovered = universe;
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut chosen = Vec::new();
+    while uncovered != 0 {
+        let p = 1u128 << uncovered.trailing_zeros();
+        let best = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.mask & p != 0 && !(distinct && used.contains(&c.receiver)))
+            .max_by_key(|(_, c)| popcount(c.mask & uncovered))?;
+        chosen.push(best.0);
+        used.insert(best.1.receiver);
+        uncovered &= !best.1.mask;
+    }
+    Some(chosen)
+}
+
+struct Dfs<'a> {
+    cands: &'a [Candidate],
+    distinct: bool,
+    budget: usize,
+    max_gain: usize,
+}
+
+impl Dfs<'_> {
+    fn search(
+        &mut self,
+        uncovered: u128,
+        depth: usize,
+        used: &mut Vec<usize>,
+        chosen: &mut Vec<usize>,
+    ) -> Option<bool> {
+        if uncovered == 0 {
+            return Some(true);
+        }
+        if depth == 0 || depth * self.max_gain < popcount(uncovered) {
+            return Some(false);
+        }
+        if self.budget == 0 {
+            return None;
+        }
+        self.budget -= 1;
+        let p = 1u128 << uncovered.trailing_zeros();
+        let mut options: Vec<(usize, u128)> = Vec::new();
+        let mut seen: HashSet<(u128, usize)> = HashSet::new();
+        for (i, c) in self.cands.iter().enumerate() {
+            if c.mask & p == 0 || (self.distinct && used.contains(&c.receiver)) {
+                continue;
+            }
+            let gain = c.mask & uncovered;
+            let key = (gain, if self.distinct { c.receiver } else { 0 });
+            if seen.insert(key) {
+                options.push((i, gain));
+            }
+        }
+        if !self.distinct {
+            let gains: Vec<u128> = options.iter().map(|o| o.1).collect();
+            options.retain(|(_, g)| !gains.iter().any(|o| o != g && o & g == *g));
+        }
+        options.sort_by_key(|(_, g)| std::cmp::Reverse(popcount(*g)));
+        for (i, gain) in options {
+            used.push(self.cands[i].receiver);
+            chosen.push(i);
+            match self.search(uncovered & !gain, depth - 1, used, chosen) {
+                Some(true) => return Some(true),
+                None => return None,
+                Some(false) => {}
+            }
+            used.pop();
+            chosen.pop();
+        }
+        Some(false)
+    }
+}
+
+fn min_cover(cands: &[Candidate], universe: u128, distinct: bool) -> Option<CoverSearch> {
+    if universe == 0 {
+        return Some(CoverSearch {
+            windows: Vec::new(),
+            exact: true,
+        });
+    }
+    let greedy = greedy_cover(cands, universe, distinct);
+    let max_gain = cands
+        .iter()
+        .map(|c| popcount(c.mask & universe))
+        .max()
+        .unwrap_or(0);
+    if max_gain == 0 {
+        return None;
+    }
+    let receivers: HashSet<usize> = cands.iter().map(|c| c.receiver).collect();
+    let upper = match &greedy {
+        Some(g) => g.len().saturating_sub(1),
+        None if distinct => receivers.len(),
+        None => popcount(universe),
+    };
+    let lower = popcount(universe).div_ceil(max_gain).max(1);
+    let mut dfs = Dfs {
+        cands,
+        distinct,
+        budget: SEARCH_NODE_BUDGET,
+        max_gain,
+    };
+    for k in lower..=upper {
+        let mut used = Vec::new();
+        let mut chosen = Vec::new();
+        match dfs.search(universe, k, &mut used, &mut chosen) {
+            Some(true) => {
+                return Some(CoverSearch {
+                    windows: chosen,
+                    exact: true,
+                });
+            }
+            Some(false) => continue,
+            None => {
+                return greedy.map(|windows| CoverSearch {
+                    windows,
+                    exact: false,
+                });
+            }
+        }
+    }
+    greedy.map(|windows| CoverSearch {
+        windows,
+        exact: true,
+    })
+}
+
+struct Planner<'a> {
+    req: &'a PlanRequest<'a>,
+    receivers: &'a [ReceiverView],
+    order: Vec<usize>,
+    geoms: Vec<Option<Geometry>>,
+    candidates: Vec<Candidate>,
+    policy: &'a BandPolicy,
+}
+
+impl<'a> Planner<'a> {
+    fn new(
+        req: &'a PlanRequest<'a>,
+        receivers: &'a [ReceiverView],
+        policy: &'a BandPolicy,
+    ) -> Self {
+        let mut order: Vec<usize> = (0..req.targets.len().min(MAX_TARGETS)).collect();
+        order.sort_by_key(|&i| (req.targets[i].lo(), req.targets[i].hi()));
+        let geoms = receivers
+            .iter()
+            .map(|r| {
+                let usable = r.connected
+                    && band_compatible(&r.caps, req.band)
+                    && req.site_tag.is_none_or(|s| r.caps.site_tag == s);
+                if usable {
+                    Geometry::from_caps(&r.caps)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut planner = Self {
+            req,
+            receivers,
+            order,
+            geoms,
+            candidates: Vec::new(),
+            policy,
+        };
+        planner.build_candidates();
+        planner
+    }
+
+    fn target(&self, bit: usize) -> &Target {
+        &self.req.targets[self.order[bit]]
+    }
+
+    fn mask_for(&self, g: &Geometry, left: i64) -> u128 {
+        let mut mask = 0u128;
+        for bit in 0..self.order.len() {
+            if g.covers(left, self.target(bit)) {
+                mask |= 1 << bit;
+            }
+        }
+        mask
+    }
+
+    fn span_allowed(&self, g: &Geometry, left: i64) -> bool {
+        let center = left + g.width / 2;
+        center > 0
+            && self
+                .policy
+                .check_span(center as u64, g.sample_rate_hz())
+                .is_ok()
+    }
+
+    fn build_candidates(&mut self) {
+        let mut seen: HashSet<(usize, u128)> = HashSet::new();
+        let mut out = Vec::new();
+        for (ri, g) in self.geoms.iter().enumerate() {
+            let Some(g) = g else { continue };
+            for bit in 0..self.order.len() {
+                for left in g.candidate_lefts(self.target(bit)) {
+                    if !self.span_allowed(g, left) {
+                        continue;
+                    }
+                    let mask = self.mask_for(g, left);
+                    if mask != 0 && seen.insert((ri, mask)) {
+                        out.push(Candidate {
+                            receiver: ri,
+                            left,
+                            mask,
+                        });
+                    }
+                }
+            }
+        }
+        self.candidates = out;
+    }
+
+    fn is_free(&self, ri: usize) -> bool {
+        self.receivers[ri]
+            .busy
+            .as_ref()
+            .is_none_or(|b| b.watch_id == self.req.watch_id)
+    }
+
+    fn is_preemptible(&self, ri: usize) -> bool {
+        self.receivers[ri]
+            .busy
+            .as_ref()
+            .is_some_and(|b| b.watch_id != self.req.watch_id && b.priority < self.req.priority)
+    }
+
+    fn subset(&self, allow: impl Fn(usize) -> bool) -> (Vec<Candidate>, u128) {
+        let cands: Vec<Candidate> = self
+            .candidates
+            .iter()
+            .filter(|c| allow(c.receiver))
+            .cloned()
+            .collect();
+        let universe = cands.iter().fold(0u128, |acc, c| acc | c.mask);
+        (cands, universe)
+    }
+
+    fn universe(&self) -> u128 {
+        self.candidates.iter().fold(0u128, |acc, c| acc | c.mask)
+    }
+
+    fn all_bits(&self) -> u128 {
+        if self.order.len() == 128 {
+            u128::MAX
+        } else {
+            (1u128 << self.order.len()) - 1
+        }
+    }
+
+    fn window(&self, ri: usize, left: i64, mask: u128, dwell: f64) -> PlannedWindow {
+        let g = self.geoms[ri].expect("candidate receivers have geometry");
+        let mut targets = Vec::new();
+        let mut labels = Vec::new();
+        for bit in 0..self.order.len() {
+            if mask & (1 << bit) != 0 {
+                targets.push(self.order[bit]);
+                labels.push(self.target(bit).label.clone());
+            }
+        }
+        let preempts = self.receivers[ri]
+            .busy
+            .as_ref()
+            .filter(|b| b.watch_id != self.req.watch_id)
+            .map(|b| b.watch_id);
+        PlannedWindow {
+            receiver_id: self.receivers[ri].caps.receiver_id.clone(),
+            center_freq_hz: (left + g.width / 2) as u64,
+            sample_rate_hz: g.sample_rate_hz(),
+            targets,
+            target_labels: labels,
+            dwell_fraction: dwell,
+            preempts_watch_id: preempts,
+        }
+    }
+
+    fn compatible_left(&self, ri: usize, center: i64, mask: u128) -> Option<i64> {
+        let g = self.geoms[ri]?;
+        let left = center - g.width / 2;
+        (self.mask_for(&g, left) & mask == mask && self.span_allowed(&g, left)).then_some(left)
+    }
+
+    fn continuous_plan(
+        &self,
+        cands: &[Candidate],
+        universe: u128,
+        prefer_free: bool,
+    ) -> Option<(Vec<PlannedWindow>, bool)> {
+        let found = min_cover(cands, universe, true)?;
+        let picked: Vec<&Candidate> = found.windows.iter().map(|&i| &cands[i]).collect();
+        let mut assignment: Vec<(usize, i64, u128)> = picked
+            .iter()
+            .map(|c| (c.receiver, c.left, c.mask & universe))
+            .collect();
+        if prefer_free {
+            let mut rank: Vec<usize> = (0..self.receivers.len())
+                .filter(|&ri| self.geoms[ri].is_some())
+                .collect();
+            rank.sort_by_key(|&ri| {
+                (
+                    !self.is_free(ri),
+                    self.receivers[ri].busy.as_ref().map(|b| b.priority),
+                    ri,
+                )
+            });
+            let mut used: HashSet<usize> = HashSet::new();
+            let mut rematched = Vec::new();
+            for c in &picked {
+                let g = self.geoms[c.receiver].expect("geometry");
+                let center = c.left + g.width / 2;
+                let mask = c.mask & universe;
+                let hit = rank.iter().find_map(|&ri| {
+                    if used.contains(&ri) || !(self.is_free(ri) || self.is_preemptible(ri)) {
+                        return None;
+                    }
+                    self.compatible_left(ri, center, mask)
+                        .map(|left| (ri, left))
+                });
+                match hit {
+                    Some((ri, left)) => {
+                        used.insert(ri);
+                        rematched.push((ri, left, mask));
+                    }
+                    None => {
+                        rematched.clear();
+                        break;
+                    }
+                }
+            }
+            if rematched.len() == picked.len() {
+                assignment = rematched;
+            }
+        }
+        let windows = assignment
+            .into_iter()
+            .map(|(ri, left, mask)| self.window(ri, left, mask, 1.0))
+            .collect();
+        Some((windows, found.exact))
+    }
+
+    fn hop_plan(&self, cands: &[Candidate], universe: u128) -> Option<(Vec<PlannedWindow>, bool)> {
+        let found = min_cover(cands, universe, false)?;
+        let free: Vec<usize> = (0..self.receivers.len())
+            .filter(|&ri| self.geoms[ri].is_some() && self.is_free(ri))
+            .collect();
+        let mut groups: HashMap<usize, Vec<(i64, u128)>> = HashMap::new();
+        let mut picked: Vec<&Candidate> = found.windows.iter().map(|&i| &cands[i]).collect();
+        picked.sort_by_key(|c| {
+            let g = self.geoms[c.receiver].expect("geometry");
+            free.iter()
+                .filter(|&&ri| {
+                    self.compatible_left(ri, c.left + g.width / 2, c.mask & universe)
+                        .is_some()
+                })
+                .count()
+        });
+        for c in picked {
+            let g = self.geoms[c.receiver].expect("geometry");
+            let center = c.left + g.width / 2;
+            let mask = c.mask & universe;
+            let best = free
+                .iter()
+                .filter_map(|&ri| {
+                    self.compatible_left(ri, center, mask)
+                        .map(|left| (ri, left))
+                })
+                .min_by_key(|(ri, _)| (groups.get(ri).map_or(0, Vec::len), *ri))
+                .unwrap_or((c.receiver, c.left));
+            groups.entry(best.0).or_default().push((best.1, mask));
+        }
+        let mut windows = Vec::new();
+        let mut ris: Vec<usize> = groups.keys().copied().collect();
+        ris.sort_unstable();
+        for ri in ris {
+            let group = &groups[&ri];
+            let dwell = 1.0 / group.len() as f64;
+            for &(left, mask) in group {
+                windows.push(self.window(ri, left, mask, dwell));
+            }
+        }
+        Some((windows, found.exact))
+    }
+
+    fn report(
+        &self,
+        windows: &[PlannedWindow],
+        exact: bool,
+        uncovered: Vec<UncoveredTarget>,
+    ) -> CoverageReport {
+        let n = self.req.targets.len().max(1) as f64;
+        let mut dwell = vec![0.0f64; self.req.targets.len()];
+        for w in windows {
+            for &t in &w.targets {
+                dwell[t] = dwell[t].max(w.dwell_fraction);
+            }
+        }
+        let continuous = dwell.iter().filter(|&&d| d >= 1.0 - 1e-9).count() as f64;
+        let mut assigned: Vec<String> = windows.iter().map(|w| w.receiver_id.clone()).collect();
+        assigned.sort();
+        assigned.dedup();
+        CoverageReport {
+            continuous_pct: round2(100.0 * continuous / n),
+            scan_duty_cycle: round2(dwell.iter().sum::<f64>() / n),
+            assigned_receivers: assigned,
+            uncovered_targets: uncovered,
+            min_windows: windows.len(),
+            exact,
+        }
+    }
+
+    fn uncovered(&self, covered: u128, reason: &str) -> Vec<UncoveredTarget> {
+        let mut out = Vec::new();
+        for bit in 0..self.order.len() {
+            if covered & (1 << bit) == 0 {
+                let t = self.target(bit);
+                out.push(UncoveredTarget {
+                    label: t.label.clone(),
+                    freq_hz: t.freq_hz,
+                    bw_hz: t.bw_hz,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    fn overflow(&self) -> Vec<UncoveredTarget> {
+        self.req
+            .targets
+            .iter()
+            .skip(MAX_TARGETS)
+            .map(|t| UncoveredTarget {
+                label: t.label.clone(),
+                freq_hz: t.freq_hz,
+                bw_hz: t.bw_hz,
+                reason: format!("watch exceeds {MAX_TARGETS} targets"),
+            })
+            .collect()
+    }
+
+    fn hardware_reason(&self) -> String {
+        if self.geoms.iter().all(Option::is_none) {
+            format!(
+                "no connected receiver has a compatible antenna/band profile{}",
+                self.req
+                    .band
+                    .map(|b| format!(" for band '{b}'"))
+                    .unwrap_or_default()
+            )
+        } else {
+            "outside every capable receiver's tuning range, usable bandwidth/DC notch, or band policy".into()
+        }
+    }
+
+    fn plan(&self) -> CoveragePlan {
+        if self.req.targets.is_empty() {
+            return CoveragePlan::empty(PlanStatus::Unsatisfiable);
+        }
+        let universe = self.universe();
+        let mut hw_uncovered = self.uncovered(universe, &self.hardware_reason());
+        hw_uncovered.extend(self.overflow());
+        if universe == 0 {
+            let mut plan = CoveragePlan::empty(PlanStatus::Unsatisfiable);
+            plan.report = self.report(&[], true, hw_uncovered);
+            return plan;
+        }
+        let degrade = |hw: &Vec<UncoveredTarget>| {
+            if hw.is_empty() {
+                PlanStatus::Ok
+            } else {
+                PlanStatus::Degraded
+            }
+        };
+
+        let (free_cands, free_universe) = self.subset(|ri| self.is_free(ri));
+        if free_universe == universe
+            && let Some((windows, exact)) = self.continuous_plan(&free_cands, universe, false)
+        {
+            return CoveragePlan {
+                status: degrade(&hw_uncovered),
+                report: self.report(&windows, exact, hw_uncovered.clone()),
+                windows,
+                contention: None,
+            };
+        }
+
+        let busy_reason = "only coverable by receivers held by equal/higher-priority watches";
+        let hop = (free_universe != 0)
+            .then(|| self.hop_plan(&free_cands, free_universe))
+            .flatten()
+            .map(|(windows, exact)| {
+                let mut uncovered = hw_uncovered.clone();
+                uncovered.extend(
+                    self.uncovered(free_universe | (!universe & self.all_bits()), busy_reason),
+                );
+                let report = self.report(&windows, exact, uncovered);
+                (windows, report)
+            });
+
+        let (pre_cands, pre_universe) =
+            self.subset(|ri| self.is_free(ri) || self.is_preemptible(ri));
+        let preempt = (pre_universe == universe)
+            .then(|| self.continuous_plan(&pre_cands, universe, true))
+            .flatten()
+            .map(|(windows, exact)| {
+                let report = self.report(&windows, exact, hw_uncovered.clone());
+                (windows, report)
+            });
+
+        let blockers: Vec<Blocker> = self
+            .receivers
+            .iter()
+            .enumerate()
+            .filter(|(ri, _)| self.geoms[*ri].is_some() && !self.is_free(*ri))
+            .filter_map(|(_, r)| {
+                r.busy.as_ref().map(|b| Blocker {
+                    receiver_id: r.caps.receiver_id.clone(),
+                    watch_id: b.watch_id,
+                    priority: b.priority,
+                })
+            })
+            .collect();
+        let preempted = |windows: &[PlannedWindow]| -> Vec<Blocker> {
+            windows
+                .iter()
+                .filter_map(|w| {
+                    let watch_id = w.preempts_watch_id?;
+                    blockers
+                        .iter()
+                        .find(|b| b.receiver_id == w.receiver_id && b.watch_id == watch_id)
+                        .cloned()
+                })
+                .collect()
+        };
+        let options = vec![
+            ContentionOption {
+                on_contention: ContentionPolicy::Fail,
+                available: true,
+                continuous_pct: 0.0,
+                scan_duty_cycle: 0.0,
+                preempts: Vec::new(),
+                description: "reject the watch and change nothing".into(),
+            },
+            ContentionOption {
+                on_contention: ContentionPolicy::Hop,
+                available: hop.is_some(),
+                continuous_pct: hop.as_ref().map_or(0.0, |h| h.1.continuous_pct),
+                scan_duty_cycle: hop.as_ref().map_or(0.0, |h| h.1.scan_duty_cycle),
+                preempts: Vec::new(),
+                description: "time-share free compatible receivers across the required windows"
+                    .into(),
+            },
+            ContentionOption {
+                on_contention: ContentionPolicy::PreemptLower,
+                available: preempt.is_some(),
+                continuous_pct: preempt.as_ref().map_or(0.0, |p| p.1.continuous_pct),
+                scan_duty_cycle: preempt.as_ref().map_or(0.0, |p| p.1.scan_duty_cycle),
+                preempts: preempt
+                    .as_ref()
+                    .map(|p| preempted(&p.0))
+                    .unwrap_or_default(),
+                description:
+                    "take receivers from strictly lower-priority watches for continuous coverage"
+                        .into(),
+            },
+        ];
+        let reason = if blockers.is_empty() {
+            "continuous coverage needs more compatible receivers than are connected (minimum windows exceed free receivers)".to_string()
+        } else {
+            format!(
+                "{} compatible receiver(s) are allocated to other watches",
+                blockers.len()
+            )
+        };
+        let contention = ContentionResult {
+            status: "contention".into(),
+            reason,
+            requested_policy: self.req.on_contention,
+            blockers,
+            options,
+        };
+        let chosen = match self.req.on_contention {
+            ContentionPolicy::Fail => None,
+            ContentionPolicy::Hop => hop,
+            ContentionPolicy::PreemptLower => preempt,
+        };
+        match chosen {
+            Some((windows, report)) => {
+                let full = report.continuous_pct >= 100.0 - 1e-9;
+                CoveragePlan {
+                    status: if full {
+                        PlanStatus::Ok
+                    } else {
+                        PlanStatus::Degraded
+                    },
+                    windows,
+                    report,
+                    contention: Some(contention),
+                }
+            }
+            None => {
+                let mut plan = CoveragePlan::empty(PlanStatus::Contention);
+                plan.report =
+                    self.report(&[], true, self.uncovered(0, "contention: not scheduled"));
+                plan.contention = Some(contention);
+                plan
+            }
+        }
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+pub fn plan_coverage(
+    req: &PlanRequest<'_>,
+    receivers: &[ReceiverView],
+    policy: &BandPolicy,
+) -> CoveragePlan {
+    Planner::new(req, receivers, policy).plan()
+}
+
+pub type CommandTx = mpsc::Sender<pb::ControlCommand>;
+
+#[derive(Debug, Clone)]
+pub struct Outbound {
+    pub node_id: String,
+    pub tx: CommandTx,
+    pub command: pb::ControlCommand,
+}
+
+pub async fn dispatch(outbound: Vec<Outbound>) {
+    for o in outbound {
+        if o.tx.send(o.command).await.is_err() {
+            tracing::warn!(node_id = %o.node_id, "control stream closed before command delivery");
+        }
+    }
+}
+
+fn command_id() -> String {
+    sparks_proto::new_uuid_v7().to_string()
+}
+
+#[derive(Debug, Clone)]
+struct WindowAlloc {
+    center_freq_hz: u64,
+    sample_rate_hz: u32,
+    targets: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct Assignment {
+    watch_id: Uuid,
+    priority: Priority,
+    windows: Vec<WindowAlloc>,
+    current: usize,
+    allocation_id: String,
+    dwell_started: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Lease<'a> {
+    watch_id: Uuid,
+    priority: Priority,
+    allocation_id: &'a str,
+    hold_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+struct CoverAssignment {
+    hold_id: String,
+    source_receiver_id: String,
+    watch_id: Uuid,
+    priority: Priority,
+    center_freq_hz: u64,
+    allocation_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct ReceiverEntry {
+    caps: pb::ReceiverCapabilities,
+    node_id: String,
+    connected: bool,
+    status: Option<pb::ReceiverStatus>,
+    assignment: Option<Assignment>,
+    cover: Option<CoverAssignment>,
+    hold_id: Option<String>,
+    last_change: Option<Instant>,
+    last_reconcile: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl ReceiverEntry {
+    fn generation(&self) -> u64 {
+        self.status.as_ref().map_or(0, |s| s.receiver_generation)
+    }
+}
+
+#[derive(Debug)]
+struct NodeEntry {
+    site_tag: String,
+    conn_id: Uuid,
+    tx: Option<CommandTx>,
+    connected_at: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    spool_evictions: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchState {
+    pub watch: Watch,
+    pub plan: CoveragePlan,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureRecord {
+    pub capture_id: String,
+    pub receiver_id: String,
+    pub freq_hz: u64,
+    pub bw_hz: u32,
+    pub band: String,
+    pub reflex_bundle_id: Option<Uuid>,
+    pub requested_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct FleetInner {
+    nodes: HashMap<String, NodeEntry>,
+    receivers: HashMap<String, ReceiverEntry>,
+    watches: HashMap<Uuid, WatchState>,
+    covers: HashMap<String, Vec<String>>,
+    captures: HashMap<String, CaptureRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FleetTiming {
+    pub hop_dwell: Duration,
+    pub preempt_cooldown: Duration,
+}
+
+impl Default for FleetTiming {
+    fn default() -> Self {
+        Self {
+            hop_dwell: HOP_DWELL,
+            preempt_cooldown: PREEMPT_COOLDOWN,
+        }
+    }
+}
+
+pub struct FleetState {
+    inner: RwLock<FleetInner>,
+    policy: BandPolicy,
+    timing: FleetTiming,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusView {
+    pub receiver_generation: u64,
+    pub tune_epoch_id: u64,
+    pub active_allocation_id: String,
+    pub center_freq_hz: u64,
+    pub sample_rate_hz: u32,
+    pub gain_db: f32,
+    pub adc_clip_pct: f32,
+    pub noise_floor_dbfs: f32,
+    pub settled: bool,
+    pub hold_id: String,
+    pub dropped_samples: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AssignmentView {
+    pub watch_id: Uuid,
+    pub priority: Priority,
+    pub mode: &'static str,
+    pub current_center_freq_hz: u64,
+    pub window_centers_hz: Vec<u64>,
+    pub dwell_fraction: f64,
+    pub allocation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverView {
+    pub hold_id: String,
+    pub source_receiver_id: String,
+    pub watch_id: Uuid,
+    pub priority: Priority,
+    pub center_freq_hz: u64,
+    pub allocation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReceiverInfo {
+    pub receiver_id: String,
+    pub node_id: String,
+    pub serial: String,
+    pub site_tag: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub tuner_model: String,
+    pub antenna_desc: String,
+    pub supported_bands: Vec<String>,
+    pub filters: Vec<String>,
+    pub freq_min_hz: u64,
+    pub freq_max_hz: u64,
+    pub usable_bw_hz: u32,
+    pub dc_notch_hz: u32,
+    pub bias_t_allowed: bool,
+    pub is_virtual: bool,
+    pub connected: bool,
+    pub state: &'static str,
+    pub status: Option<StatusView>,
+    pub assignment: Option<AssignmentView>,
+    pub cover: Option<CoverView>,
+    pub clip_alarm: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeInfo {
+    pub node_id: String,
+    pub site_tag: String,
+    pub connected: bool,
+    pub connected_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub spool_evictions: u64,
+}
+
+fn status_view(s: &pb::ReceiverStatus) -> StatusView {
+    StatusView {
+        receiver_generation: s.receiver_generation,
+        tune_epoch_id: s.tune_epoch_id,
+        active_allocation_id: s.active_allocation_id.clone(),
+        center_freq_hz: s.center_freq_hz,
+        sample_rate_hz: s.sample_rate_hz,
+        gain_db: s.gain_db,
+        adc_clip_pct: s.adc_clip_pct,
+        noise_floor_dbfs: s.noise_floor_dbfs,
+        settled: s.settled,
+        hold_id: s.hold_id.clone(),
+        dropped_samples: s.dropped_samples,
+    }
+}
+
+fn offline_deadline_ms(priority: Priority, cover: bool) -> i64 {
+    let secs = match (cover, priority) {
+        (true, _) => 15,
+        (false, Priority::P1) => 300,
+        (false, _) => 900,
+    };
+    Utc::now().timestamp_millis() + secs * 1_000
+}
+
+impl FleetState {
+    pub fn new(policy: BandPolicy) -> Self {
+        Self::with_timing(policy, FleetTiming::default())
+    }
+
+    pub fn with_timing(policy: BandPolicy, timing: FleetTiming) -> Self {
+        Self {
+            inner: RwLock::new(FleetInner::default()),
+            policy,
+            timing,
+        }
+    }
+
+    pub fn band_policy(&self) -> &BandPolicy {
+        &self.policy
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, FleetInner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, FleetInner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn connect_node(
+        &self,
+        snapshot: &pb::ReceiverSnapshot,
+        tx: CommandTx,
+    ) -> (Uuid, Vec<Outbound>) {
+        let conn_id = sparks_proto::new_uuid_v7();
+        let now = Utc::now();
+        let mut out = Vec::new();
+        {
+            let mut inner = self.write();
+            inner.nodes.insert(
+                snapshot.node_id.clone(),
+                NodeEntry {
+                    site_tag: snapshot.site_tag.clone(),
+                    conn_id,
+                    tx: Some(tx),
+                    connected_at: now,
+                    last_seen: now,
+                    spool_evictions: snapshot.spool_evictions,
+                },
+            );
+            let present: HashSet<&str> = snapshot
+                .receivers
+                .iter()
+                .map(|r| r.receiver_id.as_str())
+                .collect();
+            for r in inner.receivers.values_mut() {
+                if r.node_id == snapshot.node_id && !present.contains(r.caps.receiver_id.as_str()) {
+                    r.connected = false;
+                }
+            }
+            for caps in &snapshot.receivers {
+                let mut caps = caps.clone();
+                caps.node_id = snapshot.node_id.clone();
+                if caps.site_tag.is_empty() {
+                    caps.site_tag = snapshot.site_tag.clone();
+                }
+                let entry = inner
+                    .receivers
+                    .entry(caps.receiver_id.clone())
+                    .or_insert_with(|| ReceiverEntry {
+                        caps: caps.clone(),
+                        node_id: snapshot.node_id.clone(),
+                        connected: true,
+                        status: None,
+                        assignment: None,
+                        cover: None,
+                        hold_id: None,
+                        last_change: None,
+                        last_reconcile: None,
+                        last_error: None,
+                    });
+                entry.caps = caps;
+                entry.node_id = snapshot.node_id.clone();
+                entry.connected = true;
+                entry.last_reconcile = None;
+            }
+            for status in &snapshot.statuses {
+                if let Some(r) = inner.receivers.get_mut(&status.receiver_id) {
+                    r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
+                    r.status = Some(status.clone());
+                }
+            }
+            let ids: Vec<String> = snapshot
+                .receivers
+                .iter()
+                .map(|r| r.receiver_id.clone())
+                .collect();
+            for id in ids {
+                out.extend(self.reconcile_receiver(&mut inner, &id, true));
+            }
+        }
+        out.extend(self.rebalance());
+        (conn_id, out)
+    }
+
+    pub fn disconnect_node(&self, node_id: &str, conn_id: Uuid) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        {
+            let mut inner = self.write();
+            let matches = inner
+                .nodes
+                .get(node_id)
+                .is_some_and(|n| n.conn_id == conn_id);
+            if !matches {
+                return out;
+            }
+            if let Some(node) = inner.nodes.get_mut(node_id) {
+                node.tx = None;
+                node.last_seen = Utc::now();
+            }
+            let mut gone: HashSet<String> = HashSet::new();
+            let mut orphaned_holds: Vec<String> = Vec::new();
+            for r in inner.receivers.values_mut() {
+                if r.node_id == node_id {
+                    r.connected = false;
+                    r.cover = None;
+                    gone.insert(r.caps.receiver_id.clone());
+                    if let Some(hold) = r.hold_id.take() {
+                        orphaned_holds.push(hold);
+                    }
+                }
+            }
+            for floats in inner.covers.values_mut() {
+                floats.retain(|f| !gone.contains(f));
+            }
+            inner.covers.retain(|_, floats| !floats.is_empty());
+            for hold in orphaned_holds {
+                out.extend(self.revoke_cover(&mut inner, &hold));
+            }
+        }
+        out.extend(self.rebalance());
+        out
+    }
+
+    fn node_tx(inner: &FleetInner, node_id: &str) -> Option<CommandTx> {
+        inner.nodes.get(node_id).and_then(|n| n.tx.clone())
+    }
+
+    fn apply_command(
+        &self,
+        inner: &FleetInner,
+        receiver_id: &str,
+        alloc: pb::AllocationSpec,
+    ) -> Option<Outbound> {
+        let r = inner.receivers.get(receiver_id)?;
+        let tx = Self::node_tx(inner, &r.node_id)?;
+        Some(Outbound {
+            node_id: r.node_id.clone(),
+            tx,
+            command: pb::ControlCommand {
+                command_id: command_id(),
+                payload: Some(pb::control_command::Payload::ApplyAllocation(
+                    pb::ApplyAllocation {
+                        expected_generation: alloc.receiver_generation,
+                        allocation: Some(alloc),
+                    },
+                )),
+            },
+        })
+    }
+
+    fn release_command(
+        &self,
+        inner: &FleetInner,
+        receiver_id: &str,
+        allocation_id: &str,
+    ) -> Option<Outbound> {
+        let r = inner.receivers.get(receiver_id)?;
+        let tx = Self::node_tx(inner, &r.node_id)?;
+        Some(Outbound {
+            node_id: r.node_id.clone(),
+            tx,
+            command: pb::ControlCommand {
+                command_id: command_id(),
+                payload: Some(pb::control_command::Payload::ReleaseAllocation(
+                    pb::ReleaseAllocation {
+                        receiver_id: receiver_id.to_string(),
+                        allocation_id: allocation_id.to_string(),
+                        expected_generation: r.generation(),
+                    },
+                )),
+            },
+        })
+    }
+
+    fn build_allocation(
+        &self,
+        inner: &FleetInner,
+        receiver_id: &str,
+        window: &WindowAlloc,
+        lease: Lease<'_>,
+    ) -> Option<pb::AllocationSpec> {
+        let Lease {
+            watch_id,
+            priority,
+            allocation_id,
+            hold_id,
+        } = lease;
+        let r = inner.receivers.get(receiver_id)?;
+        let ws = inner.watches.get(&watch_id)?;
+        let band = ws
+            .watch
+            .spec
+            .band
+            .clone()
+            .or_else(|| band_for_freq(window.center_freq_hz).map(|b| b.tag.to_string()))
+            .unwrap_or_default();
+        let taps = window
+            .targets
+            .iter()
+            .filter_map(|&i| ws.watch.spec.targets.get(i).map(|t| (i, t)))
+            .map(|(i, t)| pb::TapSpec {
+                tap_id: format!("{watch_id}:{i}"),
+                watch_id: watch_id.to_string(),
+                freq_hz: t.freq_hz,
+                bw_hz: t.bw_hz,
+                mode: t.mode.to_pb() as i32,
+                label: t.label.clone(),
+                dynamic_energy: t.dynamic_energy,
+                subband_start_hz: if t.dynamic_energy {
+                    t.lo().max(0) as u64
+                } else {
+                    0
+                },
+                subband_end_hz: if t.dynamic_energy {
+                    t.hi().max(0) as u64
+                } else {
+                    0
+                },
+                squelch_snr_db: 7.0,
+                pre_roll_ms: 500,
+                hang_time_ms: 1_200,
+            })
+            .collect();
+        Some(pb::AllocationSpec {
+            allocation_id: allocation_id.to_string(),
+            receiver_id: receiver_id.to_string(),
+            receiver_generation: r.generation(),
+            center_freq_hz: window.center_freq_hz,
+            sample_rate_hz: window.sample_rate_hz,
+            fixed_gain_db: r.caps.fixed_gain_table.get(&band).copied().unwrap_or(0.0),
+            priority: priority.to_pb() as i32,
+            offline_deadline_unix_ms: offline_deadline_ms(priority, hold_id.is_some()),
+            hold_id: hold_id.unwrap_or_default().to_string(),
+            taps,
+            band,
+        })
+    }
+
+    fn current_apply(&self, inner: &FleetInner, receiver_id: &str) -> Option<Outbound> {
+        let r = inner.receivers.get(receiver_id)?;
+        let a = r.assignment.as_ref()?;
+        let window = a.windows.get(a.current)?;
+        let lease = Lease {
+            watch_id: a.watch_id,
+            priority: a.priority,
+            allocation_id: &a.allocation_id,
+            hold_id: None,
+        };
+        let alloc = self.build_allocation(inner, receiver_id, window, lease)?;
+        self.apply_command(inner, receiver_id, alloc)
+    }
+
+    fn reconcile_receiver(
+        &self,
+        inner: &mut FleetInner,
+        receiver_id: &str,
+        force: bool,
+    ) -> Vec<Outbound> {
+        let now = Instant::now();
+        let Some(r) = inner.receivers.get(receiver_id) else {
+            return Vec::new();
+        };
+        if !r.connected || r.cover.is_some() || r.hold_id.is_some() {
+            return Vec::new();
+        }
+        if !force
+            && r.last_reconcile
+                .is_some_and(|t| now.duration_since(t) < RECONCILE_BACKOFF)
+        {
+            return Vec::new();
+        }
+        let active = r
+            .status
+            .as_ref()
+            .map(|s| s.active_allocation_id.clone())
+            .unwrap_or_default();
+        let out = match &r.assignment {
+            Some(a) if a.allocation_id != active => self.current_apply(inner, receiver_id),
+            None if !active.is_empty() => self.release_command(inner, receiver_id, &active),
+            _ => None,
+        };
+        if out.is_some()
+            && let Some(r) = inner.receivers.get_mut(receiver_id)
+        {
+            r.last_reconcile = Some(now);
+        }
+        out.into_iter().collect()
+    }
+
+    pub fn apply_status(&self, node_id: &str, status: pb::ReceiverStatus) -> Vec<Outbound> {
+        let mut inner = self.write();
+        if let Some(node) = inner.nodes.get_mut(node_id) {
+            node.last_seen = Utc::now();
+        }
+        let id = status.receiver_id.clone();
+        let Some(r) = inner.receivers.get_mut(&id) else {
+            return Vec::new();
+        };
+        if r.node_id != node_id {
+            return Vec::new();
+        }
+        if r.status
+            .as_ref()
+            .is_some_and(|s| s.receiver_generation > status.receiver_generation)
+        {
+            return Vec::new();
+        }
+        r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
+        r.status = Some(status);
+        self.reconcile_receiver(&mut inner, &id, false)
+    }
+
+    pub fn apply_command_result(&self, node_id: &str, result: &pb::CommandResult) {
+        if result.accepted {
+            return;
+        }
+        tracing::warn!(node_id, command_id = %result.command_id, error = %result.error, "node rejected command");
+        let mut inner = self.write();
+        for r in inner.receivers.values_mut() {
+            if r.node_id == node_id {
+                r.last_error = Some(result.error.clone());
+            }
+        }
+    }
+
+    pub fn receivers_view(&self) -> Vec<ReceiverView> {
+        let inner = self.read();
+        Self::views(&inner)
+    }
+
+    fn views(inner: &FleetInner) -> Vec<ReceiverView> {
+        let mut v: Vec<ReceiverView> = inner
+            .receivers
+            .values()
+            .map(|r| ReceiverView {
+                caps: r.caps.clone(),
+                connected: r.connected,
+                generation: r.generation(),
+                busy: r
+                    .cover
+                    .as_ref()
+                    .map(|c| BusyInfo {
+                        watch_id: c.watch_id,
+                        priority: c.priority,
+                    })
+                    .or_else(|| {
+                        r.assignment.as_ref().map(|a| BusyInfo {
+                            watch_id: a.watch_id,
+                            priority: a.priority,
+                        })
+                    }),
+            })
+            .collect();
+        v.sort_by(|a, b| a.caps.receiver_id.cmp(&b.caps.receiver_id));
+        v
+    }
+
+    pub fn plan_watch(&self, watch: &Watch) -> CoveragePlan {
+        let inner = self.read();
+        Self::plan_with(&inner, watch, watch.spec.on_contention, &self.policy)
+    }
+
+    fn plan_with(
+        inner: &FleetInner,
+        watch: &Watch,
+        policy: ContentionPolicy,
+        band_policy: &BandPolicy,
+    ) -> CoveragePlan {
+        let views = Self::views(inner);
+        let req = PlanRequest {
+            watch_id: watch.id,
+            priority: watch.priority,
+            band: watch.spec.band.as_deref(),
+            site_tag: watch.spec.site_tag.as_deref(),
+            targets: &watch.spec.targets,
+            on_contention: policy,
+        };
+        plan_coverage(&req, &views, band_policy)
+    }
+
+    fn release_watch_receivers(
+        &self,
+        inner: &mut FleetInner,
+        watch_id: Uuid,
+        keep: &HashSet<String>,
+    ) -> Vec<Outbound> {
+        let ids: Vec<String> = inner
+            .receivers
+            .iter()
+            .filter(|(id, r)| {
+                r.assignment
+                    .as_ref()
+                    .is_some_and(|a| a.watch_id == watch_id)
+                    && !keep.contains(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            let alloc_id = inner
+                .receivers
+                .get_mut(&id)
+                .and_then(|r| r.assignment.take())
+                .map(|a| a.allocation_id);
+            if let Some(alloc_id) = alloc_id
+                && inner.receivers.get(&id).is_some_and(|r| r.cover.is_none())
+            {
+                out.extend(self.release_command(inner, &id, &alloc_id));
+            }
+        }
+        out
+    }
+
+    fn install_plan(
+        &self,
+        inner: &mut FleetInner,
+        watch_id: Uuid,
+        plan: &CoveragePlan,
+    ) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        let Some(priority) = inner.watches.get(&watch_id).map(|w| w.watch.priority) else {
+            return out;
+        };
+        let mut grouped: HashMap<String, Vec<WindowAlloc>> = HashMap::new();
+        for w in &plan.windows {
+            grouped
+                .entry(w.receiver_id.clone())
+                .or_default()
+                .push(WindowAlloc {
+                    center_freq_hz: w.center_freq_hz,
+                    sample_rate_hz: w.sample_rate_hz,
+                    targets: w.targets.clone(),
+                });
+        }
+        let keep: HashSet<String> = grouped.keys().cloned().collect();
+        out.extend(self.release_watch_receivers(inner, watch_id, &keep));
+        let mut preempted: HashSet<Uuid> = HashSet::new();
+        let mut ids: Vec<String> = grouped.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            let windows = grouped.remove(&id).unwrap_or_default();
+            let Some(r) = inner.receivers.get_mut(&id) else {
+                continue;
+            };
+            let unchanged = r.assignment.as_ref().is_some_and(|a| {
+                a.watch_id == watch_id
+                    && a.windows.len() == windows.len()
+                    && a.windows.iter().zip(&windows).all(|(x, y)| {
+                        x.center_freq_hz == y.center_freq_hz && x.targets == y.targets
+                    })
+            });
+            if unchanged {
+                continue;
+            }
+            if let Some(prev) = &r.assignment
+                && prev.watch_id != watch_id
+            {
+                preempted.insert(prev.watch_id);
+            }
+            r.assignment = Some(Assignment {
+                watch_id,
+                priority,
+                windows,
+                current: 0,
+                allocation_id: command_id(),
+                dwell_started: Instant::now(),
+            });
+            r.last_change = Some(Instant::now());
+            r.last_reconcile = Some(Instant::now());
+            if r.cover.is_none() && r.hold_id.is_none() {
+                out.extend(self.current_apply(inner, &id));
+            }
+        }
+        for victim in preempted {
+            if let Some(ws) = inner.watches.get_mut(&victim) {
+                ws.plan.status = PlanStatus::Degraded;
+            }
+        }
+        out
+    }
+
+    pub fn activate_watch(&self, watch: Watch, plan: CoveragePlan) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        {
+            let mut inner = self.write();
+            let id = watch.id;
+            inner.watches.insert(
+                id,
+                WatchState {
+                    watch,
+                    plan: plan.clone(),
+                },
+            );
+            if !matches!(
+                plan.status,
+                PlanStatus::Contention | PlanStatus::Unsatisfiable
+            ) {
+                out.extend(self.install_plan(&mut inner, id, &plan));
+            }
+        }
+        out.extend(self.rebalance());
+        out
+    }
+
+    pub fn restore_watch(&self, watch: Watch) {
+        let mut inner = self.write();
+        let id = watch.id;
+        inner.watches.insert(
+            id,
+            WatchState {
+                watch,
+                plan: CoveragePlan::empty(PlanStatus::Degraded),
+            },
+        );
+    }
+
+    pub fn deactivate_watch(&self, watch_id: Uuid, status: WatchStatus) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        {
+            let mut inner = self.write();
+            out.extend(self.release_watch_receivers(&mut inner, watch_id, &HashSet::new()));
+            let holds: Vec<String> = inner
+                .receivers
+                .values()
+                .filter_map(|r| {
+                    r.cover
+                        .as_ref()
+                        .filter(|c| c.watch_id == watch_id)
+                        .map(|c| c.hold_id.clone())
+                })
+                .collect();
+            for hold in holds {
+                out.extend(self.revoke_cover(&mut inner, &hold));
+            }
+            if status == WatchStatus::Stopped {
+                inner.watches.remove(&watch_id);
+            } else if let Some(ws) = inner.watches.get_mut(&watch_id) {
+                ws.watch.status = status;
+                ws.plan = CoveragePlan::empty(PlanStatus::Degraded);
+            }
+        }
+        out.extend(self.rebalance());
+        out
+    }
+
+    pub fn update_watch(&self, watch: Watch) -> (CoveragePlan, Vec<Outbound>) {
+        let mut out = Vec::new();
+        let plan;
+        {
+            let mut inner = self.write();
+            let id = watch.id;
+            plan = Self::plan_with(&inner, &watch, watch.spec.on_contention, &self.policy);
+            inner.watches.insert(
+                id,
+                WatchState {
+                    watch,
+                    plan: plan.clone(),
+                },
+            );
+            if matches!(
+                plan.status,
+                PlanStatus::Contention | PlanStatus::Unsatisfiable
+            ) {
+                out.extend(self.release_watch_receivers(&mut inner, id, &HashSet::new()));
+            } else {
+                out.extend(self.install_plan(&mut inner, id, &plan));
+            }
+        }
+        out.extend(self.rebalance());
+        (plan, out)
+    }
+
+    pub fn rebalance(&self) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        let mut inner = self.write();
+        let mut ids: Vec<(Priority, DateTime<Utc>, Uuid)> = inner
+            .watches
+            .values()
+            .filter(|w| w.watch.status == WatchStatus::Active && w.plan.status != PlanStatus::Ok)
+            .map(|w| (w.watch.priority, w.watch.created_at, w.watch.id))
+            .collect();
+        ids.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, _, id) in ids {
+            let Some(watch) = inner.watches.get(&id).map(|w| w.watch.clone()) else {
+                continue;
+            };
+            let current = inner
+                .watches
+                .get(&id)
+                .map(|w| w.plan.clone())
+                .unwrap_or_else(|| CoveragePlan::empty(PlanStatus::Degraded));
+            let live: HashSet<String> = inner
+                .receivers
+                .iter()
+                .filter(|(_, r)| {
+                    r.connected && r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
+                })
+                .map(|(rid, _)| rid.clone())
+                .collect();
+            let lost = current
+                .windows
+                .iter()
+                .any(|w| !live.contains(&w.receiver_id));
+            let policy = match watch.spec.on_contention {
+                ContentionPolicy::PreemptLower => ContentionPolicy::PreemptLower,
+                _ => ContentionPolicy::Hop,
+            };
+            let candidate = Self::plan_with(&inner, &watch, policy, &self.policy);
+            if matches!(
+                candidate.status,
+                PlanStatus::Contention | PlanStatus::Unsatisfiable
+            ) {
+                if lost || current.windows.is_empty() {
+                    let keep: HashSet<String> = HashSet::new();
+                    out.extend(self.release_watch_receivers(&mut inner, id, &keep));
+                    if let Some(ws) = inner.watches.get_mut(&id) {
+                        ws.plan = candidate;
+                    }
+                }
+                continue;
+            }
+            let better = lost
+                || candidate.report.continuous_pct > current.report.continuous_pct + 1e-9
+                || candidate.report.scan_duty_cycle > current.report.scan_duty_cycle + 1e-9
+                || current.windows.is_empty();
+            if better {
+                out.extend(self.install_plan(&mut inner, id, &candidate));
+                if let Some(ws) = inner.watches.get_mut(&id) {
+                    ws.plan = candidate;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn hop_tick(&self, now: Instant) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        let mut inner = self.write();
+        let due: Vec<String> = inner
+            .receivers
+            .iter()
+            .filter(|(_, r)| {
+                r.connected
+                    && r.cover.is_none()
+                    && r.hold_id.is_none()
+                    && r.assignment.as_ref().is_some_and(|a| {
+                        a.windows.len() > 1
+                            && now.duration_since(a.dwell_started) >= self.timing.hop_dwell
+                    })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if let Some(a) = inner
+                .receivers
+                .get_mut(&id)
+                .and_then(|r| r.assignment.as_mut())
+            {
+                a.current = (a.current + 1) % a.windows.len();
+                a.allocation_id = command_id();
+                a.dwell_started = now;
+            }
+            if let Some(r) = inner.receivers.get_mut(&id) {
+                r.last_reconcile = Some(now);
+            }
+            out.extend(self.current_apply(&inner, &id));
+        }
+        out
+    }
+
+    pub fn handle_hold_change(&self, node_id: &str, hc: &pb::HoldStateChange) -> Vec<Outbound> {
+        let mut inner = self.write();
+        let Some(r) = inner.receivers.get(&hc.receiver_id) else {
+            return Vec::new();
+        };
+        if r.node_id != node_id || hc.hold_id.is_empty() {
+            return Vec::new();
+        }
+        if hc.receiver_generation < r.generation() {
+            tracing::debug!(receiver_id = %hc.receiver_id, hold_id = %hc.hold_id, "stale hold change ignored");
+            return Vec::new();
+        }
+        if hc.active {
+            self.start_cover(&mut inner, hc)
+        } else {
+            if let Some(r) = inner.receivers.get_mut(&hc.receiver_id)
+                && r.hold_id.as_deref() == Some(hc.hold_id.as_str())
+            {
+                r.hold_id = None;
+            }
+            self.revoke_cover(&mut inner, &hc.hold_id)
+        }
+    }
+
+    fn start_cover(&self, inner: &mut FleetInner, hc: &pb::HoldStateChange) -> Vec<Outbound> {
+        let now = Instant::now();
+        let Some(source) = inner.receivers.get_mut(&hc.receiver_id) else {
+            return Vec::new();
+        };
+        source.hold_id = Some(hc.hold_id.clone());
+        let Some(a) = source.assignment.clone() else {
+            return Vec::new();
+        };
+        if a.windows.len() <= 1 || inner.covers.contains_key(&hc.hold_id) {
+            return Vec::new();
+        }
+        let held = a
+            .windows
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, w)| w.center_freq_hz.abs_diff(hc.center_freq_hz))
+            .map(|(i, _)| i)
+            .unwrap_or(a.current);
+        let Some(ws) = inner.watches.get(&a.watch_id) else {
+            return Vec::new();
+        };
+        let band = ws.watch.spec.band.clone();
+        let targets = ws.watch.spec.targets.clone();
+        let mut used: HashSet<String> = HashSet::new();
+        let mut plan: Vec<(String, WindowAlloc)> = Vec::new();
+        for (i, window) in a.windows.iter().enumerate() {
+            if i == held {
+                continue;
+            }
+            let mut floats: Vec<&ReceiverEntry> = inner
+                .receivers
+                .values()
+                .filter(|f| {
+                    f.caps.receiver_id != hc.receiver_id
+                        && f.connected
+                        && f.cover.is_none()
+                        && f.hold_id.is_none()
+                        && !used.contains(&f.caps.receiver_id)
+                        && band_compatible(&f.caps, band.as_deref())
+                        && f.assignment
+                            .as_ref()
+                            .is_none_or(|fa| fa.priority < a.priority)
+                        && (a.priority == Priority::P4
+                            || f.last_change.is_none_or(|t| {
+                                now.duration_since(t) >= self.timing.preempt_cooldown
+                            }))
+                })
+                .filter(|f| {
+                    Geometry::from_caps(&f.caps).is_some_and(|g| {
+                        let left = window.center_freq_hz as i64 - g.width / 2;
+                        self.policy
+                            .check_span(window.center_freq_hz, g.sample_rate_hz())
+                            .is_ok()
+                            && window
+                                .targets
+                                .iter()
+                                .filter_map(|&t| targets.get(t))
+                                .all(|t| g.covers(left, t))
+                    })
+                })
+                .collect();
+            floats.sort_by_key(|f| {
+                (
+                    f.assignment.as_ref().map(|fa| fa.priority),
+                    f.caps.receiver_id.clone(),
+                )
+            });
+            if let Some(f) = floats.first() {
+                used.insert(f.caps.receiver_id.clone());
+                plan.push((f.caps.receiver_id.clone(), window.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        let mut floats = Vec::new();
+        for (fid, window) in plan {
+            let alloc_id = command_id();
+            let lease = Lease {
+                watch_id: a.watch_id,
+                priority: a.priority,
+                allocation_id: &alloc_id,
+                hold_id: Some(&hc.hold_id),
+            };
+            let Some(alloc) = self.build_allocation(inner, &fid, &window, lease) else {
+                continue;
+            };
+            if let Some(f) = inner.receivers.get_mut(&fid) {
+                f.cover = Some(CoverAssignment {
+                    hold_id: hc.hold_id.clone(),
+                    source_receiver_id: hc.receiver_id.clone(),
+                    watch_id: a.watch_id,
+                    priority: a.priority,
+                    center_freq_hz: window.center_freq_hz,
+                    allocation_id: alloc_id,
+                });
+                f.last_change = Some(now);
+            }
+            out.extend(self.apply_command(inner, &fid, alloc));
+            floats.push(fid);
+        }
+        if !floats.is_empty() {
+            inner.covers.insert(hc.hold_id.clone(), floats);
+        }
+        out
+    }
+
+    fn revoke_cover(&self, inner: &mut FleetInner, hold_id: &str) -> Vec<Outbound> {
+        let Some(floats) = inner.covers.remove(hold_id) else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for fid in floats {
+            let Some(f) = inner.receivers.get_mut(&fid) else {
+                continue;
+            };
+            if f.cover.as_ref().is_none_or(|c| c.hold_id != hold_id) {
+                continue;
+            }
+            f.cover = None;
+            f.last_change = Some(now);
+            f.last_reconcile = None;
+            let node_id = f.node_id.clone();
+            if let Some(tx) = Self::node_tx(inner, &node_id) {
+                out.push(Outbound {
+                    node_id,
+                    tx,
+                    command: pb::ControlCommand {
+                        command_id: command_id(),
+                        payload: Some(pb::control_command::Payload::RevokeHoldCover(
+                            pb::RevokeHoldCover {
+                                receiver_id: fid.clone(),
+                                hold_id: hold_id.to_string(),
+                            },
+                        )),
+                    },
+                });
+            }
+        }
+        out
+    }
+
+    pub fn snapshot(&self) -> (Vec<NodeInfo>, Vec<ReceiverInfo>) {
+        let inner = self.read();
+        let mut nodes: Vec<NodeInfo> = inner
+            .nodes
+            .iter()
+            .map(|(id, n)| NodeInfo {
+                node_id: id.clone(),
+                site_tag: n.site_tag.clone(),
+                connected: n.tx.is_some(),
+                connected_at: n.connected_at,
+                last_seen: n.last_seen,
+                spool_evictions: n.spool_evictions,
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        let mut receivers: Vec<ReceiverInfo> = inner
+            .receivers
+            .values()
+            .map(|r| {
+                let assignment = r.assignment.as_ref().map(|a| AssignmentView {
+                    watch_id: a.watch_id,
+                    priority: a.priority,
+                    mode: if a.windows.len() > 1 {
+                        "hop"
+                    } else {
+                        "continuous"
+                    },
+                    current_center_freq_hz: a
+                        .windows
+                        .get(a.current)
+                        .map_or(0, |w| w.center_freq_hz),
+                    window_centers_hz: a.windows.iter().map(|w| w.center_freq_hz).collect(),
+                    dwell_fraction: 1.0 / a.windows.len().max(1) as f64,
+                    allocation_id: a.allocation_id.clone(),
+                });
+                let state = if !r.connected {
+                    "offline"
+                } else if r.cover.is_some() {
+                    "cover"
+                } else if r.hold_id.is_some() {
+                    "hold"
+                } else if r.assignment.as_ref().is_some_and(|a| a.windows.len() > 1) {
+                    "scan"
+                } else if r.assignment.is_some() {
+                    "dwell"
+                } else {
+                    "idle"
+                };
+                ReceiverInfo {
+                    receiver_id: r.caps.receiver_id.clone(),
+                    node_id: r.node_id.clone(),
+                    serial: r.caps.serial.clone(),
+                    site_tag: r.caps.site_tag.clone(),
+                    lat: r.caps.lat,
+                    lon: r.caps.lon,
+                    tuner_model: r.caps.tuner_model.clone(),
+                    antenna_desc: r.caps.antenna_desc.clone(),
+                    supported_bands: r.caps.supported_bands.clone(),
+                    filters: r.caps.filters.clone(),
+                    freq_min_hz: r.caps.freq_min_hz,
+                    freq_max_hz: r.caps.freq_max_hz,
+                    usable_bw_hz: r.caps.usable_bw_hz,
+                    dc_notch_hz: r.caps.dc_notch_hz,
+                    bias_t_allowed: r.caps.bias_t_allowed,
+                    is_virtual: r.caps.is_virtual,
+                    connected: r.connected,
+                    state,
+                    clip_alarm: r
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.adc_clip_pct >= CLIP_ALARM_PCT),
+                    status: r.status.as_ref().map(status_view),
+                    assignment,
+                    cover: r.cover.as_ref().map(|c| CoverView {
+                        hold_id: c.hold_id.clone(),
+                        source_receiver_id: c.source_receiver_id.clone(),
+                        watch_id: c.watch_id,
+                        priority: c.priority,
+                        center_freq_hz: c.center_freq_hz,
+                        allocation_id: c.allocation_id.clone(),
+                    }),
+                    last_error: r.last_error.clone(),
+                }
+            })
+            .collect();
+        receivers.sort_by(|a, b| a.receiver_id.cmp(&b.receiver_id));
+        (nodes, receivers)
+    }
+
+    pub fn watches(&self) -> Vec<WatchState> {
+        let inner = self.read();
+        let mut v: Vec<WatchState> = inner.watches.values().cloned().collect();
+        v.sort_by(|a, b| {
+            b.watch
+                .priority
+                .cmp(&a.watch.priority)
+                .then(a.watch.created_at.cmp(&b.watch.created_at))
+        });
+        v
+    }
+
+    pub fn watch(&self, id: Uuid) -> Option<WatchState> {
+        self.read().watches.get(&id).cloned()
+    }
+
+    pub fn receiver_location(&self, receiver_id: &str) -> Option<(f64, f64)> {
+        let inner = self.read();
+        let r = inner.receivers.get(receiver_id)?;
+        (r.caps.lat != 0.0 || r.caps.lon != 0.0).then_some((r.caps.lat, r.caps.lon))
+    }
+
+    pub fn request_capture(
+        &self,
+        mut req: pb::CaptureRequest,
+        band: &str,
+    ) -> Option<(CaptureRecord, Outbound)> {
+        let mut inner = self.write();
+        let receiver_id = if req.receiver_id.is_empty() {
+            inner
+                .receivers
+                .values()
+                .filter(|r| r.connected)
+                .filter(|r| {
+                    r.status.as_ref().is_some_and(|s| {
+                        let half = u64::from(s.sample_rate_hz / 2);
+                        s.center_freq_hz.saturating_sub(half) <= req.freq_hz
+                            && req.freq_hz <= s.center_freq_hz + half
+                    })
+                })
+                .map(|r| r.caps.receiver_id.clone())
+                .min()?
+        } else {
+            req.receiver_id.clone()
+        };
+        let r = inner.receivers.get(&receiver_id).filter(|r| r.connected)?;
+        let tx = Self::node_tx(&inner, &r.node_id)?;
+        let node_id = r.node_id.clone();
+        req.receiver_id = receiver_id.clone();
+        let record = CaptureRecord {
+            capture_id: req.capture_id.clone(),
+            receiver_id,
+            freq_hz: req.freq_hz,
+            bw_hz: req.bw_hz,
+            band: band.to_string(),
+            reflex_bundle_id: req.reflex_bundle_id.parse().ok(),
+            requested_at: Utc::now(),
+        };
+        inner
+            .captures
+            .insert(record.capture_id.clone(), record.clone());
+        let cutoff = Utc::now() - chrono::Duration::hours(1);
+        inner.captures.retain(|_, c| c.requested_at > cutoff);
+        Some((
+            record,
+            Outbound {
+                node_id,
+                tx,
+                command: pb::ControlCommand {
+                    command_id: command_id(),
+                    payload: Some(pb::control_command::Payload::CaptureRequest(req)),
+                },
+            },
+        ))
+    }
+
+    pub fn capture(&self, capture_id: &str) -> Option<CaptureRecord> {
+        self.read().captures.get(capture_id).cloned()
+    }
+
+    pub fn band_receivers(&self, band: &str) -> Vec<(String, u64, u32)> {
+        let inner = self.read();
+        inner
+            .receivers
+            .values()
+            .filter(|r| r.connected)
+            .filter_map(|r| {
+                let s = r.status.as_ref()?;
+                let a_band = r
+                    .assignment
+                    .as_ref()
+                    .and_then(|a| inner.watches.get(&a.watch_id))
+                    .and_then(|w| w.watch.spec.band.clone())
+                    .or_else(|| band_for_freq(s.center_freq_hz).map(|b| b.tag.to_string()));
+                (a_band.as_deref() == Some(band)).then(|| {
+                    (
+                        r.caps.receiver_id.clone(),
+                        s.center_freq_hz,
+                        s.sample_rate_hz,
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(id: &str, bands: &[&str], min: u64, max: u64, notch: u32) -> pb::ReceiverCapabilities {
+        pb::ReceiverCapabilities {
+            receiver_id: id.into(),
+            node_id: "node-a".into(),
+            site_tag: "phx".into(),
+            freq_min_hz: min,
+            freq_max_hz: max,
+            usable_bw_hz: 2_000_000,
+            dc_notch_hz: notch,
+            supported_bands: bands.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn view(c: pb::ReceiverCapabilities, busy: Option<(Uuid, Priority)>) -> ReceiverView {
+        ReceiverView {
+            caps: c,
+            connected: true,
+            generation: 1,
+            busy: busy.map(|(watch_id, priority)| BusyInfo { watch_id, priority }),
+        }
+    }
+
+    fn chan(label: &str, mhz: f64) -> Target {
+        Target {
+            label: label.into(),
+            freq_hz: (mhz * 1e6) as u64,
+            bw_hz: 25_000,
+            mode: TapMode::Am,
+            dynamic_energy: false,
+        }
+    }
+
+    fn req<'a>(
+        targets: &'a [Target],
+        band: Option<&'a str>,
+        priority: Priority,
+        policy: ContentionPolicy,
+    ) -> PlanRequest<'a> {
+        PlanRequest {
+            watch_id: sparks_proto::new_uuid_v7(),
+            priority,
+            band,
+            site_tag: None,
+            targets,
+            on_contention: policy,
+        }
+    }
+
+    #[test]
+    fn interval_cover_is_minimal_and_respects_dc_notch() {
+        let targets = vec![
+            chan("a", 119.0),
+            chan("b", 119.5),
+            chan("c", 120.4),
+            chan("d", 121.9),
+        ];
+        let rx = vec![
+            view(caps("v4", &["airband"], 24_000_000, 1_766_000_000, 0), None),
+            view(caps("noo1", &[], 24_000_000, 1_700_000_000, 0), None),
+        ];
+        let plan = plan_coverage(
+            &req(
+                &targets,
+                Some("airband"),
+                Priority::P2,
+                ContentionPolicy::Fail,
+            ),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Ok);
+        assert_eq!(plan.windows.len(), 2);
+        assert!(plan.report.exact);
+        assert_eq!(plan.report.continuous_pct, 100.0);
+        assert_eq!(plan.report.scan_duty_cycle, 1.0);
+
+        let tight = vec![chan("a", 119.000), chan("b", 120.000)];
+        let notched = vec![view(
+            caps("v4", &[], 24_000_000, 1_766_000_000, 200_000),
+            None,
+        )];
+        let plan = plan_coverage(
+            &req(&tight, None, Priority::P2, ContentionPolicy::Fail),
+            &notched,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.windows.len(), 1);
+        let center = plan.windows[0].center_freq_hz as i64;
+        for t in &tight {
+            assert!(
+                (t.freq_hz as i64 - center).abs() > 100_000,
+                "target sits in DC notch"
+            );
+        }
+    }
+
+    #[test]
+    fn antenna_filter_excludes_adsb_only_receiver() {
+        let targets = vec![chan("twr", 118.7)];
+        let rx = vec![view(
+            caps("noo2", &["adsb"], 24_000_000, 1_700_000_000, 0),
+            None,
+        )];
+        let plan = plan_coverage(
+            &req(
+                &targets,
+                Some("airband"),
+                Priority::P2,
+                ContentionPolicy::Hop,
+            ),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Unsatisfiable);
+        assert_eq!(plan.report.uncovered_targets.len(), 1);
+        assert!(
+            plan.report.uncovered_targets[0]
+                .reason
+                .contains("antenna/band")
+        );
+
+        let out_of_range = vec![chan("hf", 7.2)];
+        let rx = vec![view(caps("noo1", &[], 24_000_000, 1_700_000_000, 0), None)];
+        let plan = plan_coverage(
+            &req(&out_of_range, None, Priority::P2, ContentionPolicy::Hop),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Unsatisfiable);
+    }
+
+    #[test]
+    fn band_policy_blocks_candidate_windows() {
+        let targets = vec![chan("pager-adjacent", 928.5)];
+        let rx = vec![view(caps("noo1", &[], 24_000_000, 1_700_000_000, 0), None)];
+        let plan = plan_coverage(
+            &req(&targets, None, Priority::P2, ContentionPolicy::Fail),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.windows.len(), 1);
+        for w in &plan.windows {
+            assert!(
+                BandPolicy::default_rx_only()
+                    .check_span(w.center_freq_hz, w.sample_rate_hz)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn hop_reports_honest_duty_cycle() {
+        let targets = span_targets("2m", 144_000_000, 148_000_000, TapMode::Nfm);
+        let rx = vec![view(
+            caps("noo1", &["2m"], 24_000_000, 1_700_000_000, 0),
+            None,
+        )];
+        let fail = plan_coverage(
+            &req(&targets, Some("2m"), Priority::P2, ContentionPolicy::Fail),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(fail.status, PlanStatus::Contention);
+        let c = fail.contention.as_ref().unwrap();
+        assert!(
+            c.options
+                .iter()
+                .any(|o| o.on_contention == ContentionPolicy::Hop && o.available)
+        );
+        assert!(fail.windows.is_empty());
+
+        let hop = plan_coverage(
+            &req(&targets, Some("2m"), Priority::P2, ContentionPolicy::Hop),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(hop.status, PlanStatus::Degraded);
+        assert_eq!(hop.windows.len(), 2);
+        assert_eq!(hop.report.continuous_pct, 0.0);
+        assert!((hop.report.scan_duty_cycle - 0.5).abs() < 1e-9);
+        assert_eq!(hop.report.assigned_receivers, vec!["noo1".to_string()]);
+    }
+
+    #[test]
+    fn preemption_only_takes_strictly_lower_priority() {
+        let targets = vec![chan("twr", 118.7)];
+        let other = sparks_proto::new_uuid_v7();
+        let rx = vec![view(
+            caps("v4", &[], 24_000_000, 1_766_000_000, 0),
+            Some((other, Priority::P1)),
+        )];
+        let plan = plan_coverage(
+            &req(&targets, None, Priority::P3, ContentionPolicy::PreemptLower),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Ok);
+        assert_eq!(plan.windows[0].preempts_watch_id, Some(other));
+        let c = plan.contention.unwrap();
+        assert_eq!(c.blockers.len(), 1);
+
+        let rx = vec![view(
+            caps("v4", &[], 24_000_000, 1_766_000_000, 0),
+            Some((other, Priority::P3)),
+        )];
+        let plan = plan_coverage(
+            &req(&targets, None, Priority::P3, ContentionPolicy::PreemptLower),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Contention);
+        let c = plan.contention.unwrap();
+        assert!(
+            !c.options
+                .iter()
+                .find(|o| o.on_contention == ContentionPolicy::PreemptLower)
+                .unwrap()
+                .available
+        );
+    }
+
+    #[test]
+    fn preemption_prefers_free_receivers() {
+        let targets = vec![chan("twr", 118.7)];
+        let other = sparks_proto::new_uuid_v7();
+        let rx = vec![
+            view(
+                caps("a-busy", &[], 24_000_000, 1_766_000_000, 0),
+                Some((other, Priority::P1)),
+            ),
+            view(caps("b-free", &[], 24_000_000, 1_766_000_000, 0), None),
+        ];
+        let plan = plan_coverage(
+            &req(&targets, None, Priority::P3, ContentionPolicy::PreemptLower),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Ok);
+        assert_eq!(plan.windows[0].receiver_id, "b-free");
+        assert!(plan.contention.is_none());
+    }
+
+    #[test]
+    fn named_bands_resolve() {
+        assert_eq!(named_band("ham:2m").unwrap().tag, "2m");
+        assert_eq!(named_band("2m").unwrap().name, "ham:2m");
+        assert_eq!(named_band("airband:KPHX").unwrap().tag, "airband");
+        assert_eq!(band_for_freq(1_090_000_000).unwrap().tag, "adsb");
+    }
+
+    fn watch(
+        targets: Vec<Target>,
+        band: &str,
+        priority: Priority,
+        policy: ContentionPolicy,
+    ) -> Watch {
+        Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "w".into(),
+            priority,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::BandWatch,
+                band: Some(band.into()),
+                profile: None,
+                site_tag: None,
+                targets,
+                on_contention: policy,
+            },
+            created_at: Utc::now(),
+        }
+    }
+
+    fn snapshot(receivers: Vec<pb::ReceiverCapabilities>) -> pb::ReceiverSnapshot {
+        pb::ReceiverSnapshot {
+            node_id: "node-a".into(),
+            site_tag: "phx".into(),
+            statuses: receivers
+                .iter()
+                .map(|r| pb::ReceiverStatus {
+                    receiver_id: r.receiver_id.clone(),
+                    receiver_generation: 3,
+                    ..Default::default()
+                })
+                .collect(),
+            receivers,
+            ..Default::default()
+        }
+    }
+
+    fn payloads(out: &[Outbound]) -> Vec<&pb::control_command::Payload> {
+        out.iter()
+            .filter_map(|o| o.command.payload.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn hold_dispatches_generation_bound_cover_and_revokes() {
+        let fleet = FleetState::with_timing(
+            BandPolicy::default_rx_only(),
+            FleetTiming {
+                hop_dwell: HOP_DWELL,
+                preempt_cooldown: Duration::ZERO,
+            },
+        );
+        let (tx, _rx) = mpsc::channel(64);
+        let mut snap = snapshot(vec![
+            caps("noo1", &["2m"], 24_000_000, 1_700_000_000, 0),
+            caps("noo2", &["wideband"], 24_000_000, 1_700_000_000, 0),
+        ]);
+        snap.statuses[1].receiver_generation = 7;
+        fleet.connect_node(&snap, tx);
+
+        let survey = watch(
+            vec![chan("wx", 162.475)],
+            "noaa",
+            Priority::P1,
+            ContentionPolicy::Fail,
+        );
+        let plan = fleet.plan_watch(&survey);
+        assert_eq!(plan.windows[0].receiver_id, "noo2");
+        fleet.activate_watch(survey, plan);
+
+        let w = watch(
+            span_targets("2m", 144_000_000, 148_000_000, TapMode::Nfm),
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let plan = fleet.plan_watch(&w);
+        assert_eq!(plan.windows.len(), 2);
+        assert!(plan.windows.iter().all(|w| w.receiver_id == "noo1"));
+        let out = fleet.activate_watch(w.clone(), plan);
+        assert!(
+            payloads(&out)
+                .iter()
+                .any(|p| matches!(p, pb::control_command::Payload::ApplyAllocation(_)))
+        );
+
+        let hold = pb::HoldStateChange {
+            receiver_id: "noo1".into(),
+            receiver_generation: 3,
+            hold_id: "hold-1".into(),
+            active: true,
+            center_freq_hz: 145_000_000,
+            watch_id: w.id.to_string(),
+            timestamp_unix_ms: 0,
+        };
+        let stale = pb::HoldStateChange {
+            receiver_generation: 1,
+            ..hold.clone()
+        };
+        assert!(fleet.handle_hold_change("node-a", &stale).is_empty());
+
+        let out = fleet.handle_hold_change("node-a", &hold);
+        let applies: Vec<&pb::ApplyAllocation> = payloads(&out)
+            .into_iter()
+            .filter_map(|p| match p {
+                pb::control_command::Payload::ApplyAllocation(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(applies.len(), 1);
+        let alloc = applies[0].allocation.as_ref().unwrap();
+        assert_eq!(alloc.receiver_id, "noo2");
+        assert_eq!(alloc.hold_id, "hold-1");
+        assert_eq!(applies[0].expected_generation, 7);
+        assert!(alloc.center_freq_hz > 146_000_000);
+
+        let (_, receivers) = fleet.snapshot();
+        assert_eq!(
+            receivers
+                .iter()
+                .find(|r| r.receiver_id == "noo2")
+                .unwrap()
+                .state,
+            "cover"
+        );
+
+        let end = pb::HoldStateChange {
+            active: false,
+            ..hold
+        };
+        let out = fleet.handle_hold_change("node-a", &end);
+        let revokes: Vec<_> = payloads(&out)
+            .into_iter()
+            .filter_map(|p| match p {
+                pb::control_command::Payload::RevokeHoldCover(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(revokes.len(), 1);
+        assert_eq!(revokes[0].receiver_id, "noo2");
+        assert_eq!(revokes[0].hold_id, "hold-1");
+    }
+
+    #[test]
+    fn hold_cover_skips_incompatible_or_higher_priority_floaters() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![
+                caps("noo1", &["2m"], 24_000_000, 1_700_000_000, 0),
+                caps("noo2", &["adsb"], 24_000_000, 1_700_000_000, 0),
+            ]),
+            tx,
+        );
+        let w = watch(
+            span_targets("2m", 144_000_000, 148_000_000, TapMode::Nfm),
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let plan = fleet.plan_watch(&w);
+        fleet.activate_watch(w.clone(), plan);
+        let hold = pb::HoldStateChange {
+            receiver_id: "noo1".into(),
+            receiver_generation: 3,
+            hold_id: "hold-2".into(),
+            active: true,
+            center_freq_hz: 145_000_000,
+            ..Default::default()
+        };
+        assert!(fleet.handle_hold_change("node-a", &hold).is_empty());
+    }
+
+    #[test]
+    fn preempt_lower_watch_takes_receiver_and_victim_degrades() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![caps("v4", &[], 24_000_000, 1_766_000_000, 0)]),
+            tx,
+        );
+        let survey = watch(
+            vec![chan("s", 162.5)],
+            "noaa",
+            Priority::P1,
+            ContentionPolicy::Fail,
+        );
+        let plan = fleet.plan_watch(&survey);
+        assert_eq!(plan.status, PlanStatus::Ok);
+        fleet.activate_watch(survey.clone(), plan);
+
+        let urgent = watch(
+            vec![chan("twr", 118.7)],
+            "airband",
+            Priority::P3,
+            ContentionPolicy::Fail,
+        );
+        assert_eq!(fleet.plan_watch(&urgent).status, PlanStatus::Contention);
+        let urgent = Watch {
+            spec: WatchSpec {
+                on_contention: ContentionPolicy::PreemptLower,
+                ..urgent.spec
+            },
+            ..urgent
+        };
+        let plan = fleet.plan_watch(&urgent);
+        assert_eq!(plan.status, PlanStatus::Ok);
+        fleet.activate_watch(urgent.clone(), plan);
+        let ws = fleet.watch(survey.id).unwrap();
+        assert_ne!(ws.plan.status, PlanStatus::Ok);
+        let (_, receivers) = fleet.snapshot();
+        assert_eq!(
+            receivers[0].assignment.as_ref().unwrap().watch_id,
+            urgent.id
+        );
+
+        fleet.deactivate_watch(urgent.id, WatchStatus::Stopped);
+        let (_, receivers) = fleet.snapshot();
+        assert_eq!(
+            receivers[0].assignment.as_ref().unwrap().watch_id,
+            survey.id
+        );
+    }
+}

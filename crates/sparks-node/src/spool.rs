@@ -1,0 +1,219 @@
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use sparks_proto::pb;
+
+pub const DEFAULT_SPOOL_CAPACITY: usize = 4096;
+pub const MAX_INFLIGHT_BATCHES: usize = 8;
+
+pub fn item_event_id(item: &pb::TelemetryItem) -> &str {
+    use pb::telemetry_item::Item;
+    match &item.item {
+        Some(Item::PsdTile(v)) => &v.event_id,
+        Some(Item::VoiceClip(v)) => &v.event_id,
+        Some(Item::AdsbFrame(v)) => &v.event_id,
+        Some(Item::DecodedPacket(v)) => &v.event_id,
+        Some(Item::Gap(v)) => &v.event_id,
+        None => "",
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AckSummary {
+    pub committed: usize,
+    pub rejected: usize,
+    pub requeued: usize,
+}
+
+/// Telemetry outbox that survives reconnects: items stay queued until Core acks their batch.
+#[derive(Debug)]
+pub struct Spool {
+    capacity: usize,
+    queue: VecDeque<pb::TelemetryItem>,
+    inflight: BTreeMap<u64, Vec<pb::TelemetryItem>>,
+    next_seq: u64,
+    evictions: u64,
+}
+
+impl Spool {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            queue: VecDeque::new(),
+            inflight: BTreeMap::new(),
+            next_seq: 1,
+            evictions: 0,
+        }
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    pub fn inflight_batches(&self) -> usize {
+        self.inflight.len()
+    }
+
+    fn retained(&self) -> usize {
+        self.queue.len() + self.inflight.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub fn push(&mut self, item: pb::TelemetryItem) {
+        while self.retained() >= self.capacity && self.queue.pop_front().is_some() {
+            self.evictions += 1;
+        }
+        self.queue.push_back(item);
+    }
+
+    pub fn next_batch(&mut self, node_id: &str, max_items: usize) -> Option<pb::TelemetryBatch> {
+        if self.inflight.len() >= MAX_INFLIGHT_BATCHES || self.queue.is_empty() {
+            return None;
+        }
+        let take = max_items.max(1).min(self.queue.len());
+        let items: Vec<_> = self.queue.drain(..take).collect();
+        let batch_seq = self.next_seq;
+        self.next_seq += 1;
+        self.inflight.insert(batch_seq, items.clone());
+        Some(pb::TelemetryBatch {
+            node_id: node_id.to_string(),
+            batch_seq,
+            items,
+        })
+    }
+
+    /// Items Core neither committed nor rejected go back to the queue when the ack carries an error.
+    pub fn ack(&mut self, ack: &pb::TelemetryAck) -> AckSummary {
+        let Some(batch) = self.inflight.remove(&ack.batch_seq) else {
+            return AckSummary::default();
+        };
+        let settled: HashSet<&str> = ack
+            .committed_event_ids
+            .iter()
+            .chain(&ack.rejected_event_ids)
+            .map(String::as_str)
+            .collect();
+        let mut summary = AckSummary {
+            committed: ack.committed_event_ids.len(),
+            rejected: ack.rejected_event_ids.len(),
+            requeued: 0,
+        };
+        if ack.error.is_empty() {
+            return summary;
+        }
+        let retry: Vec<_> = batch
+            .into_iter()
+            .filter(|item| !settled.contains(item_event_id(item)))
+            .collect();
+        summary.requeued = retry.len();
+        for item in retry.into_iter().rev() {
+            self.queue.push_front(item);
+        }
+        summary
+    }
+
+    pub fn requeue_inflight(&mut self) {
+        for (_, batch) in std::mem::take(&mut self.inflight).into_iter().rev() {
+            for item in batch.into_iter().rev() {
+                self.queue.push_front(item);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gap(id: &str) -> pb::TelemetryItem {
+        pb::TelemetryItem {
+            item: Some(pb::telemetry_item::Item::Gap(pb::GapEvent {
+                event_id: id.into(),
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn ids(batch: &pb::TelemetryBatch) -> Vec<&str> {
+        batch.items.iter().map(item_event_id).collect()
+    }
+
+    #[test]
+    fn eviction_drops_oldest_and_counts() {
+        let mut spool = Spool::new(3);
+        for id in ["a", "b", "c", "d", "e"] {
+            spool.push(gap(id));
+        }
+        assert_eq!(spool.evictions(), 2);
+        let batch = spool.next_batch("n", 10).unwrap();
+        assert_eq!(ids(&batch), ["c", "d", "e"]);
+    }
+
+    #[test]
+    fn clean_ack_clears_inflight() {
+        let mut spool = Spool::new(8);
+        spool.push(gap("a"));
+        spool.push(gap("b"));
+        let batch = spool.next_batch("n", 10).unwrap();
+        assert_eq!(batch.batch_seq, 1);
+        assert_eq!(spool.inflight_batches(), 1);
+        let summary = spool.ack(&pb::TelemetryAck {
+            batch_seq: 1,
+            committed_event_ids: vec!["a".into(), "b".into()],
+            ..Default::default()
+        });
+        assert_eq!(summary.committed, 2);
+        assert_eq!(spool.inflight_batches(), 0);
+        assert_eq!(spool.queued(), 0);
+    }
+
+    #[test]
+    fn errored_ack_requeues_unsettled_items_in_order() {
+        let mut spool = Spool::new(8);
+        for id in ["a", "b", "c"] {
+            spool.push(gap(id));
+        }
+        spool.next_batch("n", 3).unwrap();
+        spool.push(gap("d"));
+        let summary = spool.ack(&pb::TelemetryAck {
+            batch_seq: 1,
+            committed_event_ids: vec!["a".into()],
+            rejected_event_ids: vec!["b".into()],
+            error: "db down".into(),
+        });
+        assert_eq!(summary.requeued, 1);
+        let batch = spool.next_batch("n", 10).unwrap();
+        assert_eq!(ids(&batch), ["c", "d"]);
+    }
+
+    #[test]
+    fn reconnect_requeues_inflight_before_new_items() {
+        let mut spool = Spool::new(8);
+        for id in ["a", "b", "c"] {
+            spool.push(gap(id));
+        }
+        spool.next_batch("n", 1).unwrap();
+        spool.next_batch("n", 1).unwrap();
+        spool.requeue_inflight();
+        assert_eq!(spool.inflight_batches(), 0);
+        let batch = spool.next_batch("n", 10).unwrap();
+        assert_eq!(ids(&batch), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn inflight_window_is_bounded() {
+        let mut spool = Spool::new(64);
+        for i in 0..32 {
+            spool.push(gap(&i.to_string()));
+        }
+        let mut sent = 0;
+        while spool.next_batch("n", 1).is_some() {
+            sent += 1;
+        }
+        assert_eq!(sent, MAX_INFLIGHT_BATCHES);
+    }
+}

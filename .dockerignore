@@ -1,0 +1,7 @@
+target/
+.git/
+*.iq
+*.cu8
+*.cf32
+*.wav
+*.opus

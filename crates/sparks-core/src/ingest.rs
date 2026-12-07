@@ -1,0 +1,458 @@
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+use sparks_proto::{UntrustedRfContent, pb};
+use uuid::Uuid;
+
+use crate::asr::clip_audio;
+use crate::orbit::{AdsbEvent, EmergencySquawk, OrbitAnomaly, TriggerEvent};
+use crate::scheduler::{band_for_freq, dispatch};
+use crate::state::{AppState, TriggerContext};
+use crate::storage::{
+    AdsbTrackPoint, NewObservation, SpectrumTile, StorageError, TakeQuery, ms_to_datetime,
+};
+use crate::views::dashboard_url;
+
+const REFLEX_LOOKBACK: Duration = Duration::minutes(5);
+const REFLEX_CAPTURE_SECS: i64 = 60;
+
+#[derive(Debug, thiserror::Error)]
+pub enum IngestError {
+    #[error("invalid event: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("audio: {0}")]
+    Audio(String),
+}
+
+pub fn event_uuid(event_id: &str) -> Result<Uuid, IngestError> {
+    Uuid::parse_str(event_id.trim())
+        .map_err(|_| IngestError::Invalid(format!("event_id '{event_id}' is not a UUID")))
+}
+
+fn opt_uuid(s: &str) -> Option<Uuid> {
+    Uuid::parse_str(s.trim()).ok()
+}
+
+fn opt_str(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn band_or_infer(band: &str, freq_hz: u64) -> String {
+    opt_str(band).unwrap_or_else(|| {
+        band_for_freq(freq_hz)
+            .map(|b| b.tag.to_string())
+            .unwrap_or_default()
+    })
+}
+
+fn item_event_id(item: &pb::TelemetryItem) -> String {
+    use pb::telemetry_item::Item;
+    match &item.item {
+        Some(Item::PsdTile(t)) => t.event_id.clone(),
+        Some(Item::VoiceClip(v)) => v.event_id.clone(),
+        Some(Item::AdsbFrame(a)) => a.event_id.clone(),
+        Some(Item::DecodedPacket(p)) => p.event_id.clone(),
+        Some(Item::Gap(g)) => g.event_id.clone(),
+        None => String::new(),
+    }
+}
+
+#[derive(Clone)]
+pub struct Ingestor {
+    state: AppState,
+}
+
+impl Ingestor {
+    pub fn new(state: AppState) -> Self {
+        Self { state }
+    }
+
+    pub async fn process_batch(&self, batch: pb::TelemetryBatch) -> pb::TelemetryAck {
+        let mut ack = pb::TelemetryAck {
+            batch_seq: batch.batch_seq,
+            ..Default::default()
+        };
+        let mut errors = Vec::new();
+        for item in batch.items {
+            let event_id = item_event_id(&item);
+            match self.process_item(item).await {
+                Ok(()) => ack.committed_event_ids.push(event_id),
+                Err(err) => {
+                    tracing::warn!(node_id = %batch.node_id, %event_id, error = %err, "telemetry item rejected");
+                    errors.push(format!("{event_id}: {err}"));
+                    ack.rejected_event_ids.push(event_id);
+                }
+            }
+        }
+        ack.error = errors.join("; ");
+        ack
+    }
+
+    pub async fn process_item(&self, item: pb::TelemetryItem) -> Result<(), IngestError> {
+        use pb::telemetry_item::Item;
+        match item.item {
+            Some(Item::PsdTile(t)) => self.psd(t).await,
+            Some(Item::VoiceClip(v)) => self.voice(v).await,
+            Some(Item::AdsbFrame(a)) => self.adsb(a).await,
+            Some(Item::DecodedPacket(p)) => self.packet(p).await,
+            Some(Item::Gap(g)) => self.gap(g).await,
+            None => Err(IngestError::Invalid("empty telemetry item".into())),
+        }
+    }
+
+    async fn psd(&self, tile: pb::PsdTile) -> Result<(), IngestError> {
+        event_uuid(&tile.event_id)?;
+        let n = tile.p50_db_x10.len();
+        if n == 0
+            || n > 8_192
+            || tile.p95_db_x10.len() != n
+            || tile.max_db_x10.len() != n
+            || tile.occ_pct.len() != n
+        {
+            return Err(IngestError::Invalid(
+                "psd tile arrays must be equal length 1..8192".into(),
+            ));
+        }
+        let mut row = SpectrumTile::from_pb(&tile);
+        row.band = band_or_infer(&tile.band, tile.center_freq_hz);
+        self.state.storage.insert_spectrum_tile(&row).await?;
+        Ok(())
+    }
+
+    async fn voice(&self, clip: pb::VoiceClipEvent) -> Result<(), IngestError> {
+        let id = event_uuid(&clip.event_id)?;
+        let ts = ms_to_datetime(clip.start_unix_ms);
+        let audio = clip_audio(&clip).map_err(|e| IngestError::Audio(e.to_string()))?;
+        let location = self.state.fleet.receiver_location(&clip.receiver_id);
+        let callsigns: Vec<String> = self
+            .state
+            .orbit()
+            .active_flights(Utc::now(), location, crate::asr::MAX_PROMPT_CALLSIGNS)
+            .into_iter()
+            .map(|f| f.callsign)
+            .collect();
+        let (transcript, asr_error) = match self
+            .state
+            .asr
+            .transcribe(&clip, audio.as_ref(), &callsigns)
+            .await
+        {
+            Ok(t) => (t, None),
+            Err(err) => {
+                tracing::warn!(event_id = %clip.event_id, error = %err, "asr failed; committing clip without transcript");
+                (None, Some(err.to_string()))
+            }
+        };
+        let band = band_or_infer(&clip.band, clip.freq_hz);
+        let mode = pb::DemodMode::try_from(clip.mode)
+            .map(|m| m.as_str_name().to_string())
+            .unwrap_or_default();
+        let mut obs = NewObservation::new(id, ts, "voice");
+        obs.band = band.clone();
+        obs.freq_hz = Some(clip.freq_hz as i64);
+        obs.bw_hz = Some(clip.bw_hz as i32);
+        obs.snr_db = Some(clip.snr_db);
+        obs.gain_db = Some(clip.gain_db);
+        obs.adc_clip_pct = Some(clip.adc_clip_pct);
+        obs.receiver_id = opt_str(&clip.receiver_id);
+        obs.site_tag = opt_str(&clip.site_tag);
+        obs.watch_id = opt_uuid(&clip.watch_id);
+        obs.reflex_bundle_id = opt_uuid(&clip.reflex_bundle_id);
+        obs.payload = json!({
+            "mode": mode,
+            "label": clip.label,
+            "end_ts": ms_to_datetime(clip.end_unix_ms),
+            "duration_ms": clip.end_unix_ms.saturating_sub(clip.start_unix_ms).max(0),
+            "audio_format": clip.audio_format,
+            "transcript_source": transcript.as_ref().map(|t| t.source),
+            "asr_prompt_callsigns": transcript.as_ref().and_then(|t| t.prompt.as_ref()).map(|_| callsigns.len()),
+            "asr_filtered": transcript.as_ref().map(|t| t.filtered),
+            "asr_error": asr_error,
+        });
+        obs.untrusted_rf_text = transcript.as_ref().map(|t| t.text.clone());
+        let artifacts = audio
+            .map(|a| vec![(a.artifact.to_string(), a.bytes)])
+            .unwrap_or_default();
+        let obs = self
+            .state
+            .storage
+            .commit_observation(obs, artifacts)
+            .await?;
+        if let Some(bundle) = obs.reflex_bundle_id {
+            self.state
+                .storage
+                .add_bundle_members(bundle, &[(obs.ts, obs.id, "reflex_audio")])
+                .await?;
+        }
+        if let Some(t) = &transcript {
+            if let Err(err) = self
+                .state
+                .storage
+                .directory_mark_verified(
+                    clip.freq_hz as i64,
+                    Some(clip.snr_db),
+                    obs.site_tag.as_deref(),
+                )
+                .await
+            {
+                tracing::warn!(error = %err, "directory verify stamp failed");
+            }
+            let event = TriggerEvent::Transcript {
+                band: &band,
+                freq_hz: clip.freq_hz,
+                text: &t.text,
+            };
+            let ctx = TriggerContext {
+                event: "keyword",
+                observation_id: Some(obs.id),
+                reflex_bundle_id: obs.reflex_bundle_id,
+                summary: json!({ "band": band, "freq_hz": clip.freq_hz, "snr_db": clip.snr_db, "receiver_id": clip.receiver_id }),
+                untrusted: vec![UntrustedRfContent::new("voice_transcript", t.text.clone())],
+                dashboard_url: dashboard_url(
+                    &self.state.config.public_url,
+                    "take",
+                    &TakeQuery {
+                        band: Some(band.clone()),
+                        from: Some(ts - Duration::minutes(5)),
+                        to: Some(ts + Duration::minutes(1)),
+                        ..Default::default()
+                    },
+                ),
+            };
+            let fired = self.state.fire_triggers(&event, ctx).await;
+            if fired.iter().any(|t| t.reflex_capture) {
+                self.reflex_capture(&band, sparks_proto::new_uuid_v7(), ts)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn adsb(&self, frame: pb::AdsbFrameEvent) -> Result<(), IngestError> {
+        event_uuid(&frame.event_id)?;
+        let point = AdsbTrackPoint::from_pb(&frame)
+            .ok_or_else(|| IngestError::Invalid("malformed ADS-B frame".into()))?;
+        self.state.storage.insert_adsb_point(&point).await?;
+        let events = self.state.orbit().ingest(point.clone());
+        for event in events {
+            match event {
+                AdsbEvent::Orbit(anomaly) => {
+                    if let Err(err) = self.orbit_anomaly(&anomaly).await {
+                        self.state.orbit().clear_orbit_alert(&anomaly.icao_hex);
+                        return Err(err);
+                    }
+                }
+                AdsbEvent::Emergency(e) => self.emergency(&e).await?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn orbit_anomaly(&self, a: &OrbitAnomaly) -> Result<(), IngestError> {
+        let bundle = sparks_proto::new_uuid_v7();
+        let mut obs =
+            NewObservation::new(sparks_proto::new_uuid_v7(), a.detected_at, "adsb_anomaly");
+        let recent = self
+            .state
+            .storage
+            .query_take(&TakeQuery {
+                kind: Some("voice".into()),
+                band: Some("airband".into()),
+                from: Some(a.detected_at - REFLEX_LOOKBACK),
+                to: Some(a.detected_at + Duration::seconds(1)),
+                limit: Some(200),
+                ..Default::default()
+            })
+            .await?;
+        obs.band = "adsb".into();
+        obs.freq_hz = Some(1_090_000_000);
+        obs.receiver_id = opt_str(&a.receiver_id);
+        obs.site_tag = opt_str(&a.site_tag);
+        obs.reflex_bundle_id = Some(bundle);
+        obs.policy_class = "evidence_hold".into();
+        let mut payload = json!({
+            "anomaly_kind": "orbit",
+            "icao_hex": a.icao_hex,
+            "cumulative_turn_deg": a.cumulative_turn_deg,
+            "turns": a.turns,
+            "direction": a.direction,
+            "bbox_km": a.bbox_km,
+            "centroid_lat": a.centroid_lat,
+            "centroid_lon": a.centroid_lon,
+            "min_alt_ft": a.min_alt_ft,
+            "max_alt_ft": a.max_alt_ft,
+            "mean_gs_kt": a.mean_gs_kt,
+            "points": a.points,
+            "window_start": a.window_start,
+            "linked_observation_ids": recent.iter().map(|o| o.id).collect::<Vec<_>>(),
+        });
+        if let Some(cs) = &a.callsign {
+            payload["callsign"] = Value::String(cs.clone());
+        }
+        obs.payload = payload.clone();
+        self.state.storage.insert_observation(&obs).await?;
+        let mut members: Vec<(chrono::DateTime<Utc>, Uuid, &str)> =
+            vec![(obs.ts, obs.id, "trigger")];
+        members.extend(recent.iter().map(|o| (o.ts, o.id, "airband_context")));
+        self.state
+            .storage
+            .add_bundle_members(bundle, &members)
+            .await?;
+        tracing::info!(icao = %a.icao_hex, turns = a.turns, bbox_km = a.bbox_km, %bundle, "ADS-B orbit anomaly");
+
+        self.reflex_capture("airband", bundle, a.detected_at).await;
+        let mut summary = payload;
+        if let Value::Object(m) = &mut summary {
+            m.remove("callsign");
+            m.remove("linked_observation_ids");
+            m.insert("linked_observations".into(), json!(recent.len()));
+        }
+        let ctx = TriggerContext {
+            event: "adsb_orbit",
+            observation_id: Some(obs.id),
+            reflex_bundle_id: Some(bundle),
+            summary,
+            untrusted: a
+                .callsign
+                .iter()
+                .map(|c| UntrustedRfContent::new("adsb_callsign", c.clone()))
+                .collect(),
+            dashboard_url: dashboard_url(
+                &self.state.config.public_url,
+                "take",
+                &TakeQuery {
+                    reflex_bundle_id: Some(bundle),
+                    ..Default::default()
+                },
+            ),
+        };
+        self.state.fire_triggers(&TriggerEvent::Orbit(a), ctx).await;
+        Ok(())
+    }
+
+    async fn emergency(&self, e: &EmergencySquawk) -> Result<(), IngestError> {
+        let mut obs =
+            NewObservation::new(sparks_proto::new_uuid_v7(), e.detected_at, "adsb_anomaly");
+        obs.band = "adsb".into();
+        obs.freq_hz = Some(1_090_000_000);
+        obs.receiver_id = opt_str(&e.receiver_id);
+        let mut payload = json!({
+            "anomaly_kind": "emergency_squawk",
+            "icao_hex": e.icao_hex,
+            "squawk": e.squawk,
+            "meaning": e.meaning,
+            "lat": e.lat,
+            "lon": e.lon,
+            "alt_baro_ft": e.alt_baro_ft,
+        });
+        if let Some(cs) = &e.callsign {
+            payload["callsign"] = Value::String(cs.clone());
+        }
+        obs.payload = payload.clone();
+        self.state.storage.insert_observation(&obs).await?;
+        if let Value::Object(m) = &mut payload {
+            m.remove("callsign");
+        }
+        let ctx = TriggerContext {
+            event: "emergency_squawk",
+            observation_id: Some(obs.id),
+            reflex_bundle_id: None,
+            summary: payload,
+            untrusted: e
+                .callsign
+                .iter()
+                .map(|c| UntrustedRfContent::new("adsb_callsign", c.clone()))
+                .collect(),
+            dashboard_url: dashboard_url(
+                &self.state.config.public_url,
+                "adsb",
+                &TakeQuery {
+                    from: Some(e.detected_at - Duration::minutes(10)),
+                    to: Some(e.detected_at + Duration::minutes(1)),
+                    ..Default::default()
+                },
+            ),
+        };
+        let fired = self
+            .state
+            .fire_triggers(&TriggerEvent::Emergency(e), ctx)
+            .await;
+        if fired.iter().any(|t| t.reflex_capture) {
+            self.reflex_capture("airband", sparks_proto::new_uuid_v7(), e.detected_at)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn reflex_capture(&self, band: &str, bundle: Uuid, at: chrono::DateTime<Utc>) {
+        let mut outbound = Vec::new();
+        for (receiver_id, center, rate) in self.state.fleet.band_receivers(band) {
+            let req = pb::CaptureRequest {
+                capture_id: sparks_proto::new_uuid_v7().to_string(),
+                receiver_id,
+                freq_hz: center,
+                bw_hz: rate,
+                t0_unix_ms: (at - Duration::seconds(REFLEX_CAPTURE_SECS)).timestamp_millis(),
+                t1_unix_ms: at.timestamp_millis(),
+                include_iq: false,
+                include_spectrogram: true,
+                reflex_bundle_id: bundle.to_string(),
+            };
+            if let Some((_, out)) = self.state.fleet.request_capture(req, band) {
+                outbound.push(out);
+            }
+        }
+        dispatch(outbound).await;
+    }
+
+    async fn packet(&self, p: pb::DecodedPacketEvent) -> Result<(), IngestError> {
+        let id = event_uuid(&p.event_id)?;
+        let kind = p.kind.trim().to_ascii_lowercase();
+        let kind = if kind.is_empty()
+            || kind.len() > 32
+            || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            "packet".to_string()
+        } else {
+            kind
+        };
+        if p.payload_json.len() > 64 * 1024 || p.untrusted_text.len() > 16 * 1024 {
+            return Err(IngestError::Invalid(
+                "decoded packet exceeds size limits".into(),
+            ));
+        }
+        let decoded = opt_str(&p.payload_json)
+            .map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw)));
+        let mut obs = NewObservation::new(id, ms_to_datetime(p.ts_unix_ms), kind);
+        obs.band = band_or_infer(&p.band, p.freq_hz);
+        obs.freq_hz = Some(p.freq_hz as i64);
+        obs.bw_hz = Some(p.bw_hz as i32);
+        obs.snr_db = Some(p.snr_db);
+        obs.gain_db = Some(p.gain_db);
+        obs.receiver_id = opt_str(&p.receiver_id);
+        obs.site_tag = opt_str(&p.site_tag);
+        obs.watch_id = opt_uuid(&p.watch_id);
+        obs.payload = json!({
+            "decoder": p.decoder,
+            "untrusted": decoded.map(|d| json!({ "decoded_payload": d })).unwrap_or_else(|| json!({})),
+        });
+        obs.untrusted_rf_text = opt_str(&p.untrusted_text);
+        self.state.storage.insert_observation(&obs).await?;
+        Ok(())
+    }
+
+    async fn gap(&self, g: pb::GapEvent) -> Result<(), IngestError> {
+        let id = event_uuid(&g.event_id)?;
+        let mut obs = NewObservation::new(id, ms_to_datetime(g.start_unix_ms), "gap");
+        obs.receiver_id = opt_str(&g.receiver_id);
+        obs.payload = json!({
+            "reason": g.reason,
+            "dropped_events": g.dropped_events,
+            "end_ts": ms_to_datetime(g.end_unix_ms),
+        });
+        self.state.storage.insert_observation(&obs).await?;
+        Ok(())
+    }
+}

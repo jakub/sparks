@@ -1,0 +1,798 @@
+use std::sync::Mutex;
+
+use sparks_proto::{BandPolicy, pb};
+
+use crate::capture::CapturedIq;
+use crate::uplink::Uplink;
+use crate::util::{lock, now_unix_ms};
+
+pub const SUPPORTED_SAMPLE_RATE_HZ: u32 = 2_400_000;
+pub const MAX_GAIN_DB: f32 = 49.6;
+const TAP_EDGE_MARGIN_HZ: u64 = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tuning {
+    pub center_freq_hz: u64,
+    pub sample_rate_hz: u32,
+    pub gain_db: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverState {
+    pub caps: pb::ReceiverCapabilities,
+    pub default_tuning: Tuning,
+    pub default_band: String,
+    pub tuning: Tuning,
+    pub band: String,
+    pub generation: u64,
+    pub tune_epoch_id: u64,
+    pub allocation: Option<pb::AllocationSpec>,
+    pub hold_id: String,
+    pub settled: bool,
+    pub noise_floor_dbfs: f32,
+    pub adc_clip_pct: f32,
+    pub dropped_samples: u64,
+}
+
+impl ReceiverState {
+    pub fn new(
+        caps: pb::ReceiverCapabilities,
+        default_tuning: Tuning,
+        default_band: impl Into<String>,
+    ) -> Self {
+        let default_band = default_band.into();
+        Self {
+            caps,
+            default_tuning,
+            tuning: default_tuning,
+            band: default_band.clone(),
+            default_band,
+            generation: 1,
+            tune_epoch_id: 0,
+            allocation: None,
+            hold_id: String::new(),
+            settled: false,
+            noise_floor_dbfs: f32::NEG_INFINITY,
+            adc_clip_pct: 0.0,
+            dropped_samples: 0,
+        }
+    }
+
+    pub fn status(&self) -> pb::ReceiverStatus {
+        pb::ReceiverStatus {
+            receiver_id: self.caps.receiver_id.clone(),
+            receiver_generation: self.generation,
+            tune_epoch_id: self.tune_epoch_id,
+            active_allocation_id: self
+                .allocation
+                .as_ref()
+                .map(|a| a.allocation_id.clone())
+                .unwrap_or_default(),
+            center_freq_hz: self.tuning.center_freq_hz,
+            sample_rate_hz: self.tuning.sample_rate_hz,
+            gain_db: self.tuning.gain_db,
+            adc_clip_pct: self.adc_clip_pct,
+            noise_floor_dbfs: if self.noise_floor_dbfs.is_finite() {
+                self.noise_floor_dbfs
+            } else {
+                0.0
+            },
+            settled: self.settled,
+            hold_id: self.hold_id.clone(),
+            dropped_samples: self.dropped_samples,
+        }
+    }
+
+    fn revert_to_default(&mut self) {
+        self.tuning = self.default_tuning;
+        self.band = self.default_band.clone();
+        self.allocation = None;
+        self.generation += 1;
+        self.settled = false;
+    }
+
+    fn hold_change(&self, hold_id: &str, active: bool) -> pb::HoldStateChange {
+        pb::HoldStateChange {
+            receiver_id: self.caps.receiver_id.clone(),
+            receiver_generation: self.generation,
+            hold_id: hold_id.to_string(),
+            active,
+            center_freq_hz: self.tuning.center_freq_hz,
+            watch_id: self
+                .allocation
+                .as_ref()
+                .and_then(|a| a.taps.first())
+                .map(|t| t.watch_id.clone())
+                .unwrap_or_default(),
+            timestamp_unix_ms: now_unix_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiverProfile {
+    pub tuner_model: &'static str,
+    pub freq_range_hz: (u64, u64),
+    pub antenna_desc: &'static str,
+    pub bands: &'static [&'static str],
+    pub filters: &'static [&'static str],
+    pub bias_t_allowed: bool,
+    pub gains_db: &'static [(&'static str, f32)],
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverIdentity {
+    pub receiver_id: String,
+    pub node_id: String,
+    pub site_tag: String,
+    pub serial: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub is_virtual: bool,
+}
+
+impl ReceiverProfile {
+    pub fn capabilities(&self, id: &ReceiverIdentity) -> pb::ReceiverCapabilities {
+        pb::ReceiverCapabilities {
+            receiver_id: id.receiver_id.clone(),
+            node_id: id.node_id.clone(),
+            serial: id.serial.clone(),
+            site_tag: id.site_tag.clone(),
+            lat: id.lat,
+            lon: id.lon,
+            tuner_model: self.tuner_model.into(),
+            freq_min_hz: self.freq_range_hz.0,
+            freq_max_hz: self.freq_range_hz.1,
+            usable_bw_hz: 2_000_000,
+            dc_notch_hz: 10_000,
+            antenna_desc: self.antenna_desc.into(),
+            supported_bands: self.bands.iter().map(|s| (*s).into()).collect(),
+            filters: self.filters.iter().map(|s| (*s).into()).collect(),
+            bias_t_allowed: self.bias_t_allowed,
+            ppm: 0,
+            fixed_gain_table: self
+                .gains_db
+                .iter()
+                .map(|(k, v)| ((*k).into(), *v))
+                .collect(),
+            is_virtual: id.is_virtual,
+        }
+    }
+}
+
+pub const PROFILE_BLOG_V4: ReceiverProfile = ReceiverProfile {
+    tuner_model: "r828d_v4",
+    freq_range_hz: (500_000, 1_766_000_000),
+    antenna_desc: "Wideband Discone",
+    bands: &["airband", "ham_2m", "noaa", "hf"],
+    filters: &["am_notch", "fm_notch", "dab_notch"],
+    bias_t_allowed: true,
+    gains_db: &[
+        ("airband", 29.7),
+        ("ham_2m", 32.8),
+        ("noaa", 29.7),
+        ("hf", 29.7),
+    ],
+};
+
+pub const PROFILE_GENERIC_R820T2: ReceiverProfile = ReceiverProfile {
+    tuner_model: "r820t2",
+    freq_range_hz: (24_000_000, 1_766_000_000),
+    antenna_desc: "Wideband Whip",
+    bands: &["airband", "ham_2m", "noaa", "ism_433", "adsb"],
+    filters: &[],
+    bias_t_allowed: false,
+    gains_db: &[
+        ("airband", 29.7),
+        ("ham_2m", 32.8),
+        ("noaa", 29.7),
+        ("ism_433", 32.8),
+        ("adsb", 42.1),
+    ],
+};
+
+#[derive(Debug, Clone)]
+pub struct Applied {
+    pub receiver_id: String,
+    pub tuning: Tuning,
+    pub generation: u64,
+    pub hold_changes: Vec<pb::HoldStateChange>,
+}
+
+pub fn validate_allocation(
+    policy: &BandPolicy,
+    caps: &pb::ReceiverCapabilities,
+    spec: &pb::AllocationSpec,
+) -> Result<(), String> {
+    if spec.sample_rate_hz != SUPPORTED_SAMPLE_RATE_HZ {
+        return Err(format!(
+            "unsupported sample rate {} Hz; receivers run at {SUPPORTED_SAMPLE_RATE_HZ} Hz",
+            spec.sample_rate_hz
+        ));
+    }
+    if !spec.fixed_gain_db.is_finite() || !(0.0..=MAX_GAIN_DB).contains(&spec.fixed_gain_db) {
+        return Err(format!(
+            "fixed gain {} dB outside 0..={MAX_GAIN_DB} dB",
+            spec.fixed_gain_db
+        ));
+    }
+    policy.check_span(spec.center_freq_hz, spec.sample_rate_hz)?;
+    if !(caps.freq_min_hz..=caps.freq_max_hz).contains(&spec.center_freq_hz) {
+        return Err(format!(
+            "center {} Hz outside receiver range {}..={} Hz",
+            spec.center_freq_hz, caps.freq_min_hz, caps.freq_max_hz
+        ));
+    }
+    if !spec.band.is_empty() && !caps.supported_bands.contains(&spec.band) {
+        return Err(format!(
+            "receiver '{}' does not support band '{}'",
+            caps.receiver_id, spec.band
+        ));
+    }
+    let half_span = u64::from(spec.sample_rate_hz / 2).saturating_sub(TAP_EDGE_MARGIN_HZ);
+    for tap in &spec.taps {
+        if tap.freq_hz.abs_diff(spec.center_freq_hz) > half_span {
+            return Err(format!(
+                "tap '{}' at {} Hz lies outside the usable span around {} Hz",
+                tap.tap_id, tap.freq_hz, spec.center_freq_hz
+            ));
+        }
+        let mode = tap.mode();
+        if matches!(mode, pb::DemodMode::Unspecified | pb::DemodMode::WfmMpx) {
+            return Err(format!(
+                "tap '{}' requests unsupported demod mode {}",
+                tap.tap_id,
+                mode.as_str_name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub struct ControlPlane {
+    node_id: String,
+    site_tag: String,
+    policy: BandPolicy,
+    receivers: Vec<ReceiverState>,
+}
+
+impl ControlPlane {
+    pub fn new(
+        node_id: impl Into<String>,
+        site_tag: impl Into<String>,
+        receivers: Vec<ReceiverState>,
+    ) -> Self {
+        Self {
+            node_id: node_id.into(),
+            site_tag: site_tag.into(),
+            policy: BandPolicy::default_rx_only(),
+            receivers,
+        }
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn site_tag(&self) -> &str {
+        &self.site_tag
+    }
+
+    pub fn receiver(&self, receiver_id: &str) -> Option<&ReceiverState> {
+        self.receivers
+            .iter()
+            .find(|r| r.caps.receiver_id == receiver_id)
+    }
+
+    pub fn receiver_mut(&mut self, receiver_id: &str) -> Option<&mut ReceiverState> {
+        self.receivers
+            .iter_mut()
+            .find(|r| r.caps.receiver_id == receiver_id)
+    }
+
+    pub fn snapshot(&self, spool_evictions: u64) -> pb::ReceiverSnapshot {
+        pb::ReceiverSnapshot {
+            node_id: self.node_id.clone(),
+            site_tag: self.site_tag.clone(),
+            timestamp_unix_ms: now_unix_ms(),
+            receivers: self.receivers.iter().map(|r| r.caps.clone()).collect(),
+            statuses: self.statuses(),
+            spool_evictions,
+        }
+    }
+
+    pub fn statuses(&self) -> Vec<pb::ReceiverStatus> {
+        self.receivers.iter().map(ReceiverState::status).collect()
+    }
+
+    fn target(&mut self, receiver_id: &str) -> Result<&mut ReceiverState, String> {
+        self.receiver_mut(receiver_id)
+            .ok_or_else(|| format!("unknown receiver '{receiver_id}'"))
+    }
+
+    pub fn apply(&mut self, cmd: &pb::ApplyAllocation) -> Result<Applied, String> {
+        let spec = cmd
+            .allocation
+            .as_ref()
+            .ok_or("apply_allocation carries no allocation")?;
+        let policy = self.policy.clone();
+        let rx = self.target(&spec.receiver_id)?;
+        check_generation(rx, cmd.expected_generation)?;
+        validate_allocation(&policy, &rx.caps, spec)?;
+
+        let mut hold_changes = Vec::new();
+        if !rx.hold_id.is_empty() && rx.hold_id != spec.hold_id {
+            hold_changes.push(rx.hold_change(&rx.hold_id.clone(), false));
+        }
+        rx.tuning = Tuning {
+            center_freq_hz: spec.center_freq_hz,
+            sample_rate_hz: spec.sample_rate_hz,
+            gain_db: spec.fixed_gain_db,
+        };
+        rx.band = if spec.band.is_empty() {
+            rx.default_band.clone()
+        } else {
+            spec.band.clone()
+        };
+        rx.allocation = Some(spec.clone());
+        rx.hold_id = spec.hold_id.clone();
+        rx.generation += 1;
+        rx.settled = false;
+        if !rx.hold_id.is_empty() {
+            hold_changes.push(rx.hold_change(&rx.hold_id.clone(), true));
+        }
+        Ok(applied(rx, hold_changes))
+    }
+
+    pub fn release(&mut self, cmd: &pb::ReleaseAllocation) -> Result<Applied, String> {
+        let rx = self.target(&cmd.receiver_id)?;
+        check_generation(rx, cmd.expected_generation)?;
+        match &rx.allocation {
+            Some(a) if a.allocation_id == cmd.allocation_id => {}
+            Some(a) => {
+                return Err(format!(
+                    "allocation '{}' is not active; '{}' is",
+                    cmd.allocation_id, a.allocation_id
+                ));
+            }
+            None => return Err(format!("allocation '{}' is not active", cmd.allocation_id)),
+        }
+        let mut hold_changes = Vec::new();
+        let released_hold = std::mem::take(&mut rx.hold_id);
+        let before = rx.clone();
+        rx.revert_to_default();
+        if !released_hold.is_empty() {
+            let mut change = before.hold_change(&released_hold, false);
+            change.receiver_generation = rx.generation;
+            hold_changes.push(change);
+        }
+        Ok(applied(rx, hold_changes))
+    }
+
+    pub fn revoke_hold(&mut self, cmd: &pb::RevokeHoldCover) -> Result<Applied, String> {
+        let rx = self.target(&cmd.receiver_id)?;
+        if rx.hold_id.is_empty() || rx.hold_id != cmd.hold_id {
+            return Err(format!(
+                "hold '{}' is not active on receiver '{}'",
+                cmd.hold_id, cmd.receiver_id
+            ));
+        }
+        let released_hold = std::mem::take(&mut rx.hold_id);
+        let before = rx.clone();
+        rx.revert_to_default();
+        let mut change = before.hold_change(&released_hold, false);
+        change.receiver_generation = rx.generation;
+        Ok(applied(rx, vec![change]))
+    }
+}
+
+fn check_generation(rx: &ReceiverState, expected: u64) -> Result<(), String> {
+    if expected == rx.generation {
+        Ok(())
+    } else {
+        Err(format!(
+            "stale generation: command expected {expected}, receiver '{}' is at {}",
+            rx.caps.receiver_id, rx.generation
+        ))
+    }
+}
+
+fn applied(rx: &ReceiverState, hold_changes: Vec<pb::HoldStateChange>) -> Applied {
+    Applied {
+        receiver_id: rx.caps.receiver_id.clone(),
+        tuning: rx.tuning,
+        generation: rx.generation,
+        hold_changes,
+    }
+}
+
+/// What a receiver backend must provide; everything else about the node is backend-agnostic.
+pub trait Driver: Send + Sync + 'static {
+    fn plane(&self) -> &Mutex<ControlPlane>;
+
+    /// Moves the physical (or simulated) receiver to the tuning the plane has just committed.
+    fn realize(&self, receiver_id: &str, tuning: &Tuning) -> anyhow::Result<()>;
+
+    fn capture(
+        &self,
+        request: &pb::CaptureRequest,
+    ) -> impl Future<Output = anyhow::Result<CapturedIq>> + Send;
+
+    /// Starts process-lifetime telemetry producers.
+    fn start(self: &std::sync::Arc<Self>, uplink: Uplink);
+
+    fn session_opened(&self) {}
+}
+
+pub struct Executed {
+    pub result: pb::CommandResult,
+    pub hold_changes: Vec<pb::HoldStateChange>,
+}
+
+fn target_receiver(payload: &pb::control_command::Payload) -> Option<&str> {
+    use pb::control_command::Payload;
+    match payload {
+        Payload::ApplyAllocation(a) => a.allocation.as_ref().map(|s| s.receiver_id.as_str()),
+        Payload::ReleaseAllocation(r) => Some(&r.receiver_id),
+        Payload::RevokeHoldCover(r) => Some(&r.receiver_id),
+        Payload::CaptureRequest(c) => Some(&c.receiver_id),
+    }
+}
+
+pub fn receiver_generation<D: Driver>(driver: &D, receiver_id: &str) -> u64 {
+    lock(driver.plane())
+        .receiver(receiver_id)
+        .map_or(0, |r| r.generation)
+}
+
+/// Runs an allocation-affecting command: validates, commits to the plane, realizes on the backend,
+/// and rolls the plane back if the backend refuses.
+pub fn execute<D: Driver>(driver: &D, command: &pb::ControlCommand) -> Executed {
+    use pb::control_command::Payload;
+    let reject = |error: String, generation: u64| Executed {
+        result: pb::CommandResult {
+            command_id: command.command_id.clone(),
+            accepted: false,
+            error,
+            receiver_generation: generation,
+        },
+        hold_changes: Vec::new(),
+    };
+    let Some(payload) = &command.payload else {
+        return reject("command carries no payload".into(), 0);
+    };
+    let receiver_id = target_receiver(payload).unwrap_or_default().to_string();
+
+    let mut plane = lock(driver.plane());
+    let backup = plane.receiver(&receiver_id).cloned();
+    let outcome = match payload {
+        Payload::ApplyAllocation(a) => plane.apply(a),
+        Payload::ReleaseAllocation(r) => plane.release(r),
+        Payload::RevokeHoldCover(r) => plane.revoke_hold(r),
+        Payload::CaptureRequest(_) => Err("capture requests are not allocation commands".into()),
+    };
+    let generation_now =
+        |plane: &ControlPlane| plane.receiver(&receiver_id).map_or(0, |r| r.generation);
+
+    match outcome {
+        Err(error) => {
+            let generation = generation_now(&plane);
+            reject(error, generation)
+        }
+        Ok(applied) => match driver.realize(&applied.receiver_id, &applied.tuning) {
+            Ok(()) => Executed {
+                result: pb::CommandResult {
+                    command_id: command.command_id.clone(),
+                    accepted: true,
+                    error: String::new(),
+                    receiver_generation: applied.generation,
+                },
+                hold_changes: applied.hold_changes,
+            },
+            Err(error) => {
+                if let (Some(backup), Some(slot)) = (backup, plane.receiver_mut(&receiver_id)) {
+                    *slot = backup;
+                }
+                let generation = generation_now(&plane);
+                reject(format!("receiver refused tuning: {error:#}"), generation)
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    pub const RX: &str = "phx-v4-01";
+
+    pub fn caps() -> pb::ReceiverCapabilities {
+        pb::ReceiverCapabilities {
+            receiver_id: RX.into(),
+            node_id: "node-test".into(),
+            freq_min_hz: 500_000,
+            freq_max_hz: 1_766_000_000,
+            supported_bands: vec!["airband".into(), "ham_2m".into(), "noaa".into()],
+            ..Default::default()
+        }
+    }
+
+    pub fn state() -> ReceiverState {
+        ReceiverState::new(
+            caps(),
+            Tuning {
+                center_freq_hz: 162_475_000,
+                sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
+                gain_db: 29.7,
+            },
+            "noaa",
+        )
+    }
+
+    pub fn spec(center_freq_hz: u64) -> pb::AllocationSpec {
+        pb::AllocationSpec {
+            allocation_id: "alloc-1".into(),
+            receiver_id: RX.into(),
+            receiver_generation: 1,
+            center_freq_hz,
+            sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
+            fixed_gain_db: 29.7,
+            band: "airband".into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn apply(spec: pb::AllocationSpec, expected_generation: u64) -> pb::ApplyAllocation {
+        pb::ApplyAllocation {
+            allocation: Some(spec),
+            expected_generation,
+        }
+    }
+
+    pub fn command(payload: pb::control_command::Payload) -> pb::ControlCommand {
+        pb::ControlCommand {
+            command_id: "cmd-1".into(),
+            payload: Some(payload),
+        }
+    }
+
+    pub struct TestDriver {
+        plane: Mutex<ControlPlane>,
+        pub realized: AtomicUsize,
+        pub refuse: AtomicBool,
+    }
+
+    impl TestDriver {
+        pub fn new() -> Self {
+            Self {
+                plane: Mutex::new(ControlPlane::new("node-test", "PHX", vec![state()])),
+                realized: AtomicUsize::new(0),
+                refuse: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Driver for TestDriver {
+        fn plane(&self) -> &Mutex<ControlPlane> {
+            &self.plane
+        }
+
+        fn realize(&self, _: &str, _: &Tuning) -> anyhow::Result<()> {
+            self.realized.fetch_add(1, Ordering::SeqCst);
+            if self.refuse.load(Ordering::SeqCst) {
+                anyhow::bail!("usb stall");
+            }
+            Ok(())
+        }
+
+        async fn capture(&self, _: &pb::CaptureRequest) -> anyhow::Result<CapturedIq> {
+            anyhow::bail!("not used")
+        }
+
+        fn start(self: &std::sync::Arc<Self>, _: Uplink) {}
+    }
+
+    #[test]
+    fn whole_span_overlap_with_blocked_band_is_rejected() {
+        let policy = BandPolicy::default_rx_only();
+        let mut allocation = spec(928_200_000);
+        allocation.band = String::new();
+        let err = validate_allocation(&policy, &caps(), &allocation).unwrap_err();
+        assert!(err.contains("pocsag_flex_929"), "{err}");
+
+        let mut cellular = spec(850_000_000);
+        cellular.band = String::new();
+        assert!(validate_allocation(&policy, &caps(), &cellular).is_err());
+        assert!(validate_allocation(&policy, &caps(), &spec(119_500_000)).is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_rate_gain_band_range_and_taps() {
+        let policy = BandPolicy::default_rx_only();
+        let mut a = spec(119_500_000);
+        a.sample_rate_hz = 1_024_000;
+        assert!(
+            validate_allocation(&policy, &caps(), &a)
+                .unwrap_err()
+                .contains("sample rate")
+        );
+
+        let mut a = spec(119_500_000);
+        a.fixed_gain_db = 60.0;
+        assert!(
+            validate_allocation(&policy, &caps(), &a)
+                .unwrap_err()
+                .contains("gain")
+        );
+
+        let mut a = spec(119_500_000);
+        a.band = "adsb".into();
+        assert!(
+            validate_allocation(&policy, &caps(), &a)
+                .unwrap_err()
+                .contains("band")
+        );
+
+        let a = spec(100_000);
+        assert!(
+            validate_allocation(&policy, &caps(), &a)
+                .unwrap_err()
+                .contains("range")
+        );
+
+        let mut a = spec(119_500_000);
+        a.taps.push(pb::TapSpec {
+            tap_id: "far".into(),
+            freq_hz: 121_000_000,
+            mode: pb::DemodMode::Am as i32,
+            ..Default::default()
+        });
+        assert!(
+            validate_allocation(&policy, &caps(), &a)
+                .unwrap_err()
+                .contains("outside")
+        );
+
+        a.taps[0].freq_hz = 119_700_000;
+        a.taps[0].mode = pb::DemodMode::WfmMpx as i32;
+        assert!(
+            validate_allocation(&policy, &caps(), &a)
+                .unwrap_err()
+                .contains("demod")
+        );
+
+        a.taps[0].mode = pb::DemodMode::Am as i32;
+        assert!(validate_allocation(&policy, &caps(), &a).is_ok());
+    }
+
+    #[test]
+    fn apply_bumps_generation_and_checks_expectation() {
+        let mut plane = ControlPlane::new("n", "PHX", vec![state()]);
+        let err = plane.apply(&apply(spec(119_500_000), 7)).unwrap_err();
+        assert!(err.contains("stale generation"), "{err}");
+
+        let applied = plane.apply(&apply(spec(119_500_000), 1)).unwrap();
+        assert_eq!(applied.generation, 2);
+        assert_eq!(applied.tuning.center_freq_hz, 119_500_000);
+        let rx = plane.receiver(RX).unwrap();
+        assert_eq!(rx.band, "airband");
+        assert!(!rx.settled);
+        assert_eq!(rx.status().active_allocation_id, "alloc-1");
+    }
+
+    #[test]
+    fn release_reverts_to_default_tuning() {
+        let mut plane = ControlPlane::new("n", "PHX", vec![state()]);
+        plane.apply(&apply(spec(119_500_000), 1)).unwrap();
+
+        let wrong = pb::ReleaseAllocation {
+            receiver_id: RX.into(),
+            allocation_id: "other".into(),
+            expected_generation: 2,
+        };
+        assert!(plane.release(&wrong).is_err());
+
+        let release = pb::ReleaseAllocation {
+            allocation_id: "alloc-1".into(),
+            ..wrong
+        };
+        let applied = plane.release(&release).unwrap();
+        assert_eq!(applied.generation, 3);
+        assert_eq!(applied.tuning.center_freq_hz, 162_475_000);
+        assert!(plane.receiver(RX).unwrap().allocation.is_none());
+    }
+
+    #[test]
+    fn hold_cover_lifecycle_emits_state_changes() {
+        let mut plane = ControlPlane::new("n", "PHX", vec![state()]);
+        let mut cover = spec(119_500_000);
+        cover.hold_id = "hold-9".into();
+        cover.taps.push(pb::TapSpec {
+            tap_id: "t".into(),
+            watch_id: "watch-2m".into(),
+            freq_hz: 119_500_000,
+            mode: pb::DemodMode::Am as i32,
+            ..Default::default()
+        });
+        let applied = plane.apply(&apply(cover, 1)).unwrap();
+        assert_eq!(applied.hold_changes.len(), 1);
+        let on = &applied.hold_changes[0];
+        assert!(on.active && on.hold_id == "hold-9" && on.watch_id == "watch-2m");
+        assert_eq!(plane.receiver(RX).unwrap().status().hold_id, "hold-9");
+
+        let wrong = pb::RevokeHoldCover {
+            receiver_id: RX.into(),
+            hold_id: "nope".into(),
+        };
+        assert!(plane.revoke_hold(&wrong).is_err());
+
+        let revoked = plane
+            .revoke_hold(&pb::RevokeHoldCover {
+                hold_id: "hold-9".into(),
+                ..wrong
+            })
+            .unwrap();
+        assert!(!revoked.hold_changes[0].active);
+        assert_eq!(revoked.generation, 3);
+        assert_eq!(revoked.tuning.center_freq_hz, 162_475_000);
+        assert!(plane.receiver(RX).unwrap().hold_id.is_empty());
+    }
+
+    #[test]
+    fn execute_reports_accept_and_reject_results() {
+        let driver = TestDriver::new();
+
+        let ok = execute(
+            &driver,
+            &command(pb::control_command::Payload::ApplyAllocation(apply(
+                spec(119_500_000),
+                1,
+            ))),
+        );
+        assert!(ok.result.accepted, "{:?}", ok.result);
+        assert_eq!(ok.result.command_id, "cmd-1");
+        assert_eq!(ok.result.receiver_generation, 2);
+        assert_eq!(driver.realized.load(Ordering::SeqCst), 1);
+
+        let blocked = execute(
+            &driver,
+            &command(pb::control_command::Payload::ApplyAllocation(apply(
+                spec(930_000_000),
+                2,
+            ))),
+        );
+        assert!(!blocked.result.accepted);
+        assert!(
+            blocked.result.error.contains("blocked band"),
+            "{:?}",
+            blocked.result
+        );
+        assert_eq!(blocked.result.receiver_generation, 2);
+        assert_eq!(driver.realized.load(Ordering::SeqCst), 1);
+
+        let empty = execute(&driver, &pb::ControlCommand::default());
+        assert!(!empty.result.accepted);
+    }
+
+    #[test]
+    fn execute_rolls_back_when_backend_refuses() {
+        let driver = TestDriver::new();
+        driver.refuse.store(true, Ordering::SeqCst);
+        let refused = execute(
+            &driver,
+            &command(pb::control_command::Payload::ApplyAllocation(apply(
+                spec(119_500_000),
+                1,
+            ))),
+        );
+        assert!(!refused.result.accepted);
+        assert!(refused.result.error.contains("usb stall"));
+        let plane = lock(driver.plane());
+        let rx = plane.receiver(RX).unwrap();
+        assert_eq!(rx.generation, 1);
+        assert_eq!(rx.tuning.center_freq_hz, 162_475_000);
+        assert!(rx.allocation.is_none());
+    }
+}

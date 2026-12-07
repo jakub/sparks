@@ -1,0 +1,33 @@
+FROM rust:1-bookworm AS builder
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      protobuf-compiler cmake git pkg-config libusb-1.0-0-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 https://github.com/rtlsdrblog/rtl-sdr-blog.git /tmp/rtl-sdr-blog \
+    && cmake -S /tmp/rtl-sdr-blog -B /tmp/rtl-sdr-blog/build -DDETACH_KERNEL_DRIVER=ON -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+    && cmake --build /tmp/rtl-sdr-blog/build -j"$(nproc)" \
+    && cmake --install /tmp/rtl-sdr-blog/build \
+    && ldconfig \
+    && rm -rf /tmp/rtl-sdr-blog
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN RUSTFLAGS="-L /usr/local/lib" cargo build --release -p sparks-node
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libusb-1.0-0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -m sparks \
+    && mkdir -p /app \
+    && chown -R sparks:sparks /app
+
+COPY --from=builder /usr/local/lib/librtlsdr.so* /usr/local/lib/
+RUN ldconfig
+
+WORKDIR /app
+COPY --from=builder /src/target/release/sparks-node /app/sparks-node
+
+USER sparks
+ENTRYPOINT ["/app/sparks-node"]

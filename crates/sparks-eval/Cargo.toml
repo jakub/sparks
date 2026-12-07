@@ -1,0 +1,17 @@
+[package]
+name = "sparks-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sparks-dsp.workspace = true
+sparks-proto.workspace = true
+tokio.workspace = true

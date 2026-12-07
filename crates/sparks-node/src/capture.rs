@@ -1,0 +1,210 @@
+use anyhow::{Context, ensure};
+use serde_json::json;
+use sparks_dsp::{RfFeatures, extract_rf_features, render_spectrogram_png};
+use sparks_proto::pb;
+
+pub const SPECTROGRAM_WIDTH: u32 = 1024;
+pub const SPECTROGRAM_HEIGHT: u32 = 512;
+pub const ARTIFACT_CHUNK_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CapturedIq {
+    pub samples_cu8: Vec<u8>,
+    pub sample_rate_hz: u32,
+    pub center_freq_hz: u64,
+    pub gain_db: f32,
+    pub start_unix_ms: i64,
+    pub partial_coverage: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Artifact {
+    pub name: String,
+    pub content_type: &'static str,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureBundle {
+    pub features: RfFeatures,
+    pub metadata_json: String,
+    pub artifacts: Vec<Artifact>,
+}
+
+pub fn build_bundle(req: &pb::CaptureRequest, iq: &CapturedIq) -> anyhow::Result<CaptureBundle> {
+    ensure!(
+        !iq.samples_cu8.is_empty(),
+        "capture window holds no IQ samples"
+    );
+    let features = extract_rf_features(&iq.samples_cu8, iq.sample_rate_hz, iq.center_freq_hz);
+    let metadata = json!({
+        "capture_id": req.capture_id,
+        "receiver_id": req.receiver_id,
+        "reflex_bundle_id": req.reflex_bundle_id,
+        "requested_freq_hz": req.freq_hz,
+        "requested_bw_hz": req.bw_hz,
+        "center_freq_hz": iq.center_freq_hz,
+        "sample_rate_hz": iq.sample_rate_hz,
+        "gain_db": iq.gain_db,
+        "start_unix_ms": iq.start_unix_ms,
+        "duration_ms": iq.samples_cu8.len() as u64 / 2 * 1000 / u64::from(iq.sample_rate_hz.max(1)),
+        "partial_coverage": iq.partial_coverage,
+        "features": features,
+    });
+
+    let mut artifacts = Vec::new();
+    if req.include_spectrogram || !req.include_iq {
+        let png = render_spectrogram_png(
+            &iq.samples_cu8,
+            iq.sample_rate_hz,
+            iq.center_freq_hz,
+            SPECTROGRAM_WIDTH,
+            SPECTROGRAM_HEIGHT,
+        )
+        .context("render spectrogram")?;
+        artifacts.push(Artifact {
+            name: "spectrogram.png".into(),
+            content_type: "image/png",
+            data: png,
+        });
+    }
+    if req.include_iq {
+        artifacts.push(Artifact {
+            name: "iq.cu8".into(),
+            content_type: "application/octet-stream",
+            data: iq.samples_cu8.clone(),
+        });
+    }
+    Ok(CaptureBundle {
+        features,
+        metadata_json: metadata.to_string(),
+        artifacts,
+    })
+}
+
+pub fn chunk_artifact(
+    req: &pb::CaptureRequest,
+    site_tag: &str,
+    artifact: &Artifact,
+    metadata_json: &str,
+) -> Vec<pb::ArtifactChunk> {
+    let pieces: Vec<&[u8]> = if artifact.data.is_empty() {
+        vec![&[]]
+    } else {
+        artifact.data.chunks(ARTIFACT_CHUNK_BYTES).collect()
+    };
+    let last = pieces.len() - 1;
+    pieces
+        .into_iter()
+        .enumerate()
+        .map(|(index, data)| pb::ArtifactChunk {
+            capture_id: req.capture_id.clone(),
+            receiver_id: req.receiver_id.clone(),
+            site_tag: site_tag.to_string(),
+            artifact_name: artifact.name.clone(),
+            content_type: artifact.content_type.to_string(),
+            chunk_index: index as u32,
+            is_last: index == last,
+            data: data.to_vec(),
+            metadata_json: metadata_json.to_string(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use sparks_dsp::{AudioSource, ModulationHint, VirtualIq};
+
+    use super::*;
+
+    fn request(include_iq: bool, include_spectrogram: bool) -> pb::CaptureRequest {
+        pb::CaptureRequest {
+            capture_id: "cap-1".into(),
+            receiver_id: "phx-v4-01".into(),
+            freq_hz: 146_940_000,
+            bw_hz: 15_000,
+            include_iq,
+            include_spectrogram,
+            ..Default::default()
+        }
+    }
+
+    fn iq() -> CapturedIq {
+        let rate = 240_000;
+        CapturedIq {
+            samples_cu8: VirtualIq::new(rate, 3)
+                .noise_floor_dbfs(-45.0)
+                .nfm(
+                    10_000.0,
+                    -25.0,
+                    3_000.0,
+                    AudioSource::Tone { freq_hz: 1_000.0 },
+                )
+                .next_cu8(rate as usize / 2),
+            sample_rate_hz: rate,
+            center_freq_hz: 146_940_000,
+            gain_db: 32.8,
+            start_unix_ms: 1_000,
+            partial_coverage: false,
+        }
+    }
+
+    #[test]
+    fn default_capture_is_a_png_with_feature_metadata() {
+        let bundle = build_bundle(&request(false, false), &iq()).unwrap();
+        assert_eq!(bundle.artifacts.len(), 1);
+        assert_eq!(&bundle.artifacts[0].data[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(bundle.features.modulation_hint, ModulationHint::FmFsk);
+
+        let meta: serde_json::Value = serde_json::from_str(&bundle.metadata_json).unwrap();
+        assert_eq!(meta["capture_id"], "cap-1");
+        assert_eq!(meta["features"]["modulation_hint"], "FM/FSK");
+        assert_eq!(meta["sample_rate_hz"], 240_000);
+    }
+
+    #[test]
+    fn iq_flag_adds_raw_artifact_and_spectrogram_flag_keeps_png() {
+        let only_iq = build_bundle(&request(true, false), &iq()).unwrap();
+        let names: Vec<_> = only_iq.artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["iq.cu8"]);
+
+        let both = build_bundle(&request(true, true), &iq()).unwrap();
+        let names: Vec<_> = both.artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["spectrogram.png", "iq.cu8"]);
+    }
+
+    #[test]
+    fn empty_window_is_an_error() {
+        let mut empty = iq();
+        empty.samples_cu8.clear();
+        assert!(build_bundle(&request(false, false), &empty).is_err());
+    }
+
+    #[test]
+    fn chunking_flags_last_and_preserves_bytes() {
+        let artifact = Artifact {
+            name: "iq.cu8".into(),
+            content_type: "application/octet-stream",
+            data: (0..ARTIFACT_CHUNK_BYTES * 2 + 17)
+                .map(|i| i as u8)
+                .collect(),
+        };
+        let chunks = chunk_artifact(&request(true, false), "PHX", &artifact, "{}");
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(
+            chunks.iter().map(|c| c.chunk_index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            chunks.iter().map(|c| c.is_last).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        let joined: Vec<u8> = chunks.iter().flat_map(|c| c.data.clone()).collect();
+        assert_eq!(joined, artifact.data);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.site_tag == "PHX" && c.capture_id == "cap-1")
+        );
+    }
+}

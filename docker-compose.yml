@@ -1,0 +1,55 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: sparks
+      POSTGRES_PASSWORD: sparks-dev-password
+      POSTGRES_DB: sparks
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sparks -d sparks"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  sparks-core:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.core
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RUST_LOG: info,sparks_core=debug
+      DATABASE_URL: postgres://sparks:sparks-dev-password@postgres:5432/sparks
+      SPARKS_HTTP_ADDR: 0.0.0.0:8080
+      SPARKS_GRPC_ADDR: 0.0.0.0:50051
+      SPARKS_BLOB_DIR: /data/blobs
+      SPARKS_WEB_DIR: /app/web
+      SPARKS_PUBLIC_URL: http://127.0.0.1:8080
+      SPARKS_WEBHOOK_TARGETS: '{"local-sink":{"url":"http://127.0.0.1:8080/healthz","secret":"sparks-demo-hmac-secret"}}'
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
+    volumes:
+      - blobs:/data/blobs
+
+  sparks-node:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.node
+    depends_on:
+      - sparks-core
+    environment:
+      RUST_LOG: info,sparks_node=debug
+    command:
+      - run
+      - --mode=virtual
+      - --node-id=node-phx-virtual
+      - --site-tag=PHX
+      - --core-url=http://sparks-core:50051
+
+volumes:
+  pgdata:
+  blobs:

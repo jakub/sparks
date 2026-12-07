@@ -1,0 +1,293 @@
+syntax = "proto3";
+
+package sparks.node.v1;
+
+service NodeControl {
+  // Node dials out; sends ReceiverSnapshot on connect and on state change.
+  // Core reconciles before sending generation-checked ControlCommands.
+  rpc ControlStream(stream NodeEvent) returns (stream ControlCommand);
+
+  // Bidirectional telemetry with explicit durability ACKs (blob + DB committed).
+  rpc TelemetryStream(stream TelemetryBatch) returns (stream TelemetryAck);
+
+  // Independent artifact upload path so IQ pulls never block control/telemetry.
+  rpc UploadArtifact(stream ArtifactChunk) returns (ArtifactReceipt);
+}
+
+enum Priority {
+  PRIORITY_UNSPECIFIED = 0;
+  PRIORITY_P1_SURVEY = 1;
+  PRIORITY_P2_STANDING = 2;
+  PRIORITY_P3_ACTIVE = 3;
+  PRIORITY_P4_URGENT = 4;
+}
+
+enum DemodMode {
+  DEMOD_MODE_UNSPECIFIED = 0;
+  DEMOD_MODE_AM = 1;
+  DEMOD_MODE_NFM = 2;
+  DEMOD_MODE_WFM_MPX = 3;
+  DEMOD_MODE_RAW_ADSB = 4;
+  DEMOD_MODE_RAW_IQ = 5;
+}
+
+message ReceiverCapabilities {
+  string receiver_id = 1;
+  string node_id = 2;
+  string serial = 3;
+  string site_tag = 4;
+  double lat = 5;
+  double lon = 6;
+  string tuner_model = 7;
+  uint64 freq_min_hz = 8;
+  uint64 freq_max_hz = 9;
+  uint32 usable_bw_hz = 10;
+  uint32 dc_notch_hz = 11;
+  string antenna_desc = 12;
+  repeated string supported_bands = 13;
+  repeated string filters = 14;
+  bool bias_t_allowed = 15;
+  int32 ppm = 16;
+  map<string, float> fixed_gain_table = 17;
+  bool is_virtual = 18;
+}
+
+message TapSpec {
+  string tap_id = 1;
+  string watch_id = 2;
+  uint64 freq_hz = 3;
+  uint32 bw_hz = 4;
+  DemodMode mode = 5;
+  string label = 6;
+  bool dynamic_energy = 7;
+  uint64 subband_start_hz = 8;
+  uint64 subband_end_hz = 9;
+  float squelch_snr_db = 10;
+  uint32 pre_roll_ms = 11;
+  uint32 hang_time_ms = 12;
+}
+
+message AllocationSpec {
+  string allocation_id = 1;
+  string receiver_id = 2;
+  uint64 receiver_generation = 3;
+  uint64 center_freq_hz = 4;
+  uint32 sample_rate_hz = 5;
+  float fixed_gain_db = 6;
+  Priority priority = 7;
+  int64 offline_deadline_unix_ms = 8;
+  string hold_id = 9;
+  repeated TapSpec taps = 10;
+  string band = 11;
+}
+
+message ReceiverStatus {
+  string receiver_id = 1;
+  uint64 receiver_generation = 2;
+  uint64 tune_epoch_id = 3;
+  string active_allocation_id = 4;
+  uint64 center_freq_hz = 5;
+  uint32 sample_rate_hz = 6;
+  float gain_db = 7;
+  float adc_clip_pct = 8;
+  float noise_floor_dbfs = 9;
+  bool settled = 10;
+  string hold_id = 11;
+  uint64 dropped_samples = 12;
+}
+
+message ReceiverSnapshot {
+  string node_id = 1;
+  string site_tag = 2;
+  int64 timestamp_unix_ms = 3;
+  repeated ReceiverCapabilities receivers = 4;
+  repeated ReceiverStatus statuses = 5;
+  uint64 spool_evictions = 6;
+}
+
+message HoldStateChange {
+  string receiver_id = 1;
+  uint64 receiver_generation = 2;
+  string hold_id = 3;
+  bool active = 4;
+  uint64 center_freq_hz = 5;
+  string watch_id = 6;
+  int64 timestamp_unix_ms = 7;
+}
+
+message CommandResult {
+  string command_id = 1;
+  bool accepted = 2;
+  string error = 3;
+  uint64 receiver_generation = 4;
+}
+
+message NodeEvent {
+  oneof payload {
+    ReceiverSnapshot snapshot = 1;
+    ReceiverStatus status = 2;
+    HoldStateChange hold_change = 3;
+    CommandResult command_result = 4;
+  }
+}
+
+message ApplyAllocation {
+  AllocationSpec allocation = 1;
+  uint64 expected_generation = 2;
+}
+
+message ReleaseAllocation {
+  string receiver_id = 1;
+  string allocation_id = 2;
+  uint64 expected_generation = 3;
+}
+
+message RevokeHoldCover {
+  string receiver_id = 1;
+  string hold_id = 2;
+}
+
+message CaptureRequest {
+  string capture_id = 1;
+  string receiver_id = 2;
+  uint64 freq_hz = 3;
+  uint32 bw_hz = 4;
+  int64 t0_unix_ms = 5;
+  int64 t1_unix_ms = 6;
+  bool include_iq = 7;
+  bool include_spectrogram = 8;
+  string reflex_bundle_id = 9;
+}
+
+message ControlCommand {
+  string command_id = 1;
+  oneof payload {
+    ApplyAllocation apply_allocation = 2;
+    ReleaseAllocation release_allocation = 3;
+    RevokeHoldCover revoke_hold_cover = 4;
+    CaptureRequest capture_request = 5;
+  }
+}
+
+message PsdTile {
+  string event_id = 1;
+  int64 ts_unix_ms = 2;
+  string receiver_id = 3;
+  string site_tag = 4;
+  uint64 center_freq_hz = 5;
+  uint32 bin_width_hz = 6;
+  uint32 observed_secs = 7;
+  float gain_db = 8;
+  repeated sint32 p50_db_x10 = 9;
+  repeated sint32 p95_db_x10 = 10;
+  repeated sint32 max_db_x10 = 11;
+  repeated uint32 occ_pct = 12;
+  string band = 13;
+}
+
+message VoiceClipEvent {
+  string event_id = 1;
+  int64 start_unix_ms = 2;
+  int64 end_unix_ms = 3;
+  string receiver_id = 4;
+  string site_tag = 5;
+  string watch_id = 6;
+  string band = 7;
+  uint64 freq_hz = 8;
+  uint32 bw_hz = 9;
+  DemodMode mode = 10;
+  float snr_db = 11;
+  float gain_db = 12;
+  float adc_clip_pct = 13;
+  string audio_format = 14;
+  bytes audio_bytes = 15;
+  string label = 16;
+  string precomputed_transcript = 17;
+  string reflex_bundle_id = 18;
+}
+
+message AdsbFrameEvent {
+  string event_id = 1;
+  int64 ts_unix_ms = 2;
+  string receiver_id = 3;
+  string site_tag = 4;
+  string icao_hex = 5;
+  string callsign = 6;
+  double lat = 7;
+  double lon = 8;
+  int32 alt_baro_ft = 9;
+  float track_deg = 10;
+  float gs_kt = 11;
+  string squawk = 12;
+  bool on_ground = 13;
+  float snr_db = 14;
+}
+
+message DecodedPacketEvent {
+  string event_id = 1;
+  int64 ts_unix_ms = 2;
+  string receiver_id = 3;
+  string site_tag = 4;
+  string watch_id = 5;
+  string band = 6;
+  uint64 freq_hz = 7;
+  uint32 bw_hz = 8;
+  float snr_db = 9;
+  float gain_db = 10;
+  string kind = 11;
+  string decoder = 12;
+  string untrusted_text = 13;
+  string payload_json = 14;
+}
+
+message GapEvent {
+  string event_id = 1;
+  int64 start_unix_ms = 2;
+  int64 end_unix_ms = 3;
+  string receiver_id = 4;
+  string reason = 5;
+  uint64 dropped_events = 6;
+}
+
+message TelemetryItem {
+  oneof item {
+    PsdTile psd_tile = 1;
+    VoiceClipEvent voice_clip = 2;
+    AdsbFrameEvent adsb_frame = 3;
+    DecodedPacketEvent decoded_packet = 4;
+    GapEvent gap = 5;
+  }
+}
+
+message TelemetryBatch {
+  string node_id = 1;
+  uint64 batch_seq = 2;
+  repeated TelemetryItem items = 3;
+}
+
+message TelemetryAck {
+  uint64 batch_seq = 1;
+  repeated string committed_event_ids = 2;
+  repeated string rejected_event_ids = 3;
+  string error = 4;
+}
+
+message ArtifactChunk {
+  string capture_id = 1;
+  string receiver_id = 2;
+  string site_tag = 3;
+  string artifact_name = 4;
+  string content_type = 5;
+  uint32 chunk_index = 6;
+  bool is_last = 7;
+  bytes data = 8;
+  string metadata_json = 9;
+}
+
+message ArtifactReceipt {
+  string capture_id = 1;
+  string observation_id = 2;
+  string blob_key = 3;
+  bool partial_coverage = 4;
+  string error = 5;
+}

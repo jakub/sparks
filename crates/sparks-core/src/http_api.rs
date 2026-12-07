@@ -1,0 +1,551 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path as AxPath, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_util::io::ReaderStream;
+use uuid::Uuid;
+
+use crate::mcp;
+use crate::state::AppState;
+use crate::storage::{AdsbTrackPoint, StorageError, TakeQuery, validate_blob_key};
+use crate::views::{ObservationView, observation_view};
+
+#[derive(Debug)]
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<StorageError> for ApiError {
+    fn from(err: StorageError) -> Self {
+        match err {
+            StorageError::Invalid(m) | StorageError::InvalidKey(m) => {
+                Self(StatusCode::BAD_REQUEST, m)
+            }
+            StorageError::NotFound(m) => Self(StatusCode::NOT_FOUND, m),
+            other => {
+                tracing::warn!(error = %other, "api storage error");
+                Self(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "storage unavailable".into(),
+                )
+            }
+        }
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+fn bad_request(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+
+fn parse_time(raw: Option<&str>, name: &str) -> ApiResult<Option<DateTime<Utc>>> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            DateTime::parse_from_rfc3339(s)
+                .map(|d| d.with_timezone(&Utc))
+                .map_err(|_| bad_request(format!("{name} must be an RFC 3339 timestamp")))
+        })
+        .transpose()
+}
+
+fn window(
+    from: Option<&str>,
+    to: Option<&str>,
+    default: Duration,
+    max: Duration,
+) -> ApiResult<(DateTime<Utc>, DateTime<Utc>)> {
+    let to = parse_time(to, "to")?.unwrap_or_else(Utc::now);
+    let from = parse_time(from, "from")?.unwrap_or(to - default);
+    if from >= to {
+        return Err(bad_request("from must be before to"));
+    }
+    if to - from > max {
+        return Err(bad_request(format!(
+            "time window exceeds {} hours",
+            max.num_hours()
+        )));
+    }
+    Ok((from, to))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WindowParams {
+    pub band: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TakeParams {
+    pub band: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub q: Option<String>,
+    pub kind: Option<String>,
+    pub callsign: Option<String>,
+    pub reflex_bundle_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/api/v1/fleet", get(fleet))
+        .route("/api/v1/heatmap", get(heatmap))
+        .route("/api/v1/take", get(take))
+        .route("/api/v1/adsb/tracks", get(adsb_tracks))
+        .route("/api/v1/directory", get(directory))
+        .route("/api/v1/artifacts/{*key}", get(artifact))
+        .route("/mcp", get(mcp::mcp_get).post(mcp::mcp_post))
+        .route("/", get(index))
+        .route("/assets/{*path}", get(asset))
+        .fallback(fallback)
+        .with_state(state)
+}
+
+async fn healthz(State(state): State<AppState>) -> Response {
+    let db = state.storage.ping().await;
+    let status = if db {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({ "status": if db { "ok" } else { "degraded" }, "database": db })),
+    )
+        .into_response()
+}
+
+async fn fleet(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let (nodes, receivers) = state.fleet.snapshot();
+    let triggers = state.storage.list_triggers(false).await?;
+    Ok(Json(json!({
+        "nodes": nodes,
+        "receivers": receivers,
+        "watches": state.fleet.watches(),
+        "triggers": triggers,
+        "webhook_targets": state.webhooks.target_ids(),
+    })))
+}
+
+async fn heatmap(
+    State(state): State<AppState>,
+    Query(p): Query<WindowParams>,
+) -> ApiResult<Json<Value>> {
+    let (from, to) = window(
+        p.from.as_deref(),
+        p.to.as_deref(),
+        Duration::hours(1),
+        Duration::days(7),
+    )?;
+    let tiles = state
+        .storage
+        .heatmap(p.band.as_deref(), from, to, None, 20_000)
+        .await?;
+    Ok(Json(
+        json!({ "from": from, "to": to, "band": p.band, "tiles": tiles }),
+    ))
+}
+
+async fn observation_views(state: &AppState, q: &TakeQuery) -> ApiResult<Vec<ObservationView>> {
+    let rows = state.storage.query_take(q).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut judgments = state.storage.judgments_for(&ids).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| observation_view(r, &mut judgments, ""))
+        .collect())
+}
+
+async fn take(
+    State(state): State<AppState>,
+    Query(p): Query<TakeParams>,
+) -> ApiResult<Json<Value>> {
+    let bundle = p
+        .reflex_bundle_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| Uuid::parse_str(s).map_err(|_| bad_request("reflex_bundle_id must be a UUID")))
+        .transpose()?;
+    let (from, to) = if bundle.is_some() && p.from.is_none() && p.to.is_none() {
+        (None, None)
+    } else {
+        let (f, t) = window(
+            p.from.as_deref(),
+            p.to.as_deref(),
+            Duration::hours(24),
+            Duration::days(90),
+        )?;
+        (Some(f), Some(t))
+    };
+    let q = TakeQuery {
+        band: p.band,
+        from,
+        to,
+        q: p.q,
+        kind: p.kind,
+        callsign: p.callsign,
+        reflex_bundle_id: bundle,
+        limit: Some(p.limit.unwrap_or(500).clamp(1, 1_000)),
+        ..Default::default()
+    };
+    Ok(Json(
+        json!({ "observations": observation_views(&state, &q).await? }),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+pub struct TrackPointView {
+    pub ts: DateTime<Utc>,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_baro_ft: Option<i32>,
+    pub track_deg: Option<f32>,
+    pub gs_kt: Option<f32>,
+    pub on_ground: bool,
+    pub receiver_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AircraftView {
+    pub icao_hex: String,
+    pub callsign: Option<String>,
+    pub squawk: Option<String>,
+    pub orbiting: bool,
+    pub points: Vec<TrackPointView>,
+}
+
+pub fn group_tracks(points: Vec<AdsbTrackPoint>, orbiting: &HashSet<String>) -> Vec<AircraftView> {
+    let mut by_icao: BTreeMap<String, AircraftView> = BTreeMap::new();
+    for p in points {
+        let entry = by_icao
+            .entry(p.icao_hex.clone())
+            .or_insert_with(|| AircraftView {
+                icao_hex: p.icao_hex.clone(),
+                callsign: None,
+                squawk: None,
+                orbiting: orbiting.contains(&p.icao_hex),
+                points: Vec::new(),
+            });
+        if p.callsign.is_some() {
+            entry.callsign = p.callsign.clone();
+        }
+        if p.squawk.is_some() {
+            entry.squawk = p.squawk.clone();
+        }
+        entry.points.push(TrackPointView {
+            ts: p.ts,
+            lat: p.lat,
+            lon: p.lon,
+            alt_baro_ft: p.alt_baro_ft,
+            track_deg: p.track_deg,
+            gs_kt: p.gs_kt,
+            on_ground: p.on_ground,
+            receiver_id: p.receiver_id,
+        });
+    }
+    by_icao.into_values().collect()
+}
+
+async fn adsb_tracks(
+    State(state): State<AppState>,
+    Query(p): Query<WindowParams>,
+) -> ApiResult<Json<Value>> {
+    let (from, to) = window(
+        p.from.as_deref(),
+        p.to.as_deref(),
+        Duration::minutes(30),
+        Duration::hours(24),
+    )?;
+    let anomalies = observation_views(
+        &state,
+        &TakeQuery {
+            kind: Some("adsb_anomaly".into()),
+            from: Some(from),
+            to: Some(to),
+            limit: Some(1_000),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let orbiting: HashSet<String> = anomalies
+        .iter()
+        .filter(|a| a.metadata.get("anomaly_kind").and_then(Value::as_str) == Some("orbit"))
+        .filter_map(|a| {
+            a.metadata
+                .get("icao_hex")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
+    let points = state.storage.adsb_points(from, to, 200_000).await?;
+    Ok(Json(
+        json!({ "from": from, "to": to, "aircraft": group_tracks(points, &orbiting), "anomalies": anomalies }),
+    ))
+}
+
+async fn directory(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        json!({ "profiles": state.storage.directory_list().await? }),
+    ))
+}
+
+pub fn content_type_for(path: &str) -> &'static str {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "wav" => "audio/wav",
+        "opus" | "ogg" => "audio/ogg",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "map" => "application/json",
+        "wasm" => "application/wasm",
+        "woff2" => "font/woff2",
+        "ico" => "image/x-icon",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn artifact(
+    State(state): State<AppState>,
+    AxPath(key): AxPath<String>,
+) -> ApiResult<Response> {
+    validate_blob_key(&key).map_err(|_| bad_request("invalid artifact key"))?;
+    let (file, len) = state.storage.blobs().open(&key).await?;
+    let content_type = content_type_for(&key);
+    let mut resp = Response::new(Body::from_stream(ReaderStream::new(file)));
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if content_type == "application/octet-stream" {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+    Ok(resp)
+}
+
+pub fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.len() > 512 || rel.contains('\\') || rel.contains('\0') {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg.starts_with('.') {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
+const FALLBACK_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SPARKS core</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;max-width:46rem;margin:3rem auto;padding:0 1rem;color:#ddd;background:#111}
+code{background:#222;padding:.1rem .3rem;border-radius:3px}a{color:#7cf}</style></head>
+<body><h1>SPARKS core</h1><p>The dashboard bundle was not found in the configured <code>--web-dir</code>.
+The API is live:</p><ul>
+<li><a href="/healthz">/healthz</a></li><li><a href="/api/v1/fleet">/api/v1/fleet</a></li>
+<li><a href="/api/v1/take">/api/v1/take</a></li><li><a href="/api/v1/heatmap">/api/v1/heatmap</a></li>
+<li><a href="/api/v1/adsb/tracks">/api/v1/adsb/tracks</a></li><li><a href="/api/v1/directory">/api/v1/directory</a></li>
+<li>MCP: <code>POST /mcp</code></li></ul></body></html>"#;
+
+async fn serve_index(web_dir: &Path) -> Response {
+    match tokio::fs::read(web_dir.join("index.html")).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], bytes).into_response(),
+        Err(_) => Html(FALLBACK_HTML).into_response(),
+    }
+}
+
+async fn index(State(state): State<AppState>) -> Response {
+    serve_index(&state.config.web_dir).await
+}
+
+async fn asset(State(state): State<AppState>, AxPath(path): AxPath<String>) -> Response {
+    let Some(full) = safe_join(&state.config.web_dir.join("assets"), &path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match tokio::fs::read(&full).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, content_type_for(&path)),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn fallback(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/api/") || path == "/mcp" {
+        return ApiError(StatusCode::NOT_FOUND, format!("no route for {path}")).into_response();
+    }
+    let rel = path.trim_start_matches('/');
+    if let Some(full) = safe_join(&state.config.web_dir, rel)
+        && let Ok(bytes) = tokio::fs::read(&full).await
+    {
+        return ([(header::CONTENT_TYPE, content_type_for(rel))], bytes).into_response();
+    }
+    serve_index(&state.config.web_dir).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::tests::test_state;
+    use chrono::TimeZone;
+
+    #[test]
+    fn safe_join_rejects_traversal() {
+        let root = Path::new("/srv/web");
+        assert_eq!(
+            safe_join(root, "app.js"),
+            Some(PathBuf::from("/srv/web/app.js"))
+        );
+        for bad in ["../etc/passwd", "a/../../b", ".env", "a//b", "a\\b", ""] {
+            assert!(safe_join(root, bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn content_types() {
+        assert_eq!(content_type_for("obs/x/audio.wav"), "audio/wav");
+        assert_eq!(content_type_for("obs/x/spectrogram.png"), "image/png");
+        assert_eq!(content_type_for("obs/x/iq.zst"), "application/octet-stream");
+    }
+
+    #[test]
+    fn tracks_group_by_aircraft() {
+        let p = |icao: &str, t: i64, cs: Option<&str>| AdsbTrackPoint {
+            ts: Utc.timestamp_opt(1_765_000_000 + t, 0).unwrap(),
+            icao_hex: icao.into(),
+            callsign: cs.map(String::from),
+            receiver_id: "noo2".into(),
+            site_tag: "phx".into(),
+            lat: 33.4,
+            lon: -112.0,
+            alt_baro_ft: Some(1_000),
+            track_deg: Some(90.0),
+            gs_kt: Some(70.0),
+            squawk: None,
+            on_ground: false,
+        };
+        let orbiting: HashSet<String> = ["a1b2c3".to_string()].into();
+        let tracks = group_tracks(
+            vec![
+                p("a1b2c3", 0, None),
+                p("a1b2c3", 1, Some("N623PD")),
+                p("abc123", 0, None),
+            ],
+            &orbiting,
+        );
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].icao_hex, "a1b2c3");
+        assert!(tracks[0].orbiting);
+        assert_eq!(tracks[0].callsign.as_deref(), Some("N623PD"));
+        assert_eq!(tracks[0].points.len(), 2);
+        assert!(!tracks[1].orbiting);
+    }
+
+    #[tokio::test]
+    async fn artifact_route_rejects_traversal_and_serves_blobs() {
+        use axum::body::to_bytes;
+        let state = test_state(None);
+        state
+            .storage
+            .blobs()
+            .put("obs/2026-12-07/abc/audio.wav", b"RIFFdata")
+            .await
+            .unwrap();
+        let ok = artifact(
+            State(state.clone()),
+            AxPath("obs/2026-12-07/abc/audio.wav".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(
+            to_bytes(ok.into_body(), 1024).await.unwrap().as_ref(),
+            b"RIFFdata"
+        );
+        for bad in ["../../etc/passwd", "obs/../x", "obs/.x.part"] {
+            let err = artifact(State(state.clone()), AxPath(bad.into()))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let missing = artifact(
+            State(state.clone()),
+            AxPath("obs/2026-12-07/abc/none.png".into()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(state.storage.blobs().root());
+    }
+
+    #[test]
+    fn window_validation() {
+        assert!(
+            window(
+                Some("2026-12-07T10:00:00Z"),
+                Some("2026-12-07T09:00:00Z"),
+                Duration::hours(1),
+                Duration::days(1)
+            )
+            .is_err()
+        );
+        assert!(window(Some("garbage"), None, Duration::hours(1), Duration::days(1)).is_err());
+        let (f, t) = window(
+            None,
+            Some("2026-12-07T10:00:00Z"),
+            Duration::hours(1),
+            Duration::days(1),
+        )
+        .unwrap();
+        assert_eq!((t - f).num_hours(), 1);
+    }
+}

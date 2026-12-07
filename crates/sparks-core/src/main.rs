@@ -1,0 +1,183 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use chrono::Utc;
+use clap::Parser;
+use sparks_core::asr::AsrClient;
+use sparks_core::grpc::NodeControlService;
+use sparks_core::orbit::{ExclusionPolygon, OrbitConfig, OrbitDetector, WebhookDispatcher};
+use sparks_core::scheduler::{FleetState, dispatch};
+use sparks_core::state::{AppState, CoreConfig};
+use sparks_core::storage::{BlobStore, PartitionMaintainer, RetentionPolicy, Storage};
+use sparks_proto::BandPolicy;
+use sqlx::postgres::PgPoolOptions;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sparks-core",
+    about = "SPARKS core: fleet scheduler, full-take archive, MCP server"
+)]
+struct Args {
+    #[arg(long, env = "SPARKS_HTTP_ADDR", default_value = "0.0.0.0:8080")]
+    http_addr: SocketAddr,
+    #[arg(long, env = "SPARKS_GRPC_ADDR", default_value = "0.0.0.0:50051")]
+    grpc_addr: SocketAddr,
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: String,
+    #[arg(long, env = "SPARKS_BLOB_DIR", default_value = "./data/blobs")]
+    blob_dir: PathBuf,
+    #[arg(long, env = "SPARKS_WEB_DIR", default_value = "./web")]
+    web_dir: PathBuf,
+    #[arg(
+        long,
+        env = "SPARKS_PUBLIC_URL",
+        default_value = "http://localhost:8080"
+    )]
+    public_url: String,
+    #[arg(long, env = "SPARKS_MCP_TOKEN", hide_env_values = true)]
+    mcp_token: Option<String>,
+    #[arg(long, env = "SPARKS_ASR_URL")]
+    asr_url: Option<String>,
+    #[arg(long, env = "SPARKS_WEBHOOK_TARGETS", hide_env_values = true)]
+    webhook_targets: Option<String>,
+    #[arg(long, env = "SPARKS_AIRPORT_EXCLUSIONS")]
+    airport_exclusions: Option<String>,
+    #[arg(long, env = "SPARKS_RETAIN_SPECTRUM_DAYS", default_value_t = 30)]
+    retain_spectrum_days: u32,
+    #[arg(long, env = "SPARKS_RETAIN_OBSERVATION_DAYS", default_value_t = 365)]
+    retain_observation_days: u32,
+    #[arg(long, env = "SPARKS_RETAIN_ADSB_DAYS", default_value_t = 14)]
+    retain_adsb_days: u32,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let args = Args::parse();
+
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&args.database_url)
+        .await
+        .context("connecting to PostgreSQL")?;
+    tokio::fs::create_dir_all(&args.blob_dir)
+        .await
+        .context("creating blob dir")?;
+    let storage = Storage::new(pool, BlobStore::new(&args.blob_dir));
+    storage.migrate().await.context("running migrations")?;
+
+    let maintainer = PartitionMaintainer::new(
+        &storage,
+        RetentionPolicy {
+            spectrum_days: args.retain_spectrum_days,
+            observation_days: args.retain_observation_days,
+            adsb_days: args.retain_adsb_days,
+        },
+    );
+    let report = maintainer
+        .run_once(Utc::now())
+        .await
+        .context("initial partition maintenance")?;
+    tracing::info!(
+        created = report.created.len(),
+        detached = report.detached.len(),
+        "partitions ready"
+    );
+    maintainer.spawn(Duration::from_secs(3_600));
+
+    let webhooks = WebhookDispatcher::from_json(args.webhook_targets.as_deref())?;
+    let exclusions: Vec<ExclusionPolygon> = match args
+        .airport_exclusions
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(raw) => serde_json::from_str(raw).context("parsing SPARKS_AIRPORT_EXCLUSIONS")?,
+        None => Vec::new(),
+    };
+    let state = AppState::new(
+        storage,
+        Arc::new(FleetState::new(BandPolicy::default_rx_only())),
+        OrbitDetector::new(OrbitConfig {
+            exclusions,
+            ..OrbitConfig::default()
+        }),
+        webhooks,
+        AsrClient::new(args.asr_url.clone()),
+        CoreConfig {
+            public_url: args.public_url.clone(),
+            mcp_token: args.mcp_token.clone(),
+            web_dir: args.web_dir.clone(),
+        },
+    );
+    let restored = state.restore_watches().await?;
+    tracing::info!(
+        restored,
+        webhook_targets = ?state.webhooks.target_ids(),
+        asr = state.asr.enabled(),
+        mcp_auth = state.config.mcp_token.is_some(),
+        "sparks-core state ready"
+    );
+
+    let ticker = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut ticks: u64 = 0;
+        loop {
+            interval.tick().await;
+            ticks += 1;
+            dispatch(ticker.fleet.hop_tick(std::time::Instant::now())).await;
+            if ticks.is_multiple_of(60) {
+                ticker.orbit().prune(Utc::now());
+            }
+        }
+    });
+
+    let grpc = NodeControlService::new(state.clone()).into_server();
+    let grpc_addr = args.grpc_addr;
+    let grpc_task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(grpc)
+            .serve_with_shutdown(grpc_addr, shutdown_signal())
+            .await
+    });
+    tracing::info!(%grpc_addr, "gRPC NodeControl listening");
+
+    let listener = tokio::net::TcpListener::bind(args.http_addr)
+        .await
+        .context("binding HTTP")?;
+    tracing::info!(http_addr = %args.http_addr, public_url = %args.public_url, "HTTP API, dashboard and MCP listening");
+    axum::serve(listener, sparks_core::http_api::router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    grpc_task.await??;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term => {},
+    }
+}

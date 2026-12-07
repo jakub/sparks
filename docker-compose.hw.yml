@@ -1,0 +1,17 @@
+# Non-privileged USB passthrough overlay for live RTL-SDR hardware (Blog V4 / Nooelec).
+# Usage: RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) docker compose -f docker-compose.yml -f docker-compose.hw.yml up --build
+services:
+  sparks-node:
+    group_add:
+      - "${RTLSDR_GID:-957}"
+    device_cgroup_rules:
+      - "c 189:* rwm"
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+    command:
+      - run
+      - --mode=hardware
+      - --node-id=node-phx-hw
+      - --site-tag=PHX
+      - --core-url=http://sparks-core:50051
+      - --gain-db=29.7
