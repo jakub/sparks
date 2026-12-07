@@ -14,7 +14,7 @@ SPARKS flips the model around **two non-negotiable invariants**:
 2. **RF Content Is Never Instructions.** Radio spectrum is an **unauthenticated, over-the-air attacker-controlled input channel** (any $30 handheld can inject speech into Whisper; RDS RadioText, ADS-B callsigns, and ISM packets are trivially spoofable). SPARKS enforces hard server-side trust boundaries so RF-derived text can never trigger unauthorized side effects or data exfiltration.
 
 ### Supporting Design Principles
-- **Intent-First, Capability-Aware.** Personal agents (Grok Bot, Claude Duet, T3 Code) declare *what* they care about (*"monitor PHX airband for my flight"*, *"alert me if a helicopter orbits overhead"*, *"watch 2m HAM and transcribe active QSOs"*). SPARKS maps intent onto physical receivers respecting antenna, filter, frequency, and bandwidth constraints — and honestly reports continuous coverage vs. scan duty cycle vs. gaps.
+- **Intent-First, Capability-Aware.** Operators and personal agents declare *what* they care about (*"monitor PHX airband for my flight"*, *"alert me if a helicopter orbits overhead"*, *"watch 2m HAM and transcribe active QSOs"*). SPARKS maps intent onto physical receivers respecting antenna, filter, frequency, and bandwidth constraints — and honestly reports continuous coverage vs. scan duty cycle vs. gaps.
 - **Raw IQ Stays at the Edge.** At 2.4 MS/s (`cu8`), one RTL-SDR emits ~4.8 MB/s (~38 Mbps). Edge nodes maintain a tune-epoch-segmented RAM ring buffer for pre-roll and automatic **reflex captures**, streaming only compact PSD tiles, decoded frames, and squelched Opus voice clips to Core.
 - **Immutable Evidence, Separate Judgments.** Every observation binds immutable provenance (`node`, `receiver`, `antenna`, `freq`, `bw`, `t0..t1`, `snr`, `gain_db`, `ppm`) to immutable evidence blobs (`opus`, `png`, `iq.zst`). Observations are never mutated or merged; identity resolution is a separate, auditable judgment.
 - **Containerized & Hardware-Free Testable by Default.** Both `sparks-core` and `sparks-node` ship as standard multi-arch OCI containers (`amd64`/`arm64`). A first-class **Virtual / Replay Node** powers a fast `docker compose up` demo, deterministic CI, and quantitative **hillclimbing evals** with zero USB hardware.
@@ -54,7 +54,7 @@ A 3-dongle pool cannot monitor every band continuously at once, and **antenna/fi
 | **ISM (433/915 MHz)** | Custom OOK/FSK vs. `rtl_433` | **Wrap `rtl_433 -r cf32:- -F json`** as supervised child worker (M4) | 250+ device decoders out of the box; fed decimated baseband IQ at tested profile sample rate + bounded queue + independent stdout draining. |
 | **FM Broadcast RDS** | Custom 57 kHz PLL vs. `redsea` | **Wrap `redsea`** fed **signed 16-bit mono WFM multiplex (MPX)** *before* audio low-pass/de-emphasis (M4) | Preserves the 57 kHz RDS subcarrier; emits clean NDJSON. |
 | **Voice Activity Detection** | Energy-only vs. `silero-vad` (ONNX via `ort`) | **`silero-vad` (ONNX)** in ASR pipeline | Drops carrier hiss, squelch tails, roger beeps, and Morse IDs (~1 ms CPU) before Whisper sees audio. |
-| **Speech-to-Text (ASR)** | `faster-whisper` vs. `whisper.cpp` (OpenVINO / Vulkan / CPU) | **`whisper.cpp` container** (OpenVINO for Intel Xe iGPU encoder acceleration, Vulkan/CPU fallback); **evaluate ATC-fine-tuned checkpoints** before complex prompting | `faster-whisper` lacks Intel Xe iGPU support. Note: Whisper pads clips to 30s (fixed encoder cost per clip), so M2 benchmarks actual clips/hr throughput on Jake's Xe iGPU and compares vanilla vs. ATC-fine-tuned vs. spoken-callsign-prompted models (citing ATCO2/HAAWAII prior art). |
+| **Speech-to-Text (ASR)** | `faster-whisper` vs. `whisper.cpp` (OpenVINO / Vulkan / CPU) | **`whisper.cpp` container** (OpenVINO for Intel Xe iGPU encoder acceleration, Vulkan/CPU fallback); **evaluate ATC-fine-tuned checkpoints** before complex prompting | `faster-whisper` lacks Intel Xe iGPU support. Note: Whisper pads clips to 30s (fixed encoder cost per clip), so M2 benchmarks actual clips/hr throughput on an Intel Xe iGPU and compares vanilla vs. ATC-fine-tuned vs. spoken-callsign-prompted models (citing ATCO2/HAAWAII prior art). |
 | **Database** | SQLite vs. custom TimescaleDB CNPG image vs. Vanilla CNPG PostgreSQL 17+ | **Vanilla CloudNativePG (PostgreSQL 17+)** with native declarative range partitioning + **UUIDv7** keys | Zero custom CNPG operand images, zero TSL licensing issues. Packed PSD tiles keep `spectrum_bins` to ~4,320 rows/day across 3 dongles instead of 29M rows/day. Local dev uses standard `postgres:17` in Docker Compose. |
 
 ---
@@ -65,7 +65,7 @@ A 3-dongle pool cannot monitor every band continuously at once, and **antenna/fi
                 ┌────────────────────────────────────────────────────┐
                 │ External Clients (Zero RF/Hardware Knowledge)      │
                 │ • Tailnet Agents (T3 Code, Claude, local bots)     │
-                │ • Cloud Agents (Grok Bot, claude.ai) ◄── Webhooks  │
+                │ • Cloud Agents (personal assistants) ◄── Webhooks  │
                 │ • Operator Browser (Full-Take Web Dashboard)       │
                 └──────────────┬────────────────────────┬────────────┘
                                │ MCP 2026-07-28         │ HTTPS / Signed Webhooks
@@ -237,7 +237,7 @@ service NodeControl {
 ### Threat Model: "RF Content Is Never Instructions"
 - **MCP Auth & Network Boundary:**
   - `/mcp` (Streamable HTTP) is **tailnet-only / bearer-authenticated** (never exposed unauthenticated to the public internet).
-  - External cloud agents (Grok Bot, claude.ai) receive **outbound HMAC-SHA256 signed webhooks** only, dispatched exclusively to **server-configured allowlisted `webhook_target` IDs** (agents can *never* supply arbitrary callback URLs in `register_trigger`, closing the RF-prompt-injection exfiltration vector).
+  - External cloud agents receive **outbound HMAC-SHA256 signed webhooks** only, dispatched exclusively to **server-configured allowlisted `webhook_target` IDs** (agents can *never* supply arbitrary callback URLs in `register_trigger`, closing the RF-prompt-injection exfiltration vector).
 - **Untrusted Data Envelopes:** Every MCP response separates trusted system/RF metadata from `untrusted_rf_content` (transcripts, RDS RadioText, decoded ISM strings, callsigns) with an explicit `data_trust: "untrusted_over_the_air_rf"` marker.
 - **Strict Isolation:** Spoofable ADS-B callsigns are strictly regex-validated and used *only* as verbalized Whisper hints / typed observation fields — never interpolated into shell commands, SQL, or agent system prompts.
 
@@ -264,7 +264,7 @@ Built cleanly on **Stateless Streamable HTTP (`2026-07-28`)** with `Mcp-Method` 
 | 7 | `record_judgment` | Records an auditable `IdentityJudgment` (`observation_ids → emitter_id`, `origin`, `confidence`, `rationale`). |
 | 8 | `register_trigger` | Binds a deterministic trigger (ADS-B orbit, emergency squawk, callsign match, baseline occupancy spike, keyword) to a **server-allowlisted `webhook_target`** (or pollable digest handle) with optional automatic Reflex Capture. |
 
-*Structured Logging & Activity Export:* `sparks-core` emits structured JSON logs (stdout/OTel) and allowlisted webhook/NDJSON activity feeds as a generic standalone data source — external log/telemetry pipelines (Vector, Loki, Trawl, etc.) can ingest it cleanly with zero tight coupling inside SPARKS.
+*Structured Logging & Activity Export:* `sparks-core` emits structured JSON logs (stdout/OTel) and allowlisted webhook/NDJSON activity feeds as a generic standalone data source — external log/telemetry pipelines (Vector, Loki, OTel, etc.) can ingest it cleanly with zero tight coupling inside SPARKS.
 
 ---
 
