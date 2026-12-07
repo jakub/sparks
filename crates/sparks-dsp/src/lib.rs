@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub use demod::{
     AUDIO_RATE_HZ, BASEBAND_RATE_HZ, ChannelizerConfig, ClipSegment, ModulationHint,
     NcoFirChannelizer, RfFeatures, SquelchConfig, SquelchGate, am_demod, encode_wav_16k,
-    extract_rf_features, nfm_demod,
+    extract_channel_rf_features, extract_rf_features, nfm_demod,
 };
 pub use psd::{
     EnergyPeak, PSD_FFT_LEN, PSD_TILE_BINS, PsdSummary, PsdTileBuilder, compute_psd_tile,

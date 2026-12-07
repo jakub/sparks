@@ -3,8 +3,8 @@ use std::f64::consts::TAU;
 use anyhow::{Result, bail, ensure};
 use sparks_dsp::{
     AUDIO_RATE_HZ, AudioSource, BASEBAND_RATE_HZ, ChannelizerConfig, Complex32, IqChunk,
-    NcoFirChannelizer, RingError, TuneEpochRing, TuneParams, VirtualIq, am_demod, nfm_demod,
-    render_spectrogram_png,
+    ModulationHint, NcoFirChannelizer, RingError, TuneEpochRing, TuneParams, VirtualIq, am_demod,
+    extract_channel_rf_features, extract_rf_features, nfm_demod, render_spectrogram_png,
 };
 use sparks_proto::{BandPolicy, sanitize_adsb_callsign, verbalize_callsign};
 
@@ -26,6 +26,16 @@ pub fn run(sc: &mut Scorecard) {
     sc.run_sync(SUITE, "dsp.nfm_next_to_adjacent", nfm_purity);
     sc.run_sync(SUITE, "dsp.am_next_to_adjacent", am_purity);
     sc.run_sync(SUITE, "dsp.adjacent_rejection", adjacent_rejection);
+    sc.run_sync(
+        SUITE,
+        "rf.modulation_classification",
+        modulation_classification,
+    );
+    sc.run_sync(
+        SUITE,
+        "rf.wideband_target_isolation",
+        wideband_target_isolation,
+    );
     sc.run_sync(SUITE, "ring.pre_roll_clamp", ring_pre_roll);
     sc.run_sync(SUITE, "ring.rewind_epoch_gap", ring_rewind);
     sc.run_sync(SUITE, "policy.span_overlap", band_policy);
@@ -131,6 +141,175 @@ fn adjacent_rejection() -> Result<Outcome> {
     ))
     .metric("rejection_db", round2(rejection))
     .metric("offset_hz", ADJACENT_OFFSET_HZ))
+}
+
+const RF_RATE_HZ: u32 = 240_000;
+const RF_CENTER_HZ: u64 = 144_000_000;
+const RF_NOISE_DBFS: f32 = -45.0;
+const RF_SIGNAL_DBFS: f32 = -25.0;
+const RF_OFFSET_HZ: f64 = 15_000.0;
+const VOICE: AudioSource = AudioSource::VoiceLike;
+const KHZ_TONE: AudioSource = AudioSource::Tone {
+    freq_hz: TEST_TONE_HZ,
+};
+
+struct ModulationCase {
+    name: &'static str,
+    iq: fn(VirtualIq) -> VirtualIq,
+    expect: ModulationHint,
+    bw99_hz: (f64, f64),
+}
+
+fn modulation_cases() -> [ModulationCase; 8] {
+    const ANY: (f64, f64) = (0.0, f64::INFINITY);
+    [
+        ModulationCase {
+            name: "cw",
+            iq: |v| v.tone(RF_OFFSET_HZ, RF_SIGNAL_DBFS),
+            expect: ModulationHint::CwCarrier,
+            bw99_hz: (0.0, 600.0),
+        },
+        ModulationCase {
+            name: "am_voice",
+            iq: |v| v.am(RF_OFFSET_HZ, RF_SIGNAL_DBFS, 0.8, VOICE),
+            expect: ModulationHint::Am,
+            bw99_hz: (2_500.0, f64::INFINITY),
+        },
+        ModulationCase {
+            name: "am_tone",
+            iq: |v| v.am(RF_OFFSET_HZ, RF_SIGNAL_DBFS, 0.5, KHZ_TONE),
+            expect: ModulationHint::Am,
+            bw99_hz: ANY,
+        },
+        ModulationCase {
+            name: "ook",
+            iq: |v| v.ook(RF_OFFSET_HZ, RF_SIGNAL_DBFS, 2_000.0, 0.5),
+            expect: ModulationHint::OokAsk,
+            bw99_hz: ANY,
+        },
+        ModulationCase {
+            name: "nfm_voice",
+            iq: |v| v.nfm(RF_OFFSET_HZ, RF_SIGNAL_DBFS, 3_000.0, VOICE),
+            expect: ModulationHint::Fm,
+            bw99_hz: (4_000.0, f64::INFINITY),
+        },
+        ModulationCase {
+            name: "nfm_tone",
+            iq: |v| v.nfm(RF_OFFSET_HZ, RF_SIGNAL_DBFS, 3_000.0, KHZ_TONE),
+            expect: ModulationHint::Fm,
+            bw99_hz: ANY,
+        },
+        ModulationCase {
+            name: "fsk",
+            iq: |v| v.fsk(RF_OFFSET_HZ, RF_SIGNAL_DBFS, 4_500.0, 1_200.0),
+            expect: ModulationHint::Fsk,
+            bw99_hz: (6_000.0, f64::INFINITY),
+        },
+        ModulationCase {
+            name: "noise",
+            iq: |v| v,
+            expect: ModulationHint::WidebandNoise,
+            bw99_hz: ANY,
+        },
+    ]
+}
+
+fn modulation_classification() -> Result<Outcome> {
+    let cases = modulation_cases();
+    let total = cases.len();
+    let mut correct = 0;
+    let mut misses = Vec::new();
+    let mut am_voice_bw99 = 0.0;
+    for (seed, case) in (1u64..).zip(&cases) {
+        let cu8 = (case.iq)(VirtualIq::new(RF_RATE_HZ, seed).noise_floor_dbfs(RF_NOISE_DBFS))
+            .next_cu8(RF_RATE_HZ as usize / 2);
+        let f = extract_rf_features(&cu8, RF_RATE_HZ, RF_CENTER_HZ);
+        if case.name == "am_voice" {
+            am_voice_bw99 = f.occupied_bw_99_hz;
+        }
+        let (lo, hi) = case.bw99_hz;
+        if f.modulation_hint == case.expect {
+            correct += 1;
+        } else {
+            misses.push(format!(
+                "{}: {} != {}",
+                case.name, f.modulation_hint, case.expect
+            ));
+        }
+        if !(lo..hi).contains(&f.occupied_bw_99_hz) {
+            misses.push(format!(
+                "{}: bw99 {:.0} Hz outside {lo}..{hi}",
+                case.name, f.occupied_bw_99_hz
+            ));
+        }
+    }
+    ensure!(
+        misses.is_empty(),
+        "{correct}/{total} classified; {}",
+        misses.join("; ")
+    );
+    Ok(Outcome::new(format!(
+        "{correct}/{total} modulations classified at {} dB SNR; AM voice bw99 {:.0} Hz",
+        RF_SIGNAL_DBFS - RF_NOISE_DBFS,
+        am_voice_bw99
+    ))
+    .metric(
+        "accuracy_pct",
+        round2(100.0 * correct as f64 / total as f64),
+    )
+    .metric("correct", correct)
+    .metric("total", total)
+    .metric("am_voice_bw99_hz", round2(am_voice_bw99)))
+}
+
+const WIDE_RATE_HZ: u32 = 2_400_000;
+const WIDE_CENTER_HZ: u64 = 119_800_000;
+const AM_TARGET_HZ: u64 = 119_200_000;
+const CW_INTERFERER_HZ: u64 = 119_400_000;
+const NFM_TARGET_HZ: u64 = 120_900_000;
+const ISOLATION_TOLERANCE_HZ: u64 = 500;
+
+fn wideband_target_isolation() -> Result<Outcome> {
+    let offset = |hz: u64| hz as f64 - WIDE_CENTER_HZ as f64;
+    let cu8 = VirtualIq::new(WIDE_RATE_HZ, 11)
+        .noise_floor_dbfs(RF_NOISE_DBFS)
+        .am(offset(AM_TARGET_HZ), -28.0, 0.8, VOICE)
+        .tone(offset(CW_INTERFERER_HZ), -13.0)
+        .nfm(offset(NFM_TARGET_HZ), -18.0, 3_000.0, VOICE)
+        .next_cu8(WIDE_RATE_HZ as usize / 4);
+    let isolate = |target: Option<u64>| {
+        extract_channel_rf_features(&cu8, WIDE_RATE_HZ, WIDE_CENTER_HZ, target, Some(25_000))
+    };
+
+    let am = isolate(Some(AM_TARGET_HZ));
+    ensure!(
+        am.modulation_hint == ModulationHint::Am
+            && am.center_freq_hz.abs_diff(AM_TARGET_HZ) <= ISOLATION_TOLERANCE_HZ
+            && (2_500.0..12_000.0).contains(&am.occupied_bw_99_hz),
+        "AM target 15 dB under a CW interferer 200 kHz away not isolated: {am:?}"
+    );
+    let fm = isolate(Some(NFM_TARGET_HZ));
+    ensure!(
+        fm.modulation_hint == ModulationHint::Fm
+            && fm.center_freq_hz.abs_diff(NFM_TARGET_HZ) <= ISOLATION_TOLERANCE_HZ,
+        "NFM target at +1.1 MHz not isolated: {fm:?}"
+    );
+    let strongest = isolate(None);
+    ensure!(
+        strongest.modulation_hint == ModulationHint::CwCarrier
+            && strongest.center_freq_hz.abs_diff(CW_INTERFERER_HZ) <= ISOLATION_TOLERANCE_HZ,
+        "untargeted capture did not lock the strongest carrier: {strongest:?}"
+    );
+    Ok(Outcome::new(format!(
+        "AM {:.0} Hz off target, bw99 {:.0} Hz; NFM {:.0} Hz off; untargeted locks CW",
+        am.center_freq_hz.abs_diff(AM_TARGET_HZ),
+        am.occupied_bw_99_hz,
+        fm.center_freq_hz.abs_diff(NFM_TARGET_HZ)
+    ))
+    .metric("am_err_hz", am.center_freq_hz.abs_diff(AM_TARGET_HZ))
+    .metric("am_bw99_hz", round2(am.occupied_bw_99_hz))
+    .metric("nfm_err_hz", fm.center_freq_hz.abs_diff(NFM_TARGET_HZ))
+    .metric("capture_samples", cu8.len() / 2))
 }
 
 const RING_RATE_HZ: u32 = 240_000;
@@ -391,7 +570,7 @@ mod tests {
             .map(|c| (&c.name, &c.detail))
             .collect();
         assert!(failed.is_empty(), "{failed:?}");
-        assert_eq!(sc.checks.len(), 8);
+        assert_eq!(sc.checks.len(), 10);
     }
 
     #[test]

@@ -886,8 +886,19 @@ mod tests {
         assert_eq!(iq.center_freq_hz, 118_700_000);
         assert_eq!(iq.sample_rate_hz, CLIP_RATE_HZ);
         assert_eq!(iq.samples_cu8.len(), CLIP_RATE_HZ as usize * 2 * 2);
-        let features =
-            sparks_dsp::extract_rf_features(&iq.samples_cu8, iq.sample_rate_hz, iq.center_freq_hz);
+        let features = sparks_dsp::extract_channel_rf_features(
+            &iq.samples_cu8,
+            iq.sample_rate_hz,
+            iq.center_freq_hz,
+            Some(req.freq_hz),
+            Some(req.bw_hz),
+        );
         assert!(features.peak_snr_db > 15.0, "{features:?}");
+        assert_eq!(
+            features.modulation_hint,
+            sparks_dsp::ModulationHint::Am,
+            "{features:?}"
+        );
+        assert!(features.occupied_bw_99_hz >= 2_500.0, "{features:?}");
     }
 }

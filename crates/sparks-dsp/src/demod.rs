@@ -463,10 +463,14 @@ impl SquelchGate {
 pub enum ModulationHint {
     #[serde(rename = "CW/Carrier")]
     CwCarrier,
-    #[serde(rename = "AM/OOK")]
-    AmOok,
-    #[serde(rename = "FM/FSK")]
-    FmFsk,
+    #[serde(rename = "AM")]
+    Am,
+    #[serde(rename = "OOK/ASK")]
+    OokAsk,
+    #[serde(rename = "FM")]
+    Fm,
+    #[serde(rename = "FSK")]
+    Fsk,
     #[serde(rename = "Wideband/Noise")]
     WidebandNoise,
 }
@@ -475,8 +479,10 @@ impl ModulationHint {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::CwCarrier => "CW/Carrier",
-            Self::AmOok => "AM/OOK",
-            Self::FmFsk => "FM/FSK",
+            Self::Am => "AM",
+            Self::OokAsk => "OOK/ASK",
+            Self::Fm => "FM",
+            Self::Fsk => "FSK",
             Self::WidebandNoise => "Wideband/Noise",
         }
     }
@@ -494,19 +500,55 @@ pub struct RfFeatures {
     pub center_freq_hz: u64,
     pub occupied_bw_6db_hz: f64,
     pub occupied_bw_20db_hz: f64,
+    /// ITU-R SM.328 99%-power bandwidth of the noise-subtracted emission.
+    pub occupied_bw_99_hz: f64,
     pub papr_db: f32,
     pub peak_snr_db: f32,
     pub adc_clip_pct: f32,
+    /// Coefficient of variation of the channelized baseband envelope.
+    pub envelope_cv: f32,
+    /// Standard deviation of instantaneous frequency over envelope-gated baseband samples.
+    pub inst_freq_std_hz: f32,
     pub modulation_hint: ModulationHint,
 }
 
-const FEATURE_FFT_LEN: usize = 4096;
+const FEATURE_MAX_SAMPLES: usize = 1 << 20;
 const FEATURE_MIN_SAMPLES: usize = 256;
+const FEATURE_TARGET_BIN_HZ: f64 = 60.0;
+const FEATURE_MAX_FFT_LEN: usize = 1 << 16;
+const FEATURE_MIN_WELCH_FRAMES: usize = 4;
 const FEATURE_GAP_HZ: f64 = 1_500.0;
+const FEATURE_SPAN_GAP_HZ: f64 = 10_000.0;
+const FEATURE_SPAN_SNR_DB: f32 = 6.0;
+const FEATURE_POWER_FRACTION: f64 = 0.99;
 const FEATURE_MIN_SNR_DB: f32 = 6.0;
 const FEATURE_WIDEBAND_FRACTION: f64 = 0.25;
-const FEATURE_AM_ENVELOPE_CV: f64 = 0.15;
-const FEATURE_CW_MAX_BINS: f64 = 6.0;
+const FEATURE_DEFAULT_CHANNEL_HZ: u32 = 25_000;
+const FEATURE_MIN_SEARCH_HZ: u32 = 12_500;
+const FEATURE_DEFAULT_FILTER_LIMIT_HZ: f64 = 50_000.0;
+const FEATURE_MAX_UNTARGETED_FILTER_HZ: f64 = 250_000.0;
+const FEATURE_MIN_FILTER_HZ: f64 = 8_000.0;
+const FEATURE_FILTER_MARGIN: f64 = 1.25;
+const FEATURE_MIN_BASEBAND_HZ: f64 = 48_000.0;
+const FEATURE_SETTLE_SECS: f64 = 0.005;
+const FEATURE_FREQ_SMOOTH_HZ: f64 = 12_000.0;
+const FEATURE_MIN_BASEBAND_SAMPLES: usize = 64;
+
+const OFF_LEVEL: f32 = 0.20;
+const ACTIVE_LEVEL: f32 = 0.25;
+const CENTER_BAND_SIGMAS: f64 = 0.35;
+
+const OOK_MIN_OFF_FRACTION: f64 = 0.15;
+const OOK_MIN_ENVELOPE_CV: f64 = 0.35;
+const OOK_MAX_DC_CARRIER_SHARE: f64 = 0.62;
+const AM_MIN_ENVELOPE_CV: f64 = 0.12;
+const AM_MAX_INST_FREQ_STD_HZ: f64 = 500.0;
+const AM_MIN_CARRIER_FRACTION: f64 = 0.8;
+const CW_MAX_BW_HZ: f64 = 600.0;
+const CW_MIN_BINS: f64 = 5.0;
+const FM_MIN_INST_FREQ_STD_HZ: f64 = 150.0;
+const FSK_MAX_CENTER_FRACTION: f64 = 0.12;
+const FSK_MAX_KURTOSIS: f64 = 1.35;
 
 /// Contiguous span around `peak` above `threshold`, bridging dips up to `gap` bins so AM
 /// sidebands separated from their carrier still count as one emission.
@@ -529,115 +571,377 @@ fn occupied_span(spectrum: &[f32], peak: usize, threshold: f32, gap: usize) -> (
     (lo, hi)
 }
 
-/// Coefficient of variation of the envelope after mixing `offset_hz` to DC and boxcar-filtering to
-/// roughly twice the occupied bandwidth.
-fn envelope_cv(samples: &[Complex32], sample_rate_hz: f64, offset_hz: f64, bw_hz: f64) -> f64 {
-    let len =
-        ((0.4 * sample_rate_hz / bw_hz).floor() as usize).clamp(1, (samples.len() / 16).max(1));
-    let inc = -TAU * offset_hz / sample_rate_hz;
-    let mut window = std::collections::VecDeque::with_capacity(len);
-    let mut acc = Complex32::default();
-    let (mut sum, mut sum_sq, mut count) = (0.0f64, 0.0f64, 0usize);
-    for (n, &s) in samples.iter().enumerate() {
-        let (sin, cos) = (inc * n as f64).rem_euclid(TAU).sin_cos();
-        let mixed = s * Complex32::new(cos as f32, sin as f32);
-        acc += mixed;
-        window.push_back(mixed);
-        if window.len() > len {
-            acc -= window.pop_front().unwrap_or_default();
-        }
-        if window.len() == len {
-            let env = f64::from(acc.norm()) / len as f64;
-            sum += env;
-            sum_sq += env * env;
-            count += 1;
-        }
-    }
-    if count == 0 || sum <= 0.0 {
-        return 0.0;
-    }
-    let mean = sum / count as f64;
-    let var = (sum_sq / count as f64 - mean * mean).max(0.0);
-    var.sqrt() / mean
+fn db_to_lin(db: f32) -> f64 {
+    10f64.powf(f64::from(db) / 10.0)
 }
 
-pub fn extract_rf_features(cu8: &[u8], sample_rate_hz: u32, center_freq_hz: u64) -> RfFeatures {
-    let samples = cu8_to_complex(cu8);
-    let clip = adc_clip_pct(cu8);
-    if samples.len() < FEATURE_MIN_SAMPLES || sample_rate_hz == 0 {
-        return RfFeatures {
-            center_freq_hz,
-            occupied_bw_6db_hz: 0.0,
-            occupied_bw_20db_hz: 0.0,
-            papr_db: 0.0,
-            peak_snr_db: 0.0,
-            adc_clip_pct: clip,
-            modulation_hint: ModulationHint::WidebandNoise,
+#[derive(Debug, Clone, Copy)]
+struct PowerSpan {
+    bw_hz: f64,
+    centroid_bin: f64,
+    carrier_fraction: f64,
+}
+
+fn first_index_past(power: &[f64], tail: f64, mut indices: impl Iterator<Item = usize>) -> usize {
+    let mut acc = 0.0;
+    indices
+        .find(|&i| {
+            acc += power[i];
+            acc > tail
+        })
+        .unwrap_or(0)
+}
+
+/// 99% power bandwidth, centroid, and the share held by the strongest bin's main lobe, all from
+/// noise-subtracted linear power.
+fn power_span(
+    spectrum: &[f32],
+    peak: usize,
+    floor_db: f32,
+    bin_hz: f64,
+    max_gap_hz: f64,
+) -> PowerSpan {
+    let gap = ((max_gap_hz / bin_hz).round() as usize).max(2);
+    let (lo, hi) = occupied_span(spectrum, peak, floor_db + FEATURE_SPAN_SNR_DB, gap);
+    let floor = db_to_lin(floor_db);
+    let power: Vec<f64> = spectrum[lo..=hi]
+        .iter()
+        .map(|&db| (db_to_lin(db) - floor).max(0.0))
+        .collect();
+    let total: f64 = power.iter().sum();
+    if total <= 0.0 {
+        return PowerSpan {
+            bw_hz: bin_hz,
+            centroid_bin: peak as f64,
+            carrier_fraction: 1.0,
         };
     }
-    let rate = f64::from(sample_rate_hz);
-    let fft_len = 1usize << samples.len().min(FEATURE_FFT_LEN).ilog2();
-    let spectrum = welch_psd_dbfs(&samples, fft_len);
-    let bin_hz = rate / fft_len as f64;
-    let floor = noise_floor_dbfs(&spectrum);
-    let (peak_bin, peak_db) = spectrum
+    let tail = total * (1.0 - FEATURE_POWER_FRACTION) / 2.0;
+    let k_lo = first_index_past(&power, tail, 0..power.len());
+    let k_hi = first_index_past(&power, tail, (0..power.len()).rev());
+    let weighted: f64 = power
         .iter()
-        .copied()
         .enumerate()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap_or((fft_len / 2, floor));
-    let peak_snr_db = peak_db - floor;
+        .map(|(i, p)| (lo + i) as f64 * p)
+        .sum();
+    let lobe = (peak.saturating_sub(lo + 2)..=(peak - lo + 2).min(power.len() - 1))
+        .map(|i| power[i])
+        .sum::<f64>();
+    PowerSpan {
+        bw_hz: (k_hi.max(k_lo) - k_lo + 1) as f64 * bin_hz,
+        centroid_bin: weighted / total,
+        carrier_fraction: lobe / total,
+    }
+}
 
-    let gap = ((FEATURE_GAP_HZ / bin_hz).round() as usize).max(2);
-    // Never let the threshold sink into the noise, or a weak signal "occupies" the whole band.
-    let threshold = |down_db: f32| (peak_db - down_db).max(floor + 3.0);
-    let (lo6, hi6) = occupied_span(&spectrum, peak_bin, threshold(6.0), gap);
-    let (lo20, hi20) = occupied_span(&spectrum, peak_bin, threshold(20.0), gap);
-    let bw6 = (hi6 - lo6 + 1) as f64 * bin_hz;
-    let bw20 = (hi20 - lo20 + 1) as f64 * bin_hz;
+#[derive(Debug, Clone, Copy, Default)]
+struct BasebandStats {
+    envelope_cv: f64,
+    off_fraction: f64,
+    dc_carrier_share: f64,
+    inst_freq_std_hz: f64,
+    inst_freq_kurtosis: f64,
+    center_fraction: f64,
+}
 
-    let (weighted, total) = (lo20..=hi20).fold((0.0, 0.0), |(w, t), k| {
-        let p = 10f64.powf(f64::from(spectrum[k]) / 10.0);
-        (w + p * k as f64, t + p)
-    });
-    let centroid_bin = if total > 0.0 {
-        weighted / total
-    } else {
-        peak_bin as f64
+fn percentile(values: &[f32], p: f64) -> f32 {
+    let mut sorted = values.to_vec();
+    let k = ((sorted.len() - 1) as f64 * p).round() as usize;
+    *sorted.select_nth_unstable_by(k, f32::total_cmp).1
+}
+
+/// Mixes `offset_hz` to DC and low-passes to `filter_bw_hz` at a decimated rate of roughly
+/// [`FEATURE_MIN_BASEBAND_HZ`] or above. Returns the settled baseband and its rate.
+fn channelize_for_features(
+    samples: &[Complex32],
+    sample_rate_hz: u32,
+    offset_hz: f64,
+    filter_bw_hz: f64,
+) -> Option<(Vec<Complex32>, f64)> {
+    let min_rate = (filter_bw_hz * FEATURE_FILTER_MARGIN * 1.6).max(FEATURE_MIN_BASEBAND_HZ);
+    let max_decim = ((f64::from(sample_rate_hz) / min_rate).floor() as u32).max(1);
+    let decim = (1..=max_decim)
+        .rev()
+        .find(|d| sample_rate_hz.is_multiple_of(*d))
+        .unwrap_or(1);
+    let output_rate_hz = sample_rate_hz / decim;
+    let fs_bb = f64::from(output_rate_hz);
+    let cfg = ChannelizerConfig {
+        input_rate_hz: sample_rate_hz,
+        offset_hz,
+        output_rate_hz,
+        cutoff_hz: (filter_bw_hz / 2.0).min(0.45 * fs_bb),
     };
-    let offset_hz = (centroid_bin - (fft_len / 2) as f64) * bin_hz;
+    let baseband = NcoFirChannelizer::new(cfg).ok()?.process(samples);
+    let settle = (fs_bb * FEATURE_SETTLE_SECS) as usize;
+    (baseband.len() >= settle + FEATURE_MIN_BASEBAND_SAMPLES)
+        .then(|| (baseband[settle..].to_vec(), fs_bb))
+}
 
+fn baseband_stats(z: &[Complex32], fs_bb: f64) -> BasebandStats {
+    let env: Vec<f32> = z.iter().map(|s| s.norm()).collect();
+    let n = env.len() as f64;
+    let mean = env.iter().map(|&e| f64::from(e)).sum::<f64>() / n;
+    if mean <= 0.0 {
+        return BasebandStats::default();
+    }
+    let mean_sq = env
+        .iter()
+        .map(|&e| {
+            let v = f64::from(e);
+            v * v
+        })
+        .sum::<f64>()
+        / n;
+    let var = (mean_sq - mean * mean).max(0.0);
+    let dc_carrier_share = if mean_sq > 0.0 {
+        (mean * mean) / mean_sq
+    } else {
+        0.0
+    };
+    let on_ref = percentile(&env, 0.98);
+    let off_fraction = env.iter().filter(|&&e| e < OFF_LEVEL * on_ref).count() as f64 / n;
+
+    // Averaging per-sample discriminator output over a short window suppresses the f^2-shaped
+    // noise without the wrap-around a long-lag phase difference would suffer.
+    let smooth = ((fs_bb / FEATURE_FREQ_SMOOTH_HZ).round() as usize).max(1);
+    let gate = ACTIVE_LEVEL * on_ref;
+    let scale = fs_bb / TAU;
+    let mut freqs = Vec::with_capacity(z.len());
+    let (mut window_sum, mut active_run) = (0.0f64, 0usize);
+    let step: Vec<f64> = z
+        .windows(2)
+        .map(|w| f64::from((w[1] * w[0].conj()).arg()) * scale)
+        .collect();
+    for (i, &f) in step.iter().enumerate() {
+        window_sum += f;
+        if i >= smooth {
+            window_sum -= step[i - smooth];
+        }
+        active_run = if env[i] > gate && env[i + 1] > gate {
+            active_run + 1
+        } else {
+            0
+        };
+        if active_run >= smooth {
+            freqs.push(window_sum / smooth as f64);
+        }
+    }
+    let (inst_freq_std_hz, inst_freq_kurtosis, center_fraction) = if freqs.len() < 2 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let m = freqs.len() as f64;
+        let mean_f = freqs.iter().sum::<f64>() / m;
+        let (m2, m4) = freqs.iter().fold((0.0, 0.0), |(a, b), f| {
+            let d2 = (f - mean_f).powi(2);
+            (a + d2, b + d2 * d2)
+        });
+        let (var_f, m4) = (m2 / m, m4 / m);
+        let std_f = var_f.sqrt();
+        let center = freqs
+            .iter()
+            .filter(|f| (*f - mean_f).abs() < CENTER_BAND_SIGMAS * std_f)
+            .count() as f64
+            / m;
+        let kurt = if var_f > 0.0 {
+            m4 / (var_f * var_f)
+        } else {
+            0.0
+        };
+        (std_f, kurt, center)
+    };
+    BasebandStats {
+        envelope_cv: var.sqrt() / mean,
+        off_fraction,
+        dc_carrier_share,
+        inst_freq_std_hz,
+        inst_freq_kurtosis,
+        center_fraction,
+    }
+}
+
+/// Spectral width decides CW before the discriminator statistics because their noise grows fast at
+/// low in-channel SNR; a strong discrete carrier keeps noisy AM out of the FM branch.
+fn classify(stats: &BasebandStats, span: &PowerSpan, bin_hz: f64) -> ModulationHint {
+    let strong_carrier = span.carrier_fraction >= AM_MIN_CARRIER_FRACTION;
+    let cw_bw_limit = CW_MAX_BW_HZ.max(CW_MIN_BINS * bin_hz);
+    if stats.off_fraction >= OOK_MIN_OFF_FRACTION
+        && stats.envelope_cv >= OOK_MIN_ENVELOPE_CV
+        && stats.dc_carrier_share < OOK_MAX_DC_CARRIER_SHARE
+    {
+        ModulationHint::OokAsk
+    } else if span.bw_hz <= cw_bw_limit && stats.envelope_cv < AM_MIN_ENVELOPE_CV {
+        ModulationHint::CwCarrier
+    } else if stats.envelope_cv >= AM_MIN_ENVELOPE_CV
+        && (stats.inst_freq_std_hz < AM_MAX_INST_FREQ_STD_HZ || strong_carrier)
+    {
+        ModulationHint::Am
+    } else if stats.inst_freq_std_hz >= FM_MIN_INST_FREQ_STD_HZ {
+        if stats.center_fraction < FSK_MAX_CENTER_FRACTION
+            && stats.inst_freq_kurtosis < FSK_MAX_KURTOSIS
+        {
+            ModulationHint::Fsk
+        } else {
+            ModulationHint::Fm
+        }
+    } else if span.bw_hz <= cw_bw_limit {
+        ModulationHint::CwCarrier
+    } else if strong_carrier {
+        ModulationHint::Am
+    } else {
+        ModulationHint::Fm
+    }
+}
+
+fn papr_db(samples: &[Complex32]) -> f32 {
     let (peak_power, sum_power) = samples.iter().fold((0.0f64, 0.0f64), |(m, s), x| {
         let p = f64::from(x.norm_sqr());
         (m.max(p), s + p)
     });
     let mean_power = sum_power / samples.len() as f64;
-    let papr_db = if mean_power > 0.0 {
+    if mean_power > 0.0 {
         (10.0 * (peak_power / mean_power).log10()) as f32
     } else {
         0.0
+    }
+}
+
+fn feature_fft_len(sample_rate_hz: u32, num_samples: usize) -> usize {
+    let wanted = ((f64::from(sample_rate_hz) / FEATURE_TARGET_BIN_HZ).ceil() as usize)
+        .next_power_of_two()
+        .min(FEATURE_MAX_FFT_LEN);
+    let affordable = 1usize << (num_samples / FEATURE_MIN_WELCH_FRAMES).max(64).ilog2();
+    wanted.min(affordable).max(64)
+}
+
+pub fn extract_rf_features(cu8: &[u8], sample_rate_hz: u32, center_freq_hz: u64) -> RfFeatures {
+    extract_channel_rf_features(cu8, sample_rate_hz, center_freq_hz, None, None)
+}
+
+/// RF features of the emission nearest `target_freq_hz` (or the strongest one when untargeted).
+/// The noise floor always comes from the whole capture.
+pub fn extract_channel_rf_features(
+    cu8: &[u8],
+    sample_rate_hz: u32,
+    center_freq_hz: u64,
+    target_freq_hz: Option<u64>,
+    channel_bw_hz: Option<u32>,
+) -> RfFeatures {
+    let clip = adc_clip_pct(cu8);
+    let quiet = |center_freq_hz: u64| RfFeatures {
+        center_freq_hz,
+        occupied_bw_6db_hz: 0.0,
+        occupied_bw_20db_hz: 0.0,
+        occupied_bw_99_hz: 0.0,
+        papr_db: 0.0,
+        peak_snr_db: 0.0,
+        adc_clip_pct: clip,
+        envelope_cv: 0.0,
+        inst_freq_std_hz: 0.0,
+        modulation_hint: ModulationHint::WidebandNoise,
+    };
+    let analysed = &cu8[..cu8.len().min(2 * FEATURE_MAX_SAMPLES)];
+    let samples = cu8_to_complex(analysed);
+    if samples.len() < FEATURE_MIN_SAMPLES || sample_rate_hz == 0 {
+        return quiet(target_freq_hz.unwrap_or(center_freq_hz));
+    }
+    let rate = f64::from(sample_rate_hz);
+    let target_offset_hz = target_freq_hz.map(|tf| tf as f64 - center_freq_hz as f64);
+    if let (Some(tf), Some(off)) = (target_freq_hz, target_offset_hz)
+        && off.abs() >= rate / 2.0
+    {
+        return quiet(tf);
+    }
+
+    let fft_len = feature_fft_len(sample_rate_hz, samples.len());
+    let spectrum = welch_psd_dbfs(&samples, fft_len);
+    let bin_hz = rate / fft_len as f64;
+    let dc_bin = (fft_len / 2) as f64;
+    let floor = noise_floor_dbfs(&spectrum);
+
+    let (win_lo, win_hi) = match target_offset_hz {
+        Some(off) => {
+            let half = f64::from(
+                channel_bw_hz
+                    .unwrap_or(FEATURE_DEFAULT_CHANNEL_HZ)
+                    .max(FEATURE_MIN_SEARCH_HZ),
+            ) / 2.0;
+            let to_bin = |hz: f64| {
+                (dc_bin + hz / bin_hz)
+                    .round()
+                    .clamp(0.0, (fft_len - 1) as f64)
+            };
+            (to_bin(off - half) as usize, to_bin(off + half) as usize)
+        }
+        None => (0, fft_len - 1),
+    };
+    let window = &spectrum[win_lo..=win_hi];
+    let (peak, peak_db) = window
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((0, floor));
+    let peak_snr_db = peak_db - floor;
+
+    let gap = ((FEATURE_GAP_HZ / bin_hz).round() as usize).max(2);
+    // Never let the threshold sink into the noise, or a weak signal "occupies" the whole band.
+    let threshold = |down_db: f32| (peak_db - down_db).max(floor + 3.0);
+    let (lo6, hi6) = occupied_span(window, peak, threshold(6.0), gap);
+    let (lo20, hi20) = occupied_span(window, peak, threshold(20.0), gap);
+    let bw6 = (hi6 - lo6 + 1) as f64 * bin_hz;
+    let bw20 = (hi20 - lo20 + 1) as f64 * bin_hz;
+
+    let span_gap_hz = match channel_bw_hz {
+        Some(ch_bw) => (f64::from(ch_bw) / 2.0).clamp(2_000.0, FEATURE_SPAN_GAP_HZ),
+        None => FEATURE_SPAN_GAP_HZ,
+    };
+    let span = power_span(window, peak, floor, bin_hz, span_gap_hz);
+    let offset_hz = (win_lo as f64 + span.centroid_bin - dc_bin) * bin_hz;
+    let center = (center_freq_hz as f64 + offset_hz).round().max(0.0) as u64;
+
+    let too_wide = target_offset_hz.is_none() && bw6 > FEATURE_WIDEBAND_FRACTION * rate;
+    let (stats, modulation_hint, channel_papr) = if peak_snr_db < FEATURE_MIN_SNR_DB || too_wide {
+        (
+            BasebandStats::default(),
+            ModulationHint::WidebandNoise,
+            papr_db(&samples),
+        )
+    } else {
+        let limit = match channel_bw_hz {
+            Some(ch_bw) => f64::from(ch_bw),
+            None => (span.bw_hz * FEATURE_FILTER_MARGIN).clamp(
+                FEATURE_DEFAULT_FILTER_LIMIT_HZ,
+                FEATURE_MAX_UNTARGETED_FILTER_HZ,
+            ),
+        };
+        let filter_bw = (span.bw_hz * FEATURE_FILTER_MARGIN)
+            .max(FEATURE_MIN_FILTER_HZ)
+            .min(limit.max(FEATURE_MIN_FILTER_HZ / 2.0));
+        match channelize_for_features(&samples, sample_rate_hz, offset_hz, filter_bw) {
+            Some((baseband, fs_bb)) => {
+                let stats = baseband_stats(&baseband, fs_bb);
+                let hint = classify(&stats, &span, bin_hz);
+                (stats, hint, papr_db(&baseband))
+            }
+            None => (
+                BasebandStats::default(),
+                ModulationHint::WidebandNoise,
+                papr_db(&samples),
+            ),
+        }
     };
 
-    let modulation_hint =
-        if peak_snr_db < FEATURE_MIN_SNR_DB || bw6 > FEATURE_WIDEBAND_FRACTION * rate {
-            ModulationHint::WidebandNoise
-        } else if envelope_cv(&samples, rate, offset_hz, bw20.max(4.0 * bin_hz))
-            > FEATURE_AM_ENVELOPE_CV
-        {
-            ModulationHint::AmOok
-        } else if bw20 <= FEATURE_CW_MAX_BINS * bin_hz {
-            ModulationHint::CwCarrier
-        } else {
-            ModulationHint::FmFsk
-        };
-
     RfFeatures {
-        center_freq_hz: (center_freq_hz as f64 + offset_hz).round().max(0.0) as u64,
+        center_freq_hz: center,
         occupied_bw_6db_hz: bw6,
         occupied_bw_20db_hz: bw20,
-        papr_db,
+        occupied_bw_99_hz: span.bw_hz,
+        papr_db: channel_papr,
         peak_snr_db,
         adc_clip_pct: clip,
+        envelope_cv: stats.envelope_cv as f32,
+        inst_freq_std_hz: stats.inst_freq_std_hz as f32,
         modulation_hint,
     }
 }
@@ -816,6 +1120,26 @@ mod tests {
         assert!(gate.is_open());
     }
 
+    const FEATURE_CENTER_HZ: u64 = 144_000_000;
+    const WIDEBAND_RATE: u32 = 2_400_000;
+
+    fn features_of(rate: u32, iq: VirtualIq, secs: f64, target: Option<(i64, u32)>) -> RfFeatures {
+        let cu8 = iq
+            .noise_floor_dbfs(-45.0)
+            .next_cu8((f64::from(rate) * secs) as usize);
+        extract_channel_rf_features(
+            &cu8,
+            rate,
+            FEATURE_CENTER_HZ,
+            target.map(|(off, _)| FEATURE_CENTER_HZ.saturating_add_signed(off)),
+            target.map(|(_, bw)| bw),
+        )
+    }
+
+    fn assert_hint(f: &RfFeatures, hint: ModulationHint) {
+        assert_eq!(f.modulation_hint, hint, "{f:?}");
+    }
+
     #[test]
     fn rf_features_classify_modulation() {
         let rate = 240_000;
@@ -827,9 +1151,14 @@ mod tests {
             rate,
             center,
         );
-        assert_eq!(cw.modulation_hint, ModulationHint::CwCarrier);
+        assert_hint(&cw, ModulationHint::CwCarrier);
         assert!(cw.center_freq_hz.abs_diff(center + 30_000) < 100);
         assert!(cw.occupied_bw_6db_hz < 500.0);
+        assert!(cw.occupied_bw_99_hz < 500.0, "{cw:?}");
+        assert!(
+            cw.envelope_cv < 0.12 && cw.inst_freq_std_hz < 150.0,
+            "{cw:?}"
+        );
         assert!(cw.peak_snr_db > 30.0);
 
         let am = extract_rf_features(
@@ -837,8 +1166,9 @@ mod tests {
             rate,
             center,
         );
-        assert_eq!(am.modulation_hint, ModulationHint::AmOok, "{am:?}");
+        assert_hint(&am, ModulationHint::Am);
         assert!(am.occupied_bw_20db_hz >= 2_000.0, "{am:?}");
+        assert!((1_900.0..3_000.0).contains(&am.occupied_bw_99_hz), "{am:?}");
         assert!(am.center_freq_hz.abs_diff(center - 20_000) < 200);
 
         let fm = extract_rf_features(
@@ -846,20 +1176,249 @@ mod tests {
             rate,
             center,
         );
-        assert_eq!(fm.modulation_hint, ModulationHint::FmFsk, "{fm:?}");
+        assert_hint(&fm, ModulationHint::Fm);
         assert!(
             (4_000.0..12_000.0).contains(&fm.occupied_bw_20db_hz),
             "{fm:?}"
         );
 
         let noise = extract_rf_features(&capture(VirtualIq::new(rate, 4)), rate, center);
-        assert_eq!(
-            noise.modulation_hint,
+        assert_hint(&noise, ModulationHint::WidebandNoise);
+
+        assert_eq!(serde_json::to_value(fm.modulation_hint).unwrap(), "FM");
+        assert_eq!(cw.adc_clip_pct, 0.0);
+    }
+
+    #[test]
+    fn hint_names_are_stable() {
+        let names: Vec<_> = [
+            ModulationHint::CwCarrier,
+            ModulationHint::Am,
+            ModulationHint::OokAsk,
+            ModulationHint::Fm,
+            ModulationHint::Fsk,
             ModulationHint::WidebandNoise,
-            "{noise:?}"
+        ]
+        .iter()
+        .map(|h| {
+            let json = serde_json::to_value(h).unwrap();
+            assert_eq!(json, h.as_str());
+            h.to_string()
+        })
+        .collect();
+        assert_eq!(
+            names,
+            ["CW/Carrier", "AM", "OOK/ASK", "FM", "FSK", "Wideband/Noise"]
+        );
+    }
+
+    #[test]
+    fn am_voice_is_am_with_voice_bandwidth_at_both_rates() {
+        for rate in [240_000, WIDEBAND_RATE] {
+            let voice = features_of(
+                rate,
+                VirtualIq::new(rate, 2).am(-20_000.0, -25.0, 0.8, AudioSource::VoiceLike),
+                0.25,
+                None,
+            );
+            assert_hint(&voice, ModulationHint::Am);
+            assert!(
+                (3_000.0..7_000.0).contains(&voice.occupied_bw_99_hz),
+                "{voice:?}"
+            );
+            assert!(voice.envelope_cv >= 0.12, "{voice:?}");
+            assert!(voice.center_freq_hz.abs_diff(FEATURE_CENTER_HZ - 20_000) < 200);
+
+            let tone = features_of(
+                rate,
+                VirtualIq::new(rate, 3).am(-20_000.0, -25.0, 0.5, TONE),
+                0.1,
+                None,
+            );
+            assert_hint(&tone, ModulationHint::Am);
+            assert!(tone.occupied_bw_99_hz >= 1_900.0, "{tone:?}");
+        }
+    }
+
+    #[test]
+    fn ook_bursts_are_ook() {
+        let rate = 240_000;
+        let ook = features_of(
+            rate,
+            VirtualIq::new(rate, 4).ook(15_000.0, -25.0, 2_000.0, 0.5),
+            0.25,
+            None,
+        );
+        assert_hint(&ook, ModulationHint::OokAsk);
+        assert!(ook.envelope_cv >= 0.35, "{ook:?}");
+        assert!(ook.occupied_bw_99_hz > 2_000.0, "{ook:?}");
+    }
+
+    #[test]
+    fn nfm_tone_and_voice_are_fm() {
+        let rate = 240_000;
+        for (seed, audio) in [(5, TONE), (6, AudioSource::VoiceLike)] {
+            let fm = features_of(
+                rate,
+                VirtualIq::new(rate, seed).nfm(10_000.0, -25.0, 3_000.0, audio),
+                0.25,
+                None,
+            );
+            assert_hint(&fm, ModulationHint::Fm);
+            assert!(
+                (6_000.0..14_000.0).contains(&fm.occupied_bw_99_hz),
+                "{fm:?}"
+            );
+            assert!(
+                fm.envelope_cv < 0.18 && fm.inst_freq_std_hz >= 150.0,
+                "{fm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_level_fsk_is_fsk() {
+        let rate = 240_000;
+        for (shift, baud) in [(4_500.0, 1_200.0), (2_400.0, 600.0), (2_400.0, 2_400.0)] {
+            let fsk = features_of(
+                rate,
+                VirtualIq::new(rate, 7).fsk(10_000.0, -25.0, shift, baud),
+                0.25,
+                None,
+            );
+            assert_hint(&fsk, ModulationHint::Fsk);
+            assert!(
+                (f64::from(fsk.inst_freq_std_hz) - shift).abs() < 0.15 * shift,
+                "{shift}/{baud}: {fsk:?}"
+            );
+        }
+        let wide = features_of(
+            rate,
+            VirtualIq::new(rate, 8).fsk(10_000.0, -25.0, 4_500.0, 1_200.0),
+            0.25,
+            None,
+        );
+        assert!(
+            (8_000.0..15_000.0).contains(&wide.occupied_bw_99_hz),
+            "{wide:?}"
+        );
+    }
+
+    #[test]
+    fn targeted_channel_ignores_stronger_adjacent_carrier() {
+        let rate = WIDEBAND_RATE;
+        let scene = || {
+            VirtualIq::new(rate, 11)
+                .am(100_000.0, -25.0, 0.8, AudioSource::VoiceLike)
+                .tone(300_000.0, -10.0)
+                .nfm(-150_000.0, -25.0, 3_000.0, AudioSource::VoiceLike)
+        };
+
+        let am = features_of(rate, scene(), 0.25, Some((100_000, 25_000)));
+        assert_hint(&am, ModulationHint::Am);
+        assert!(am.center_freq_hz.abs_diff(FEATURE_CENTER_HZ + 100_000) < 200);
+        assert!(am.occupied_bw_99_hz >= 2_500.0, "{am:?}");
+
+        let fm = features_of(rate, scene(), 0.25, Some((-150_000, 15_000)));
+        assert_hint(&fm, ModulationHint::Fm);
+        assert!(fm.center_freq_hz.abs_diff(FEATURE_CENTER_HZ - 150_000) < 500);
+
+        let untargeted = features_of(rate, scene(), 0.25, None);
+        assert_hint(&untargeted, ModulationHint::CwCarrier);
+        assert!(
+            untargeted
+                .center_freq_hz
+                .abs_diff(FEATURE_CENTER_HZ + 300_000)
+                < 100
         );
 
-        assert_eq!(serde_json::to_value(fm.modulation_hint).unwrap(), "FM/FSK");
-        assert_eq!(cw.adc_clip_pct, 0.0);
+        let empty = features_of(rate, scene(), 0.1, Some((500_000, 25_000)));
+        assert_hint(&empty, ModulationHint::WidebandNoise);
+
+        let outside = features_of(rate, scene(), 0.05, Some((1_300_000, 25_000)));
+        assert_hint(&outside, ModulationHint::WidebandNoise);
+        assert_eq!(outside.peak_snr_db, 0.0);
+    }
+
+    #[test]
+    fn short_input_is_wideband_noise() {
+        let f = extract_channel_rf_features(&[127; 100], 240_000, 1, Some(1), None);
+        assert_hint(&f, ModulationHint::WidebandNoise);
+        assert_eq!(f.occupied_bw_99_hz, 0.0);
+    }
+
+    #[test]
+    fn modulation_edge_cases_classify_cleanly() {
+        let rate = 240_000;
+
+        // 1. High-modulation-index AM (m = 0.95) must remain AM, not OOK/ASK.
+        let deep_am = features_of(
+            rate,
+            VirtualIq::new(rate, 41).am(10_000.0, -25.0, 0.95, TONE),
+            0.25,
+            None,
+        );
+        assert_hint(&deep_am, ModulationHint::Am);
+
+        // 2. Low-duty-cycle OOK (8% duty) must still classify as OOK/ASK via p98 reference.
+        let sparse_ook = features_of(
+            rate,
+            VirtualIq::new(rate, 42).ook(10_000.0, -25.0, 1_000.0, 0.08),
+            0.25,
+            None,
+        );
+        assert_hint(&sparse_ook, ModulationHint::OokAsk);
+
+        // 3. Slow wide 2-FSK (±4.5 kHz @ 300 baud) and 3 kHz tone AM stay bridged into one span.
+        let slow_fsk = features_of(
+            rate,
+            VirtualIq::new(rate, 43).fsk(10_000.0, -25.0, 4_500.0, 300.0),
+            0.25,
+            None,
+        );
+        assert_hint(&slow_fsk, ModulationHint::Fsk);
+        assert!(slow_fsk.occupied_bw_99_hz >= 8_000.0, "{slow_fsk:?}");
+
+        let high_tone_am = features_of(
+            rate,
+            VirtualIq::new(rate, 44).am(
+                10_000.0,
+                -25.0,
+                0.6,
+                AudioSource::Tone { freq_hz: 3_000.0 },
+            ),
+            0.25,
+            None,
+        );
+        assert_hint(&high_tone_am, ModulationHint::Am);
+        assert!(
+            high_tone_am.occupied_bw_99_hz >= 5_500.0,
+            "{high_tone_am:?}"
+        );
+
+        // 4. Untargeted wideband FM (±75 kHz) is not clipped into OOK/ASK.
+        let wfm = features_of(
+            WIDEBAND_RATE,
+            VirtualIq::new(WIDEBAND_RATE, 45).nfm(
+                200_000.0,
+                -20.0,
+                75_000.0,
+                AudioSource::VoiceLike,
+            ),
+            0.05,
+            None,
+        );
+        assert_hint(&wfm, ModulationHint::Fm);
+
+        // 5. Short 2.4 MS/s CW capture with coarse FFT bins (~293 Hz) still classifies as CW.
+        let short_cw = extract_rf_features(
+            &VirtualIq::new(WIDEBAND_RATE, 46)
+                .noise_floor_dbfs(-45.0)
+                .tone(100_000.0, -20.0)
+                .next_cu8(24_000),
+            WIDEBAND_RATE,
+            FEATURE_CENTER_HZ,
+        );
+        assert_hint(&short_cw, ModulationHint::CwCarrier);
     }
 }

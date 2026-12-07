@@ -1,6 +1,6 @@
 use anyhow::{Context, ensure};
 use serde_json::json;
-use sparks_dsp::{RfFeatures, extract_rf_features, render_spectrogram_png};
+use sparks_dsp::{RfFeatures, extract_channel_rf_features, render_spectrogram_png};
 use sparks_proto::pb;
 
 pub const SPECTROGRAM_WIDTH: u32 = 1024;
@@ -36,7 +36,13 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: &CapturedIq) -> anyhow::Result
         !iq.samples_cu8.is_empty(),
         "capture window holds no IQ samples"
     );
-    let features = extract_rf_features(&iq.samples_cu8, iq.sample_rate_hz, iq.center_freq_hz);
+    let features = extract_channel_rf_features(
+        &iq.samples_cu8,
+        iq.sample_rate_hz,
+        iq.center_freq_hz,
+        (req.freq_hz > 0).then_some(req.freq_hz),
+        (req.bw_hz > 0).then_some(req.bw_hz),
+    );
     let metadata = json!({
         "capture_id": req.capture_id,
         "receiver_id": req.receiver_id,
@@ -121,7 +127,7 @@ mod tests {
         pb::CaptureRequest {
             capture_id: "cap-1".into(),
             receiver_id: "phx-v4-01".into(),
-            freq_hz: 146_940_000,
+            freq_hz: 146_950_000,
             bw_hz: 15_000,
             include_iq,
             include_spectrogram,
@@ -154,12 +160,46 @@ mod tests {
         let bundle = build_bundle(&request(false, false), &iq()).unwrap();
         assert_eq!(bundle.artifacts.len(), 1);
         assert_eq!(&bundle.artifacts[0].data[..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(bundle.features.modulation_hint, ModulationHint::FmFsk);
+        assert_eq!(bundle.features.modulation_hint, ModulationHint::Fm);
 
         let meta: serde_json::Value = serde_json::from_str(&bundle.metadata_json).unwrap();
         assert_eq!(meta["capture_id"], "cap-1");
-        assert_eq!(meta["features"]["modulation_hint"], "FM/FSK");
+        assert_eq!(meta["features"]["modulation_hint"], "FM");
         assert_eq!(meta["sample_rate_hz"], 240_000);
+    }
+
+    #[test]
+    fn features_describe_requested_channel_not_strongest_carrier() {
+        let rate = 2_400_000;
+        let center = 119_000_000;
+        let wideband = CapturedIq {
+            samples_cu8: VirtualIq::new(rate, 21)
+                .noise_floor_dbfs(-45.0)
+                .am(200_000.0, -25.0, 0.8, AudioSource::VoiceLike)
+                .tone(400_000.0, -10.0)
+                .next_cu8(rate as usize / 4),
+            sample_rate_hz: rate,
+            center_freq_hz: center,
+            ..iq()
+        };
+        let req = pb::CaptureRequest {
+            freq_hz: 119_200_000,
+            bw_hz: 25_000,
+            ..request(false, false)
+        };
+        let features = build_bundle(&req, &wideband).unwrap().features;
+        assert_eq!(features.modulation_hint, ModulationHint::Am, "{features:?}");
+        assert!(features.center_freq_hz.abs_diff(119_200_000) < 200);
+        assert!(features.occupied_bw_99_hz >= 2_500.0, "{features:?}");
+
+        let untargeted = pb::CaptureRequest {
+            freq_hz: 0,
+            bw_hz: 0,
+            ..req
+        };
+        let strongest = build_bundle(&untargeted, &wideband).unwrap().features;
+        assert_eq!(strongest.modulation_hint, ModulationHint::CwCarrier);
+        assert!(strongest.center_freq_hz.abs_diff(119_400_000) < 100);
     }
 
     #[test]

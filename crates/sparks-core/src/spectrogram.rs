@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde::Serialize;
 
 use crate::storage::SpectrumTile;
@@ -27,6 +25,8 @@ pub struct RfFeatures {
     pub noise_floor_db: Option<f32>,
     pub snr_db: Option<f32>,
     pub occupied_bw_hz: Option<u64>,
+    pub bin_width_hz: Option<u32>,
+    pub resolution_limited: bool,
     pub duty_cycle: Option<f32>,
     pub modulation_hint: &'static str,
 }
@@ -94,9 +94,26 @@ pub fn render_png(
     Ok(out)
 }
 
-fn modulation_hint(occupied_bw_hz: Option<u64>) -> &'static str {
+const COARSE_TILE_MIN_BIN_HZ: u32 = 4_000;
+const COARSE_TILE_MAX_BW_HZ: u64 = 25_000;
+const OCCUPANCY_MARGIN_DB_X10: i16 = 60;
+
+fn is_resolution_limited(occupied_bw_hz: Option<u64>, bin_width_hz: Option<u32>) -> bool {
+    matches!(
+        (occupied_bw_hz, bin_width_hz),
+        (Some(b), Some(w)) if b > 0 && b <= 2 * u64::from(w)
+    )
+}
+
+fn modulation_hint(occupied_bw_hz: Option<u64>, bin_width_hz: Option<u32>) -> &'static str {
+    let coarse_limited = is_resolution_limited(occupied_bw_hz, bin_width_hz)
+        && bin_width_hz.is_some_and(|w| w >= COARSE_TILE_MIN_BIN_HZ);
     match occupied_bw_hz {
         None | Some(0) => "no signal above floor",
+        Some(b) if coarse_limited && b <= COARSE_TILE_MAX_BW_HZ => {
+            "narrowband (AM / NFM / CW — coarse PSD tile)"
+        }
+        Some(_) if coarse_limited => "unclassified (coarse PSD tile)",
         Some(b) if b <= 3_000 => "narrow carrier (CW / narrowband data)",
         Some(b) if b <= 12_500 => "narrow voice (AM airband / NFM)",
         Some(b) if b <= 30_000 => "wide NFM or digital voice",
@@ -105,36 +122,86 @@ fn modulation_hint(occupied_bw_hz: Option<u64>) -> &'static str {
     }
 }
 
-fn median(mut v: Vec<i16>) -> Option<i16> {
+fn lower_median<T: Ord + Copy>(mut v: Vec<T>) -> Option<T> {
     if v.is_empty() {
         return None;
     }
-    let mid = v.len() / 2;
+    let mid = (v.len() - 1) / 2;
     Some(*v.select_nth_unstable(mid).1)
+}
+
+fn tile_contiguous_occupied_hz(
+    tile: &SpectrumTile,
+    in_lo: i64,
+    in_hi: i64,
+    near_lo: i64,
+    near_hi: i64,
+    threshold: i16,
+) -> Option<(i16, u64)> {
+    let w = i64::from(tile.bin_width_hz);
+    let len = tile.p50_db_x10.len().min(tile.p95_db_x10.len());
+    let mut best: Option<(usize, i16)> = None;
+    for i in 0..len {
+        let bf = tile.bin_freq_hz(i);
+        let edge_lo = bf - w / 2;
+        if edge_lo < in_hi && edge_lo + w > in_lo {
+            let p95 = tile.p95_db_x10[i];
+            if best.is_none_or(|(_, b)| p95 > b) {
+                best = Some((i, p95));
+            }
+        }
+    }
+    let (peak_idx, peak_p95) = best?;
+    if peak_p95 < threshold {
+        return Some((peak_p95, 0));
+    }
+    let mut lo = peak_idx;
+    while lo > 0 {
+        let prev = lo - 1;
+        if tile.bin_freq_hz(prev) < near_lo || tile.p95_db_x10[prev] < threshold {
+            break;
+        }
+        lo = prev;
+    }
+    let mut hi = peak_idx;
+    while hi + 1 < len {
+        let next = hi + 1;
+        if tile.bin_freq_hz(next) > near_hi || tile.p95_db_x10[next] < threshold {
+            break;
+        }
+        hi = next;
+    }
+    let count = (hi - lo + 1) as u64;
+    Some((peak_p95, count * w as u64))
 }
 
 pub fn features(tiles: &[SpectrumTile], freq_hz: u64, bw_hz: u32) -> RfFeatures {
     let f = freq_hz as i64;
-    let half = i64::from(bw_hz.max(1)) / 2;
-    let (in_lo, in_hi) = (f - half, f + half);
-    let (near_lo, near_hi) = (f - 4 * half.max(5_000), f + 4 * half.max(5_000));
+    let bw = i64::from(bw_hz.max(1));
+    let in_lo = f - bw / 2;
+    let in_hi = in_lo + bw;
+    let half = bw / 2;
     let mut peak: Option<i16> = None;
     let mut floor_samples = Vec::new();
     let mut occ = Vec::new();
-    let mut p95_by_bin: HashMap<i64, (i16, i64)> = HashMap::new();
+    let mut covering_tiles: Vec<(&SpectrumTile, i64, i64)> = Vec::new();
     for t in tiles {
+        if t.bin_width_hz <= 0 {
+            continue;
+        }
+        let w = i64::from(t.bin_width_hz);
+        let near_half = (4 * half).max(20_000).max(6 * w);
+        let (near_lo, near_hi) = (f - near_half, f + near_half);
+        let mut overlaps_channel = false;
         for i in 0..t.p50_db_x10.len() {
             let bf = t.bin_freq_hz(i);
             if bf < near_lo || bf > near_hi {
                 continue;
             }
             floor_samples.push(t.p50_db_x10[i]);
-            let p95 = t.p95_db_x10.get(i).copied().unwrap_or(i16::MIN);
-            let e = p95_by_bin
-                .entry(bf / i64::from(t.bin_width_hz.max(1)))
-                .or_insert((i16::MIN, i64::from(t.bin_width_hz)));
-            e.0 = e.0.max(p95);
-            if (in_lo..=in_hi).contains(&bf) {
+            let edge_lo = bf - w / 2;
+            if edge_lo < in_hi && edge_lo + w > in_lo {
+                overlaps_channel = true;
                 if let Some(m) = t.max_db_x10.get(i) {
                     peak = Some(peak.map_or(*m, |p| p.max(*m)));
                 }
@@ -143,14 +210,30 @@ pub fn features(tiles: &[SpectrumTile], freq_hz: u64, bw_hz: u32) -> RfFeatures 
                 }
             }
         }
+        if overlaps_channel {
+            covering_tiles.push((t, near_lo, near_hi));
+        }
     }
-    let floor = median(floor_samples);
-    let occupied = floor.map(|fl| {
-        p95_by_bin
-            .values()
-            .filter(|(p95, _)| *p95 >= fl.saturating_add(60))
-            .map(|(_, w)| *w as u64)
-            .sum::<u64>()
+    let floor = lower_median(floor_samples);
+    let best_occ = floor.and_then(|fl| {
+        let threshold = fl.saturating_add(OCCUPANCY_MARGIN_DB_X10);
+        covering_tiles
+            .iter()
+            .filter_map(|&(t, near_lo, near_hi)| {
+                let (p95, bw_occ) =
+                    tile_contiguous_occupied_hz(t, in_lo, in_hi, near_lo, near_hi, threshold)?;
+                Some((p95, bw_occ, t.bin_width_hz as u32))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)))
+    });
+    let occupied = best_occ.map(|(_, bw_occ, _)| bw_occ);
+    let bin_width_hz = best_occ.map(|(_, _, w)| w).or_else(|| {
+        lower_median(
+            covering_tiles
+                .iter()
+                .map(|(t, _, _)| t.bin_width_hz as u32)
+                .collect(),
+        )
     });
     let span = match (
         tiles.iter().map(|t| t.ts).min(),
@@ -175,9 +258,11 @@ pub fn features(tiles: &[SpectrumTile], freq_hz: u64, bw_hz: u32) -> RfFeatures 
             .zip(floor)
             .map(|(p, fl)| f32::from(p.saturating_sub(fl)) / 10.0),
         occupied_bw_hz: occupied,
+        bin_width_hz,
+        resolution_limited: is_resolution_limited(occupied, bin_width_hz),
         duty_cycle: (!occ.is_empty())
             .then(|| occ.iter().map(|&o| f32::from(o)).sum::<f32>() / occ.len() as f32 / 100.0),
-        modulation_hint: modulation_hint(occupied),
+        modulation_hint: modulation_hint(occupied, bin_width_hz),
     }
 }
 
@@ -223,8 +308,96 @@ mod tests {
         assert_eq!(f.peak_db, Some(-35.0));
         assert_eq!(f.noise_floor_db, Some(-90.0));
         assert_eq!(f.occupied_bw_hz, Some(10_000));
-        assert_eq!(f.modulation_hint, "narrow voice (AM airband / NFM)");
+        assert_eq!(f.bin_width_hz, Some(5_000));
+        assert!(f.resolution_limited);
+        assert_eq!(
+            f.modulation_hint,
+            "narrowband (AM / NFM / CW — coarse PSD tile)"
+        );
         assert!(f.duty_cycle.unwrap() > 0.0);
+    }
+
+    const COARSE_BIN_HZ: i32 = 9_375;
+    const COARSE_CENTER: i64 = 119_200_000;
+
+    fn coarse_tile(hot: &[usize]) -> SpectrumTile {
+        let bins = 256;
+        let mut p50 = vec![-900i16; bins];
+        let mut p95 = vec![-880i16; bins];
+        let mut max = vec![-860i16; bins];
+        let mut occ = vec![0i16; bins];
+        for &i in hot {
+            p50[i] = -600;
+            p95[i] = -400;
+            max[i] = -350;
+            occ[i] = 40;
+        }
+        SpectrumTile {
+            ts: Utc::now(),
+            receiver_id: "v4".into(),
+            site_tag: "phx".into(),
+            band: "airband".into(),
+            center_freq_hz: COARSE_CENTER,
+            bin_width_hz: COARSE_BIN_HZ,
+            observed_secs: 60,
+            gain_db: 29.7,
+            p50_db_x10: p50,
+            p95_db_x10: p95,
+            max_db_x10: max,
+            occ_pct: occ,
+        }
+    }
+
+    #[test]
+    fn two_coarse_bins_are_resolution_limited_not_wide_nfm() {
+        let tiles = vec![coarse_tile(&[127, 128])];
+        let f = features(&tiles, 119_200_000, 25_000);
+        assert_eq!(f.bin_width_hz, Some(9_375));
+        assert_eq!(f.occupied_bw_hz, Some(18_750));
+        assert!(f.resolution_limited);
+        assert_ne!(f.modulation_hint, "wide NFM or digital voice");
+        assert_eq!(
+            f.modulation_hint,
+            "narrowband (AM / NFM / CW — coarse PSD tile)"
+        );
+    }
+
+    #[test]
+    fn adjacent_carrier_is_not_summed_into_target_channel() {
+        let tiles = vec![coarse_tile(&[127, 128, 131, 132])];
+        let f = features(&tiles, 119_200_000, 25_000);
+        assert_eq!(f.occupied_bw_hz, Some(18_750));
+        assert!(f.resolution_limited);
+    }
+
+    #[test]
+    fn four_bin_signal_is_not_resolution_limited() {
+        let tiles = vec![coarse_tile(&[126, 127, 128, 129])];
+        let f = features(&tiles, 119_200_000, 25_000);
+        assert_eq!(f.occupied_bw_hz, Some(37_500));
+        assert!(!f.resolution_limited);
+        assert_eq!(f.modulation_hint, "broadcast WFM or wideband data");
+    }
+
+    #[test]
+    fn channel_narrower_than_a_bin_still_samples_covering_bin() {
+        let tiles = vec![coarse_tile(&[128])];
+        let f = features(&tiles, (COARSE_CENTER + 6_800) as u64, 4_000);
+        assert_eq!(f.peak_db, Some(-35.0));
+        assert_eq!(f.noise_floor_db, Some(-90.0));
+        assert_eq!(f.snr_db, Some(55.0));
+        assert_eq!(f.occupied_bw_hz, Some(9_375));
+        assert!((f.duty_cycle.unwrap() - 0.4).abs() < 1e-6);
+        assert!(f.resolution_limited);
+    }
+
+    #[test]
+    fn channel_without_hot_bin_reports_zero_occupancy() {
+        let tiles = vec![coarse_tile(&[131, 132])];
+        let f = features(&tiles, 119_200_000, 25_000);
+        assert_eq!(f.occupied_bw_hz, Some(0));
+        assert!(!f.resolution_limited);
+        assert_eq!(f.modulation_hint, "no signal above floor");
     }
 
     #[test]
@@ -234,5 +407,58 @@ mod tests {
         let f = features(&[], 119_000_000, 25_000);
         assert_eq!(f.data_source, "none");
         assert_eq!(f.peak_db, None);
+        assert_eq!(f.bin_width_hz, None);
+        assert!(!f.resolution_limited);
+    }
+
+    #[test]
+    fn narrow_channel_with_two_bin_coarse_signal_preserves_noise_floor() {
+        let tiles = vec![coarse_tile(&[127, 128])];
+        let f = features(&tiles, 119_200_000, 8_330);
+        assert_eq!(f.noise_floor_db, Some(-90.0));
+        assert_eq!(f.snr_db, Some(55.0));
+        assert_eq!(f.occupied_bw_hz, Some(18_750));
+        assert!(f.resolution_limited);
+        assert_eq!(
+            f.modulation_hint,
+            "narrowband (AM / NFM / CW — coarse PSD tile)"
+        );
+    }
+
+    #[test]
+    fn shifted_centers_and_mixed_widths_do_not_smear_occupancy() {
+        let t1 = coarse_tile(&[127, 128]);
+        let mut t2 = coarse_tile(&[127, 128]);
+        t2.center_freq_hz += 4_500;
+        let f = features(&[t1, t2], 119_200_000, 25_000);
+        assert_eq!(f.occupied_bw_hz, Some(18_750));
+        assert_eq!(f.bin_width_hz, Some(9_375));
+        assert!(f.resolution_limited);
+    }
+
+    #[test]
+    fn malformed_zero_width_tile_is_ignored_and_exact_edge_is_half_open() {
+        let mut bad = coarse_tile(&[128]);
+        bad.bin_width_hz = 0;
+        let f_bad = features(&[bad], 119_200_000, 25_000);
+        assert_eq!(f_bad.occupied_bw_hz, None);
+        assert_eq!(f_bad.bin_width_hz, None);
+        assert_eq!(f_bad.modulation_hint, "no signal above floor");
+
+        // Half-open [119_000_000, 119_010_000) covers bins 200 and 201, NOT bin 202 [119_010_000, 119_015_000).
+        let t = tile(119_000_000, 400, 202);
+        let f_edge = features(&[t], 119_005_000, 10_000);
+        assert_eq!(f_edge.occupied_bw_hz, Some(0));
+        assert_eq!(f_edge.peak_db, Some(-86.0));
+    }
+
+    #[test]
+    fn very_coarse_resolution_limited_tile_does_not_claim_wideband() {
+        let mut t = coarse_tile(&[127, 128]);
+        t.bin_width_hz = 20_000;
+        let f = features(&[t], 119_200_000, 40_000);
+        assert_eq!(f.occupied_bw_hz, Some(40_000));
+        assert!(f.resolution_limited);
+        assert_eq!(f.modulation_hint, "unclassified (coarse PSD tile)");
     }
 }

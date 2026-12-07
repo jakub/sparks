@@ -20,10 +20,10 @@ docker compose up --build -d
 - **Full-Take Historical Dashboard:** `http://127.0.0.1:8080`
 - **MCP `2026-07-28` Streamable HTTP Endpoint:** `http://127.0.0.1:8080/mcp`
 - **Local Voice ASR Service (`whisper.cpp` + Silero VAD):** `http://127.0.0.1:8081`
-- **End-to-End Verification, Agent & Adversarial RF Eval Suite (32 checks):**
+- **End-to-End Verification, Agent & Adversarial RF Eval Suite (34 checks):**
 
 ```bash
-# Offline DSP/policy + live MCP/security + scripted agent & defense-in-depth (32 checks)
+# Offline DSP/RF-triage/policy + live MCP/security + scripted agent & defense-in-depth (34 checks)
 cargo run --release -p sparks-eval -- --core-url http://127.0.0.1:8080
 
 # Live multi-model LLM agent eval over MCP (anthropic | openai | gemini)
@@ -64,9 +64,9 @@ RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 
 Measured on RTL-SDR Blog V4 (R828D) and the live 4-service Docker Compose stack:
 
-- **Channelizer selectivity (`sparks-eval` offline):** 69.9 dB rejection of a +20 dB adjacent carrier 25 kHz away; 100.00% NFM / 99.99% AM recovered tone purity.
+- **Channelizer & RF triage (`sparks-eval` offline):** 69.9 dB rejection of a +20 dB adjacent carrier 25 kHz away (100.00% NFM / 99.99% AM purity); **8/8** exact IQ modulation classification (`CW/Carrier`, `AM` voice/tone, `OOK/ASK`, `FM` voice/tone, `FSK`, `Wideband/Noise`, ITU 99% OBW `5.8 kHz` for AM voice); `0 Hz` targeted channel isolation at `2.4 MS/s` beside a `+15 dB` stronger adjacent interferer.
 - **Live Blog V4 hardware + ASR:** 2.401 MS/s steady throughput, 0 dropped chunks, 121.9–125.8 ms settled retune latency across HF / Airband / ADS-B / NOAA (+41.8 dB peak SNR, 0.000% ADC clip at 29.7 dB fixed gain); end-to-end live NOAA Weather Radio (`162.550 MHz`) and Phoenix Approach (`119.200 MHz`) demodulated on the non-privileged hardware container and transcribed via `sparks-asr` (`whisper-server` + Silero VAD).
-- **End-to-end verification (`sparks-eval --suite all`):** **32/32 checks passing** in 0.32s (8 offline DSP/ring/policy + 19 live MCP, ADS-B orbit reflex bundle, and RF prompt-injection isolation checks + 5 scripted agent & defense-in-depth checks).
+- **End-to-end verification (`sparks-eval --suite all`):** **34/34 checks passing** (10 offline DSP/RF-triage/ring/policy + 19 live MCP, ADS-B orbit reflex bundle, and RF prompt-injection isolation checks + 5 scripted agent & defense-in-depth checks).
 
 ### Real-Speech RF ASR Ablation (`--suite asr`)
 
