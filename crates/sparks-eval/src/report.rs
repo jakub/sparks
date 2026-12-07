@@ -46,7 +46,21 @@ impl Scorecard {
         started: Instant,
         result: anyhow::Result<Outcome>,
     ) {
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.record_ms(
+            suite,
+            name,
+            started.elapsed().as_secs_f64() * 1000.0,
+            result,
+        );
+    }
+
+    pub fn record_ms(
+        &mut self,
+        suite: &'static str,
+        name: &str,
+        ms: f64,
+        result: anyhow::Result<Outcome>,
+    ) {
         let (passed, detail, metrics) = match result {
             Ok(o) => (true, o.detail, o.metrics),
             Err(e) => (false, format!("{e:#}"), Map::new()),
