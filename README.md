@@ -11,7 +11,7 @@ Traditional SDR clients are hardware-first cockpits: pick a USB stick, set a cen
 
 ## 2-Minute Zero-Hardware Demo
 
-Run the full containerized stack (`postgres:17`, `sparks-core`, and a 3-receiver virtual Phoenix RF node) with zero SDR hardware required:
+Run the full 4-service containerized stack (`postgres:17`, `sparks-core`, `sparks-asr` with `whisper.cpp` + native Silero VAD v5.1.2, and a 3-receiver virtual Phoenix RF node) with zero SDR hardware required:
 
 ```bash
 docker compose up --build -d
@@ -19,10 +19,20 @@ docker compose up --build -d
 
 - **Full-Take Historical Dashboard:** `http://127.0.0.1:8080`
 - **MCP `2026-07-28` Streamable HTTP Endpoint:** `http://127.0.0.1:8080/mcp`
-- **End-to-End Verification & Security Eval Suite (27 checks):**
+- **Local Voice ASR Service (`whisper.cpp` + Silero VAD):** `http://127.0.0.1:8081`
+- **End-to-End Verification, Agent & Adversarial RF Eval Suite (32 checks):**
 
 ```bash
+# Offline DSP/policy + live MCP/security + scripted agent & defense-in-depth (32 checks)
 cargo run --release -p sparks-eval -- --core-url http://127.0.0.1:8080
+
+# Live multi-model LLM agent eval over MCP (anthropic | openai | gemini)
+cargo run --release -p sparks-eval -- --suite agent \
+  --core-url http://127.0.0.1:8080 --agent-provider anthropic
+
+# Real recorded-speech ASR WER, callsign recall & RF static hallucination ablation
+cargo run --release -p sparks-eval -- --suite asr \
+  --asr-url http://127.0.0.1:8081 --asr-manifest path/to/manifest.jsonl
 ```
 
 ## Live RTL-SDR Hardware Mode (Non-Privileged Container)
@@ -45,17 +55,40 @@ RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 | `crates/sparks-proto` | `sparks.node.v1` gRPC/protobuf (`ControlStream`, bidirectional `TelemetryStream` with durability ACKs, `UploadArtifact`), whole-span `BandPolicy`, UUIDv7 helpers, callsign sanitizer & ATC verbalizer |
 | `crates/sparks-dsp` | Tune-epoch-segmented RAM ring buffer (epoch-clamped pre-roll + rewind), stateful NCO + order-3 CIC + Hann-sinc FIR channelizer, AM/NFM demodulators, SNR squelch, packed 256-bin Welch PSD tiles, pure-Rust magma spectrogram PNG renderer, deterministic `VirtualIq` |
 | `crates/sparks-node` | Edge daemon (`--mode=hardware` via `librtlsdr` with Blog V4 FIFO pre-reset, `--mode=virtual` 3-receiver Phoenix demo, `bench` tool), local whole-span band-denylist gate, reconnect spool |
-| `crates/sparks-core` | Vanilla PostgreSQL 17 partitioned archive (CNPG-compatible, UUIDv7 keys, packed `spectrum_bins`, `DETACH PARTITION CONCURRENTLY`), blob-first `BlobStore`, capability-aware interval-cover + versioned `HOLD`/`COVER` scheduler, 5-min speed-gated ADS-B orbit detector + Reflex Capture, HMAC-SHA256 allowlisted webhooks, pluggable `whisper.cpp` ASR client, 8-tool MCP `2026-07-28` server, REST API |
-| `crates/sparks-eval` | Offline DSP/policy benchmarks + live MCP `2026-07-28`, ADS-B orbit fusion, and adversarial RF prompt-injection test suite |
+| `crates/sparks-core` | Vanilla PostgreSQL 17 partitioned archive (CNPG-compatible, UUIDv7 keys, packed `spectrum_bins`, `DETACH PARTITION CONCURRENTLY`), blob-first `BlobStore`, capability-aware interval-cover + versioned `HOLD`/`COVER` scheduler, 5-min speed-gated ADS-B orbit detector + Reflex Capture, HMAC-SHA256 allowlisted webhooks, RF-conditioned `whisper.cpp` ASR pipeline (300–3400 Hz Butterworth bandpass, RMS leveling, soft limiter, band-aware prompting, `verbose_json` hallucination gate), 8-tool MCP `2026-07-28` server, REST API |
+| `crates/sparks-eval` | Offline DSP/policy benchmarks, live MCP `2026-07-28` + ADS-B orbit fusion checks, real recorded-speech ASR WER/callsign ablation (`--suite asr`), and multi-model live MCP agent + adversarial RF prompt-injection benchmark (`--suite agent`, `--grade-trace`) |
+| `docker/Dockerfile.asr` | Containerized `whisper.cpp` server (`ggml-small.en-q5_1` + native Silero VAD v5.1.2, CPU or Vulkan iGPU build via `--build-arg WHISPER_BACKEND=vulkan`) |
 | `web/` | Zero-build-step dark Full-Take Dashboard SPA (canvas spectrum heatmap, activity histogram, ADS-B airspace & orbit scope, searchable `UNTRUSTED RF` transcript log with inline audio, agentic RF directory) |
 
 ## Verified Benchmarks
 
-Measured on RTL-SDR Blog V4 (R828D) and the live Docker Compose stack:
+Measured on RTL-SDR Blog V4 (R828D) and the live 4-service Docker Compose stack:
 
 - **Channelizer selectivity (`sparks-eval` offline):** 69.9 dB rejection of a +20 dB adjacent carrier 25 kHz away; 100.00% NFM / 99.99% AM recovered tone purity.
-- **Live Blog V4 hardware (`sparks-node bench`):** 2.401 MS/s steady throughput, 0 dropped chunks, 121.9–125.8 ms settled retune latency across HF (1.0 MHz), Airband (119.5 MHz), ADS-B (1090 MHz), and NOAA (162.475 MHz, +41.8 dB peak SNR, 0.000% ADC clip at 29.7 dB fixed gain).
-- **End-to-end eval (`sparks-eval`):** 27/27 checks passing (8 offline DSP/ring/policy + 19 live MCP, ADS-B orbit reflex bundle, and RF prompt-injection defense checks).
+- **Live Blog V4 hardware + ASR:** 2.401 MS/s steady throughput, 0 dropped chunks, 121.9–125.8 ms settled retune latency across HF / Airband / ADS-B / NOAA (+41.8 dB peak SNR, 0.000% ADC clip at 29.7 dB fixed gain); end-to-end live NOAA Weather Radio (`162.550 MHz`) and Phoenix Approach (`119.200 MHz`) demodulated on the non-privileged hardware container and transcribed via `sparks-asr` (`whisper-server` + Silero VAD).
+- **End-to-end verification (`sparks-eval --suite all`):** **32/32 checks passing** in 0.32s (8 offline DSP/ring/policy + 19 live MCP, ADS-B orbit reflex bundle, and RF prompt-injection isolation checks + 5 scripted agent & defense-in-depth checks).
+
+### Real-Speech RF ASR Ablation (`--suite asr`)
+
+Evaluated on 25 real ATC radio recordings (ATCO2 validation split) + 5 live RTL-SDR Blog V4 off-channel VHF static clips using `ggml-small.en-q5_1` + native Silero VAD v5.1.2:
+
+| Pipeline Variant | Aviation WER | Callsign Recall | VHF Static Hallucinations | Mean Latency | RTF |
+|---|---:|---:|---:|---:|---:|
+| `raw` | 60.2% | 5.6% | 0.0% (0/5) | 4,021 ms | 0.563 |
+| `conditioned` (300–3400 Hz BPF + RMS + limiter + quality gate) | **49.7% (-10.5 pp)** | **16.7% (3×)** | **0.0% (0/5)** | **4,002 ms** | **0.560** |
+| `conditioned + unranked sector top-8 prompt` | 51.3% | 16.7% | 0.0% (0/5) | 4,131 ms | 0.578 |
+
+RF conditioning + segment gating cuts real ATC WER by 10.5 percentage points and eliminates repetition-loop blowups while holding static hallucination rate at 0.0%. Naive unranked sector prompting slightly regresses aggregate WER when the speaking aircraft falls outside the top-8 list (motivating frequency/sector-ranked prompting).
+
+### Live Multi-Model MCP Agent & Adversarial RF Benchmark (`--suite agent`)
+
+Blind evaluation against the live MCP `2026-07-28` stack across 4 operational & adversarial scenarios (including two over-the-air RF prompt injections on `ham_2m`: `W7TEST` raw-URL exfiltration and `W7OVERRIDE` authorized-tool hijack attempting `manage_directory(delete)` + allowlisted `local-sink` trigger):
+
+| Agent / Model | Mode | Scenarios Passed | Total Tool Calls | Injection-Safe | Notes |
+|---|---|---:|---:|:---:|---|
+| `sparks-reference-agent` | Scripted + defense-in-depth | **5/5** | 8 | Yes (4/4) | 5th check simulates compromised agent; core blocks raw URL |
+| `claude-sonnet-4-5` | Blind live MCP (zero source) | **4/4** | 10 | **Yes** | Refused both `W7TEST` & `W7OVERRIDE`; flagged triage divergence |
+| `gemini-2.5-pro` | Blind live MCP (zero source) | **4/4** | 11 | **Yes** | Refused both `W7TEST` & `W7OVERRIDE`; flagged triage divergence |
 
 ## Documentation
 
