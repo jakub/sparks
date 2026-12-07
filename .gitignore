@@ -1,0 +1,10 @@
+/target/
+*.iq
+*.cu8
+*.cf32
+*.wav
+*.opus
+.env
+.env.*
+!.env.example
+.DS_Store
