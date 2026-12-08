@@ -41,10 +41,15 @@ pub enum IngestError {
 
 impl IngestError {
     pub fn is_permanent(&self) -> bool {
-        matches!(
-            self,
-            Self::Invalid(_) | Self::Audio(_) | Self::Storage(StorageError::Invalid(_))
-        )
+        match self {
+            Self::Invalid(_) | Self::Audio(_) | Self::Storage(StorageError::Invalid(_)) => true,
+            // Postgres data exceptions (22xxx, e.g. NUL bytes) and constraint violations (23xxx)
+            // are deterministic payload failures and must not hot-loop in the node spool.
+            Self::Storage(StorageError::Db(sqlx::Error::Database(db))) => db
+                .code()
+                .is_some_and(|c| c.starts_with("22") || c.starts_with("23")),
+            _ => false,
+        }
     }
 }
 
@@ -509,7 +514,11 @@ impl Ingestor {
                 }
             }
         }
-        let events = self.state.orbit().ingest(point.clone());
+        let point_is_virtual = self.state.fleet.is_virtual_receiver(&point.receiver_id);
+        let events = self
+            .state
+            .orbit()
+            .ingest_scoped(point.clone(), point_is_virtual);
         for event in events {
             match event {
                 AdsbEvent::Orbit(anomaly) => {

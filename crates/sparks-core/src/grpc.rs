@@ -328,31 +328,31 @@ impl NodeControl for NodeControlService {
             "node_metadata": metadata,
         });
         obs.evidence_keys.insert(artifact, key.clone());
-        let db = async {
-            self.state.storage.attach_artifact(&obs).await?;
-            if let Some(b) = bundle {
-                self.state
-                    .storage
-                    .add_bundle_members(b, &[(obs.ts, obs.id, "reflex_capture")])
-                    .await?;
-            }
-            let triage_id = self
-                .state
-                .storage
-                .record_triage_sighting_iq(
-                    &obs.to_row(),
-                    metadata.get("features").unwrap_or(&Value::Null),
-                )
-                .await?;
-            self.state.notify_sighting_updated(triage_id, "triage");
-            Ok::<_, crate::storage::StorageError>(())
-        };
-        if let Err(err) = db.await {
+        // Only clean up the newly committed blob if `attach_artifact` itself fails; once the
+        // observation row references `key`, deleting the blob would leave a dangling pointer.
+        if let Err(err) = self.state.storage.attach_artifact(&obs).await {
             if created_new {
                 let _ = self.state.storage.blobs().remove_key(&key).await;
             }
             return Err(status_from_storage(err));
         }
+        if let Some(b) = bundle {
+            self.state
+                .storage
+                .add_bundle_members(b, &[(obs.ts, obs.id, "reflex_capture")])
+                .await
+                .map_err(status_from_storage)?;
+        }
+        let triage_id = self
+            .state
+            .storage
+            .record_triage_sighting_iq(
+                &obs.to_row(),
+                metadata.get("features").unwrap_or(&Value::Null),
+            )
+            .await
+            .map_err(status_from_storage)?;
+        self.state.notify_sighting_updated(triage_id, "triage");
         Ok(Response::new(pb::ArtifactReceipt {
             capture_id: first.capture_id,
             observation_id: observation_id.to_string(),

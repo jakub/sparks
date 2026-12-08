@@ -1620,7 +1620,18 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         sparks_core::storage::NewObservation::new(sparks_proto::new_uuid_v7(), old_obs_ts, "voice");
     held.band = "airband".into();
     held.policy_class = "evidence_hold".into();
+    let held_bundle = Uuid::now_v7();
+    held.reflex_bundle_id = Some(held_bundle);
     storage.insert_observation(&held).await.unwrap();
+    storage
+        .add_bundle_members(held_bundle, &[(held.ts, held.id, "trigger")])
+        .await
+        .unwrap();
+    // Ordinary expired row in the same week should still be pruned in-place.
+    let mut non_held =
+        sparks_core::storage::NewObservation::new(sparks_proto::new_uuid_v7(), old_obs_ts, "voice");
+    non_held.band = "airband".into();
+    storage.insert_observation(&non_held).await.unwrap();
     let held_part = sparks_core::storage::partition_name(
         "observations",
         sparks_core::storage::PartitionCadence::Weekly.floor(old_obs_ts.date_naive()),
@@ -1637,6 +1648,24 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
     assert!(
         storage.locate_observation(held.id).await.unwrap().is_some(),
         "held observation must remain queryable after detach_expired"
+    );
+    assert!(
+        storage
+            .locate_observation(non_held.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "non-held expired observation in a preserved week must still be pruned"
+    );
+    let (bundle_links,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM reflex_bundle_members WHERE bundle_id = $1")
+            .bind(held_bundle)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        bundle_links, 1,
+        "dropping newer expired weeks must NOT wipe reflex_bundle_members for an older held week"
     );
 
     pool.close().await;

@@ -62,7 +62,12 @@ struct DeviceInfo {
 }
 
 enum ReaderCommand {
-    Retune(Tuning, std::sync::mpsc::SyncSender<anyhow::Result<()>>),
+    Retune {
+        tuning: Tuning,
+        ack: std::sync::mpsc::SyncSender<anyhow::Result<()>>,
+        cancelled: Arc<AtomicBool>,
+    },
+    StageTuning(Tuning),
     Shutdown,
 }
 
@@ -788,12 +793,32 @@ impl Dongle {
         }
         self.live.settled.store(false, Ordering::Release);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
         lock(&self.commands)
-            .send(ReaderCommand::Retune(*tuning, ack_tx))
+            .send(ReaderCommand::Retune {
+                tuning: *tuning,
+                ack: ack_tx,
+                cancelled: cancelled.clone(),
+            })
             .map_err(|_| anyhow!("IQ reader has exited"))?;
-        ack_rx
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| anyhow!("hardware retune timed out"))?
+        match ack_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(res) => res,
+            Err(_) => {
+                // Cancel the queued retune so a slow USB reader cannot apply it after Core was told it failed.
+                cancelled.store(true, Ordering::Release);
+                bail!("hardware retune timed out")
+            }
+        }
+    }
+
+    fn realize_default(&self, tuning: &Tuning) -> anyhow::Result<()> {
+        if self.live.failed.load(Ordering::Acquire) {
+            lock(&self.commands)
+                .send(ReaderCommand::StageTuning(*tuning))
+                .map_err(|_| anyhow!("IQ reader has exited"))?;
+            return Ok(());
+        }
+        self.realize(tuning)
     }
 
     fn capture(
@@ -880,20 +905,41 @@ struct Reader {
 impl Reader {
     /// Returns `false` on shutdown.
     fn handle(&mut self, command: ReaderCommand) -> bool {
-        let ReaderCommand::Retune(next, ack) = command else {
-            return false;
+        let (next, ack, cancelled) = match command {
+            ReaderCommand::Retune {
+                tuning,
+                ack,
+                cancelled,
+            } => (tuning, ack, cancelled),
+            ReaderCommand::StageTuning(next) => {
+                if self.sdr.is_none() {
+                    self.tuning = next;
+                }
+                return true;
+            }
+            ReaderCommand::Shutdown => return false,
         };
+        if cancelled.load(Ordering::Acquire) {
+            debug!(
+                receiver_id = self.receiver_id,
+                "skipping retune cancelled after timeout"
+            );
+            return true;
+        }
+        let prev = self.tuning;
+        let mut freq_changed = false;
         let result = (|| -> anyhow::Result<()> {
             let Some(sdr) = self.sdr.as_mut() else {
                 bail!("IQ stream is down");
             };
             // Reset RTL2832U USB FIFO before I2C writes to avoid EP0 stall (-9) after bulk reads on Blog V4.
             let _ = sdr.reset_buffer();
-            if next.center_freq_hz != self.tuning.center_freq_hz {
+            if next.center_freq_hz != prev.center_freq_hz {
                 sdr.set_center_freq(next.center_freq_hz as u32)
                     .map_err(|e| anyhow!("retune failed: {e}"))?;
+                freq_changed = true;
             }
-            if gain_tenth_db(next.gain_db) != gain_tenth_db(self.tuning.gain_db) {
+            if gain_tenth_db(next.gain_db) != gain_tenth_db(prev.gain_db) {
                 sdr.set_gain_manual(gain_tenth_db(next.gain_db))
                     .map_err(|e| anyhow!("gain change failed: {e}"))?;
             }
@@ -909,6 +955,28 @@ impl Reader {
                 let _ = ack.send(Ok(()));
             }
             Err(err) => {
+                // If frequency already moved before gain/reset failed, roll frequency back; if rollback
+                // also fails, drop the handle so IQ can never be stamped under the wrong frequency.
+                if freq_changed {
+                    let rolled_back = self
+                        .sdr
+                        .as_mut()
+                        .is_some_and(|sdr| sdr.set_center_freq(prev.center_freq_hz as u32).is_ok());
+                    if rolled_back {
+                        self.discard_bytes = settle_bytes(prev.sample_rate_hz);
+                        self.live.settled.store(false, Ordering::Release);
+                    } else {
+                        error!(
+                            receiver_id = self.receiver_id,
+                            "frequency rollback failed after partial retune; resetting USB handle"
+                        );
+                        self.sdr = None;
+                        self.disconnected_at_ms.get_or_insert_with(now_unix_ms);
+                        lock(&self.ring).end_epoch();
+                        self.live.failed.store(true, Ordering::Release);
+                        self.live.settled.store(false, Ordering::Release);
+                    }
+                }
                 error!(receiver_id = self.receiver_id, "{err:#}");
                 let _ = ack.send(Err(err));
             }
@@ -1028,6 +1096,16 @@ impl Driver for HardwareNode {
     fn realize(&self, receiver_id: &str, tuning: &Tuning) -> anyhow::Result<()> {
         if let Some(dongle) = self.dongle(receiver_id) {
             return dongle.realize(tuning);
+        }
+        if self.stub(receiver_id).is_some() {
+            return Ok(());
+        }
+        bail!("unknown receiver '{receiver_id}'")
+    }
+
+    fn realize_default(&self, receiver_id: &str, tuning: &Tuning) -> anyhow::Result<()> {
+        if let Some(dongle) = self.dongle(receiver_id) {
+            return dongle.realize_default(tuning);
         }
         if self.stub(receiver_id).is_some() {
             return Ok(());

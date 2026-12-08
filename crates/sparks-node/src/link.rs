@@ -19,6 +19,8 @@ const EVENT_QUEUE: usize = 128;
 const BATCH_QUEUE: usize = 8;
 const MAX_BATCH_ITEMS: usize = 32;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const RETRY_BACKOFF_START: Duration = Duration::from_millis(250);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -94,7 +96,7 @@ pub async fn run<D: Driver>(driver: Arc<D>, uplink: Uplink, config: LinkConfig) 
         info!("reconnecting to {} in {delay:?}", config.core_url);
         let deadline = tokio::time::Instant::now() + delay;
         loop {
-            expire_offline(driver.as_ref());
+            expire_offline(driver.clone()).await;
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
@@ -104,20 +106,23 @@ pub async fn run<D: Driver>(driver: Arc<D>, uplink: Uplink, config: LinkConfig) 
     }
 }
 
-fn expire_offline<D: Driver>(driver: &D) {
-    let expired = lock(driver.plane()).expire_offline_allocations(now_unix_ms());
-    for (receiver_id, tuning) in expired {
-        info!(
-            receiver_id,
-            "offline allocation lease expired; reverting to default tuning"
-        );
-        if let Err(err) = driver.realize(&receiver_id, &tuning) {
-            warn!(
+async fn expire_offline<D: Driver>(driver: Arc<D>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let expired = lock(driver.plane()).expire_offline_allocations(now_unix_ms());
+        for (receiver_id, tuning) in expired {
+            info!(
                 receiver_id,
-                "failed to realize default tuning after lease expiry: {err:#}"
+                "offline allocation lease expired; reverting to default tuning"
             );
+            if let Err(err) = driver.realize_default(&receiver_id, &tuning) {
+                warn!(
+                    receiver_id,
+                    "failed to realize default tuning after lease expiry: {err:#}"
+                );
+            }
         }
-    }
+    })
+    .await;
 }
 
 fn event(payload: pb::node_event::Payload) -> pb::NodeEvent {
@@ -205,16 +210,29 @@ async fn serve<D: Driver>(
     let node_id = lock(driver.plane()).node_id().to_string();
     let site_tag = lock(driver.plane()).site_tag().to_string();
 
+    let (retry_tx, retry_rx) = tokio::sync::watch::channel(Duration::ZERO);
     let mut infra: JoinSet<anyhow::Result<()>> = JoinSet::new();
     infra.spawn({
         let uplink = uplink.clone();
-        async move { pump_batches(uplink, node_id, batch_tx).await }
+        async move { pump_batches(uplink, node_id, batch_tx, retry_rx).await }
     });
     infra.spawn({
         let uplink = uplink.clone();
         async move {
+            let mut retry_delay = Duration::ZERO;
             while let Some(ack) = acks.message().await.context("telemetry ack stream")? {
                 let summary = uplink.ack(&ack);
+                if summary.requeued > 0 {
+                    retry_delay = if retry_delay.is_zero() {
+                        RETRY_BACKOFF_START
+                    } else {
+                        (retry_delay * 2).min(RETRY_BACKOFF_MAX)
+                    };
+                    let _ = retry_tx.send(retry_delay);
+                } else if !retry_delay.is_zero() {
+                    retry_delay = Duration::ZERO;
+                    let _ = retry_tx.send(retry_delay);
+                }
                 if !ack.error.is_empty() {
                     warn!(
                         batch_seq = ack.batch_seq,
@@ -289,11 +307,19 @@ async fn pump_batches(
     uplink: Uplink,
     node_id: String,
     batch_tx: mpsc::Sender<pb::TelemetryBatch>,
+    retry_rx: tokio::sync::watch::Receiver<Duration>,
 ) -> anyhow::Result<()> {
     loop {
+        let backoff = *retry_rx.borrow();
+        if !backoff.is_zero() {
+            sleep(backoff).await;
+        }
         while let Some(batch) = uplink.next_batch(&node_id, MAX_BATCH_ITEMS) {
             if batch_tx.send(batch).await.is_err() {
                 return Ok(());
+            }
+            if !retry_rx.borrow().is_zero() {
+                break;
             }
         }
         tokio::select! {
@@ -349,7 +375,12 @@ async fn dispatch<D: Driver>(
         return Ok(());
     }
 
-    let executed = execute(driver.as_ref(), &command);
+    let driver_for_exec = driver.clone();
+    let command_for_exec = command.clone();
+    let executed =
+        tokio::task::spawn_blocking(move || execute(driver_for_exec.as_ref(), &command_for_exec))
+            .await
+            .context("control command worker panicked")?;
     if !executed.result.accepted {
         warn!(command_id = %command.command_id, "rejected command: {}", executed.result.error);
     }

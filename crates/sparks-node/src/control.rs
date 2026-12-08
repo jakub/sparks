@@ -577,6 +577,12 @@ pub trait Driver: Send + Sync + 'static {
     /// Moves the physical (or simulated) receiver to the tuning the plane has just committed.
     fn realize(&self, receiver_id: &str, tuning: &Tuning) -> anyhow::Result<()>;
 
+    /// Applies default tuning after offline lease expiry; hardware drivers stage the tuning for
+    /// reopen if the dongle is currently disconnected.
+    fn realize_default(&self, receiver_id: &str, tuning: &Tuning) -> anyhow::Result<()> {
+        self.realize(receiver_id, tuning)
+    }
+
     fn capture(
         &self,
         request: &pb::CaptureRequest,

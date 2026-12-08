@@ -129,8 +129,8 @@ async fn main() -> anyhow::Result<()> {
         AsrClient::new(args.asr_url.clone()),
         CoreConfig {
             public_url: args.public_url.clone(),
-            mcp_token: args.mcp_token.clone(),
-            node_token: args.node_token.clone(),
+            mcp_token: args.mcp_token.clone().filter(|s| !s.trim().is_empty()),
+            node_token: args.node_token.clone().filter(|s| !s.trim().is_empty()),
             web_dir: args.web_dir.clone(),
         },
     );

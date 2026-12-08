@@ -142,7 +142,8 @@ pub fn distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 
 pub struct OrbitDetector {
     cfg: OrbitConfig,
-    tracks: HashMap<String, TrackHistory>,
+    /// Keyed by `(site_tag_lower, is_virtual, icao_hex)` so multi-site and sim/real tracks stay isolated.
+    tracks: HashMap<(String, bool, String), TrackHistory>,
 }
 
 impl OrbitDetector {
@@ -158,13 +159,22 @@ impl OrbitDetector {
     }
 
     pub fn ingest(&mut self, p: AdsbTrackPoint) -> Vec<AdsbEvent> {
+        self.ingest_scoped(p, false)
+    }
+
+    pub fn ingest_scoped(&mut self, p: AdsbTrackPoint, is_virtual: bool) -> Vec<AdsbEvent> {
         let mut events = Vec::new();
         // Guard against far-future clock outliers that would otherwise freeze a track's monotonic clock.
         if p.ts > Utc::now() + chrono::Duration::minutes(5) {
             return events;
         }
         let cfg = self.cfg.clone();
-        let track = self.tracks.entry(p.icao_hex.clone()).or_default();
+        let key = (
+            p.site_tag.trim().to_ascii_lowercase(),
+            is_virtual,
+            p.icao_hex.clone(),
+        );
+        let track = self.tracks.entry(key).or_default();
         if track.points.back().is_some_and(|last| p.ts <= last.ts) {
             return events;
         }
@@ -214,8 +224,10 @@ impl OrbitDetector {
     }
 
     pub fn clear_orbit_alert(&mut self, icao_hex: &str) {
-        if let Some(t) = self.tracks.get_mut(icao_hex) {
-            t.last_orbit_alert = None;
+        for ((_, _, icao), t) in &mut self.tracks {
+            if icao == icao_hex {
+                t.last_orbit_alert = None;
+            }
         }
     }
 
@@ -1055,8 +1067,12 @@ mod tests {
         det.ingest(normal);
         assert!(
             det.tracks
-                .get("a1b2c3")
+                .get(&("phx".into(), false, "a1b2c3".into()))
                 .is_some_and(|t| t.points.len() == 1)
         );
+        // Virtual and physical tracks for the same ICAO at the same site stay isolated.
+        let virt = point(3, 33.45, -112.07, 180.0, 100.0, 1_500);
+        det.ingest_scoped(virt, true);
+        assert_eq!(det.tracks.len(), 2);
     }
 }

@@ -797,9 +797,10 @@ impl Storage {
     }
 
     async fn ensure_partition_for(&self, table: &str, ts: DateTime<Utc>) -> Result<()> {
-        let cadence = match table {
-            "spectrum_bins" | "adsb_tracks" => PartitionCadence::Daily,
-            "observations" => PartitionCadence::Weekly,
+        let (cadence, lookback_days) = match table {
+            "spectrum_bins" => (PartitionCadence::Daily, 14i64),
+            "adsb_tracks" => (PartitionCadence::Daily, 30i64),
+            "observations" => (PartitionCadence::Weekly, 90i64),
             _ => {
                 return Err(StorageError::Invalid(format!(
                     "unknown partitioned table '{table}'"
@@ -807,7 +808,7 @@ impl Storage {
             }
         };
         let now = Utc::now();
-        let min_ts = now - chrono::Duration::days(90);
+        let min_ts = now - chrono::Duration::days(lookback_days);
         let max_ts = now + chrono::Duration::days(2);
         if ts < min_ts || ts > max_ts {
             return Err(StorageError::Invalid(format!(
@@ -2676,9 +2677,13 @@ impl PartitionMaintainer {
                 if !partition_expired(t.cadence, start, t.retention_days, now) {
                     continue;
                 }
+                let end = start + t.cadence.step();
+                let start_ts = Utc.from_utc_datetime(&start.and_time(chrono::NaiveTime::MIN));
+                let end_ts = Utc.from_utc_datetime(&end.and_time(chrono::NaiveTime::MIN));
                 if t.table == "observations" {
                     // Never drop an observations partition that still holds evidence_hold rows
-                    // or rows whose retain_until has not yet elapsed.
+                    // or rows whose retain_until has not yet elapsed. Prune expired non-held rows
+                    // in-place so standard retention still applies while held evidence stays intact.
                     let (has_held,): (bool,) = sqlx::query_as(&format!(
                         "SELECT EXISTS(SELECT 1 FROM {name} \
                          WHERE policy_class = 'evidence_hold' \
@@ -2688,6 +2693,30 @@ impl PartitionMaintainer {
                     .fetch_one(&self.pool)
                     .await?;
                     if has_held {
+                        let pruned: Vec<(Uuid,)> = sqlx::query_as(&format!(
+                            "DELETE FROM {name} \
+                             WHERE policy_class <> 'evidence_hold' \
+                               AND (retain_until IS NULL OR retain_until <= $1) \
+                             RETURNING id"
+                        ))
+                        .bind(now)
+                        .fetch_all(&self.pool)
+                        .await?;
+                        if !pruned.is_empty() {
+                            let ids: Vec<Uuid> = pruned.into_iter().map(|(id,)| id).collect();
+                            sqlx::query(
+                                "DELETE FROM reflex_bundle_members WHERE observation_id = ANY($1)",
+                            )
+                            .bind(&ids)
+                            .execute(&self.pool)
+                            .await?;
+                            sqlx::query(
+                                "DELETE FROM sighting_members WHERE observation_id = ANY($1)",
+                            )
+                            .bind(&ids)
+                            .execute(&self.pool)
+                            .await?;
+                        }
                         tracing::info!(
                             partition = %name,
                             "preserving expired observations partition due to evidence_hold / retain_until"
@@ -2706,20 +2735,29 @@ impl PartitionMaintainer {
                     .execute(&self.pool)
                     .await?;
                 if t.table == "observations" {
-                    let end = start + t.cadence.step();
                     let mut day = start;
                     while day < end {
                         self.blobs.remove_observation_day(day).await?;
                         day = day + Days::new(1);
                     }
-                    sqlx::query("DELETE FROM reflex_bundle_members WHERE observation_ts < $1")
-                        .bind(Utc.from_utc_datetime(&end.and_time(chrono::NaiveTime::MIN)))
-                        .execute(&self.pool)
-                        .await?;
-                    sqlx::query("DELETE FROM sighting_members WHERE observation_ts < $1")
-                        .bind(Utc.from_utc_datetime(&end.and_time(chrono::NaiveTime::MIN)))
-                        .execute(&self.pool)
-                        .await?;
+                    // Strictly bound member deletion to [start_ts, end_ts) so dropping a newer
+                    // expired week NEVER wipes links belonging to an older held partition.
+                    sqlx::query(
+                        "DELETE FROM reflex_bundle_members \
+                         WHERE observation_ts >= $1 AND observation_ts < $2",
+                    )
+                    .bind(start_ts)
+                    .bind(end_ts)
+                    .execute(&self.pool)
+                    .await?;
+                    sqlx::query(
+                        "DELETE FROM sighting_members \
+                         WHERE observation_ts >= $1 AND observation_ts < $2",
+                    )
+                    .bind(start_ts)
+                    .bind(end_ts)
+                    .execute(&self.pool)
+                    .await?;
                 }
                 detached.push(name);
             }
@@ -2741,16 +2779,47 @@ impl PartitionMaintainer {
                 if !partition_expired(t.cadence, start, t.retention_days, now) {
                     continue;
                 }
+                let end = start + t.cadence.step();
+                let start_ts = Utc.from_utc_datetime(&start.and_time(chrono::NaiveTime::MIN));
+                let end_ts = Utc.from_utc_datetime(&end.and_time(chrono::NaiveTime::MIN));
+                if t.table == "observations" {
+                    let (has_held,): (bool,) = sqlx::query_as(&format!(
+                        "SELECT EXISTS(SELECT 1 FROM {orphan} \
+                         WHERE policy_class = 'evidence_hold' \
+                            OR (retain_until IS NOT NULL AND retain_until > $1))"
+                    ))
+                    .bind(now)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    if has_held {
+                        continue;
+                    }
+                }
                 sqlx::raw_sql(&format!("DROP TABLE IF EXISTS {orphan}"))
                     .execute(&self.pool)
                     .await?;
                 if t.table == "observations" {
-                    let end = start + t.cadence.step();
                     let mut day = start;
                     while day < end {
                         self.blobs.remove_observation_day(day).await?;
                         day = day + Days::new(1);
                     }
+                    sqlx::query(
+                        "DELETE FROM reflex_bundle_members \
+                         WHERE observation_ts >= $1 AND observation_ts < $2",
+                    )
+                    .bind(start_ts)
+                    .bind(end_ts)
+                    .execute(&self.pool)
+                    .await?;
+                    sqlx::query(
+                        "DELETE FROM sighting_members \
+                         WHERE observation_ts >= $1 AND observation_ts < $2",
+                    )
+                    .bind(start_ts)
+                    .bind(end_ts)
+                    .execute(&self.pool)
+                    .await?;
                 }
                 detached.push(orphan);
             }

@@ -199,13 +199,10 @@ pub fn host_allowed(host_header: &str, public_url: &str) -> bool {
         raw.split(':').next().unwrap_or_default()
     };
     let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
-        || !lower.contains('.')
-        || (lower.ends_with(".local") && lower.len() > ".local".len())
-    {
-        // Loopback, mDNS .local, or single-label local/Docker service hostname (e.g. sparks-core).
-        return !lower.is_empty();
+    if lower.is_empty() {
+        return false;
     }
+    // Check IP literals FIRST (bracketed IPv6 has no '.', so it must not fall into single-label hostname checks).
     if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
         return match ip {
             std::net::IpAddr::V4(v4) => {
@@ -215,8 +212,21 @@ pub fn host_allowed(host_header: &str, public_url: &str) -> bool {
                     || v4.is_link_local()
                     || (a == 100 && (64..=127).contains(&b)) // Tailscale / CGNAT 100.64.0.0/10
             }
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
         };
+    }
+    if lower == "localhost"
+        || lower == "host.docker.internal"
+        || (!lower.contains('.') && !lower.contains(':'))
+        || [".local", ".ts.net", ".lan", ".home.arpa"]
+            .iter()
+            .any(|sfx| lower.ends_with(sfx) && lower.len() > sfx.len())
+    {
+        return true;
     }
     reqwest::Url::parse(public_url)
         .ok()
@@ -1055,6 +1065,9 @@ mod tests {
             "100.64.0.10:8080",
             "sparks-core:8080",
             "myhost.local:8080",
+            "node.example-tailnet.ts.net:8080",
+            "host.docker.internal:8080",
+            "[fd7a:115c:a1e0::1]:8080",
         ] {
             assert!(host_allowed(good, pub_url), "{good} should be allowed");
         }
@@ -1067,6 +1080,7 @@ mod tests {
             "rebind.attacker.com",
             "1.2.3.4:8080",
             "100.128.0.1:8080",
+            "[2001:db8::1]:8080",
         ] {
             assert!(!host_allowed(bad, pub_url), "{bad} should be rejected");
         }
