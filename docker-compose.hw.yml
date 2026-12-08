@@ -13,6 +13,12 @@
 #   SPARKS_GRPC_BIND=0.0.0.0 SPARKS_NODE_TOKEN=<secret> RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 #     docker compose -f docker-compose.yml -f docker-compose.hw.yml up -d
 services:
+  postgres:
+    restart: unless-stopped
+
+  sparks-asr:
+    restart: unless-stopped
+
   sparks-core:
     restart: unless-stopped
     environment:
