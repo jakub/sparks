@@ -77,8 +77,10 @@ pub fn source_filter(raw: Option<&str>) -> Result<Option<SourceClass>> {
     }
 }
 
-/// Observation kinds that a `kind=packet` filter expands to.
-pub const PACKET_KINDS: &[&str] = &["packet", "ism", "rds", "weather_station"];
+/// Non-packet core observation kinds excluded when expanding `kind=packet`, so both built-in
+/// packet decoders (`packet`, `ism`, `rds`, `weather_station`) and any future custom packet kinds
+/// are matched automatically.
+pub const NON_PACKET_KINDS: &[&str] = &["voice", "adsb_anomaly", "capture", "gap", "psd"];
 
 pub const DEFAULT_EVIDENCE_HOLD_DAYS: i64 = 90;
 
@@ -133,14 +135,14 @@ fn push_take_filters(
     }
     if let Some(kind) = q.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         if kind.eq_ignore_ascii_case("packet") {
-            qb.push(" AND o.kind = ANY(")
+            qb.push(" AND NOT (o.kind = ANY(")
                 .push_bind(
-                    PACKET_KINDS
+                    NON_PACKET_KINDS
                         .iter()
                         .map(|k| k.to_string())
                         .collect::<Vec<_>>(),
                 )
-                .push(")");
+                .push("))");
         } else {
             qb.push(" AND o.kind = ").push_bind(kind.to_string());
         }
@@ -1913,12 +1915,33 @@ impl Storage {
         let mut tx = self.pool.begin().await?;
         if let Some(prev) = input.supersedes_judgment_id {
             let found: Option<(Uuid,)> =
-                sqlx::query_as("SELECT id FROM identity_judgments WHERE id = $1")
+                sqlx::query_as("SELECT observation_id FROM identity_judgments WHERE id = $1")
                     .bind(prev)
                     .fetch_optional(&mut *tx)
                     .await?;
-            if found.is_none() {
+            let Some((prev_obs_id,)) = found else {
                 return Err(StorageError::NotFound(format!("judgment {prev}")));
+            };
+            let same_target = if input.observation_ids.contains(&prev_obs_id) {
+                true
+            } else {
+                let (shared_sighting,): (bool,) = sqlx::query_as(
+                    "SELECT EXISTS ( \
+                       SELECT 1 FROM sighting_members a \
+                       JOIN sighting_members b ON a.sighting_id = b.sighting_id \
+                       WHERE a.observation_id = $1 AND b.observation_id = ANY($2) \
+                     )",
+                )
+                .bind(prev_obs_id)
+                .bind(&input.observation_ids)
+                .fetch_one(&mut *tx)
+                .await?;
+                shared_sighting
+            };
+            if !same_target {
+                return Err(StorageError::Invalid(
+                    "supersedes_judgment_id must target the same observation or sighting".into(),
+                ));
             }
         }
         let emitter: Emitter = match &input.emitter {
@@ -2820,7 +2843,7 @@ impl Storage {
         }
         let fallback: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM sightings WHERE kind = 'flight' AND summary->>'icao_hex' = $1 \
-             AND source = $4 AND last_seen_at BETWEEN $2 AND $3 \
+             AND source = $4 AND COALESCE(site_tag, '') = '' AND last_seen_at BETWEEN $2 AND $3 \
              ORDER BY last_seen_at DESC LIMIT 1",
         )
         .bind(sightings::normalize_icao(icao_hex))
@@ -3319,10 +3342,15 @@ impl Storage {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<(Vec<AdsbTrackPoint>, i64)> {
-        let site = non_empty(sighting.site_tag.as_deref()).map(str::to_string);
+        let site = sighting
+            .site_tag
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let icao = icao_hex.to_ascii_lowercase();
         let filters = "icao_hex = $1 AND ts >= $2 AND ts <= $3 AND source = $4 \
-             AND ($5::text IS NULL OR lower(site_tag) = lower($5))";
+             AND lower(COALESCE(site_tag, '')) = lower($5)";
         let (total,): (i64,) = sqlx::query_as(&format!(
             "SELECT count(*)::bigint FROM adsb_tracks WHERE {filters}"
         ))
@@ -3333,18 +3361,38 @@ impl Storage {
         .bind(&site)
         .fetch_one(&self.pool)
         .await?;
-        let mut points: Vec<AdsbTrackPoint> = sqlx::query_as(&format!(
-            "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE {filters} ORDER BY ts DESC LIMIT $6"
-        ))
-        .bind(&icao)
-        .bind(from)
-        .bind(to)
-        .bind(&sighting.source)
-        .bind(&site)
-        .bind(DETAIL_TRACK_LIMIT)
-        .fetch_all(&self.pool)
-        .await?;
-        points.reverse();
+        let points: Vec<AdsbTrackPoint> = if total <= DETAIL_TRACK_LIMIT {
+            sqlx::query_as(&format!(
+                "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE {filters} ORDER BY ts ASC"
+            ))
+            .bind(&icao)
+            .bind(from)
+            .bind(to)
+            .bind(&sighting.source)
+            .bind(&site)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            let stride = track_sample_stride(total, DETAIL_TRACK_LIMIT);
+            sqlx::query_as(&format!(
+                "WITH numbered AS ( \
+                   SELECT {ADSB_COLUMNS}, row_number() OVER (ORDER BY ts ASC) AS rn, \
+                          count(*) OVER () AS cnt \
+                   FROM adsb_tracks WHERE {filters} \
+                 ) \
+                 SELECT {ADSB_COLUMNS} FROM numbered \
+                 WHERE rn = 1 OR rn = cnt OR ((rn - 1) % $6) = 0 \
+                 ORDER BY ts ASC"
+            ))
+            .bind(&icao)
+            .bind(from)
+            .bind(to)
+            .bind(&sighting.source)
+            .bind(&site)
+            .bind(stride)
+            .fetch_all(&self.pool)
+            .await?
+        };
         Ok((points, total))
     }
 
@@ -3970,24 +4018,53 @@ impl Storage {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let track = if q.include_track {
-                let mut tq: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-                    "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE icao_hex = "
-                ));
-                tq.push_bind(&r.icao_hex)
-                    .push(" AND source = ")
-                    .push_bind(&r.source)
-                    .push(" AND site_tag = ")
-                    .push_bind(&r.site_tag)
-                    .push(" AND ts >= ")
-                    .push_bind(from)
-                    .push(" AND ts < ")
-                    .push_bind(to);
-                push_aircraft_point_filters(&mut tq, q)?;
-                tq.push(" ORDER BY ts DESC LIMIT ").push_bind(max_points);
-                let mut pts: Vec<AdsbTrackPoint> =
-                    tq.build_query_as().fetch_all(&self.pool).await?;
-                pts.reverse();
-                pts
+                let mut tq: QueryBuilder<Postgres> = if r.point_count <= max_points {
+                    let mut b = QueryBuilder::new(format!(
+                        "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE icao_hex = "
+                    ));
+                    b.push_bind(&r.icao_hex)
+                        .push(" AND source = ")
+                        .push_bind(&r.source)
+                        .push(" AND site_tag = ")
+                        .push_bind(&r.site_tag)
+                        .push(" AND ts >= ")
+                        .push_bind(from)
+                        .push(" AND ts < ")
+                        .push_bind(to);
+                    push_aircraft_point_filters(&mut b, q)?;
+                    b.push(" ORDER BY ts ASC");
+                    b
+                } else {
+                    let mut b = QueryBuilder::new(format!(
+                        "WITH numbered AS (SELECT {ADSB_COLUMNS}, \
+                         row_number() OVER (ORDER BY ts ASC) AS rn, count(*) OVER () AS cnt \
+                         FROM adsb_tracks WHERE icao_hex = "
+                    ));
+                    b.push_bind(&r.icao_hex)
+                        .push(" AND source = ")
+                        .push_bind(&r.source)
+                        .push(" AND site_tag = ")
+                        .push_bind(&r.site_tag)
+                        .push(" AND ts >= ")
+                        .push_bind(from)
+                        .push(" AND ts < ")
+                        .push_bind(to);
+                    push_aircraft_point_filters(&mut b, q)?;
+                    b.push(format!(") SELECT {ADSB_COLUMNS} FROM numbered WHERE "));
+                    if max_points <= 1 {
+                        b.push("rn = cnt");
+                    } else if max_points == 2 {
+                        b.push("rn = 1 OR rn = cnt");
+                    } else {
+                        let stride = track_sample_stride(r.point_count, max_points);
+                        b.push("rn = 1 OR rn = cnt OR ((rn - 1) % ")
+                            .push_bind(stride)
+                            .push(") = 0");
+                    }
+                    b.push(" ORDER BY ts ASC");
+                    b
+                };
+                tq.build_query_as().fetch_all(&self.pool).await?
             } else {
                 Vec::new()
             };
@@ -4116,10 +4193,26 @@ impl Storage {
     }
 }
 
+/// Row-number stride that keeps at most `limit` evenly spaced rows across `total` rows while
+/// always preserving the first (`rn = 1`) and last (`rn = total`) points.
+fn track_sample_stride(total: i64, limit: i64) -> i64 {
+    if total <= limit || limit <= 2 {
+        return 1;
+    }
+    let slots = limit - 2;
+    (total - 1 + slots - 1) / slots
+}
+
 fn aggregate_channel_activity(
     tiles: &[SpectrumTile],
     q: &ChannelActivityQuery,
 ) -> Vec<ChannelActivity> {
+    #[derive(Default)]
+    struct TileCell {
+        max_occ: f32,
+        max_p95: Option<f32>,
+        p50_bins: Vec<f32>,
+    }
     #[derive(Default)]
     struct Acc {
         band: String,
@@ -4136,29 +4229,41 @@ fn aggregate_channel_activity(
     let raster = q.raster_hz.unwrap_or(12_500).clamp(1_000, 1_000_000);
     let mut map: BTreeMap<i64, Acc> = BTreeMap::new();
     for t in tiles {
+        let mut per_tile: BTreeMap<i64, TileCell> = BTreeMap::new();
         for i in 0..t.p50_db_x10.len() {
             let f = t.bin_freq_hz(i);
             if q.freq_min_hz.is_some_and(|lo| f < lo) || q.freq_max_hz.is_some_and(|hi| f > hi) {
                 continue;
             }
             let snapped = (f + raster / 2).div_euclid(raster) * raster;
+            let cell = per_tile.entry(snapped).or_default();
+            let occ = f32::from(t.occ_pct.get(i).copied().unwrap_or(0));
+            cell.max_occ = cell.max_occ.max(occ);
+            let p95 = f32::from(t.p95_db_x10.get(i).copied().unwrap_or(i16::MIN)) / 10.0;
+            cell.max_p95 = Some(cell.max_p95.map_or(p95, |prev| prev.max(p95)));
+            cell.p50_bins.push(f32::from(t.p50_db_x10[i]) / 10.0);
+        }
+        for (snapped, mut cell) in per_tile {
+            let Some(p95) = cell.max_p95 else {
+                continue;
+            };
+            cell.p50_bins.sort_by(f32::total_cmp);
+            let tile_p50 = cell.p50_bins[cell.p50_bins.len() / 2];
             let acc = map.entry(snapped).or_default();
             if acc.band.is_empty() {
                 acc.band = crate::scheduler::canonicalize_band(&t.band)
                     .unwrap_or(&t.band)
                     .to_string();
             }
-            let occ = f32::from(t.occ_pct.get(i).copied().unwrap_or(0));
             acc.n += 1;
-            acc.occ_sum += f64::from(occ);
-            acc.occ_max = acc.occ_max.max(occ);
-            let p95 = f32::from(t.p95_db_x10.get(i).copied().unwrap_or(i16::MIN)) / 10.0;
+            acc.occ_sum += f64::from(cell.max_occ);
+            acc.occ_max = acc.occ_max.max(cell.max_occ);
             acc.p95_max = if acc.n == 1 {
                 p95
             } else {
                 acc.p95_max.max(p95)
             };
-            acc.p50.push(f32::from(t.p50_db_x10[i]) / 10.0);
+            acc.p50.push(tile_p50);
             acc.first = Some(acc.first.map_or(t.ts, |x| x.min(t.ts)));
             acc.last = Some(acc.last.map_or(t.ts, |x| x.max(t.ts)));
             acc.receivers.insert(t.receiver_id.clone());
@@ -4460,8 +4565,77 @@ impl PartitionMaintainer {
         result
     }
 
+    /// Rebuilds `untrusted_rf_payload`, `untrusted_rf_text`, and `item_count` on sightings whose
+    /// older member observations were pruned while at least one held member survived, so expired
+    /// transcripts never linger inside a surviving sighting.
+    async fn rebuild_sighting_untrusted(&self, sighting_ids: &[Uuid]) -> Result<()> {
+        for &sid in sighting_ids {
+            let mut tx = self.pool.begin().await?;
+            let row: Option<(String,)> =
+                sqlx::query_as("SELECT kind FROM sightings WHERE id = $1 FOR UPDATE")
+                    .bind(sid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some((kind,)) = row else {
+                tx.commit().await?;
+                continue;
+            };
+            if kind == "flight" {
+                tx.commit().await?;
+                continue;
+            }
+            let members: Vec<ObservationRow> = sqlx::query_as(&format!(
+                "SELECT {} FROM sighting_members m \
+                 JOIN observations o ON o.id = m.observation_id AND o.ts = m.observation_ts \
+                 WHERE m.sighting_id = $1 \
+                 ORDER BY m.observation_ts ASC, m.observation_id ASC",
+                prefixed_columns(OBSERVATION_COLUMNS, "o.")
+            ))
+            .bind(sid)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut items = Vec::new();
+            for obs in &members {
+                if obs.kind == "voice" {
+                    if let Some(text) = non_empty(obs.untrusted_rf_text.as_deref()) {
+                        items.extend(
+                            sightings::extract_transcript_callsigns(text)
+                                .into_iter()
+                                .map(|c| UntrustedRfContent::new("transcript_callsign_mention", c)),
+                        );
+                        items.push(UntrustedRfContent::new("voice_transcript", text));
+                    }
+                } else {
+                    let (_, envs) =
+                        split_untrusted(&obs.kind, &obs.payload, obs.untrusted_rf_text.as_deref());
+                    items.extend(envs);
+                }
+            }
+            let (payload, rf_text) = sightings::append_untrusted(
+                &Value::Array(Vec::new()),
+                items,
+                sightings::UNTRUSTED_CAP,
+                "",
+            );
+            sqlx::query(
+                "UPDATE sightings SET untrusted_rf_payload = $2, untrusted_rf_text = $3, \
+                 item_count = $4, updated_at = now() WHERE id = $1",
+            )
+            .bind(sid)
+            .bind(&payload)
+            .bind(&rf_text)
+            .bind(i32::try_from(members.len()).unwrap_or(i32::MAX))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
     async fn detach_expired_locked(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
         let mut detached = Vec::new();
+        let mut affected_sightings: std::collections::BTreeSet<Uuid> =
+            std::collections::BTreeSet::new();
         for t in &self.tables {
             let parts: Vec<(String, bool)> = sqlx::query_as(
                 "SELECT c.relname::text, i.inhdetachpending FROM pg_inherits i \
@@ -4508,12 +4682,14 @@ impl PartitionMaintainer {
                             .bind(&ids)
                             .execute(&self.pool)
                             .await?;
-                            sqlx::query(
-                                "DELETE FROM sighting_members WHERE observation_id = ANY($1)",
+                            let touched: Vec<(Uuid,)> = sqlx::query_as(
+                                "DELETE FROM sighting_members WHERE observation_id = ANY($1) \
+                                 RETURNING sighting_id",
                             )
                             .bind(&ids)
-                            .execute(&self.pool)
+                            .fetch_all(&self.pool)
                             .await?;
+                            affected_sightings.extend(touched.into_iter().map(|(id,)| id));
                             self.remove_blob_keys(&name, &blob_keys).await;
                         }
                         tracing::info!(
@@ -4550,14 +4726,16 @@ impl PartitionMaintainer {
                     .bind(end_ts)
                     .execute(&self.pool)
                     .await?;
-                    sqlx::query(
+                    let touched: Vec<(Uuid,)> = sqlx::query_as(
                         "DELETE FROM sighting_members \
-                         WHERE observation_ts >= $1 AND observation_ts < $2",
+                         WHERE observation_ts >= $1 AND observation_ts < $2 \
+                         RETURNING sighting_id",
                     )
                     .bind(start_ts)
                     .bind(end_ts)
-                    .execute(&self.pool)
+                    .fetch_all(&self.pool)
                     .await?;
+                    affected_sightings.extend(touched.into_iter().map(|(id,)| id));
                 }
                 detached.push(name);
             }
@@ -4611,17 +4789,23 @@ impl PartitionMaintainer {
                     .bind(end_ts)
                     .execute(&self.pool)
                     .await?;
-                    sqlx::query(
+                    let touched: Vec<(Uuid,)> = sqlx::query_as(
                         "DELETE FROM sighting_members \
-                         WHERE observation_ts >= $1 AND observation_ts < $2",
+                         WHERE observation_ts >= $1 AND observation_ts < $2 \
+                         RETURNING sighting_id",
                     )
                     .bind(start_ts)
                     .bind(end_ts)
-                    .execute(&self.pool)
+                    .fetch_all(&self.pool)
                     .await?;
+                    affected_sightings.extend(touched.into_iter().map(|(id,)| id));
                 }
                 detached.push(orphan);
             }
+        }
+        if !affected_sightings.is_empty() {
+            let ids: Vec<Uuid> = affected_sightings.into_iter().collect();
+            self.rebuild_sighting_untrusted(&ids).await?;
         }
         Ok(detached)
     }
@@ -4849,5 +5033,56 @@ mod tests {
         assert_eq!(pt.alt_baro_ft, None);
         assert_eq!(pt.track_deg, None);
         assert_eq!(pt.gs_kt, None);
+    }
+
+    #[test]
+    fn aggregate_channel_activity_counts_distinct_tiles_not_fft_bins() {
+        let now = Utc::now();
+        // 586 Hz bins across a 12.5 kHz raster cell: 5 bins per tile fall into 146.9375 MHz.
+        let mk = |ts| SpectrumTile {
+            ts,
+            receiver_id: "rx-1".into(),
+            site_tag: "phx".into(),
+            band: "2m".into(),
+            center_freq_hz: 146_937_500,
+            bin_width_hz: 586,
+            observed_secs: 5,
+            p50_db_x10: vec![-900, -900, -900, -900, -900],
+            p95_db_x10: vec![-880, -860, -700, -860, -880],
+            max_db_x10: vec![-850, -840, -680, -840, -850],
+            occ_pct: vec![0, 5, 80, 5, 0],
+            gain_db: 29.7,
+            source: "physical".into(),
+        };
+        let tiles = vec![mk(now - chrono::Duration::seconds(10)), mk(now)];
+        let rows = aggregate_channel_activity(
+            &tiles,
+            &ChannelActivityQuery {
+                raster_hz: Some(12_500),
+                min_occ_pct: Some(50.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tiles, 2);
+        assert!((rows[0].mean_occ_pct - 80.0).abs() < 0.2);
+        assert!((rows[0].snr_db - 20.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn track_sample_stride_respects_budget_and_endpoints() {
+        for (total, limit) in [(1001, 1000), (19_619, 1000), (25, 5), (6, 3), (11, 5)] {
+            let stride = track_sample_stride(total, limit);
+            let kept = (1..=total)
+                .filter(|&rn| rn == 1 || rn == total || (rn - 1) % stride == 0)
+                .collect::<Vec<_>>();
+            assert_eq!(*kept.first().unwrap(), 1);
+            assert_eq!(*kept.last().unwrap(), total);
+            assert!(
+                kept.len() as i64 <= limit,
+                "total={total} limit={limit} stride={stride} kept={}",
+                kept.len()
+            );
+        }
     }
 }

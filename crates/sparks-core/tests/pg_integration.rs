@@ -5184,3 +5184,369 @@ async fn wave3_review_regressions_against_postgres() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&blob_dir);
 }
+
+#[tokio::test]
+async fn residual_phase1_2_polish_holds_tracks_judgments_and_backfill() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir =
+        std::env::temp_dir().join(format!("sparks-polish-{}", sparks_proto::new_uuid_v7()));
+    let blobs = BlobStore::new(&blob_dir);
+    let retention = RetentionPolicy {
+        spectrum_days: 7,
+        observation_days: 7,
+        adsb_days: 7,
+    };
+    let storage = Storage::new(pool.clone(), blobs);
+    storage.migrate().await.unwrap();
+    let maintainer = PartitionMaintainer::new(&storage, retention);
+    let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let old_ts = now - chrono::Duration::days(21);
+    maintainer.ensure_partitions(old_ts).await.unwrap();
+    maintainer.ensure_partitions(now).await.unwrap();
+
+    // 1. Judgment supersession requires targeting the same observation or sighting.
+    let mut obs_a1 = sparks_core::storage::NewObservation::new(
+        sparks_proto::new_uuid_v7(),
+        now - chrono::Duration::seconds(30),
+        "voice",
+    );
+    obs_a1.band = "airband".into();
+    obs_a1.freq_hz = Some(118_700_000);
+    obs_a1.site_tag = Some("phx".into());
+    obs_a1.source = "physical".into();
+    obs_a1.untrusted_rf_text = Some("tower turn one".into());
+    storage.insert_observation(&obs_a1).await.unwrap();
+    storage
+        .record_voice_sighting(&obs_a1.to_row(), 1500, "am", "TWR")
+        .await
+        .unwrap();
+
+    let mut obs_a2 = sparks_core::storage::NewObservation::new(
+        sparks_proto::new_uuid_v7(),
+        now - chrono::Duration::seconds(20),
+        "voice",
+    );
+    obs_a2.band = "airband".into();
+    obs_a2.freq_hz = Some(118_700_000);
+    obs_a2.site_tag = Some("phx".into());
+    obs_a2.source = "physical".into();
+    obs_a2.untrusted_rf_text = Some("tower turn two".into());
+    storage.insert_observation(&obs_a2).await.unwrap();
+    storage
+        .record_voice_sighting(&obs_a2.to_row(), 1500, "am", "TWR")
+        .await
+        .unwrap();
+
+    let mut obs_other = sparks_core::storage::NewObservation::new(
+        sparks_proto::new_uuid_v7(),
+        now - chrono::Duration::seconds(10),
+        "voice",
+    );
+    obs_other.band = "2m".into();
+    obs_other.freq_hz = Some(146_940_000);
+    obs_other.site_tag = Some("phx".into());
+    obs_other.source = "physical".into();
+    obs_other.untrusted_rf_text = Some("repeater unrelated".into());
+    storage.insert_observation(&obs_other).await.unwrap();
+    storage
+        .record_voice_sighting(&obs_other.to_row(), 1500, "nfm", "W7ARA")
+        .await
+        .unwrap();
+
+    let (emitter, first_judgments) = storage
+        .record_judgment(&sparks_core::storage::JudgmentInput {
+            observation_ids: vec![obs_a1.id],
+            emitter: sparks_core::storage::EmitterRef::New {
+                name: "KPHX Tower".into(),
+                kind: "atc".into(),
+                site_tag: Some("phx".into()),
+                notes: "".into(),
+            },
+            origin: "human".into(),
+            confidence: 0.7,
+            rationale: "initial ID".into(),
+            supersedes_judgment_id: None,
+        })
+        .await
+        .unwrap();
+    let j1_id = first_judgments[0].id;
+
+    // Cross-sighting supersession must be rejected.
+    let wrong = storage
+        .record_judgment(&sparks_core::storage::JudgmentInput {
+            observation_ids: vec![obs_other.id],
+            emitter: sparks_core::storage::EmitterRef::Existing {
+                emitter_id: emitter.id,
+            },
+            origin: "human".into(),
+            confidence: 0.8,
+            rationale: "wrong target".into(),
+            supersedes_judgment_id: Some(j1_id),
+        })
+        .await;
+    assert!(
+        matches!(wrong, Err(sparks_core::storage::StorageError::Invalid(_))),
+        "expected Invalid for cross-sighting supersession, got {wrong:?}"
+    );
+
+    // Same-sighting supersession (different turn in same conversation) succeeds.
+    let (_, revised) = storage
+        .record_judgment(&sparks_core::storage::JudgmentInput {
+            observation_ids: vec![obs_a2.id],
+            emitter: sparks_core::storage::EmitterRef::Existing {
+                emitter_id: emitter.id,
+            },
+            origin: "human".into(),
+            confidence: 0.95,
+            rationale: "confirmed on turn two".into(),
+            supersedes_judgment_id: Some(j1_id),
+        })
+        .await
+        .unwrap();
+    assert_eq!(revised[0].supersedes_judgment_id, Some(j1_id));
+
+    // 2. Absent site_tag does not wildcard-match named-site ADS-B tracks, and long tracks stride
+    // across the full span (preserving first + last) rather than returning only the newest tail.
+    let t_start = now - chrono::Duration::minutes(20);
+    for i in 0..20i64 {
+        let pt = sparks_core::storage::AdsbTrackPoint {
+            ts: t_start + chrono::Duration::seconds(i * 30),
+            icao_hex: "a1b2c3".into(),
+            callsign: Some("SWA100".into()),
+            receiver_id: "phx-v4-01".into(),
+            site_tag: "phx".into(),
+            lat: 33.4 + (i as f64) * 0.01,
+            lon: -112.0,
+            alt_baro_ft: Some(5_000 + (i as i32) * 100),
+            track_deg: Some(90.0),
+            gs_kt: Some(250.0),
+            squawk: None,
+            on_ground: false,
+            source: "physical".into(),
+        };
+        storage.insert_adsb_point(&pt).await.unwrap();
+    }
+    let unsited_pt = sparks_core::storage::AdsbTrackPoint {
+        ts: t_start + chrono::Duration::seconds(60),
+        icao_hex: "a1b2c3".into(),
+        callsign: Some("SWA100".into()),
+        receiver_id: "rx-nosite".into(),
+        site_tag: "".into(),
+        lat: 34.0,
+        lon: -111.0,
+        alt_baro_ft: Some(10_000),
+        track_deg: Some(180.0),
+        gs_kt: Some(240.0),
+        squawk: None,
+        on_ground: false,
+        source: "physical".into(),
+    };
+    storage.insert_adsb_point(&unsited_pt).await.unwrap();
+    let unsited_flight_id = storage.record_flight_sighting(&unsited_pt).await.unwrap();
+    let unsited_detail = storage
+        .get_sighting_detail(unsited_flight_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unsited_detail.track_points_total, 1);
+    assert!(
+        unsited_detail
+            .track_points
+            .iter()
+            .all(|p| p.site_tag.is_empty()),
+        "unsited flight must not pull phx tracks: {:?}",
+        unsited_detail.track_points
+    );
+
+    let sampled = storage
+        .query_aircraft_summary(&sparks_core::storage::AircraftQuery {
+            icao_hex: Some("a1b2c3".into()),
+            site_tag: Some("phx".into()),
+            source: Some("physical".into()),
+            from: Some(t_start - chrono::Duration::seconds(1)),
+            to: Some(now),
+            include_track: true,
+            max_track_points: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sampled.len(), 1);
+    let trk = &sampled[0].track;
+    assert!(trk.len() <= 5 && trk.len() >= 3, "len={}", trk.len());
+    assert_eq!(trk.first().unwrap().ts, t_start);
+    assert_eq!(
+        trk.last().unwrap().ts,
+        t_start + chrono::Duration::seconds(19 * 30)
+    );
+
+    // 3. kind=packet matches custom packet decoder kinds alongside built-in packet kinds.
+    let mut custom_pkt = sparks_core::storage::NewObservation::new(
+        sparks_proto::new_uuid_v7(),
+        now - chrono::Duration::seconds(5),
+        "aprs",
+    );
+    custom_pkt.band = "2m".into();
+    custom_pkt.freq_hz = Some(144_390_000);
+    custom_pkt.source = "physical".into();
+    custom_pkt.untrusted_rf_text = Some("W7ARA-1>APRS:test".into());
+    storage.insert_observation(&custom_pkt).await.unwrap();
+    let pkts = storage
+        .query_take(&sparks_core::storage::TakeQuery {
+            kind: Some("packet".into()),
+            source: Some("physical".into()),
+            from: Some(now - chrono::Duration::minutes(5)),
+            to: Some(now + chrono::Duration::minutes(1)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        pkts.iter().any(|o| o.id == custom_pkt.id),
+        "kind=packet should match custom packet kind aprs: {pkts:?}"
+    );
+    assert!(pkts.iter().all(|o| o.kind != "voice"));
+
+    // 4. Surviving held sighting strips copied RF text from expired sibling turns on retention prune.
+    let mut old_expired =
+        sparks_core::storage::NewObservation::new(sparks_proto::new_uuid_v7(), old_ts, "voice");
+    old_expired.band = "airband".into();
+    old_expired.freq_hz = Some(119_200_000);
+    old_expired.site_tag = Some("phx".into());
+    old_expired.source = "physical".into();
+    old_expired.untrusted_rf_text = Some("expired secret phrase".into());
+    storage.insert_observation(&old_expired).await.unwrap();
+    let held_conv = storage
+        .record_voice_sighting(&old_expired.to_row(), 1500, "am", "DEP")
+        .await
+        .unwrap();
+
+    let mut old_held = sparks_core::storage::NewObservation::new(
+        sparks_proto::new_uuid_v7(),
+        old_ts + chrono::Duration::seconds(10),
+        "voice",
+    );
+    old_held.band = "airband".into();
+    old_held.freq_hz = Some(119_200_000);
+    old_held.site_tag = Some("phx".into());
+    old_held.source = "physical".into();
+    old_held.policy_class = "evidence_hold".into();
+    old_held.retain_until = Some(now + chrono::Duration::days(30));
+    old_held.untrusted_rf_text = Some("surviving held phrase".into());
+    storage.insert_observation(&old_held).await.unwrap();
+    let held_conv_2 = storage
+        .record_voice_sighting(&old_held.to_row(), 1500, "am", "DEP")
+        .await
+        .unwrap();
+    assert_eq!(held_conv, held_conv_2);
+
+    maintainer.run_once(now).await.unwrap();
+    let detail = storage
+        .get_sighting_detail(held_conv)
+        .await
+        .unwrap()
+        .expect("held sighting survives");
+    assert_eq!(detail.sighting.item_count, 1);
+    let (rf_text,): (String,) =
+        sqlx::query_as("SELECT untrusted_rf_text FROM sightings WHERE id = $1")
+            .bind(held_conv)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(rf_text.contains("surviving held phrase"), "{rf_text}");
+    assert!(
+        !rf_text.contains("expired secret phrase"),
+        "expired text must be stripped: {rf_text}"
+    );
+    assert!(
+        !detail
+            .sighting
+            .untrusted_rf_payload
+            .to_string()
+            .contains("expired secret phrase"),
+        "expired envelope must be stripped: {}",
+        detail.sighting.untrusted_rf_payload
+    );
+
+    // 5. Migration 0006 backfills directory_channels.verified_at from physical (not virtual) obs.
+    storage
+        .directory_upsert(
+            &sparks_core::storage::DirectoryProfileInput {
+                name: "fm:phx-test".into(),
+                site_tag: Some("phx".into()),
+                description: "FM test".into(),
+                channels: vec![
+                    sparks_core::storage::DirectoryChannelInput {
+                        freq_hz: 97_900_000,
+                        bw_hz: 200_000,
+                        mode: "wfm_mpx".into(),
+                        label: "KUPD".into(),
+                        source_uri: None,
+                    },
+                    sparks_core::storage::DirectoryChannelInput {
+                        freq_hz: 99_900_000,
+                        bw_hz: 200_000,
+                        mode: "wfm_mpx".into(),
+                        label: "Virtual Only".into(),
+                        source_uri: None,
+                    },
+                ],
+            },
+            "test",
+        )
+        .await
+        .unwrap();
+    let mut phys_rds = sparks_core::storage::NewObservation::new(
+        sparks_proto::new_uuid_v7(),
+        now - chrono::Duration::minutes(2),
+        "rds",
+    );
+    phys_rds.band = "fm".into();
+    phys_rds.freq_hz = Some(97_900_000);
+    phys_rds.site_tag = Some("phx".into());
+    phys_rds.source = "physical".into();
+    phys_rds.snr_db = Some(24.5);
+    storage.insert_observation(&phys_rds).await.unwrap();
+
+    let mut virt_rds = sparks_core::storage::NewObservation::new(
+        sparks_proto::new_uuid_v7(),
+        now - chrono::Duration::minutes(1),
+        "rds",
+    );
+    virt_rds.band = "fm".into();
+    virt_rds.freq_hz = Some(99_900_000);
+    virt_rds.site_tag = Some("phx".into());
+    virt_rds.source = "virtual".into();
+    virt_rds.snr_db = Some(30.0);
+    storage.insert_observation(&virt_rds).await.unwrap();
+
+    sqlx::raw_sql(include_str!(
+        "../migrations/0006_directory_verified_backfill.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let prof = storage.directory_get("fm:phx-test").await.unwrap().unwrap();
+    let kupd = prof
+        .channels
+        .iter()
+        .find(|c| c.freq_hz == 97_900_000)
+        .unwrap();
+    let virt_ch = prof
+        .channels
+        .iter()
+        .find(|c| c.freq_hz == 99_900_000)
+        .unwrap();
+    assert!(kupd.verified_at.is_some());
+    assert_eq!(kupd.last_heard_snr_db, Some(24.5));
+    assert!(virt_ch.verified_at.is_none());
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}

@@ -474,6 +474,11 @@ pub fn tool_definitions() -> Vec<Value> {
              RF-derived text only ever appears inside untrusted_rf_content.",
             READ,
             {
+                let kind_enum: Vec<&str> = OBSERVATION_KINDS
+                    .iter()
+                    .copied()
+                    .chain(crate::sightings::KINDS.iter().copied())
+                    .collect();
                 let mut s = json!({
                 "type": "object",
                 "properties": {
@@ -483,7 +488,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "to": time.clone(),
                     "since_minutes": { "type": "integer", "default": 1440 },
                     "q": { "type": "string", "description": "full-text search over transcripts and decoded text" },
-                    "kind": { "type": "string", "enum": OBSERVATION_KINDS, "description": "observation kind (view=raw); alias for sighting_kind when view=sightings" },
+                    "kind": { "type": "string", "enum": kind_enum, "description": "observation kind (view=raw); alias for sighting_kind when view=sightings" },
                     "sighting_kind": { "type": "string", "enum": crate::sightings::KINDS },
                     "status": { "type": "string", "enum": crate::sightings::STATUSES, "description": "view=sightings only" },
                     "callsign": { "type": "string", "description": "matches adsb_anomaly observations and ADS-B tracks" },
@@ -4459,6 +4464,17 @@ pub(crate) mod tests {
         for t in list["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object");
         }
+        let qt = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "query_take")
+            .unwrap();
+        let kind_enum = qt["inputSchema"]["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(kind_enum.iter().any(|v| v == "packet"));
+        assert!(kind_enum.iter().any(|v| v == "flight"));
     }
 
     #[tokio::test]
