@@ -1,17 +1,67 @@
-# Non-privileged USB passthrough overlay for live RTL-SDR hardware (Blog V4 / Nooelec).
-# Usage: RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) docker compose -f docker-compose.yml -f docker-compose.hw.yml up --build
+# Non-privileged USB passthrough + multi-node hybrid overlay for live RTL-SDR hardware.
+# Runs:
+#   - sparks-node          (node-phx-local):    physical Blog V4 (phx-v4-01) + 1 local discone stub (phx-sim-01)
+#   - sparks-node-roof-sim (node-phx-roof-sim): second independent node simulating a remote Raspberry Pi roof
+#                                               1090 MHz collinear (phx-roof-sim-01). Stop this service once your
+#                                               real Raspberry Pi connects via deploy/pi-node/docker-compose.pi.yml.
+#
+# Usage:
+#   RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
+#     docker compose -f docker-compose.yml -f docker-compose.hw.yml up --build -d
+#
+# To accept remote Raspberry Pi nodes over LAN/Tailscale:
+#   SPARKS_GRPC_BIND=0.0.0.0 SPARKS_NODE_TOKEN=<secret> RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
+#     docker compose -f docker-compose.yml -f docker-compose.hw.yml up -d
 services:
+  sparks-core:
+    restart: unless-stopped
+    environment:
+      SPARKS_BOOTSTRAP_PROFILE: "${SPARKS_BOOTSTRAP_PROFILE:-phoenix}"
+      SPARKS_HOP_DWELL_SECS: "${SPARKS_HOP_DWELL_SECS:-25}"
+
   sparks-node:
+    restart: unless-stopped
     group_add:
       - "${RTLSDR_GID:-957}"
     device_cgroup_rules:
       - "c 189:* rwm"
+    environment:
+      RUST_LOG: info,sparks_node=debug
+      SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
+      SPARKS_VIRTUAL_STUBS: "${SPARKS_LOCAL_STUBS:-1}"
+      SPARKS_RECEIVER_CONFIG: /etc/sparks/receivers.json
+      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"
+      SPARKS_SITE_LON: "${SPARKS_SITE_LON:--112.0740}"
     volumes:
       - /dev/bus/usb:/dev/bus/usb
+      - ./config/receivers.example.json:/etc/sparks/receivers.json:ro
+      - ./data/corpus:/corpus:ro
     command:
       - run
       - --mode=hardware
-      - --node-id=node-phx-hw
+      - --node-id=node-phx-local
       - --site-tag=PHX
       - --core-url=http://sparks-core:50051
       - --gain-db=29.7
+
+  sparks-node-roof-sim:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.node
+    restart: unless-stopped
+    depends_on:
+      - sparks-core
+    environment:
+      RUST_LOG: info,sparks_node=debug
+      SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
+      SPARKS_VIRTUAL_STUBS: "1"
+      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"
+      SPARKS_SITE_LON: "${SPARKS_SITE_LON:--112.0740}"
+      SPARKS_RECEIVER_CONFIG: '{"SIM-01":{"receiver_id":"phx-roof-sim-01","antenna_desc":"Virtual Pi stub · Roof 1090 Collinear + SAW","filters":["saw_1090"],"supported_bands":["adsb"],"antenna_band_gain_db":{"adsb":8.0},"fixed_gain_table":{"adsb":42.1}}}'
+    command:
+      - run
+      - --mode=hardware
+      - --node-id=node-phx-roof-sim
+      - --site-tag=PHX
+      - --core-url=http://sparks-core:50051
+      - --gain-db=42.1

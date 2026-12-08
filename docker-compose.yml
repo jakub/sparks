@@ -52,10 +52,13 @@ services:
       SPARKS_WEB_DIR: /app/web
       SPARKS_PUBLIC_URL: http://127.0.0.1:8080
       SPARKS_ASR_URL: http://sparks-asr:8081
+      SPARKS_BOOTSTRAP_PROFILE: "${SPARKS_BOOTSTRAP_PROFILE:-none}"
+      SPARKS_HOP_DWELL_SECS: "${SPARKS_HOP_DWELL_SECS:-5}"
+      SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
       SPARKS_WEBHOOK_TARGETS: '{"local-sink":{"url":"http://127.0.0.1:8080/healthz","secret":"sparks-demo-hmac-secret"}}'
     ports:
       - "127.0.0.1:8080:8080"
-      - "127.0.0.1:50051:50051"
+      - "${SPARKS_GRPC_BIND:-127.0.0.1}:50051:50051"
     volumes:
       - blobs:/data/blobs
 
@@ -67,6 +70,7 @@ services:
       - sparks-core
     environment:
       RUST_LOG: info,sparks_node=debug
+      SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
     command:
       - run
       - --mode=virtual

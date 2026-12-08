@@ -1,0 +1,35 @@
+# Standalone remote Raspberry Pi (arm64/amd64) SPARKS edge node.
+# Connects outbound over LAN or Tailscale to sparks-core:50051 (no inbound ports needed on the Pi).
+#
+# Quick start on the Raspberry Pi:
+#   1. Run ./setup-pi.sh once (blacklists dvb_usb_rtl28xxu + installs udev rule for rtlsdr group)
+#   2. Edit receivers.pi.json with your dongle's EEPROM serial and roof antenna merits
+#   3. Copy .env.example or export SPARKS_CORE_URL & SPARKS_NODE_TOKEN, then run:
+#        RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) docker compose -f docker-compose.pi.yml up -d --build
+services:
+  sparks-node:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.node
+    image: sparks-node:local
+    restart: unless-stopped
+    group_add:
+      - "${RTLSDR_GID:-957}"
+    device_cgroup_rules:
+      - "c 189:* rwm"
+    environment:
+      RUST_LOG: "${RUST_LOG:-info,sparks_node=debug}"
+      SPARKS_CORE_URL: "${SPARKS_CORE_URL:?Set SPARKS_CORE_URL, e.g. http://100.x.y.z:50051 or http://192.168.1.50:50051}"
+      SPARKS_NODE_ID: "${SPARKS_NODE_ID:-node-phx-roof-pi}"
+      SPARKS_SITE_TAG: "${SPARKS_SITE_TAG:-PHX}"
+      SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
+      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"
+      SPARKS_SITE_LON: "${SPARKS_SITE_LON:--112.0740}"
+      SPARKS_RECEIVER_CONFIG: /etc/sparks/receivers.json
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+      - ./receivers.pi.json:/etc/sparks/receivers.json:ro
+    command:
+      - run
+      - --mode=hardware
+      - --gain-db=42.1

@@ -1,0 +1,38 @@
+{
+  "default": {
+    "receiver_id": "phx-roof-01",
+    "lat": 33.4484,
+    "lon": -112.0740,
+    "antenna_desc": "Roof antenna (Raspberry Pi node)",
+    "supported_bands": ["airband", "2m", "noaa", "fm", "70cm", "ism433", "ism915", "adsb"],
+    "antenna_band_gain_db": {
+      "adsb": 8.0,
+      "airband": 5.0,
+      "2m": 4.5,
+      "70cm": 4.5,
+      "noaa": 4.0,
+      "ism433": 3.5,
+      "fm": 2.0
+    },
+    "fixed_gain_table": {
+      "adsb": 42.1,
+      "airband": 29.7,
+      "2m": 32.8,
+      "noaa": 29.7,
+      "ism433": 32.8,
+      "fm": 19.7
+    }
+  },
+  "PHXROOF01": {
+    "receiver_id": "phx-roof-01",
+    "antenna_desc": "Roof 1090 MHz Collinear + SAW Filter",
+    "filters": ["saw_1090"],
+    "supported_bands": ["adsb"],
+    "antenna_band_gain_db": {
+      "adsb": 8.0
+    },
+    "fixed_gain_table": {
+      "adsb": 42.1
+    }
+  }
+}
