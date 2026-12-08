@@ -156,6 +156,7 @@ impl ReceiverProfile {
                 .map(|(k, v)| ((*k).into(), *v))
                 .collect(),
             is_virtual: id.is_virtual,
+            antenna_band_gain_db: std::collections::HashMap::new(),
         }
     }
 }

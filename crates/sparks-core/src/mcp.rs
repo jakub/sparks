@@ -297,10 +297,12 @@ pub fn tool_definitions() -> Vec<Value> {
                     "limit": { "type": "integer", "default": 50, "maximum": MAX_TAKE_LIMIT },
                     "view": {
                         "type": "string",
-                        "enum": ["raw", "sightings"],
+                        "enum": ["raw", "sightings", "baseline_diff"],
                         "default": "raw",
-                        "description": "raw returns atomic observations; sightings returns growing stateful sessions (flights, conversations, telemetry, triage, episodes)"
+                        "description": "raw returns atomic observations; sightings returns growing stateful sessions; baseline_diff compares recent occupancy against historical baseline to surface new or elevated emitters"
                     },
+                    "recent_minutes": { "type": "integer", "default": 15, "description": "view=baseline_diff only: recent window minutes" },
+                    "baseline_hours": { "type": "integer", "default": 24, "description": "view=baseline_diff only: historical baseline lookback hours" },
                     "status": { "type": "string", "enum": ["active", "closed"], "description": "view=sightings only: effective status filter" },
                     "sighting_id": {
                         "type": "string",
@@ -529,6 +531,7 @@ async fn call_tool(state: &AppState, params: &Value) -> Result<Value, RpcError> 
         .get("arguments")
         .filter(|a| a.is_object())
         .unwrap_or(&empty);
+    let summary = summarize_tool_args(args);
     let result = match name {
         "list_receivers" => list_receivers(state, args).await,
         "manage_directory" => manage_directory(state, args).await,
@@ -538,10 +541,16 @@ async fn call_tool(state: &AppState, params: &Value) -> Result<Value, RpcError> 
         "query_take" => query_take(state, args).await,
         "record_judgment" => record_judgment(state, args).await,
         "register_trigger" => register_trigger(state, args).await,
-        other => return Err(RpcError::new(-32602, format!("unknown tool: {other}"))),
+        other => {
+            state
+                .record_mcp_audit(other, &summary, false, "unknown_tool")
+                .await;
+            return Err(RpcError::new(-32602, format!("unknown tool: {other}")));
+        }
     };
     Ok(match result {
         Ok(out) => {
+            state.record_mcp_audit(name, &summary, true, "ok").await;
             let mut content = vec![
                 json!({ "type": "text", "text": serde_json::to_string_pretty(&out.structured).unwrap_or_default() }),
             ];
@@ -550,10 +559,63 @@ async fn call_tool(state: &AppState, params: &Value) -> Result<Value, RpcError> 
             }
             json!({ "content": content, "structuredContent": out.structured, "isError": false })
         }
-        Err(ToolError::Invalid(msg)) | Err(ToolError::Internal(msg)) => {
+        Err(ToolError::Invalid(msg)) => {
+            state
+                .record_mcp_audit(name, &summary, false, "invalid_argument")
+                .await;
+            json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
+        }
+        Err(ToolError::Internal(msg)) => {
+            state
+                .record_mcp_audit(name, &summary, false, "internal_error")
+                .await;
             json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
         }
     })
+}
+
+fn summarize_tool_args(args: &Value) -> String {
+    const PRIORITY_KEYS: &[&str] = &[
+        "action",
+        "name",
+        "view",
+        "band",
+        "freq_hz",
+        "webhook_target",
+        "watch_id",
+        "sighting_id",
+        "dry_run",
+        "kind",
+    ];
+    let Some(obj) = args.as_object() else {
+        return String::new();
+    };
+    let render = |v: &Value| match v {
+        Value::String(s) => s.chars().take(40).collect(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Array(a) => format!("[{}]", a.len()),
+        Value::Object(_) => "{...}".into(),
+        Value::Null => "null".into(),
+    };
+    let mut parts = Vec::new();
+    for &k in PRIORITY_KEYS {
+        if let Some(v) = obj.get(k) {
+            parts.push(format!("{k}={}", render(v)));
+            if parts.len() >= 4 {
+                return parts.join(" · ");
+            }
+        }
+    }
+    for (k, v) in obj {
+        if !PRIORITY_KEYS.contains(&k.as_str()) {
+            parts.push(format!("{k}={}", render(v)));
+            if parts.len() >= 4 {
+                break;
+            }
+        }
+    }
+    parts.join(" · ")
 }
 
 async fn list_receivers(state: &AppState, args: &Value) -> ToolResult {
@@ -842,6 +904,7 @@ async fn create_watch(state: &AppState, args: &Value) -> ToolResult {
     for v in victims {
         state.persist_watch_plan(v).await;
     }
+    state.notify_fleet_changed("watch_created");
     let current = state
         .fleet
         .watch(watch.id)
@@ -969,6 +1032,9 @@ async fn manage_watch(state: &AppState, args: &Value) -> ToolResult {
         }
     }
     let current = state.fleet.watch(id);
+    if action != "inspect" {
+        state.notify_fleet_changed(format!("watch_{action}"));
+    }
     Ok(ToolOutput::json(json!({
         "watch_id": id,
         "action": action,
@@ -1186,7 +1252,12 @@ async fn query_take(state: &AppState, args: &Value) -> ToolResult {
     match args_str(args, "view") {
         None | Some("raw") if args_str(args, "sighting_id").is_none() => {}
         None | Some("raw") | Some("sightings") => return query_sightings(state, args).await,
-        Some(other) => return Err(invalid(format!("view '{other}' must be raw | sightings"))),
+        Some("baseline_diff") => return query_baseline_diff(state, args).await,
+        Some(other) => {
+            return Err(invalid(format!(
+                "view '{other}' must be raw | sightings | baseline_diff"
+            )));
+        }
     }
     let q = take_query_from_args(args)?;
     let rows = state.storage.query_take(&q).await?;
@@ -1203,6 +1274,41 @@ async fn query_take(state: &AppState, args: &Value) -> ToolResult {
         "filters": q,
         "dashboard_url": dashboard_url(&state.config.public_url, "take", &q),
         "observations": observations,
+    })))
+}
+
+async fn query_baseline_diff(state: &AppState, args: &Value) -> ToolResult {
+    let now = Utc::now();
+    let recent_minutes = args_i64(args, "recent_minutes")
+        .unwrap_or(15)
+        .clamp(1, 24 * 60);
+    let baseline_hours = args_i64(args, "baseline_hours")
+        .unwrap_or(24)
+        .clamp(1, 24 * 14);
+    let limit = args_i64(args, "limit").unwrap_or(25).clamp(1, 200) as usize;
+    let band = args_str(args, "band");
+    let recent_from = now - Duration::minutes(recent_minutes);
+    let baseline_from = recent_from - Duration::hours(baseline_hours);
+    let anomalies = state
+        .storage
+        .baseline_diff(&crate::storage::BaselineDiffQuery {
+            band,
+            recent_from,
+            recent_to: now,
+            baseline_from,
+            min_delta_occ_pct: 10.0,
+            min_delta_db: 6.0,
+            limit,
+        })
+        .await?;
+    Ok(ToolOutput::json(json!({
+        "view": "baseline_diff",
+        "band": band,
+        "recent_from": recent_from,
+        "recent_to": now,
+        "baseline_from": baseline_from,
+        "count": anomalies.len(),
+        "anomalies": anomalies,
     })))
 }
 
@@ -1289,6 +1395,7 @@ async fn register_trigger(state: &AppState, args: &Value) -> ToolResult {
         created_at: Utc::now(),
     };
     state.storage.insert_trigger(&trigger).await?;
+    state.notify_fleet_changed("trigger_registered");
     Ok(ToolOutput::json(json!({
         "trigger": trigger,
         "delivery": "HMAC-SHA256 signed POST (X-Sparks-Signature: sha256=...) to the operator-configured URL for this target ID",

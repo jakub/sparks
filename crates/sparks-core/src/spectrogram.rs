@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
 use crate::storage::SpectrumTile;
@@ -266,6 +268,131 @@ pub fn features(tiles: &[SpectrumTile], freq_hz: u64, bw_hz: u32) -> RfFeatures 
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BaselineAnomaly {
+    pub band: String,
+    pub freq_hz: i64,
+    pub bin_width_hz: i32,
+    pub recent_occ_pct: f32,
+    pub baseline_occ_pct: f32,
+    pub delta_occ_pct: f32,
+    pub recent_p95_db: f32,
+    pub baseline_p95_db: Option<f32>,
+    pub delta_p95_db: Option<f32>,
+    pub recent_tiles: usize,
+    pub baseline_tiles: usize,
+    pub status: &'static str,
+}
+
+#[derive(Default)]
+struct BinAccum {
+    occ_sum: f64,
+    p95_sum: f64,
+    count: usize,
+    bin_width_hz: i32,
+}
+
+fn accumulate_bins(tiles: &[SpectrumTile]) -> BTreeMap<(String, i64), BinAccum> {
+    let mut map: BTreeMap<(String, i64), BinAccum> = BTreeMap::new();
+    for tile in tiles {
+        let bw = i64::from(tile.bin_width_hz);
+        if bw <= 0 {
+            continue;
+        }
+        let n = tile.occ_pct.len().min(tile.p95_db_x10.len());
+        if n == 0 {
+            continue;
+        }
+        let (lo, _) = tile.span_hz();
+        // Snap bin centers onto a consistent 25 kHz grid (or tile bin width if coarser)
+        // so tiles with slightly shifted centers still compare cleanly.
+        let grid = bw.max(25_000);
+        for i in 0..n {
+            let center = lo + i as i64 * bw + bw / 2;
+            let bucket = (center / grid) * grid;
+            let entry = map.entry((tile.band.clone(), bucket)).or_default();
+            entry.occ_sum += f64::from(tile.occ_pct[i]);
+            entry.p95_sum += f64::from(tile.p95_db_x10[i]) / 10.0;
+            entry.count += 1;
+            if entry.bin_width_hz == 0 {
+                entry.bin_width_hz = grid as i32;
+            }
+        }
+    }
+    map
+}
+
+/// Compare recent spectrum occupancy and p95 power against a historical baseline window
+/// to flag newly active emitters or elevated channels.
+pub fn compute_baseline_diff(
+    recent: &[SpectrumTile],
+    baseline: &[SpectrumTile],
+    min_delta_occ_pct: f32,
+    min_delta_db: f32,
+    limit: usize,
+) -> Vec<BaselineAnomaly> {
+    if recent.is_empty() || baseline.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let rec_map = accumulate_bins(recent);
+    let base_map = accumulate_bins(baseline);
+
+    let mut out = Vec::new();
+    for ((band, freq_hz), r) in rec_map {
+        if r.count == 0 {
+            continue;
+        }
+        let recent_occ = (r.occ_sum / r.count as f64) as f32;
+        let recent_p95 = (r.p95_sum / r.count as f64) as f32;
+        let Some(b) = base_map
+            .get(&(band.clone(), freq_hz))
+            .filter(|b| b.count > 0)
+        else {
+            // Do not fabricate a "new_emitter" when the baseline never sampled this frequency bucket.
+            continue;
+        };
+        let base_occ = (b.occ_sum / b.count as f64) as f32;
+        let base_p95 = (b.p95_sum / b.count as f64) as f32;
+        let delta_occ = recent_occ - base_occ;
+        let delta_db = recent_p95 - base_p95;
+        let status = if base_occ < 2.0 && recent_occ >= min_delta_occ_pct {
+            "new_emitter"
+        } else if delta_occ >= min_delta_occ_pct || (recent_occ >= 5.0 && delta_db >= min_delta_db)
+        {
+            "elevated"
+        } else {
+            continue;
+        };
+        out.push(BaselineAnomaly {
+            band,
+            freq_hz,
+            bin_width_hz: r.bin_width_hz,
+            recent_occ_pct: (recent_occ * 10.0).round() / 10.0,
+            baseline_occ_pct: (base_occ * 10.0).round() / 10.0,
+            delta_occ_pct: (delta_occ * 10.0).round() / 10.0,
+            recent_p95_db: (recent_p95 * 10.0).round() / 10.0,
+            baseline_p95_db: Some((base_p95 * 10.0).round() / 10.0),
+            delta_p95_db: Some((delta_db * 10.0).round() / 10.0),
+            recent_tiles: r.count,
+            baseline_tiles: b.count,
+            status,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.delta_occ_pct
+            .total_cmp(&a.delta_occ_pct)
+            .then_with(|| {
+                b.delta_p95_db
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.delta_p95_db.unwrap_or(0.0))
+            })
+            .then_with(|| a.freq_hz.cmp(&b.freq_hz))
+    });
+    out.truncate(limit);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +587,24 @@ mod tests {
         assert_eq!(f.occupied_bw_hz, Some(40_000));
         assert!(f.resolution_limited);
         assert_eq!(f.modulation_hint, "unclassified (coarse PSD tile)");
+    }
+
+    #[test]
+    fn baseline_diff_flags_new_and_elevated_channels() {
+        let base_quiet = coarse_tile(&[]);
+        let mut base_steady = coarse_tile(&[127, 128]);
+        base_steady.occ_pct[127] = 50;
+        base_steady.occ_pct[128] = 50;
+
+        let mut rec = coarse_tile(&[127, 128, 160]);
+        rec.occ_pct[127] = 52;
+        rec.occ_pct[128] = 52;
+        rec.occ_pct[160] = 65;
+        rec.p95_db_x10[160] = -420;
+
+        let anomalies = compute_baseline_diff(&[rec], &[base_quiet, base_steady], 15.0, 8.0, 10);
+        assert!(!anomalies.is_empty());
+        assert_eq!(anomalies[0].status, "new_emitter");
+        assert!(anomalies[0].delta_occ_pct >= 20.0);
     }
 }

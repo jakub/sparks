@@ -663,6 +663,27 @@ pub struct TriggerRecord {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BaselineDiffQuery<'a> {
+    pub band: Option<&'a str>,
+    pub recent_from: DateTime<Utc>,
+    pub recent_to: DateTime<Utc>,
+    pub baseline_from: DateTime<Utc>,
+    pub min_delta_occ_pct: f32,
+    pub min_delta_db: f32,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct McpAuditRecord {
+    pub id: i64,
+    pub ts: DateTime<Utc>,
+    pub tool_name: String,
+    pub args_summary: String,
+    pub ok: bool,
+    pub outcome: String,
+}
+
 fn like_pattern(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('%');
@@ -1290,6 +1311,88 @@ impl Storage {
         .bind(enabled_only)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    pub async fn heatmap_recent(
+        &self,
+        band: Option<&str>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<SpectrumTile>> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, observed_secs, gain_db, \
+             p50_db_x10, p95_db_x10, max_db_x10, occ_pct FROM spectrum_bins WHERE ts >= ",
+        );
+        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        if let Some(band) = band.filter(|b| !b.is_empty() && *b != "all") {
+            qb.push(" AND band = ").push_bind(band.to_string());
+        }
+        qb.push(" ORDER BY ts DESC LIMIT ")
+            .push_bind(limit.clamp(1, 5_000));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    pub async fn insert_mcp_audit(
+        &self,
+        tool_name: &str,
+        args_summary: &str,
+        ok: bool,
+        outcome: &str,
+    ) -> Result<()> {
+        let clean = |s: &str| -> String { s.chars().filter(|&c| c != '\0').take(240).collect() };
+        sqlx::query(
+            "INSERT INTO mcp_audit_log (tool_name, args_summary, ok, outcome) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(clean(tool_name))
+        .bind(clean(args_summary))
+        .bind(ok)
+        .bind(clean(outcome))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn prune_mcp_audit(&self, keep_latest: i64) -> Result<u64> {
+        let res = sqlx::query(
+            "DELETE FROM mcp_audit_log WHERE id < COALESCE(( \
+                SELECT id FROM mcp_audit_log ORDER BY id DESC OFFSET $1 LIMIT 1 \
+             ), 0)",
+        )
+        .bind(keep_latest.max(100))
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_mcp_audit(&self, limit: i64) -> Result<Vec<McpAuditRecord>> {
+        Ok(sqlx::query_as(
+            "SELECT id, ts, tool_name, args_summary, ok, outcome FROM mcp_audit_log \
+             ORDER BY ts DESC, id DESC LIMIT $1",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn baseline_diff(
+        &self,
+        q: &BaselineDiffQuery<'_>,
+    ) -> Result<Vec<crate::spectrogram::BaselineAnomaly>> {
+        let recent = self
+            .heatmap_recent(q.band, q.recent_from, q.recent_to, 2_500)
+            .await?;
+        let baseline = self
+            .heatmap_recent(q.band, q.baseline_from, q.recent_from, 5_000)
+            .await?;
+        Ok(crate::spectrogram::compute_baseline_diff(
+            &recent,
+            &baseline,
+            q.min_delta_occ_pct,
+            q.min_delta_db,
+            q.limit.clamp(1, 200),
+        ))
     }
 }
 
@@ -2339,10 +2442,16 @@ impl PartitionMaintainer {
     }
 
     pub async fn run_once(&self, now: DateTime<Utc>) -> Result<MaintenanceReport> {
-        Ok(MaintenanceReport {
-            created: self.ensure_partitions(now).await?,
-            detached: self.detach_expired(now).await?,
-        })
+        let created = self.ensure_partitions(now).await?;
+        let detached = self.detach_expired(now).await?;
+        let _ = sqlx::query(
+            "DELETE FROM mcp_audit_log WHERE id < COALESCE(( \
+                SELECT id FROM mcp_audit_log ORDER BY id DESC OFFSET 10000 LIMIT 1 \
+             ), 0)",
+        )
+        .execute(&self.pool)
+        .await;
+        Ok(MaintenanceReport { created, detached })
     }
 
     pub fn spawn(self, every: std::time::Duration) -> tokio::task::JoinHandle<()> {

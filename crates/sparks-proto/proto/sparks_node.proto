@@ -50,6 +50,9 @@ message ReceiverCapabilities {
   int32 ppm = 16;
   map<string, float> fixed_gain_table = 17;
   bool is_virtual = 18;
+  // Relative per-band antenna merit in dB (e.g. {"2m": 6.0, "airband": 1.0}).
+  // Higher values bias the scheduler to assign matching band workloads here first.
+  map<string, float> antenna_band_gain_db = 19;
 }
 
 message TapSpec {

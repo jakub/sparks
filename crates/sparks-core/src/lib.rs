@@ -1,4 +1,5 @@
 pub mod asr;
+pub mod bootstrap;
 pub mod grpc;
 pub mod http_api;
 pub mod ingest;

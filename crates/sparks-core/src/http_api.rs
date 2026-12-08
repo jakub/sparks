@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use axum::Json;
@@ -6,16 +7,18 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::mcp;
-use crate::state::AppState;
+use crate::state::{AppState, StreamEvent};
 use crate::storage::{AdsbTrackPoint, SightingQuery, StorageError, TakeQuery, validate_blob_key};
 use crate::views::{
     ObservationView, UNTRUSTED_NOTICE, observation_view, sighting_detail_view, sighting_view,
@@ -166,10 +169,26 @@ pub fn sighting_query(p: SightingParams) -> ApiResult<SightingQuery> {
     Ok(q)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct AuditParams {
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BaselineDiffParams {
+    pub band: Option<String>,
+    pub recent_minutes: Option<i64>,
+    pub baseline_hours: Option<i64>,
+    pub limit: Option<usize>,
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/v1/fleet", get(fleet))
+        .route("/api/v1/stream", get(stream))
+        .route("/api/v1/audit", get(audit))
+        .route("/api/v1/baseline-diff", get(baseline_diff))
         .route("/api/v1/heatmap", get(heatmap))
         .route("/api/v1/take", get(take))
         .route("/api/v1/sightings", get(sightings))
@@ -201,12 +220,106 @@ async fn healthz(State(state): State<AppState>) -> Response {
 async fn fleet(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let (nodes, receivers) = state.fleet.snapshot();
     let triggers = state.storage.list_triggers(false).await?;
+    let fleet_generation: u64 = receivers
+        .iter()
+        .filter_map(|r| r.status.as_ref().map(|s| s.receiver_generation))
+        .sum();
     Ok(Json(json!({
+        "fleet_generation": fleet_generation,
         "nodes": nodes,
         "receivers": receivers,
         "watches": state.fleet.watches(),
         "triggers": triggers,
         "webhook_targets": state.webhooks.target_ids(),
+    })))
+}
+
+async fn stream(
+    State(state): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = state.subscribe();
+    let mut shutdown = state.shutdown_rx();
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                _ = async { let _ = shutdown.wait_for(|&stopped| stopped).await; } => break,
+                msg = rx.recv() => msg,
+            };
+            let event = match next {
+                Ok(ev) => {
+                    let name = match &ev {
+                        StreamEvent::FleetChanged { .. } => "fleet_changed",
+                        StreamEvent::SightingUpdated { .. } => "sighting_updated",
+                        StreamEvent::AuditLogged { .. } => "audit_logged",
+                    };
+                    match serde_json::to_string(&ev) {
+                        Ok(data) => Event::default().event(name).data(data),
+                        Err(_) => continue,
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let resync = json!({ "type": "resync", "ts": Utc::now() });
+                    Event::default().event("resync").data(resync.to_string())
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if tx.send(Ok(event)).await.is_err() {
+                break;
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(out_rx)).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+async fn audit(
+    State(state): State<AppState>,
+    Query(p): Query<AuditParams>,
+) -> ApiResult<Json<Value>> {
+    let entries = state
+        .storage
+        .list_mcp_audit(p.limit.unwrap_or(40).clamp(1, 200))
+        .await?;
+    Ok(Json(json!({
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "count": entries.len(),
+        "entries": entries,
+    })))
+}
+
+async fn baseline_diff(
+    State(state): State<AppState>,
+    Query(p): Query<BaselineDiffParams>,
+) -> ApiResult<Json<Value>> {
+    let now = Utc::now();
+    let recent_minutes = p.recent_minutes.unwrap_or(15).clamp(1, 24 * 60);
+    let baseline_hours = p.baseline_hours.unwrap_or(24).clamp(1, 24 * 14);
+    let limit = p.limit.unwrap_or(25).clamp(1, 200);
+    let recent_from = now - Duration::minutes(recent_minutes);
+    let baseline_from = recent_from - Duration::hours(baseline_hours);
+    let anomalies = state
+        .storage
+        .baseline_diff(&crate::storage::BaselineDiffQuery {
+            band: p.band.as_deref(),
+            recent_from,
+            recent_to: now,
+            baseline_from,
+            min_delta_occ_pct: 10.0,
+            min_delta_db: 6.0,
+            limit,
+        })
+        .await?;
+    Ok(Json(json!({
+        "band": p.band,
+        "recent_from": recent_from,
+        "recent_to": now,
+        "baseline_from": baseline_from,
+        "count": anomalies.len(),
+        "anomalies": anomalies,
     })))
 }
 

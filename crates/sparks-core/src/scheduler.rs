@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -398,6 +398,32 @@ pub fn band_compatible(caps: &pb::ReceiverCapabilities, band: Option<&str>) -> b
     }
 }
 
+pub fn antenna_merit_db(caps: &pb::ReceiverCapabilities, bands: &[&str]) -> f32 {
+    if bands.is_empty() || caps.antenna_band_gain_db.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for b in bands {
+        let key = named_band(b).map_or(*b, |nb| nb.tag);
+        let gain = caps
+            .antenna_band_gain_db
+            .get(key)
+            .or_else(|| caps.antenna_band_gain_db.get(*b))
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        sum += gain;
+    }
+    sum / bands.len() as f32
+}
+
+fn merit_sort_key(gain_db: f32) -> i32 {
+    if !gain_db.is_finite() {
+        return 0;
+    }
+    -(gain_db.clamp(-50.0, 50.0) * 100.0).round() as i32
+}
+
 #[derive(Debug, Clone)]
 struct Candidate {
     receiver: usize,
@@ -525,7 +551,7 @@ fn greedy_cover(cands: &[Candidate], universe: u128, distinct: bool) -> Option<V
             .iter()
             .enumerate()
             .filter(|(_, c)| c.mask & p != 0 && !(distinct && used.contains(&c.receiver)))
-            .max_by_key(|(_, c)| popcount(c.mask & uncovered))?;
+            .max_by_key(|(i, c)| (popcount(c.mask & uncovered), std::cmp::Reverse(*i)))?;
         chosen.push(best.0);
         used.insert(best.1.receiver);
         uncovered &= !best.1.mask;
@@ -710,11 +736,56 @@ impl<'a> Planner<'a> {
                 .is_ok()
     }
 
+    fn req_bands(&self) -> Vec<&str> {
+        let mut req_bands: Vec<&str> = Vec::new();
+        if let Some(b) = self.req.band.filter(|s| !s.trim().is_empty()) {
+            req_bands.push(b);
+        } else {
+            for &ti in &self.order {
+                if let Some(nb) = band_for_freq(self.req.targets[ti].freq_hz)
+                    && !req_bands.contains(&nb.tag)
+                {
+                    req_bands.push(nb.tag);
+                }
+            }
+        }
+        req_bands
+    }
+
+    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (i32, usize, bool) {
+        let c = &self.receivers[ri].caps;
+        let spec = if c.supported_bands.is_empty() {
+            usize::MAX
+        } else {
+            c.supported_bands.len()
+        };
+        (
+            merit_sort_key(antenna_merit_db(c, bands)),
+            spec,
+            c.is_virtual,
+        )
+    }
+
     fn build_candidates(&mut self) {
+        let req_bands = self.req_bands();
+        let mut rx_order: Vec<usize> = (0..self.geoms.len())
+            .filter(|&ri| self.geoms[ri].is_some())
+            .collect();
+        rx_order.sort_by(|&a, &b| {
+            self.rx_merit_key(a, &req_bands)
+                .cmp(&self.rx_merit_key(b, &req_bands))
+                .then_with(|| {
+                    self.receivers[a]
+                        .caps
+                        .receiver_id
+                        .cmp(&self.receivers[b].caps.receiver_id)
+                })
+        });
+
         let mut seen: HashSet<(usize, u128)> = HashSet::new();
         let mut out = Vec::new();
-        for (ri, g) in self.geoms.iter().enumerate() {
-            let Some(g) = g else { continue };
+        for ri in rx_order {
+            let Some(g) = &self.geoms[ri] else { continue };
             for bit in 0..self.order.len() {
                 for left in g.candidate_lefts(self.target(bit)) {
                     if !self.span_allowed(g, left) {
@@ -816,6 +887,7 @@ impl<'a> Planner<'a> {
             .map(|c| (c.receiver, c.left, c.mask & universe))
             .collect();
         if prefer_free {
+            let req_bands = self.req_bands();
             let mut rank: Vec<usize> = (0..self.receivers.len())
                 .filter(|&ri| self.geoms[ri].is_some())
                 .collect();
@@ -823,6 +895,7 @@ impl<'a> Planner<'a> {
                 (
                     !self.is_free(ri),
                     self.receivers[ri].busy.as_ref().map(|b| b.priority),
+                    self.rx_merit_key(ri, &req_bands),
                     ri,
                 )
             });
@@ -881,13 +954,32 @@ impl<'a> Planner<'a> {
             let g = self.geoms[c.receiver].expect("geometry");
             let center = c.left + g.width / 2;
             let mask = c.mask & universe;
+            let win_bands: Vec<&str> = self
+                .req
+                .band
+                .filter(|s| !s.trim().is_empty())
+                .into_iter()
+                .chain((0..self.order.len()).filter_map(|bit| {
+                    if mask & (1u128 << bit) != 0 {
+                        band_for_freq(self.target(bit).freq_hz).map(|b| b.tag)
+                    } else {
+                        None
+                    }
+                }))
+                .collect();
             let best = free
                 .iter()
                 .filter_map(|&ri| {
                     self.compatible_left(ri, center, mask)
                         .map(|left| (ri, left))
                 })
-                .min_by_key(|(ri, _)| (groups.get(ri).map_or(0, Vec::len), *ri))
+                .min_by_key(|(ri, _)| {
+                    (
+                        groups.get(ri).map_or(0, Vec::len),
+                        self.rx_merit_key(*ri, &win_bands),
+                        *ri,
+                    )
+                })
                 .unwrap_or((c.receiver, c.left));
             groups.entry(best.0).or_default().push((best.1, mask));
         }
@@ -1323,6 +1415,7 @@ pub struct ReceiverInfo {
     pub lon: f64,
     pub tuner_model: String,
     pub antenna_desc: String,
+    pub antenna_band_gain_db: BTreeMap<String, f32>,
     pub supported_bands: Vec<String>,
     pub filters: Vec<String>,
     pub freq_min_hz: u64,
@@ -1586,6 +1679,14 @@ impl FleetState {
             .spec
             .band
             .clone()
+            .or_else(|| {
+                window
+                    .targets
+                    .iter()
+                    .filter_map(|&i| ws.watch.spec.targets.get(i))
+                    .find_map(|t| band_for_freq(t.freq_hz))
+                    .map(|b| b.tag.to_string())
+            })
             .or_else(|| band_for_freq(window.center_freq_hz).map(|b| b.tag.to_string()))
             .unwrap_or_default();
         let taps = window
@@ -1745,7 +1846,18 @@ impl FleetState {
                     }),
             })
             .collect();
-        v.sort_by(|a, b| a.caps.receiver_id.cmp(&b.caps.receiver_id));
+        let specialization = |r: &ReceiverView| {
+            if r.caps.supported_bands.is_empty() {
+                usize::MAX
+            } else {
+                r.caps.supported_bands.len()
+            }
+        };
+        v.sort_by(|a, b| {
+            specialization(a)
+                .cmp(&specialization(b))
+                .then_with(|| a.caps.receiver_id.cmp(&b.caps.receiver_id))
+        });
         v
     }
 
@@ -2148,9 +2260,19 @@ impl FleetState {
                     })
                 })
                 .collect();
+            let win_band = band.as_deref().or_else(|| {
+                window
+                    .targets
+                    .iter()
+                    .filter_map(|&t| targets.get(t))
+                    .find_map(|t| band_for_freq(t.freq_hz))
+                    .map(|b| b.tag)
+            });
+            let cover_bands: Vec<&str> = win_band.into_iter().collect();
             floats.sort_by_key(|f| {
                 (
                     f.assignment.as_ref().map(|fa| fa.priority),
+                    merit_sort_key(antenna_merit_db(&f.caps, &cover_bands)),
                     f.caps.receiver_id.clone(),
                 )
             });
@@ -2285,6 +2407,12 @@ impl FleetState {
                     lon: r.caps.lon,
                     tuner_model: r.caps.tuner_model.clone(),
                     antenna_desc: r.caps.antenna_desc.clone(),
+                    antenna_band_gain_db: r
+                        .caps
+                        .antenna_band_gain_db
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect(),
                     supported_bands: r.caps.supported_bands.clone(),
                     filters: r.caps.filters.clone(),
                     freq_min_hz: r.caps.freq_min_hz,
@@ -2903,5 +3031,148 @@ mod tests {
             receivers[0].assignment.as_ref().unwrap().watch_id,
             survey.id
         );
+    }
+
+    #[test]
+    fn antenna_band_merit_routes_workloads_to_best_aerial_with_discone_fallback() {
+        let mut sdr_discone = caps(
+            "sdr-4-discone",
+            &["airband", "2m", "noaa", "ism433"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        sdr_discone.antenna_desc = "Wideband discone".into();
+        sdr_discone.antenna_band_gain_db = HashMap::from([
+            ("airband".into(), 1.5),
+            ("2m".into(), 0.5),
+            ("ism433".into(), 1.5),
+        ]);
+
+        let mut sdr_2m = caps(
+            "sdr-3-2m",
+            &["airband", "2m", "noaa"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        sdr_2m.antenna_desc = "High-gain 2m J-pole".into();
+        sdr_2m.antenna_band_gain_db = HashMap::from([
+            ("2m".into(), 6.0),
+            ("noaa".into(), 2.5),
+            ("airband".into(), 0.0),
+        ]);
+
+        let views = vec![view(sdr_discone.clone(), None), view(sdr_2m.clone(), None)];
+        let policy = BandPolicy::default_rx_only();
+
+        let ham_targets = vec![Target {
+            label: "2m Calling".into(),
+            freq_hz: 146_520_000,
+            bw_hz: 12_500,
+            mode: TapMode::Nfm,
+            dynamic_energy: false,
+        }];
+        let ham_plan = plan_coverage(
+            &req(
+                &ham_targets,
+                Some("2m"),
+                Priority::P2,
+                ContentionPolicy::Fail,
+            ),
+            &views,
+            &policy,
+        );
+        assert_eq!(ham_plan.status, PlanStatus::Ok);
+        assert_eq!(ham_plan.windows[0].receiver_id, "sdr-3-2m");
+
+        let air_targets = vec![chan("Approach", 119.2)];
+        let air_plan = plan_coverage(
+            &req(
+                &air_targets,
+                Some("airband"),
+                Priority::P2,
+                ContentionPolicy::Fail,
+            ),
+            &views,
+            &policy,
+        );
+        assert_eq!(air_plan.status, PlanStatus::Ok);
+        assert_eq!(air_plan.windows[0].receiver_id, "sdr-4-discone");
+
+        // When the 2m aerial is busy on a P3 watch, ham:2m cleanly falls back to the discone.
+        let busy_views = vec![
+            view(sdr_discone, None),
+            view(sdr_2m, Some((sparks_proto::new_uuid_v7(), Priority::P3))),
+        ];
+        let fallback = plan_coverage(
+            &req(
+                &ham_targets,
+                Some("2m"),
+                Priority::P2,
+                ContentionPolicy::Fail,
+            ),
+            &busy_views,
+            &policy,
+        );
+        assert_eq!(fallback.status, PlanStatus::Ok);
+        assert_eq!(fallback.windows[0].receiver_id, "sdr-4-discone");
+
+        // Verify hop planning through FleetState::plan_watch honors antenna merit even when
+        // a narrower receiver has lower antenna merit than a wider receiver.
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(8);
+        let mut narrow_low = caps(
+            "sdr-narrow",
+            &["airband"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        narrow_low.antenna_band_gain_db = HashMap::from([("airband".into(), 0.0)]);
+        let mut wide_high = caps(
+            "sdr-wide-air",
+            &["airband", "2m", "noaa"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        wide_high.antenna_band_gain_db = HashMap::from([("airband".into(), 6.0)]);
+        fleet.connect_node(&snapshot(vec![narrow_low, wide_high]), tx);
+
+        // 3 targets spaced 3 MHz apart require 3 distinct 2 MHz windows across 2 receivers (hop plan).
+        let hop_watch = Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "air-hop".into(),
+            priority: Priority::P2,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::BandWatch,
+                band: Some("airband".into()),
+                profile: None,
+                site_tag: None,
+                targets: vec![
+                    chan("118.2", 118.2),
+                    chan("121.2", 121.2),
+                    chan("124.2", 124.2),
+                ],
+                on_contention: ContentionPolicy::Hop,
+            },
+            created_at: Utc::now(),
+        };
+        let hop_plan = fleet.plan_watch(&hop_watch);
+        assert_eq!(hop_plan.status, PlanStatus::Degraded);
+        let high_count = hop_plan
+            .windows
+            .iter()
+            .filter(|w| w.receiver_id == "sdr-wide-air")
+            .count();
+        let low_count = hop_plan
+            .windows
+            .iter()
+            .filter(|w| w.receiver_id == "sdr-narrow")
+            .count();
+        assert_eq!(high_count, 2);
+        assert_eq!(low_count, 1);
     }
 }

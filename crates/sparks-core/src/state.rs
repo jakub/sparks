@@ -3,9 +3,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sparks_proto::UntrustedRfContent;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::asr::AsrClient;
@@ -15,12 +17,32 @@ use crate::storage::{Storage, TriggerRecord, WatchRecord};
 use crate::views::UNTRUSTED_NOTICE;
 
 pub const TRIGGER_COOLDOWN: Duration = Duration::from_secs(600);
+const SIGHTING_NOTIFY_COALESCE: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
     pub public_url: String,
     pub mcp_token: Option<String>,
     pub web_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamEvent {
+    FleetChanged {
+        reason: String,
+        ts: DateTime<Utc>,
+    },
+    SightingUpdated {
+        sighting_id: Uuid,
+        kind: String,
+        ts: DateTime<Utc>,
+    },
+    AuditLogged {
+        tool: String,
+        ok: bool,
+        ts: DateTime<Utc>,
+    },
 }
 
 #[derive(Clone)]
@@ -32,6 +54,9 @@ pub struct AppState {
     pub asr: Arc<AsrClient>,
     pub config: Arc<CoreConfig>,
     cooldowns: Arc<Mutex<HashMap<(Uuid, String), Instant>>>,
+    sighting_notify: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    events: broadcast::Sender<StreamEvent>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +104,8 @@ impl AppState {
         asr: AsrClient,
         config: CoreConfig,
     ) -> Self {
+        let (events, _) = broadcast::channel(256);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             storage,
             fleet,
@@ -87,7 +114,78 @@ impl AppState {
             asr: Arc::new(asr),
             config: Arc::new(config),
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            sighting_notify: Arc::new(Mutex::new(HashMap::new())),
+            events,
+            shutdown_tx,
         }
+    }
+
+    pub fn publish(&self, event: StreamEvent) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<StreamEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn notify_fleet_changed(&self, reason: impl Into<String>) {
+        self.publish(StreamEvent::FleetChanged {
+            reason: reason.into(),
+            ts: Utc::now(),
+        });
+    }
+
+    pub fn notify_sighting_updated(&self, sighting_id: Uuid, kind: impl Into<String>) {
+        let now = Instant::now();
+        let mut recent = self
+            .sighting_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if recent.len() > 1_024 {
+            recent.retain(|_, at| now.duration_since(*at) < SIGHTING_NOTIFY_COALESCE);
+        }
+        if recent
+            .get(&sighting_id)
+            .is_some_and(|at| now.duration_since(*at) < SIGHTING_NOTIFY_COALESCE)
+        {
+            return;
+        }
+        recent.insert(sighting_id, now);
+        drop(recent);
+        self.publish(StreamEvent::SightingUpdated {
+            sighting_id,
+            kind: kind.into(),
+            ts: Utc::now(),
+        });
+    }
+
+    pub async fn record_mcp_audit(
+        &self,
+        tool_name: &str,
+        args_summary: &str,
+        ok: bool,
+        outcome: &str,
+    ) {
+        if let Err(err) = self
+            .storage
+            .insert_mcp_audit(tool_name, args_summary, ok, outcome)
+            .await
+        {
+            tracing::warn!(tool = tool_name, error = %err, "mcp audit insert failed");
+        }
+        self.publish(StreamEvent::AuditLogged {
+            tool: tool_name.to_string(),
+            ok,
+            ts: Utc::now(),
+        });
     }
 
     pub fn orbit(&self) -> std::sync::MutexGuard<'_, OrbitDetector> {

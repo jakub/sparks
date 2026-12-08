@@ -84,6 +84,7 @@ impl NodeControl for NodeControlService {
         tracing::info!(%node_id, receivers = snapshot.receivers.len(), "node connected");
         dispatch(outbound).await;
         self.persist_plans().await;
+        self.state.notify_fleet_changed("node_connected");
 
         let svc = self.clone();
         tokio::spawn(async move {
@@ -97,31 +98,41 @@ impl NodeControl for NodeControlService {
                     }
                 };
                 let fleet = &svc.state.fleet;
-                let outbound = match event.payload {
+                let (reason, outbound) = match event.payload {
                     Some(pb::node_event::Payload::Snapshot(s)) if s.node_id == node_id => {
                         let (_, out) = fleet.connect_node(&s, tx.clone());
-                        out
+                        (Some("snapshot"), out)
                     }
                     Some(pb::node_event::Payload::Snapshot(_)) => {
                         tracing::warn!(%node_id, "ignoring snapshot for a different node_id");
-                        Vec::new()
+                        (None, Vec::new())
                     }
-                    Some(pb::node_event::Payload::Status(s)) => fleet.apply_status(&node_id, s),
+                    Some(pb::node_event::Payload::Status(s)) => {
+                        let out = fleet.apply_status(&node_id, s);
+                        (Some("status"), out)
+                    }
                     Some(pb::node_event::Payload::HoldChange(h)) => {
-                        fleet.handle_hold_change(&node_id, &h)
+                        (Some("hold_change"), fleet.handle_hold_change(&node_id, &h))
                     }
                     Some(pb::node_event::Payload::CommandResult(r)) => {
                         fleet.apply_command_result(&node_id, &r);
-                        Vec::new()
+                        (Some("command_result"), Vec::new())
                     }
-                    None => Vec::new(),
+                    None => (None, Vec::new()),
                 };
+                let dispatched = !outbound.is_empty();
                 dispatch(outbound).await;
+                if let Some(r) = reason
+                    && (dispatched || r != "status")
+                {
+                    svc.state.notify_fleet_changed(r);
+                }
             }
             let outbound = svc.state.fleet.disconnect_node(&node_id, conn_id);
             tracing::info!(%node_id, "node disconnected");
             dispatch(outbound).await;
             svc.persist_plans().await;
+            svc.state.notify_fleet_changed("node_disconnected");
         });
 
         let stream = ReceiverStream::new(rx).map(Ok::<_, Status>);
@@ -277,13 +288,15 @@ impl NodeControl for NodeControlService {
                     .add_bundle_members(b, &[(obs.ts, obs.id, "reflex_capture")])
                     .await?;
             }
-            self.state
+            let triage_id = self
+                .state
                 .storage
                 .record_triage_sighting_iq(
                     &obs.to_row(),
                     metadata.get("features").unwrap_or(&Value::Null),
                 )
                 .await?;
+            self.state.notify_sighting_updated(triage_id, "triage");
             Ok::<_, crate::storage::StorageError>(())
         };
         db.await.map_err(status_from_storage)?;

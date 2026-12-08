@@ -51,15 +51,29 @@ pub fn device_hint(decoded: Option<&Value>) -> String {
     let Some(Value::Object(m)) = decoded else {
         return String::new();
     };
-    ["model", "id", "channel"]
+    let primary: Vec<String> = ["model", "id", "channel"]
         .iter()
         .filter_map(|k| m.get(*k))
         .map(|v| match v {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         })
-        .collect::<Vec<_>>()
-        .join("|")
+        .collect();
+    if !primary.is_empty() {
+        return primary.join("|");
+    }
+    // FM RDS (`redsea`) packets identify stations by 16-bit PI code (strictly 4 hex digits).
+    if let Some(pi) = m.get("pi").and_then(Value::as_str) {
+        let trimmed = pi.trim();
+        let hex = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return format!("rds:{}", hex.to_ascii_uppercase());
+        }
+    }
+    String::new()
 }
 
 fn item_event_id(item: &pb::TelemetryItem) -> String {
@@ -211,7 +225,8 @@ impl Ingestor {
                 .add_bundle_members(bundle, &[(obs.ts, obs.id, "reflex_audio")])
                 .await?;
         }
-        self.state
+        let sighting_id = self
+            .state
             .storage
             .record_voice_sighting(
                 &obs.to_row(),
@@ -220,6 +235,8 @@ impl Ingestor {
                 &clip.label,
             )
             .await?;
+        self.state
+            .notify_sighting_updated(sighting_id, "conversation");
         if let Some(text) = transcript.as_ref().and_then(|t| t.text.as_deref()) {
             if let Err(err) = self
                 .state
@@ -272,7 +289,8 @@ impl Ingestor {
         let point = AdsbTrackPoint::from_pb(&frame)
             .ok_or_else(|| IngestError::Invalid("malformed ADS-B frame".into()))?;
         if self.state.storage.insert_adsb_point(&point).await? {
-            self.state.storage.record_flight_sighting(&point).await?;
+            let sighting_id = self.state.storage.record_flight_sighting(&point).await?;
+            self.state.notify_sighting_updated(sighting_id, "flight");
         }
         let events = self.state.orbit().ingest(point.clone());
         for event in events {
@@ -346,7 +364,8 @@ impl Ingestor {
             m.insert("linked_observations".into(), json!(recent.len()));
         }
         let recent_ids: Vec<Uuid> = recent.iter().map(|o| o.id).collect();
-        self.state
+        let ep_id = self
+            .state
             .storage
             .record_episode_sighting(
                 bundle,
@@ -357,6 +376,7 @@ impl Ingestor {
                 &recent_ids,
             )
             .await?;
+        self.state.notify_sighting_updated(ep_id, "episode");
         tracing::info!(icao = %a.icao_hex, turns = a.turns, bbox_km = a.bbox_km, %bundle, "ADS-B orbit anomaly");
 
         self.reflex_capture("airband", bundle, a.detected_at).await;
@@ -459,6 +479,9 @@ impl Ingestor {
                 outbound.push(out);
             }
         }
+        if !outbound.is_empty() {
+            self.state.notify_fleet_changed("reflex_capture");
+        }
         dispatch(outbound).await;
     }
 
@@ -496,10 +519,12 @@ impl Ingestor {
         });
         obs.untrusted_rf_text = opt_str(&p.untrusted_text);
         self.state.storage.insert_observation(&obs).await?;
-        self.state
+        let sighting_id = self
+            .state
             .storage
             .record_telemetry_sighting(&obs.to_row(), &p.decoder, &hint)
             .await?;
+        self.state.notify_sighting_updated(sighting_id, "telemetry");
         Ok(())
     }
 

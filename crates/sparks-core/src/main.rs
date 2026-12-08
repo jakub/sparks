@@ -7,9 +7,10 @@ use anyhow::Context;
 use chrono::Utc;
 use clap::Parser;
 use sparks_core::asr::AsrClient;
+use sparks_core::bootstrap::apply_bootstrap_profile;
 use sparks_core::grpc::NodeControlService;
 use sparks_core::orbit::{ExclusionPolygon, OrbitConfig, OrbitDetector, WebhookDispatcher};
-use sparks_core::scheduler::{FleetState, dispatch};
+use sparks_core::scheduler::{FleetState, FleetTiming, dispatch};
 use sparks_core::state::{AppState, CoreConfig};
 use sparks_core::storage::{BlobStore, PartitionMaintainer, RetentionPolicy, Storage};
 use sparks_proto::BandPolicy;
@@ -52,6 +53,10 @@ struct Args {
     retain_observation_days: u32,
     #[arg(long, env = "SPARKS_RETAIN_ADSB_DAYS", default_value_t = 14)]
     retain_adsb_days: u32,
+    #[arg(long, env = "SPARKS_BOOTSTRAP_PROFILE", default_value = "none")]
+    bootstrap_profile: String,
+    #[arg(long, env = "SPARKS_HOP_DWELL_SECS", default_value_t = 5)]
+    hop_dwell_secs: u64,
 }
 
 #[tokio::main]
@@ -104,9 +109,16 @@ async fn main() -> anyhow::Result<()> {
         Some(raw) => serde_json::from_str(raw).context("parsing SPARKS_AIRPORT_EXCLUSIONS")?,
         None => Vec::new(),
     };
+    let timing = FleetTiming {
+        hop_dwell: Duration::from_secs(args.hop_dwell_secs.clamp(2, 300)),
+        ..FleetTiming::default()
+    };
     let state = AppState::new(
         storage,
-        Arc::new(FleetState::new(BandPolicy::default_rx_only())),
+        Arc::new(FleetState::with_timing(
+            BandPolicy::default_rx_only(),
+            timing,
+        )),
         OrbitDetector::new(OrbitConfig {
             exclusions,
             ..OrbitConfig::default()
@@ -120,8 +132,13 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     let restored = state.restore_watches().await?;
+    let seeded = apply_bootstrap_profile(&state, &args.bootstrap_profile).await?;
     tracing::info!(
         restored,
+        seeded_profiles = seeded.profiles_seeded,
+        seeded_triggers = seeded.triggers_seeded,
+        seeded_watches = seeded.watches_seeded,
+        hop_dwell_secs = args.hop_dwell_secs,
         webhook_targets = ?state.webhooks.target_ids(),
         asr = state.asr.enabled(),
         mcp_auth = state.config.mcp_token.is_some(),
@@ -135,7 +152,12 @@ async fn main() -> anyhow::Result<()> {
         loop {
             interval.tick().await;
             ticks += 1;
-            dispatch(ticker.fleet.hop_tick(std::time::Instant::now())).await;
+            let outbound = ticker.fleet.hop_tick(std::time::Instant::now());
+            let moved = !outbound.is_empty();
+            dispatch(outbound).await;
+            if moved {
+                ticker.notify_fleet_changed("hop_tick");
+            }
             if ticks.is_multiple_of(60) {
                 ticker.orbit().prune(Utc::now());
             }
@@ -144,10 +166,18 @@ async fn main() -> anyhow::Result<()> {
 
     let grpc = NodeControlService::new(state.clone()).into_server();
     let grpc_addr = args.grpc_addr;
+    let shutdown_state = state.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        shutdown_state.signal_shutdown();
+    });
+    let mut grpc_shutdown = state.shutdown_rx();
     let grpc_task = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(grpc)
-            .serve_with_shutdown(grpc_addr, shutdown_signal())
+            .serve_with_shutdown(grpc_addr, async move {
+                let _ = grpc_shutdown.wait_for(|&stopped| stopped).await;
+            })
             .await
     });
     tracing::info!(%grpc_addr, "gRPC NodeControl listening");
@@ -156,8 +186,11 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("binding HTTP")?;
     tracing::info!(http_addr = %args.http_addr, public_url = %args.public_url, "HTTP API, dashboard and MCP listening");
+    let mut http_shutdown = state.shutdown_rx();
     axum::serve(listener, sparks_core::http_api::router(state))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            let _ = http_shutdown.wait_for(|&stopped| stopped).await;
+        })
         .await?;
     grpc_task.await??;
     Ok(())

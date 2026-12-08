@@ -1,0 +1,348 @@
+use chrono::Utc;
+use serde_json::json;
+
+use crate::scheduler::{
+    ContentionPolicy, Priority, TapMode, Target, Watch, WatchKind, WatchSpec, WatchStatus,
+};
+use crate::state::{AppState, watch_to_record};
+use crate::storage::{DirectoryChannelInput, DirectoryProfileInput, TriggerRecord};
+
+#[derive(Debug, Default, Clone)]
+pub struct BootstrapReport {
+    pub profiles_seeded: usize,
+    pub triggers_seeded: usize,
+    pub watches_seeded: usize,
+}
+
+fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
+    vec![
+        DirectoryProfileInput {
+            name: "airband:kphx".into(),
+            site_tag: Some("PHX".into()),
+            description: "Phoenix Sky Harbor International (KPHX) VHF AM tower & approach".into(),
+            channels: vec![
+                DirectoryChannelInput {
+                    freq_hz: 118_700_000,
+                    bw_hz: 25_000,
+                    mode: "am".into(),
+                    label: "KPHX Tower South".into(),
+                    source_uri: Some("faa:kphx".into()),
+                },
+                DirectoryChannelInput {
+                    freq_hz: 119_200_000,
+                    bw_hz: 25_000,
+                    mode: "am".into(),
+                    label: "Phoenix Approach".into(),
+                    source_uri: Some("faa:kphx".into()),
+                },
+                DirectoryChannelInput {
+                    freq_hz: 120_900_000,
+                    bw_hz: 25_000,
+                    mode: "am".into(),
+                    label: "KPHX Tower North".into(),
+                    source_uri: Some("faa:kphx".into()),
+                },
+            ],
+        },
+        DirectoryProfileInput {
+            name: "noaa:phx".into(),
+            site_tag: Some("PHX".into()),
+            description: "NOAA Weather Radio KEC94 Phoenix (South Mountain)".into(),
+            channels: vec![DirectoryChannelInput {
+                freq_hz: 162_550_000,
+                bw_hz: 25_000,
+                mode: "nfm".into(),
+                label: "NOAA WX KEC94".into(),
+                source_uri: Some("noaa:kec94".into()),
+            }],
+        },
+        DirectoryProfileInput {
+            name: "ham:phx_2m".into(),
+            site_tag: Some("PHX".into()),
+            description: "Phoenix metro 2-meter FM simplex calling and W7ARA repeater".into(),
+            channels: vec![
+                DirectoryChannelInput {
+                    freq_hz: 146_520_000,
+                    bw_hz: 12_500,
+                    mode: "nfm".into(),
+                    label: "2m National Calling".into(),
+                    source_uri: Some("arrl:2m".into()),
+                },
+                DirectoryChannelInput {
+                    freq_hz: 146_940_000,
+                    bw_hz: 12_500,
+                    mode: "nfm".into(),
+                    label: "W7ARA Repeater".into(),
+                    source_uri: Some("repeaterbook:phx".into()),
+                },
+            ],
+        },
+        DirectoryProfileInput {
+            name: "fm:phx".into(),
+            site_tag: Some("PHX".into()),
+            description: "Phoenix broadcast FM stations monitored for RDS telemetry".into(),
+            channels: vec![DirectoryChannelInput {
+                freq_hz: 98_700_000,
+                bw_hz: 200_000,
+                mode: "wfm_mpx".into(),
+                label: "KMVP 98.7 FM RDS".into(),
+                source_uri: Some("fcc:phx-fm".into()),
+            }],
+        },
+        DirectoryProfileInput {
+            name: "ism:433".into(),
+            site_tag: Some("PHX".into()),
+            description: "433.92 MHz ISM telemetry band (weather stations, TPMS, sensors)".into(),
+            channels: vec![DirectoryChannelInput {
+                freq_hz: 433_920_000,
+                bw_hz: 250_000,
+                mode: "raw_iq".into(),
+                label: "ISM 433.92 MHz".into(),
+                source_uri: Some("ism:433".into()),
+            }],
+        },
+        DirectoryProfileInput {
+            name: "adsb:phx".into(),
+            site_tag: Some("PHX".into()),
+            description: "1090 MHz Mode-S Extended Squitter ADS-B aviation tracks".into(),
+            channels: vec![DirectoryChannelInput {
+                freq_hz: 1_090_000_000,
+                bw_hz: 2_000_000,
+                mode: "raw_adsb".into(),
+                label: "1090 MHz ADS-B".into(),
+                source_uri: Some("icao:adsb".into()),
+            }],
+        },
+    ]
+}
+
+fn phoenix_default_watches() -> Vec<Watch> {
+    let now = Utc::now();
+    vec![
+        Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "adsb:phx".into(),
+            priority: Priority::P3,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::Pinned,
+                band: Some("adsb".into()),
+                profile: Some("adsb:phx".into()),
+                site_tag: Some("PHX".into()),
+                targets: vec![Target {
+                    label: "1090 MHz ADS-B".into(),
+                    freq_hz: 1_090_000_000,
+                    bw_hz: 2_000_000,
+                    mode: TapMode::RawAdsb,
+                    dynamic_energy: false,
+                }],
+                on_contention: ContentionPolicy::Hop,
+            },
+            created_at: now,
+        },
+        Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "airband:kphx".into(),
+            priority: Priority::P3,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::Profile,
+                band: Some("airband".into()),
+                profile: Some("airband:kphx".into()),
+                site_tag: Some("PHX".into()),
+                targets: vec![
+                    Target {
+                        label: "KPHX Tower South".into(),
+                        freq_hz: 118_700_000,
+                        bw_hz: 25_000,
+                        mode: TapMode::Am,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "Phoenix Approach".into(),
+                        freq_hz: 119_200_000,
+                        bw_hz: 25_000,
+                        mode: TapMode::Am,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "KPHX Tower North".into(),
+                        freq_hz: 120_900_000,
+                        bw_hz: 25_000,
+                        mode: TapMode::Am,
+                        dynamic_energy: false,
+                    },
+                ],
+                on_contention: ContentionPolicy::Hop,
+            },
+            created_at: now,
+        },
+        Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "phx:live-patrol".into(),
+            priority: Priority::P2,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::BandWatch,
+                band: None,
+                profile: None,
+                site_tag: Some("PHX".into()),
+                targets: vec![
+                    Target {
+                        label: "NOAA WX KEC94".into(),
+                        freq_hz: 162_550_000,
+                        bw_hz: 25_000,
+                        mode: TapMode::Nfm,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "KMVP 98.7 FM RDS".into(),
+                        freq_hz: 98_700_000,
+                        bw_hz: 200_000,
+                        mode: TapMode::WfmMpx,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "Phoenix Approach".into(),
+                        freq_hz: 119_200_000,
+                        bw_hz: 25_000,
+                        mode: TapMode::Am,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "KPHX Tower South".into(),
+                        freq_hz: 118_700_000,
+                        bw_hz: 25_000,
+                        mode: TapMode::Am,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "2m National Calling".into(),
+                        freq_hz: 146_520_000,
+                        bw_hz: 12_500,
+                        mode: TapMode::Nfm,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "ISM 433.92 MHz".into(),
+                        freq_hz: 433_920_000,
+                        bw_hz: 250_000,
+                        mode: TapMode::RawIq,
+                        dynamic_energy: false,
+                    },
+                    Target {
+                        label: "1090 MHz ADS-B".into(),
+                        freq_hz: 1_090_000_000,
+                        bw_hz: 2_000_000,
+                        mode: TapMode::RawAdsb,
+                        dynamic_energy: false,
+                    },
+                ],
+                on_contention: ContentionPolicy::Hop,
+            },
+            created_at: now,
+        },
+    ]
+}
+
+/// Idempotently seeds directory profiles, allowlisted triggers, and default watches
+/// when starting a fresh observatory with `--bootstrap-profile=phoenix`.
+pub async fn apply_bootstrap_profile(
+    state: &AppState,
+    profile: &str,
+) -> anyhow::Result<BootstrapReport> {
+    let mut report = BootstrapReport::default();
+    let name = profile.trim().to_ascii_lowercase();
+    if name.is_empty() || name == "none" {
+        return Ok(report);
+    }
+    if name != "phoenix" {
+        anyhow::bail!("unknown bootstrap profile '{profile}' (expected 'phoenix' or 'none')");
+    }
+
+    let existing_profiles = state.storage.directory_list().await?;
+    if existing_profiles.is_empty() {
+        for p in phoenix_directory_profiles() {
+            state
+                .storage
+                .directory_upsert(&p, "bootstrap:phoenix")
+                .await?;
+            report.profiles_seeded += 1;
+        }
+    }
+
+    let existing_triggers = state.storage.list_triggers(false).await?;
+    if existing_triggers.is_empty() {
+        if state
+            .webhooks
+            .target_ids()
+            .iter()
+            .any(|t| t == "local-sink")
+        {
+            let now = Utc::now();
+            let triggers = [
+                TriggerRecord {
+                    id: sparks_proto::new_uuid_v7(),
+                    name: "KPHX Orbit Reflex".into(),
+                    kind: "adsb_orbit".into(),
+                    filter: json!({}),
+                    webhook_target: "local-sink".into(),
+                    reflex_capture: true,
+                    enabled: true,
+                    created_at: now,
+                },
+                TriggerRecord {
+                    id: sparks_proto::new_uuid_v7(),
+                    name: "Airband Voice Watch".into(),
+                    kind: "keyword".into(),
+                    filter: json!({ "band": "airband", "keywords": ["orbit", "emergency", "mayday"] }),
+                    webhook_target: "local-sink".into(),
+                    reflex_capture: false,
+                    enabled: true,
+                    created_at: now,
+                },
+            ];
+            for t in triggers {
+                state.storage.insert_trigger(&t).await?;
+                report.triggers_seeded += 1;
+            }
+        } else {
+            tracing::info!(
+                "bootstrap skipped trigger seeding: no 'local-sink' webhook target configured"
+            );
+        }
+    }
+
+    // Include stopped watches so stopping all seeded watches does not resurrect them on restart.
+    let existing_watches = state.storage.list_watches(true).await?;
+    if existing_watches.is_empty() {
+        for watch in phoenix_default_watches() {
+            let plan = state.fleet.plan_watch(&watch);
+            state
+                .storage
+                .insert_watch(&watch_to_record(&watch, &plan))
+                .await?;
+            state.fleet.restore_watch(watch);
+            report.watches_seeded += 1;
+        }
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phoenix_profiles_and_watches_are_valid() {
+        for p in phoenix_directory_profiles() {
+            p.validate().expect("profile valid");
+        }
+        let watches = phoenix_default_watches();
+        assert_eq!(watches.len(), 3);
+        assert!(watches.iter().any(|w| w.name == "phx:live-patrol"));
+        assert!(watches.iter().any(|w| w.name == "airband:kphx"));
+        assert!(watches.iter().any(|w| w.name == "adsb:phx"));
+    }
+}
