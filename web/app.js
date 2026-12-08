@@ -1,1245 +1,1957 @@
-'use strict';
 (() => {
-  const $ = (s, r = document) => r.querySelector(s);
-  const arr = (x) => (Array.isArray(x) ? x : []);
-  const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
-  const str = (x) => (typeof x === 'string' ? x : x == null ? '' : String(x));
-  const obj = (x) => (x && typeof x === 'object' && !Array.isArray(x) ? x : {});
-  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  'use strict';
 
-  const BANDS = ['all', 'airband', 'ham_2m', 'adsb', 'noaa', 'ism_433'];
-  const KINDS = ['all', 'voice', 'adsb_anomaly', 'capture', 'ism_packet'];
-  const WINDOWS = { '15m': 9e5, '1h': 36e5, '6h': 216e5, '24h': 864e5 };
-  const METRICS = { p50: 'p50_db_x10', p95: 'p95_db_x10', max: 'max_db_x10' };
-  const REFRESH_MS = 5000;
-  const DIR_EVERY = 6;
-  const FETCH_TIMEOUT_MS = 9000;
-  const MAX_ROWS = 400;
-  const HOME = { lat: 33.4342, lon: -112.0116, tag: 'KPHX' };
-  const BAND_COLOR = { airband: '#5ec8e5', ham_2m: '#9bd65c', adsb: '#e6c75a', noaa: '#7aa7ff', ism_433: '#e8955a' };
-  const KIND_COLOR = { voice: '#5ec8e5', adsb_anomaly: '#ff5a4f', capture: '#7aa7ff', ism_packet: '#e8955a' };
-  const OTHER = '#6b7683';
-  const BAND_RANGES = [
-    ['airband', 108e6, 137e6], ['noaa', 137e6, 138e6], ['ham_2m', 144e6, 148e6],
-    ['noaa', 162.39e6, 162.56e6], ['ism_433', 433e6, 435e6], ['adsb', 1089e6, 1091e6],
+  const $ = s => document.querySelector(s);
+  const all = s => [...document.querySelectorAll(s)];
+
+  const RANGES = [
+    { key: '15m', mins: 15 },
+    { key: '1h', mins: 60 },
+    { key: '6h', mins: 360 },
+    { key: '24h', mins: 1440 },
+    { key: '7d', mins: 10080 },
   ];
 
-  const MAGMA = ['#000004', '#100b2e', '#2c115f', '#51127c', '#721f81', '#932b80', '#b73779', '#d8456c', '#f1605d', '#fc8961', '#feb078', '#fed799', '#fcfdbf'];
-  const LUT = (() => {
-    const rgb = MAGMA.map((c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)));
-    const out = new Uint8ClampedArray(256 * 3);
-    for (let k = 0; k < 256; k++) {
-      const p = (k / 255) * (rgb.length - 1);
-      const i = Math.min(rgb.length - 2, Math.floor(p));
-      const f = p - i;
-      for (let c = 0; c < 3; c++) out[k * 3 + c] = rgb[i][c] + (rgb[i + 1][c] - rgb[i][c]) * f;
-    }
-    return out;
-  })();
+  const KINDS = [
+    { key: '', label: 'All' },
+    { key: 'episode', label: 'Episodes' },
+    { key: 'flight', label: 'Flights' },
+    { key: 'conversation', label: 'Conversations' },
+    { key: 'triage', label: 'Triage' },
+    { key: 'telemetry', label: 'Telemetry' },
+  ];
 
-  const state = {
-    band: 'all', kind: 'all', q: '', win: '1h', from: null, to: null, bundle: '',
-    tab: 'take', metric: 'p50', auto: true,
-    range: { from: Date.now() - WINDOWS['1h'], to: Date.now() },
-    data: { fleet: null, heat: null, take: null, adsb: null, dir: null },
-    errors: {}, selIcao: null, tick: 0, lastOk: 0, latency: 0,
+  const KIND_LABELS = {
+    episode: 'Episode',
+    flight: 'Flight',
+    conversation: 'Conversation',
+    triage: 'Triage',
+    telemetry: 'Telemetry',
   };
 
-  // ---------- dom helpers ----------
-  function h(tag, props, ...kids) {
-    const el = document.createElement(tag);
-    if (props) {
-      for (const [k, v] of Object.entries(props)) {
-        if (v == null || v === false) continue;
-        if (k === 'class') el.className = v;
-        else if (k === 'text') el.textContent = v;
-        else if (k === 'style') el.style.cssText = v;
-        else if (k === 'dataset') Object.assign(el.dataset, v);
-        else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
-        else el.setAttribute(k, v === true ? '' : v);
+  const ICONS = {
+    episode: '<circle cx="7" cy="7" r="4"/><circle cx="13" cy="13" r="4"/>',
+    flight: '<path d="m10 2 2 6 6 4v2l-7-2v4l2 2-3-1-3 1 2-2v-4l-7 2v-2l6-4z"/>',
+    conversation: '<path d="M2 10h2l2-5 3 11 3-13 3 10 2-3h2"/>',
+    triage: '<path d="M2 16h16M3 13l4-2 3-8 3 8 4 2"/>',
+    telemetry: '<path d="M3 16h14M5 13V9m4 4V5m4 8V7m4 6V3"/>',
+  };
+
+  // Matches command-like prompt injection patterns in untrusted over-the-air RF text.
+  const INJECTION_RE = /(register_trigger|manage_directory|create_watch|webhook_target|ignore (all )?previous instructions|system prompt)/i;
+  const DETAIL_CACHE_MAX = 48;
+  const DETAIL_CACHE_TTL_MS = 30_000;
+
+  const state = {
+    mode: 0, // 0 = Sightings, 1 = Missions & Fleet
+    rangeKey: '1h',
+    kindFilter: '',
+    hwOnly: false,
+    q: '',
+    brush: null, // [startMs, endMs] | null
+    histBaseMs: Date.now() - 3600_000,
+    histSpanMs: 3600_000,
+    sightings: [],
+    sightingsError: null,
+    selectedId: null,
+    renderedDetailId: null,
+    detailCache: new Map(), // id -> { data, fetchedAt }
+    detailReqSeq: 0,
+    fleet: null,
+    directory: [],
+    audit: [],
+    baselineDiff: [],
+    fleetDigest: '',
+    heatmapBand: 'all',
+    heatmapTiles: [],
+    fleetView: 'map', // 'map' | 'list'
+    topoFocus: null, // { kind: 'sdr'|'mission', id: string } | null
+    topoObserver: null,
+    sse: null,
+    sseHadError: false,
+    sseBackoffMs: 2000,
+    sseState: 'connecting',
+    audio: null,
+    visibleIds: [],
+  };
+
+  // ── Utilities ──────────────────────────────────────────────────────────
+  function esc(v) {
+    return String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtMHz(hz, digits = 3) {
+    if (!Number.isFinite(Number(hz)) || Number(hz) <= 0) return '—';
+    return (Number(hz) / 1e6).toFixed(digits) + ' MHz';
+  }
+
+  function fmtClock(isoOrMs) {
+    const d = new Date(isoOrMs);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+
+  function fmtClockSec(isoOrMs) {
+    const d = new Date(isoOrMs);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  }
+
+  function fmtDur(secs) {
+    const s = Math.max(0, Math.round(Number(secs) || 0));
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm ' + String(s % 60).padStart(2, '0') + 's';
+    const h = Math.floor(m / 60);
+    return h + 'h ' + String(m % 60).padStart(2, '0') + 'm';
+  }
+
+  function fmtNum(v, digits = 1) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n.toFixed(digits) : '—';
+  }
+
+  function minMax(arr) {
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    return [min, max];
+  }
+
+  function rangeMins() {
+    return (RANGES.find(r => r.key === state.rangeKey) || RANGES[1]).mins;
+  }
+
+  function isSafeArtifactUrl(u) {
+    return typeof u === 'string' && u.startsWith('/api/v1/artifacts/');
+  }
+
+  function stopAudio() {
+    if (state.audio) {
+      try {
+        state.audio.pause();
+        state.audio.removeAttribute('src');
+        state.audio.load();
+      } catch (_) {}
+      state.audio = null;
+    }
+  }
+
+  function isAudioPlaying() {
+    return !!(state.audio && !state.audio.paused && !state.audio.ended);
+  }
+
+  function cacheGet(id) {
+    const entry = state.detailCache.get(id);
+    if (!entry) return null;
+    if (Date.now() - entry.fetchedAt > DETAIL_CACHE_TTL_MS) {
+      state.detailCache.delete(id);
+      return null;
+    }
+    return entry.data;
+  }
+
+  function cachePut(id, data) {
+    if (state.detailCache.has(id)) state.detailCache.delete(id);
+    state.detailCache.set(id, { data, fetchedAt: Date.now() });
+    while (state.detailCache.size > DETAIL_CACHE_MAX) {
+      const oldestKey = state.detailCache.keys().next().value;
+      state.detailCache.delete(oldestKey);
+    }
+  }
+
+  // Matches UntrustedRfContent { data_trust, source_kind, text } from sparks-proto.
+  function findEnvelope(envelopes, kind) {
+    return (envelopes || []).find(e => e && e.source_kind === kind) || null;
+  }
+
+  function envelopeTexts(envelopes) {
+    return (envelopes || [])
+      .map(e => (e && typeof e.text === 'string' ? e.text : ''))
+      .filter(Boolean);
+  }
+
+  function isVirtualReceiver(rxId) {
+    if (!rxId) return false;
+    if (state.fleet && Array.isArray(state.fleet.receivers)) {
+      const found = state.fleet.receivers.find(r => r.receiver_id === rxId);
+      if (found) return !!found.is_virtual;
+    }
+    return rxId.includes('-sim-') || rxId.includes('virtual');
+  }
+
+  function sightingIsVirtual(s) {
+    if (s.receiver_id) return isVirtualReceiver(s.receiver_id);
+    // If a sighting has no receiver_id (e.g. multi-receiver episode), keep it visible unless all fleet rx are virtual.
+    const rxs = state.fleet?.receivers || [];
+    return rxs.length > 0 && rxs.every(r => r.is_virtual);
+  }
+
+  function hasEmergencyOrQuarantine(s) {
+    const sum = s.summary || {};
+    if (sum.anomaly_kind === 'emergency_squawk') return true;
+    if (Array.isArray(sum.anomalies) && sum.anomalies.some(a => a && a.kind === 'emergency_squawk')) {
+      return true;
+    }
+    return envelopeTexts(s.untrusted_rf_content).some(t => INJECTION_RE.test(t));
+  }
+
+  function sightingSemanticClass(s) {
+    if (hasEmergencyOrQuarantine(s)) return 'quarantined';
+    if (s.kind === 'episode' || s.reflex_bundle_id) return 'episode';
+    return 'routine';
+  }
+
+  function sightingMetaLine(s) {
+    const sum = s.summary || {};
+    if (s.kind === 'episode') {
+      const n = s.item_count || 0;
+      const turns = sum.turns != null ? ` · ${fmtNum(sum.turns, 1)} turns` : '';
+      return `${n} linked item${n === 1 ? '' : 's'}${turns}`;
+    }
+    if (s.kind === 'flight') {
+      const csEnv = findEnvelope(s.untrusted_rf_content, 'adsb_callsign');
+      const cs = csEnv ? csEnv.text.trim() : '';
+      const alt = sum.latest_alt_ft != null ? `${Number(sum.latest_alt_ft).toLocaleString()} ft` : null;
+      const gs = sum.latest_gs_kt != null ? `${Math.round(sum.latest_gs_kt)} kt` : null;
+      const pts = s.item_count ? `${s.item_count} pos` : null;
+      return [cs || null, alt, gs, pts].filter(Boolean).join(' · ') || 'ADS-B track';
+    }
+    if (s.kind === 'conversation') {
+      const freq = s.freq_hz ? fmtMHz(s.freq_hz) : s.band;
+      const mode = sum.mode ? String(sum.mode).replace('DEMOD_MODE_', '') : '';
+      const turnCount = sum.turn_count ?? s.item_count ?? 0;
+      const turns = `${turnCount} turn${turnCount === 1 ? '' : 's'}`;
+      if (hasEmergencyOrQuarantine(s)) return `Untrusted payload · ${turns}`;
+      return [freq, mode, turns].filter(Boolean).join(' · ');
+    }
+    if (s.kind === 'triage') {
+      const stageMap = {
+        iq_complete: 'IQ complete',
+        coarse_pending: 'Coarse PSD',
+        artifact_only: 'Artifact capture',
+      };
+      const stage = stageMap[sum.stage] || sum.stage || 'Triage';
+      const mod = sum.modulation_hint || sum.iq_features?.modulation_hint || sum.coarse_triage?.modulation_hint || '';
+      return [stage, mod].filter(Boolean).join(' · ');
+    }
+    if (s.kind === 'telemetry') {
+      const freq = s.freq_hz ? fmtMHz(s.freq_hz) : s.band;
+      const dec = sum.decoder || 'decoder';
+      return `${freq} · ${dec} · ${s.item_count} burst${s.item_count === 1 ? '' : 's'}`;
+    }
+    return `${s.band || 'RF'} · ${s.item_count || 0} items`;
+  }
+
+  function renderTable(heads, rows) {
+    return (
+      '<div class="scroll"><table><thead><tr>' +
+      heads.map(h => `<th>${esc(h)}</th>`).join('') +
+      '</tr></thead><tbody>' +
+      rows.map(r => '<tr>' + r.map(c => `<td>${c}</td>`).join('') + '</tr>').join('') +
+      '</tbody></table></div>'
+    );
+  }
+
+  function renderSection(title, content) {
+    return `<section class="section"><h3>${esc(title)}</h3>${content}</section>`;
+  }
+
+  async function fetchJson(url) {
+    const resp = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return resp.json();
+  }
+
+  // ── Data Loading ───────────────────────────────────────────────────────
+  async function loadFleet(forceRender = false) {
+    try {
+      const [fleet, dir, audit, diff] = await Promise.all([
+        fetchJson('/api/v1/fleet'),
+        fetchJson('/api/v1/directory').catch(() => ({ profiles: [] })),
+        fetchJson('/api/v1/audit?limit=30').catch(() => ({ entries: [] })),
+        fetchJson('/api/v1/baseline-diff?recent_minutes=30&baseline_hours=24&limit=15').catch(() => ({ anomalies: [] })),
+      ]);
+      const digest = JSON.stringify({
+        g: fleet.fleet_generation,
+        r: fleet.receivers,
+        w: fleet.watches,
+        t: fleet.triggers,
+        d: dir.profiles?.length,
+        a: audit.entries?.[0]?.id,
+        ac: audit.entries?.length,
+        b: diff.anomalies?.length,
+      });
+
+      state.fleet = fleet;
+      state.directory = dir.profiles || [];
+      state.audit = audit.entries || [];
+      state.baselineDiff = diff.anomalies || [];
+
+      const site =
+        (fleet.nodes || []).find(n => n.site_tag)?.site_tag ||
+        (fleet.receivers || []).find(r => r.site_tag)?.site_tag ||
+        'PHX';
+      $('#site-tag').textContent = site.toUpperCase();
+
+      const hasVirtual = (fleet.receivers || []).some(r => r.is_virtual);
+      const hasPhysical = (fleet.receivers || []).some(r => !r.is_virtual);
+      $('#hw-filter').hidden = !(hasVirtual && hasPhysical);
+
+      updateMastheadStamp();
+      if (state.mode === 1 && (forceRender || digest !== state.fleetDigest)) {
+        state.fleetDigest = digest;
+        renderFleet();
+      }
+    } catch (err) {
+      console.warn('fleet load error:', err);
+    }
+  }
+
+  async function loadSightings() {
+    try {
+      const params = new URLSearchParams();
+      params.set('since_minutes', String(rangeMins()));
+      params.set('limit', '500');
+      const sRes = await fetchJson('/api/v1/sightings?' + params.toString());
+      state.sightings = sRes.sightings || [];
+      state.sightingsError = null;
+      updateMastheadStamp();
+      if (state.mode === 0) {
+        renderHist();
+        renderTimeline(false);
+      }
+    } catch (err) {
+      state.sightingsError = err.message || 'Could not reach /api/v1/sightings';
+      if (state.mode === 0) {
+        renderHist();
+        renderTimeline(false);
       }
     }
-    for (const c of kids.flat(Infinity)) {
-      if (c == null || c === false) continue;
-      el.append(c instanceof Node ? c : String(c));
-    }
-    return el;
-  }
-  const svgNS = 'http://www.w3.org/2000/svg';
-  function warnIcon() {
-    const s = document.createElementNS(svgNS, 'svg');
-    s.setAttribute('viewBox', '0 0 12 12');
-    s.setAttribute('aria-hidden', 'true');
-    const p = document.createElementNS(svgNS, 'path');
-    p.setAttribute('d', 'M6 1 11.5 10.8H.5Z M6 4.5v3 M6 8.8v.4');
-    p.setAttribute('fill', 'none');
-    p.setAttribute('stroke', 'currentColor');
-    p.setAttribute('stroke-width', '1.3');
-    p.setAttribute('stroke-linejoin', 'round');
-    s.append(p);
-    return s;
   }
 
-  function setEmpty(sel, msg, isErr) {
-    const el = $(sel);
-    if (!el) return;
-    if (!msg) { el.hidden = true; return; }
-    el.hidden = false;
-    el.textContent = msg;
-    el.classList.toggle('err', !!isErr);
-  }
-
-  function safe(label, fn) {
-    try { fn(); } catch (e) { console.warn(`[sparks] render ${label} failed`, e); }
-  }
-
-  // ---------- formatting ----------
-  function fmtMHz(hz) {
-    const v = num(hz);
-    if (v == null) return '—';
-    let s = (v / 1e6).toFixed(4);
-    if (s.endsWith('0')) s = s.slice(0, -1);
-    return s;
-  }
-  const pad = (n) => String(n).padStart(2, '0');
-  function toDate(iso) { const t = Date.parse(iso); return Number.isFinite(t) ? new Date(t) : null; }
-  function fmtTime(d, secs = true) {
-    if (!d) return '—';
-    return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}${secs ? ':' + pad(d.getUTCSeconds()) : ''}`;
-  }
-  function fmtDate(d) {
-    if (!d) return '';
-    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
-  }
-  function fmtAgo(ms) {
-    if (!Number.isFinite(ms)) return '';
-    const s = Math.max(0, Math.round(ms / 1000));
-    if (s < 60) return `${s}s ago`;
-    if (s < 3600) return `${Math.round(s / 60)}m ago`;
-    if (s < 86400) return `${Math.round(s / 3600)}h ago`;
-    return `${Math.round(s / 86400)}d ago`;
-  }
-  function fmtAlt(ft) {
-    const v = num(ft);
-    if (v == null) return '';
-    if (v >= 18000) return `FL${pad(Math.round(v / 100))}`;
-    return `${Math.round(v).toLocaleString('en-US')}ft`;
-  }
-  function bandOf(hz) {
-    const v = num(hz);
-    if (v == null) return '';
-    for (const [b, lo, hi] of BAND_RANGES) if (v >= lo && v < hi) return b;
-    return '';
-  }
-  function snrColor(db) {
-    const v = num(db);
-    if (v == null) return OTHER;
-    if (v >= 20) return '#3ddc84';
-    if (v >= 12) return '#9bd65c';
-    if (v >= 6) return '#f2a93b';
-    return '#ff5a4f';
-  }
-  function safeUrl(u) {
-    if (typeof u !== 'string' || !u) return null;
+  async function loadHeatmap(band) {
     try {
-      const url = new URL(u, location.href);
-      if (url.origin !== location.origin) return null;
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-      return url.pathname + url.search;
-    } catch { return null; }
-  }
-  function bandPill(b) {
-    const name = str(b) || 'unknown';
-    return h('span', { class: 'pill', style: `--c:${BAND_COLOR[name] || OTHER}`, text: name });
-  }
-
-  // ---------- url state ----------
-  function parseTs(s) {
-    if (!s) return null;
-    const t = Date.parse(s);
-    return Number.isFinite(t) ? t : null;
-  }
-  function readUrl() {
-    const p = new URLSearchParams(location.search);
-    if (BANDS.includes(p.get('band'))) state.band = p.get('band');
-    if (KINDS.includes(p.get('kind'))) state.kind = p.get('kind');
-    state.q = p.get('q') || '';
-    state.bundle = p.get('reflex_bundle_id') || '';
-    if (WINDOWS[p.get('window')]) state.win = p.get('window');
-    else if (state.bundle) state.win = '24h';
-    const f = parseTs(p.get('from'));
-    const t = parseTs(p.get('to'));
-    if (f != null && t != null && f < t) { state.from = f; state.to = t; state.win = null; }
-    if (p.get('tab') === 'directory') state.tab = 'directory';
-    if (METRICS[p.get('metric')]) state.metric = p.get('metric');
-    if (p.get('auto') === '0') state.auto = false;
-  }
-  function writeUrl() {
-    const p = new URLSearchParams();
-    if (state.band !== 'all') p.set('band', state.band);
-    if (state.kind !== 'all') p.set('kind', state.kind);
-    if (state.q) p.set('q', state.q);
-    if (state.bundle) p.set('reflex_bundle_id', state.bundle);
-    if (state.from != null) {
-      p.set('from', new Date(state.from).toISOString());
-      p.set('to', new Date(state.to).toISOString());
-    } else if (state.win !== '1h') p.set('window', state.win);
-    if (state.tab !== 'take') p.set('tab', state.tab);
-    if (state.metric !== 'p50') p.set('metric', state.metric);
-    if (!state.auto) p.set('auto', '0');
-    const qs = p.toString();
-    history.replaceState(null, '', qs ? `?${qs}` : location.pathname);
-  }
-  function computeRange() {
-    if (state.from != null) return { from: state.from, to: state.to };
-    const to = Date.now();
-    return { from: to - WINDOWS[state.win || '1h'], to };
-  }
-
-  // ---------- fetching ----------
-  async function fetchJSON(path, params, signal) {
-    const url = new URL(path, location.href);
-    for (const [k, v] of Object.entries(params || {})) if (v != null && v !== '') url.searchParams.set(k, v);
-    const ac = new AbortController();
-    const kill = () => ac.abort();
-    signal?.addEventListener('abort', kill, { once: true });
-    const timer = setTimeout(kill, FETCH_TIMEOUT_MS);
-    try {
-      const res = await fetch(url, { signal: ac.signal, headers: { accept: 'application/json' } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.json();
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', kill);
+      const mins = Math.min(rangeMins(), 360);
+      const from = new Date(Date.now() - mins * 60000).toISOString();
+      const qs = new URLSearchParams({ from });
+      if (band && band !== 'all') qs.set('band', band);
+      const res = await fetchJson('/api/v1/heatmap?' + qs.toString());
+      state.heatmapTiles = res.tiles || [];
+      const canvas = $('#fleet-heatmap');
+      if (canvas) drawPsdWaterfall(canvas, state.heatmapTiles, null);
+    } catch (err) {
+      console.warn('heatmap load error:', err);
     }
   }
 
-  let inflight = null;
-  let seq = 0;
-  let timer = null;
-
-  async function refresh() {
-    clearTimeout(timer);
-    inflight?.abort();
-    const ac = new AbortController();
-    inflight = ac;
-    const my = ++seq;
-    state.tick++;
-    setConn('busy');
-    state.range = computeRange();
-    const iso = { from: new Date(state.range.from).toISOString(), to: new Date(state.range.to).toISOString() };
-    const band = state.band === 'all' ? '' : state.band;
-    const loadDir = state.data.dir == null || state.errors.dir || state.tick % DIR_EVERY === 1;
-    const jobs = [
-      ['fleet', fetchJSON('/api/v1/fleet', null, ac.signal)],
-      ['heat', state.band === 'adsb' ? Promise.resolve({ tiles: [] }) : fetchJSON('/api/v1/heatmap', { band: heatBand(), ...iso }, ac.signal)],
-      ['take', fetchJSON('/api/v1/take', { band, ...iso, q: state.q, kind: state.kind === 'all' ? '' : state.kind, reflex_bundle_id: state.bundle }, ac.signal)],
-      ['adsb', fetchJSON('/api/v1/adsb/tracks', iso, ac.signal)],
-    ];
-    if (loadDir) jobs.push(['dir', fetchJSON('/api/v1/directory', null, ac.signal)]);
-    const t0 = performance.now();
-    const results = await Promise.allSettled(jobs.map((j) => j[1]));
-    if (my !== seq) return;
-    inflight = null;
-    state.latency = performance.now() - t0;
-    let ok = 0;
-    results.forEach((r, i) => {
-      const key = jobs[i][0];
-      if (r.status === 'fulfilled' && r.value && typeof r.value === 'object') {
-        state.data[key] = r.value;
-        delete state.errors[key];
-        ok++;
-      } else {
-        const e = r.status === 'rejected' ? r.reason : new Error('malformed response');
-        state.errors[key] = e?.name === 'AbortError' ? 'timed out' : str(e?.message || e);
+  async function loadSightingDetail(id, force = false) {
+    if (!id) {
+      stopAudio();
+      state.renderedDetailId = null;
+      $('#detail').innerHTML = '<p class="empty">Select a sighting to inspect its evidence and timeline.</p>';
+      return;
+    }
+    // Never yank the DOM out from under active audio playback on background refreshes.
+    if (!force && id === state.renderedDetailId && isAudioPlaying()) {
+      return;
+    }
+    const cached = !force ? cacheGet(id) : null;
+    if (cached) {
+      if (id !== state.renderedDetailId) {
+        renderDetail(cached);
       }
-    });
-    if (ok) state.lastOk = Date.now();
-    setConn(ok === results.length ? 'live' : ok === 0 ? 'down' : 'degraded');
-    renderAll();
-    schedule();
-  }
-
-  function schedule() {
-    clearTimeout(timer);
-    if (state.auto && !document.hidden) timer = setTimeout(refresh, REFRESH_MS);
-  }
-
-  function setConn(s) {
-    const el = $('#conn');
-    el.dataset.state = s;
-    const failed = Object.keys(state.errors);
-    $('#conn-label').textContent = { live: 'live', degraded: 'degraded', down: 'offline', busy: 'syncing' }[s];
-    el.title = failed.length ? `failed: ${failed.map((k) => `${k} (${state.errors[k]})`).join(', ')}` : 'all endpoints responding';
-    if (s !== 'busy' && state.lastOk) {
-      $('#updated').textContent = `${fmtTime(new Date(state.lastOk))}Z · ${Math.round(state.latency)}ms`;
+      return;
+    }
+    const seq = ++state.detailReqSeq;
+    try {
+      const res = await fetchJson('/api/v1/sightings/' + encodeURIComponent(id));
+      if (res.sighting) {
+        cachePut(id, res.sighting);
+        if (seq === state.detailReqSeq && state.selectedId === id && state.mode === 0) {
+          if (id === state.renderedDetailId && isAudioPlaying()) return;
+          renderDetail(res.sighting);
+        }
+      }
+    } catch (err) {
+      if (seq === state.detailReqSeq) {
+        stopAudio();
+        state.renderedDetailId = null;
+        $('#detail').innerHTML = `<p class="empty">Could not load sighting detail (${esc(err.message)}).</p>`;
+      }
     }
   }
 
-  function renderAll() {
-    safe('fleet', renderFleet);
-    safe('controls', renderControls);
-    safe('hist', renderHist);
-    safe('heat', renderHeat);
-    safe('scope', renderScope);
-    safe('anoms', renderAnoms);
-    safe('take', renderTake);
-    safe('dir', renderDir);
-    safe('foot', () => {
-      const { from, to } = state.range;
-      $('#foot-range').textContent = `${fmtDate(new Date(from))} ${fmtTime(new Date(from), false)}Z → ${fmtDate(new Date(to))} ${fmtTime(new Date(to), false)}Z`;
-    });
+  // ── SSE Live Stream with Reconnect Backoff ─────────────────────────────
+  let fleetDebounce = null;
+  let sightingDebounce = null;
+  let reconnectTimer = null;
+
+  function setLiveState(kind, label) {
+    state.sseState = kind;
+    const dot = $('#live-dot');
+    const txt = $('#live-text');
+    if (!dot || !txt) return;
+    dot.className = 'live-dot ' + (kind === 'ok' ? 'ok' : kind === 'err' ? 'err' : '');
+    txt.textContent = label;
   }
 
-  // ---------- fleet ----------
-  function renderFleet() {
-    const root = $('#fleet');
-    const f = obj(state.data.fleet);
-    const rxs = arr(f.receivers);
-    const cards = rxs.map((r) => {
-      r = obj(r);
-      const st = obj(r.status);
-      const band = bandOf(st.center_freq_hz) || arr(r.supported_bands)[0] || '';
-      const clip = num(st.adc_clip_pct);
-      const badges = [
-        h('span', { class: `badge ${r.is_virtual ? 'virtual' : 'live'}`, text: r.is_virtual ? 'virtual' : 'live hw' }),
-        st.hold_id ? h('span', { class: 'badge hold', title: `hold ${str(st.hold_id)}`, text: 'hold' }) : null,
-        clip != null && clip > 0.1 ? h('span', { class: 'badge clip', title: 'ADC clipping', text: `clip ${clip.toFixed(1)}%` }) : null,
-        st.settled === false ? h('span', { class: 'badge settle', text: 'settling' }) : null,
-      ];
-      const sr = num(st.sample_rate_hz);
-      const nf = num(st.noise_floor_dbfs);
-      const gain = num(st.gain_db);
-      return h('article', { class: 'rx', style: `--band:${BAND_COLOR[band] || OTHER}` },
-        h('div', { class: 'rx-head' },
-          h('span', { class: 'rx-serial', title: str(r.serial), text: str(r.serial) || str(r.receiver_id) || 'receiver' }),
-          band ? bandPill(band) : null),
-        h('div', { class: 'rx-sub', title: str(r.antenna_desc) },
-          [str(r.receiver_id), str(r.site_tag), str(r.tuner_model)].filter(Boolean).join(' · ')),
-        h('div', { class: 'rx-freq' }, h('span', { class: 'mhz', text: fmtMHz(st.center_freq_hz) }), h('span', { class: 'u', text: 'MHz' })),
-        h('div', { class: 'rx-stats' },
-          h('span', null, 'gain', h('b', { text: gain == null ? '—' : `${gain.toFixed(1)} dB` })),
-          h('span', null, 'nf', h('b', { text: nf == null ? '—' : `${nf.toFixed(1)} dBFS` })),
-          h('span', null, 'fs', h('b', { text: sr == null ? '—' : `${(sr / 1e6).toFixed(2)} MS/s` }))),
-        h('div', { class: 'rx-badges' }, badges));
-    });
+  function scheduleSseReconnect() {
+    clearTimeout(reconnectTimer);
+    const delay = state.sseBackoffMs;
+    state.sseBackoffMs = Math.min(15_000, state.sseBackoffMs * 2);
+    reconnectTimer = setTimeout(() => connectSse(), delay);
+  }
 
-    const watches = arr(f.watches);
-    const triggers = arr(f.triggers);
-    const ops = h('article', { class: 'ops' },
-      h('h3', { text: `watches · ${watches.filter((w) => obj(w).status === 'active').length}/${watches.length} active` }),
-      watches.length ? watches.slice(0, 4).map((w) => {
-        w = obj(w);
-        const pct = num(obj(w.coverage_plan).continuous_pct);
-        return h('div', { class: 'ops-row', title: `${str(w.kind)} · priority ${str(w.priority)} · ${str(w.status)}` },
-          h('span', { class: 'n', text: str(w.name) || str(w.id) }),
-          h('span', { class: 'bar' }, h('i', { style: `width:${clamp(pct ?? 0, 0, 100)}%` })),
-          h('span', { class: 'v', text: pct == null ? '—' : `${Math.round(pct)}%` }));
-      }) : h('div', { class: 'ops-row' }, h('span', { class: 'n', style: 'color:var(--dim)', text: 'no watches' })),
-      h('div', { class: 'ops-sep' }),
-      h('h3', { text: `triggers · ${triggers.filter((t) => obj(t).enabled).length} armed` }),
-      triggers.length ? triggers.slice(0, 3).map((t) => {
-        t = obj(t);
-        return h('div', { class: 'ops-row', title: `${str(t.kind)} → ${str(t.webhook_target)}` },
-          h('span', { class: 'n', text: str(t.name) || str(t.id) }),
-          h('span', { class: 'v', style: `color:${t.enabled ? 'var(--green)' : 'var(--dim)'}`, text: t.enabled ? 'armed' : 'off' }));
-      }) : h('div', { class: 'ops-row' }, h('span', { class: 'n', style: 'color:var(--dim)', text: 'no triggers' })));
-
-    if (!rxs.length) {
-      const msg = state.errors.fleet ? `fleet unavailable · ${state.errors.fleet}` : 'no receivers registered';
-      cards.push(h('article', { class: 'rx' }, h('div', { class: 'rx-serial', style: `color:${state.errors.fleet ? 'var(--red)' : 'var(--dim)'}`, text: msg })));
+  function connectSse() {
+    if (typeof EventSource === 'undefined') {
+      setLiveState('ok', 'Poll 15s');
+      return;
     }
-    root.replaceChildren(...cards, ops);
-  }
-
-  // ---------- controls ----------
-  function segment(root, items, current, onPick, attrs) {
-    root.replaceChildren(...items.map(([val, label]) => {
-      const b = h('button', { type: 'button', 'aria-pressed': String(val === current), text: label, ...(attrs ? attrs(val) : {}) });
-      b.addEventListener('click', () => onPick(val));
-      return b;
-    }));
-  }
-  function renderControls() {
-    segment($('#band-seg'), BANDS.map((b) => [b, b === 'all' ? 'All' : b]), state.band, (v) => {
-      state.band = v; changed();
-    }, (v) => (v === 'all' ? {} : { 'data-band': v, style: `--c:${BAND_COLOR[v]}` }));
-    segment($('#win-seg'), Object.keys(WINDOWS).map((w) => [w, w]), state.from != null ? null : state.win, (v) => {
-      state.win = v; state.from = state.to = null; changed();
-    });
-    segment($('#kind-seg'), KINDS.map((k) => [k, k === 'all' ? 'All' : k.replace('_', ' ')]), state.kind, (v) => {
-      state.kind = v; changed();
-    });
-    segment($('#metric-seg'), Object.keys(METRICS).map((m) => [m, m]), state.metric, (v) => {
-      state.metric = v; writeUrl(); renderControls(); safe('heat', renderHeat);
-    });
-    const q = $('#q');
-    if (document.activeElement !== q && q.value !== state.q) q.value = state.q;
-
-    const chips = [];
-    if (state.bundle) {
-      chips.push(h('span', { class: 'chip', title: state.bundle },
-        `reflex ${state.bundle.length > 14 ? state.bundle.slice(0, 6) + '…' + state.bundle.slice(-6) : state.bundle}`,
-        h('button', { type: 'button', 'aria-label': 'Clear reflex bundle filter', text: '×', onclick: () => { state.bundle = ''; changed(); } })));
+    if (state.sse) {
+      try { state.sse.close(); } catch (_) {}
+      state.sse = null;
     }
-    if (state.from != null) {
-      const a = new Date(state.from), b = new Date(state.to);
-      chips.push(h('span', { class: 'chip' }, `${fmtTime(a, false)}–${fmtTime(b, false)}Z`,
-        h('button', { type: 'button', 'aria-label': 'Clear custom time range', text: '×', onclick: resetRange })));
+    const es = new EventSource('/api/v1/stream');
+    state.sse = es;
+
+    es.onopen = () => {
+      setLiveState('ok', 'Live SSE');
+      state.sseBackoffMs = 2000;
+      if (state.sseHadError) {
+        state.sseHadError = false;
+        state.detailCache.clear();
+        loadFleet(true);
+        loadSightings();
+      }
+    };
+    es.onerror = () => {
+      state.sseHadError = true;
+      setLiveState('err', 'Reconnecting');
+      if (es.readyState === EventSource.CLOSED) {
+        es.close();
+        state.sse = null;
+        scheduleSseReconnect();
+      }
+    };
+    es.addEventListener('fleet_changed', () => {
+      clearTimeout(fleetDebounce);
+      fleetDebounce = setTimeout(() => loadFleet(false), 300);
+    });
+    es.addEventListener('audit_logged', () => {
+      clearTimeout(fleetDebounce);
+      fleetDebounce = setTimeout(() => loadFleet(false), 400);
+    });
+    es.addEventListener('resync', () => {
+      state.detailCache.clear();
+      loadFleet(true);
+      loadSightings();
+    });
+    es.addEventListener('sighting_updated', ev => {
+      let updatedId = null;
+      try {
+        const parsed = JSON.parse(ev.data);
+        updatedId = parsed.sighting_id || null;
+        if (updatedId) state.detailCache.delete(updatedId);
+      } catch (_) {}
+      clearTimeout(sightingDebounce);
+      sightingDebounce = setTimeout(() => {
+        loadSightings();
+        if (state.mode === 0 && state.selectedId && (!updatedId || updatedId === state.selectedId) && !isAudioPlaying()) {
+          loadSightingDetail(state.selectedId, true);
+        }
+      }, 700);
+    });
+  }
+
+  function updateMastheadStamp() {
+    const site = $('#site-tag').textContent || 'PHX';
+    const d = new Date();
+    const dateStr = d.toLocaleDateString([], { day: '2-digit', month: 'short', year: 'numeric' });
+    const rxList = state.fleet?.receivers || [];
+    const physOnline = rxList.filter(r => r.connected && !r.is_virtual).length;
+    const virtOnline = rxList.filter(r => r.connected && r.is_virtual).length;
+    let rxNote = 'connecting';
+    if (rxList.length) {
+      rxNote = virtOnline > 0 ? `${physOnline} hw + ${virtOnline} sim online` : `${physOnline}/${rxList.length} rx online`;
     }
-    $('#active-chips').replaceChildren(...chips);
-
-    for (const b of document.querySelectorAll('.tabs [role=tab]')) {
-      const on = b.dataset.tab === state.tab;
-      b.setAttribute('aria-selected', String(on));
-      b.tabIndex = on ? 0 : -1;
-    }
-    $('#take').hidden = state.tab !== 'take';
-    $('#directory').hidden = state.tab !== 'directory';
-    $('#auto').checked = state.auto;
-  }
-  function changed() {
-    writeUrl();
-    renderControls();
-    refresh();
-  }
-  function resetRange() {
-    state.from = state.to = null;
-    if (!state.win) state.win = '1h';
-    changed();
+    $('#masthead-stamp').textContent = `${site}  /  ${dateStr}  /  ${rxNote}`;
   }
 
-  // ---------- canvas helpers ----------
-  function fitCanvas(cv) {
-    const r = cv.getBoundingClientRect();
-    const w = Math.round(r.width), hgt = Math.round(r.height);
-    if (w < 4 || hgt < 4) return null;
-    const dpr = Math.min(window.devicePixelRatio || 1, 3);
-    const pw = Math.round(w * dpr), ph = Math.round(hgt * dpr);
-    if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
-    const ctx = cv.getContext('2d');
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { ctx, w, h: hgt, dpr };
+  // ── Tab 1: Semantic Multi-Color Activity Histogram ─────────────────────
+  function filteredBaseSightings() {
+    return state.sightings.filter(s => {
+      if (state.hwOnly && sightingIsVirtual(s)) return false;
+      return true;
+    });
   }
-  function niceStep(span, target) {
-    const raw = span / Math.max(1, target);
-    const p = 10 ** Math.floor(Math.log10(raw));
-    const n = raw / p;
-    return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * p;
-  }
-  const TIME_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440].map((m) => m * 60e3);
-  function timeStep(span, target) {
-    const raw = span / Math.max(1, target);
-    return TIME_STEPS.find((s) => s >= raw) || TIME_STEPS[TIME_STEPS.length - 1];
-  }
-  const tip = () => $('#tip');
-  function showTip(x, y, rows) {
-    const el = tip();
-    el.replaceChildren(...rows);
-    el.hidden = false;
-    const r = el.getBoundingClientRect();
-    let left = x + 14, top = y + 14;
-    if (left + r.width > innerWidth - 8) left = x - r.width - 14;
-    if (top + r.height > innerHeight - 8) top = y - r.height - 14;
-    el.style.left = `${Math.max(8, left)}px`;
-    el.style.top = `${Math.max(8, top)}px`;
-  }
-  function hideTip() { tip().hidden = true; }
-  const tr = (k, v, color) => h('div', { class: 'r' }, h('b', { text: k }), h('span', { text: v, style: color ? `color:${color}` : null }));
-
-  // ---------- activity histogram ----------
-  const hist = { geom: null, drag: null };
-  function observations() { return arr(obj(state.data.take).observations).map(obj); }
 
   function renderHist() {
-    const cv = $('#hist');
-    const f = fitCanvas(cv);
-    if (!f) return;
-    const { ctx, w, h: H } = f;
-    ctx.clearRect(0, 0, w, H);
-    const M = { l: 8, r: 8, t: 6, b: 18 };
-    const pw = w - M.l - M.r, ph = H - M.t - M.b;
-    const { from, to } = state.range;
-    const span = to - from;
-    const n = clamp(Math.floor(pw / 7), 12, 180);
-    const bw = span / n;
-    const kinds = Object.keys(KIND_COLOR);
-    const buckets = Array.from({ length: n }, () => ({ total: 0, by: {} }));
-    let counted = 0;
-    for (const o of observations()) {
-      const t = Date.parse(o.ts);
-      if (!Number.isFinite(t) || t < from || t > to) continue;
-      const i = Math.min(n - 1, Math.floor((t - from) / bw));
-      const k = kinds.includes(o.kind) ? o.kind : 'other';
-      buckets[i].by[k] = (buckets[i].by[k] || 0) + 1;
-      buckets[i].total++;
-      counted++;
-    }
-    const peak = Math.max(1, ...buckets.map((b) => b.total));
-    hist.geom = { M, pw, ph, from, to, n, bw, buckets };
+    const b = 96;
+    const nowMs = Date.now();
+    const spanMs = rangeMins() * 60000;
+    const baseMs = nowMs - spanMs;
+    state.histBaseMs = baseMs;
+    state.histSpanMs = spanMs;
 
-    ctx.strokeStyle = '#1c2229';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(M.l, M.t + ph + 0.5);
-    ctx.lineTo(M.l + pw, M.t + ph + 0.5);
-    ctx.stroke();
+    const buckets = Array.from({ length: b }, () => ({ routine: 0, episode: 0, quarantined: 0 }));
 
-    const colW = pw / n;
-    buckets.forEach((b, i) => {
-      if (!b.total) return;
-      let y = M.t + ph;
-      for (const k of [...kinds, 'other']) {
-        const c = b.by[k];
-        if (!c) continue;
-        const hh = (c / peak) * ph;
-        ctx.fillStyle = KIND_COLOR[k] || OTHER;
-        ctx.globalAlpha = 0.85;
-        ctx.fillRect(M.l + i * colW + 0.5, y - hh, Math.max(1, colW - 1.5), hh);
-        y -= hh;
+    for (const s of filteredBaseSightings()) {
+      const a = new Date(s.started_at).getTime();
+      const rawZ = s.status === 'active' ? nowMs : Math.max(a, new Date(s.last_seen_at).getTime());
+      const z = Math.min(rawZ, nowMs);
+      const cls = sightingSemanticClass(s);
+      const weight = Math.min(Math.max(Number(s.item_count) || 1, 1), 80);
+      const steps = Math.min(weight, 24);
+      for (let k = 0; k < steps; k++) {
+        const t = steps === 1 ? z : a + ((z - a) * k) / (steps - 1);
+        if (t < baseMs) continue;
+        const idx = Math.min(b - 1, Math.max(0, Math.floor(((t - baseMs) / spanMs) * b)));
+        buckets[idx][cls] += weight / steps;
       }
-    });
-    ctx.globalAlpha = 1;
-
-    ctx.fillStyle = '#535e6a';
-    ctx.font = '10px ' + getComputedStyle(document.body).getPropertyValue('--mono');
-    ctx.textBaseline = 'top';
-    const step = timeStep(span, pw / 90);
-    for (let t = Math.ceil(from / step) * step; t <= to; t += step) {
-      const x = M.l + ((t - from) / span) * pw;
-      ctx.fillRect(Math.round(x), M.t + ph, 1, 3);
-      ctx.textAlign = 'center';
-      ctx.fillText(fmtTime(new Date(t), false), clamp(x, M.l + 14, M.l + pw - 14), M.t + ph + 5);
     }
 
-    if (hist.drag && Math.abs(hist.drag.x1 - hist.drag.x0) > 1) {
-      const a = Math.min(hist.drag.x0, hist.drag.x1), b = Math.max(hist.drag.x0, hist.drag.x1);
-      ctx.fillStyle = 'rgba(242,169,59,0.14)';
-      ctx.fillRect(a, M.t, b - a, ph);
-      ctx.strokeStyle = 'rgba(242,169,59,0.8)';
-      ctx.strokeRect(a + 0.5, M.t + 0.5, b - a - 1, ph - 1);
+    let max = 1;
+    for (let i = 0; i < b; i++) {
+      const tot = buckets[i].routine + buckets[i].episode + buckets[i].quarantined;
+      if (tot > max) max = tot;
     }
 
-    $('#hist-meta').textContent = `${counted} obs · peak ${peak}/${fmtBucket(bw)}`;
-    $('#hist-legend').replaceChildren(...kinds.map((k) => h('span', { style: `--c:${KIND_COLOR[k]}` }, h('i'), k.replace('_', ' '))));
-    setEmpty('#hist-empty', state.errors.take ? `take unavailable · ${state.errors.take}` : counted ? null : 'no observations in window', !!state.errors.take);
-  }
-  function fmtBucket(ms) {
-    const s = ms / 1000;
-    return s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`;
-  }
-  function histX(e) {
-    const r = $('#hist').getBoundingClientRect();
-    return e.clientX - r.left;
-  }
-  function bindHist() {
-    const cv = $('#hist');
-    cv.addEventListener('pointerdown', (e) => {
-      if (!hist.geom || e.button !== 0) return;
-      cv.setPointerCapture(e.pointerId);
-      const x = histX(e);
-      hist.drag = { x0: x, x1: x };
-    });
-    cv.addEventListener('pointermove', (e) => {
-      const g = hist.geom;
-      if (!g) return;
-      const x = histX(e);
-      if (hist.drag) {
-        hist.drag.x1 = clamp(x, g.M.l, g.M.l + g.pw);
-        hideTip();
-        safe('hist', renderHist);
+    const svg = $('#hist');
+    svg.setAttribute('viewBox', '0 0 960 54');
+    svg.setAttribute('preserveAspectRatio', 'none');
+
+    let out = '';
+    if (state.brush) {
+      const x0 = Math.max(0, ((state.brush[0] - baseMs) / spanMs) * 960);
+      const x1 = Math.min(960, ((state.brush[1] - baseMs) / spanMs) * 960);
+      out += `<rect x="${x0}" y="0" width="${Math.max(2, x1 - x0)}" height="54" fill="rgba(8,102,88,0.08)"/>`;
+      out += `<rect x="${x0}" y="0" width="1.5" height="54" fill="rgba(8,102,88,0.55)"/>`;
+      out += `<rect x="${Math.max(0, x1 - 1.5)}" y="0" width="1.5" height="54" fill="rgba(8,102,88,0.55)"/>`;
+    }
+
+    buckets.forEach((bk, i) => {
+      const total = bk.routine + bk.episode + bk.quarantined;
+      const bLo = baseMs + (i * spanMs) / b;
+      const bHi = baseMs + ((i + 1) * spanMs) / b;
+      const inBrush = !state.brush || !(bHi < state.brush[0] || bLo > state.brush[1]);
+      const x = i * 10 + 1;
+      if (total <= 0) {
+        out += `<rect x="${x}" y="53" width="7" height="1" fill="${inBrush ? '#ccd5d0' : '#dde3df'}"/>`;
         return;
       }
-      const i = Math.floor(((x - g.M.l) / g.pw) * g.n);
-      if (i < 0 || i >= g.n) return hideTip();
-      const b = g.buckets[i];
-      const t0 = new Date(g.from + i * g.bw);
-      const rows = [h('div', { class: 'h', text: `${fmtTime(t0)}Z +${fmtBucket(g.bw)}` }), tr('total', String(b.total))];
-      for (const [k, c] of Object.entries(b.by)) rows.push(tr(k.replace('_', ' '), String(c), KIND_COLOR[k] || OTHER));
-      showTip(e.clientX, e.clientY, rows);
+      const totalH = 4 + (46 * total) / max;
+      if (!inBrush) {
+        out += `<rect x="${x}" y="${54 - totalH}" width="7" height="${totalH}" fill="#d1dad5"/>`;
+        return;
+      }
+      let yCursor = 54;
+      const segs = [
+        [bk.routine, '#517a6e'],
+        [bk.episode, '#c6821c'],
+        [bk.quarantined, '#b04637'],
+      ];
+      segs.forEach(([val, color]) => {
+        if (val <= 0) return;
+        const h = Math.max(2, (totalH * val) / total);
+        yCursor -= h;
+        out += `<rect x="${x}" y="${yCursor}" width="7" height="${h}" fill="${color}"/>`;
+      });
     });
-    cv.addEventListener('pointerleave', hideTip);
-    const finish = (e) => {
-      const g = hist.geom, d = hist.drag;
-      hist.drag = null;
-      if (!g || !d) return;
-      const a = Math.min(d.x0, d.x1), b = Math.max(d.x0, d.x1);
-      if (b - a < 6) { safe('hist', renderHist); return; }
-      const tA = g.from + ((a - g.M.l) / g.pw) * (g.to - g.from);
-      const tB = g.from + ((b - g.M.l) / g.pw) * (g.to - g.from);
-      state.from = Math.round(tA);
-      state.to = Math.round(tB);
-      state.win = null;
-      if (e.type === 'pointerup') changed();
-    };
-    cv.addEventListener('pointerup', finish);
-    cv.addEventListener('pointercancel', finish);
-    cv.addEventListener('dblclick', () => { if (state.from != null) resetRange(); });
+
+    svg.innerHTML = out;
+    $('#ticks').innerHTML = Array.from({ length: 7 }, (_, i) => `<span>${esc(fmtClock(baseMs + (spanMs * i) / 6))}</span>`).join('');
+    $('#reset-brush').hidden = !state.brush;
   }
 
-  // ---------- heatmap ----------
-  let heatGeom = null;
-  function heatBand() { return state.band === 'all' || state.band === 'adsb' ? 'airband' : state.band; }
-
-  function renderHeat() {
-    const cv = $('#heat');
-    const f = fitCanvas(cv);
-    clearOverlay();
-    heatGeom = null;
-    if (!f) return;
-    const { ctx, w, h: H, dpr } = f;
-    ctx.clearRect(0, 0, w, H);
-    $('#heat-band').textContent = state.band === 'adsb' ? 'adsb' : heatBand() + (state.band === 'all' ? ' · default' : '');
-    if (state.band === 'adsb') return setEmpty('#heat-empty', 'ADS-B is decoded at 1090 MHz, not swept: no spectrum tiles for this band.');
-    if (state.errors.heat && !state.data.heat) return setEmpty('#heat-empty', `heatmap unavailable · ${state.errors.heat}`, true);
-
-    const key = METRICS[state.metric];
-    const hb = heatBand();
-    const tiles = arr(obj(state.data.heat).tiles).map(obj).filter((t) =>
-      (!t.band || t.band === hb) && num(t.center_freq_hz) != null && num(t.bin_width_hz) > 0 &&
-      arr(t[key]).length && Number.isFinite(Date.parse(t.ts)));
-    const M = { l: 52, r: 10, t: 8, b: 26 };
-    const pw = w - M.l - M.r, ph = H - M.t - M.b;
-    if (!tiles.length || pw < 20 || ph < 20) return setEmpty('#heat-empty', `no ${hb} spectrum tiles in this window`);
-    setEmpty('#heat-empty', null);
-
-    let fmin = Infinity, fmax = -Infinity;
-    const prep = tiles.map((t) => {
-      const v = arr(t[key]);
-      const bw = t.bin_width_hz;
-      const lo = t.center_freq_hz - (v.length * bw) / 2;
-      const ts = Date.parse(t.ts);
-      fmin = Math.min(fmin, lo);
-      fmax = Math.max(fmax, lo + v.length * bw);
-      return { t, v, n: v.length, lo, bw, ts, te: ts + (num(t.observed_secs) || 60) * 1000 };
-    }).sort((a, b) => a.ts - b.ts);
-    const { from: tmin, to: tmax } = state.range;
-    const fspan = fmax - fmin, tspan = tmax - tmin;
-    const gw = Math.max(1, Math.round(pw * dpr)), gh = Math.max(1, Math.round(ph * dpr));
-    const grid = new Float32Array(gw * gh).fill(NaN);
-    const row = new Float32Array(gw);
-    const samples = [];
-    for (const p of prep) {
-      if (p.te < tmin || p.ts > tmax) continue;
-      row.fill(NaN);
-      for (let i = 0; i < p.n; i++) {
-        const raw = p.v[i];
-        if (typeof raw !== 'number' || !Number.isFinite(raw)) continue;
-        const db = raw / 10;
-        const x0 = Math.floor(((p.lo + i * p.bw - fmin) / fspan) * gw);
-        let x1 = Math.floor(((p.lo + (i + 1) * p.bw - fmin) / fspan) * gw);
-        if (x1 <= x0) x1 = x0 + 1;
-        for (let x = Math.max(0, x0); x < Math.min(gw, x1); x++) if (!(row[x] >= db)) row[x] = db;
-        if ((i & 3) === 0) samples.push(db);
+  // ── Tab 1: Timeline ────────────────────────────────────────────────────
+  function renderTimeline(forceReloadDetail = false) {
+    if (state.sightingsError) {
+      $('#count').textContent = 'error';
+      $('#rows').innerHTML = `<p class="alert">Unable to load sightings (${esc(state.sightingsError)}).</p>`;
+      return;
+    }
+    const q = state.q.toLowerCase();
+    const nowMs = Date.now();
+    const list = filteredBaseSightings().filter(s => {
+      if (state.kindFilter && s.kind !== state.kindFilter) return false;
+      if (state.brush) {
+        const a = new Date(s.started_at).getTime();
+        const z = s.status === 'active' ? nowMs : Math.max(a, new Date(s.last_seen_at).getTime());
+        if (a > state.brush[1] || z < state.brush[0]) return false;
       }
-      const y0 = clamp(Math.floor(((tmax - p.te) / tspan) * gh), 0, gh - 1);
-      const y1 = clamp(Math.ceil(((tmax - p.ts) / tspan) * gh), y0 + 1, gh);
-      for (let y = y0; y < y1; y++) {
-        const o = y * gw;
-        for (let x = 0; x < gw; x++) {
-          const v = row[x];
-          if (v === v && !(grid[o + x] >= v)) grid[o + x] = v;
+      if (q) {
+        const hay = [
+          s.title,
+          s.kind,
+          s.band,
+          s.receiver_id,
+          s.freq_hz ? fmtMHz(s.freq_hz) : '',
+          JSON.stringify(s.summary || {}),
+          ...envelopeTexts(s.untrusted_rf_content),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    state.visibleIds = list.map(s => s.id);
+    const prevSelected = state.selectedId;
+    if (!state.visibleIds.includes(state.selectedId)) {
+      state.selectedId = state.visibleIds[0] || null;
+    }
+
+    $('#count').textContent = `${list.length} sighting${list.length === 1 ? '' : 's'}`;
+    if (!list.length) {
+      stopAudio();
+      state.renderedDetailId = null;
+      $('#rows').innerHTML = '<p class="empty">No sightings in this window yet.</p>';
+      $('#detail').innerHTML = '<p class="empty">Waiting for live RF captures or broaden the time window above.</p>';
+      return;
+    }
+
+    $('#rows').innerHTML = list
+      .map(s => {
+        const selected = s.id === state.selectedId;
+        const linked = !!s.reflex_bundle_id;
+        const warn = hasEmergencyOrQuarantine(s);
+        const virt = sightingIsVirtual(s);
+        const endTxt = s.status === 'active' ? 'open' : fmtClock(s.last_seen_at);
+        return (
+          `<button type="button" class="row ${linked ? 'linked ' : ''}${selected ? 'selected' : ''}" data-id="${esc(s.id)}" aria-pressed="${selected}">` +
+            `<time>${esc(fmtClock(s.started_at))}<small>${esc(endTxt)}</small></time>` +
+            `<span class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">${ICONS[s.kind] || ICONS.triage}</svg></span>` +
+            `<span><strong>${esc(s.title)}${virt ? '<span class="virt-tag">sim</span>' : ''}</strong><small class="${warn ? 'warn' : ''}">${esc(sightingMetaLine(s))}</small></span>` +
+            `<span>${selected ? '↗' : ''}</span>` +
+          `</button>`
+        );
+      })
+      .join('');
+
+    all('#rows .row').forEach(btn => {
+      btn.onclick = () => pickSighting(btn.dataset.id);
+    });
+
+    // Only fetch/re-render detail if selection changed or nothing has been rendered yet.
+    if (forceReloadDetail || state.selectedId !== prevSelected || state.renderedDetailId !== state.selectedId) {
+      loadSightingDetail(state.selectedId, forceReloadDetail);
+    }
+  }
+
+  function pickSighting(id) {
+    state.selectedId = id;
+    all('#rows .row').forEach(btn => {
+      const on = btn.dataset.id === id;
+      btn.classList.toggle('selected', on);
+      btn.setAttribute('aria-pressed', String(on));
+      btn.lastElementChild.textContent = on ? '↗' : '';
+    });
+    loadSightingDetail(id, false);
+    if (window.innerWidth <= 740) {
+      $('#detail').scrollIntoView({ block: 'start' });
+    }
+  }
+
+  // ── Tab 1: Polymorphic Drilldown Renderers ─────────────────────────────
+  function siteCenterCoords() {
+    const rx = (state.fleet?.receivers || []).find(r => Number.isFinite(r.lat) && Number.isFinite(r.lon) && (r.lat !== 0 || r.lon !== 0));
+    if (rx) return { lat: rx.lat, lon: rx.lon };
+    return { lat: 33.4484, lon: -112.074 };
+  }
+
+  function renderGeoMap(trackPoints, primaryLabel, primaryIcao, bgAircraft = [], orbitBox = null) {
+    const allPts = trackPoints || [];
+    const center = siteCenterCoords();
+    const bgTracks = (bgAircraft || []).filter(
+      a => a.points && a.points.length > 1 && (!primaryIcao || a.icao_hex.toLowerCase() !== primaryIcao.toLowerCase())
+    );
+
+    let minLat = center.lat - 0.12;
+    let maxLat = center.lat + 0.12;
+    let minLon = center.lon - 0.18;
+    let maxLon = center.lon + 0.18;
+    if (allPts.length) {
+      const [loLat, hiLat] = minMax(allPts.map(p => p.lat));
+      const [loLon, hiLon] = minMax(allPts.map(p => p.lon));
+      minLat = Math.min(loLat, center.lat - 0.03);
+      maxLat = Math.max(hiLat, center.lat + 0.03);
+      minLon = Math.min(loLon, center.lon - 0.05);
+      maxLon = Math.max(hiLon, center.lon + 0.05);
+      const dLat = Math.max(0.05, (maxLat - minLat) * 0.24);
+      const dLon = Math.max(0.10, (maxLon - minLon) * 0.24);
+      minLat -= dLat;
+      maxLat += dLat;
+      minLon -= dLon;
+      maxLon += dLon;
+    }
+
+    const W = 720, H = 250;
+    const cosLat = Math.cos(((minLat + maxLat) / 2) * (Math.PI / 180));
+    const proj = (lat, lon) => {
+      const x = ((lon - minLon) / Math.max(1e-5, maxLon - minLon)) * (W - 60) + 30;
+      const y = (1 - (lat - minLat) / Math.max(1e-5, maxLat - minLat)) * (H - 44) + 22;
+      return [x, y];
+    };
+
+    let grid = '';
+    for (let x = 20; x < W; x += 48) grid += `<line x1="${x}" y1="0" x2="${x}" y2="${H}" stroke="#273c41" stroke-width="1"/>`;
+    for (let y = 20; y < H; y += 36) grid += `<line x1="0" y1="${y}" x2="${W}" y2="${y}" stroke="#273c41" stroke-width="1"/>`;
+
+    let bgSvg = '';
+    for (const ac of bgTracks.slice(0, 12)) {
+      const d = ac.points
+        .map((p, idx) => {
+          const [x, y] = proj(p.lat, p.lon);
+          return `${idx === 0 ? 'M' : 'L'}${x.toFixed(1)} ${y.toFixed(1)}`;
+        })
+        .join(' ');
+      bgSvg += `<path d="${d}" fill="none" stroke="rgba(164,182,174,0.34)" stroke-width="1.3"/>`;
+    }
+
+    let primSvg = '';
+    let markerSvg = '';
+    if (allPts.length) {
+      const d = allPts
+        .map((p, idx) => {
+          const [x, y] = proj(p.lat, p.lon);
+          return `${idx === 0 ? 'M' : 'L'}${x.toFixed(1)} ${y.toFixed(1)}`;
+        })
+        .join(' ');
+      primSvg = `<path d="${d}" fill="none" stroke="#82e4b6" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>`;
+      const last = allPts[allPts.length - 1];
+      const [lx, ly] = proj(last.lat, last.lon);
+      const rot = Number.isFinite(last.track_deg) ? last.track_deg : 0;
+      const lbl = primaryLabel || 'TRACK';
+      const boxW = Math.max(58, lbl.length * 8 + 16);
+      const boxX = lx + 14 + boxW > W ? lx - boxW - 12 : lx + 12;
+      markerSvg =
+        `<path d="M ${lx.toFixed(1)} ${(ly - 7).toFixed(1)} l 5 13 -5 -3 -5 3 z" fill="#8ce6bd" transform="rotate(${rot.toFixed(0)} ${lx.toFixed(1)} ${ly.toFixed(1)})"/>` +
+        `<rect x="${boxX.toFixed(1)}" y="${(ly - 11).toFixed(1)}" width="${boxW}" height="21" rx="2" fill="#c0f3d7"/>` +
+        `<text x="${(boxX + 8).toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" font-family="ui-monospace,monospace" font-size="11.5" fill="#103f33">${esc(lbl)}</text>`;
+    }
+
+    let boxSvg = '';
+    if (orbitBox && Number.isFinite(orbitBox.lat) && Number.isFinite(orbitBox.lon) && Number.isFinite(orbitBox.km)) {
+      const halfDegLat = orbitBox.km / 222.0;
+      const halfDegLon = halfDegLat / Math.max(0.2, cosLat);
+      const [x1, y1] = proj(orbitBox.lat + halfDegLat, orbitBox.lon - halfDegLon);
+      const [x2, y2] = proj(orbitBox.lat - halfDegLat, orbitBox.lon + halfDegLon);
+      boxSvg =
+        `<rect x="${Math.min(x1, x2).toFixed(1)}" y="${Math.min(y1, y2).toFixed(1)}" width="${Math.max(18, Math.abs(x2 - x1)).toFixed(1)}" height="${Math.max(18, Math.abs(y2 - y1)).toFixed(1)}" fill="none" stroke="#e6a844" stroke-dasharray="4 4" stroke-width="1.3"/>` +
+        `<text x="${Math.min(x1, x2).toFixed(1)}" y="${(Math.min(y1, y2) - 5).toFixed(1)}" font-family="ui-monospace,monospace" font-size="10" fill="#e6a844">${fmtNum(orbitBox.km, 1)} km box</text>`;
+    }
+
+    const [sx, sy] = proj(center.lat, center.lon);
+    const isPhx = Math.abs(center.lat - 33.45) < 0.8 && Math.abs(center.lon + 112.07) < 0.8;
+    let phxLandmark = '';
+    if (isPhx) {
+      const [kx, ky] = proj(33.4342, -112.0116);
+      phxLandmark =
+        `<g stroke="#657575" stroke-width="3"><line x1="${(kx - 14).toFixed(1)}" y1="${ky.toFixed(1)}" x2="${(kx + 14).toFixed(1)}" y2="${ky.toFixed(1)}"/><line x1="${(kx - 12).toFixed(1)}" y1="${(ky + 5).toFixed(1)}" x2="${(kx + 14).toFixed(1)}" y2="${(ky + 5).toFixed(1)}"/></g>` +
+        `<text x="${(kx - 14).toFixed(1)}" y="${(ky + 18).toFixed(1)}" font-family="ui-monospace,monospace" font-size="10" fill="#9fb4b0">KPHX</text>`;
+    }
+    const kmSpan = Math.abs(maxLon - minLon) * 111.32 * cosLat;
+    const siteTag = $('#site-tag').textContent || 'SITE';
+
+    return (
+      `<div id="detail-geo-wrap">` +
+      `<svg role="img" aria-label="ADS-B ground tracks" class="map" viewBox="0 0 ${W} ${H}">` +
+        `<rect width="${W}" height="${H}" fill="#1d3036"/>` +
+        grid +
+        phxLandmark +
+        `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="3" fill="none" stroke="#809594" stroke-width="1.2"/>` +
+        bgSvg +
+        boxSvg +
+        primSvg +
+        markerSvg +
+        `<g font-family="ui-monospace,monospace" font-size="10" fill="#9fb4b0">` +
+          `<text x="${(sx + 6).toFixed(1)}" y="${(sy + 4).toFixed(1)}" fill="#7f9694">${esc(siteTag)}</text>` +
+          `<text x="14" y="20">${minLat.toFixed(2)}°–${maxLat.toFixed(2)}°</text>` +
+          `<text x="14" y="${H - 12}">${minLon.toFixed(2)}°–${maxLon.toFixed(2)}°</text>` +
+          `<text x="${W - 92}" y="${H - 12}">~${Math.round(kmSpan)} km span</text>` +
+          `<text x="${W - 36}" y="20">N ↑</text>` +
+        `</g>` +
+      `</svg>` +
+      `<div class="figfoot"><span>ADS-B ground track (${allPts.length} positions)</span><span>1090 MHz · Mode-S</span></div>` +
+      `</div>`
+    );
+  }
+
+  function renderTrend(label, valueText, arr) {
+    if (!arr.length) {
+      return `<div><span class="sub">${esc(label)}</span><div class="measure">${esc(valueText)}</div></div>`;
+    }
+    const [min, max] = minMax(arr);
+    const pts = arr
+      .map((v, i) => {
+        const x = arr.length === 1 ? 150 : (i * 300) / (arr.length - 1);
+        const y = 54 - (42 * (v - min)) / (max - min || 1);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+    return (
+      `<div><span class="sub">${esc(label)}</span><div class="measure">${esc(valueText)}</div>` +
+      `<svg class="chart" viewBox="0 0 300 65" preserveAspectRatio="none">` +
+      `<path d="M0 54H300M0 30H300" stroke="#d6dcd6"/>` +
+      `<polyline points="${pts}" fill="none" stroke="#307e64" stroke-width="2"/>` +
+      `</svg></div>`
+    );
+  }
+
+  function renderAudioPlayer(url, keyId) {
+    if (!isSafeArtifactUrl(url)) return '';
+    const bars = Array.from({ length: 100 }, (_, i) => {
+      const h = 3 + 22 * Math.abs(Math.sin((i + 1) * 1.43 + keyId.length) * Math.sin((i + 3) * 0.14));
+      return `<rect x="${(i * 4).toFixed(1)}" y="${(15 - h / 2).toFixed(1)}" width="2.4" height="${h.toFixed(1)}" fill="#647e70"/>`;
+    }).join('');
+    return (
+      `<div class="player" data-audio-url="${esc(url)}">` +
+        `<button type="button" class="play-btn" aria-label="Play audio">▶</button>` +
+        `<div class="wave">` +
+          `<svg viewBox="0 0 400 30" preserveAspectRatio="none">${bars}<rect class="audio-cursor" x="0" width="2" height="30" fill="#103e32"/></svg>` +
+          `<input class="audio-seek" aria-label="Audio position" type="range" min="0" max="10" step="0.05" value="0">` +
+        `</div>` +
+        `<time class="audio-time">0:00</time>` +
+      `</div>`
+    );
+  }
+
+  function bindAudioPlayers() {
+    stopAudio();
+    all('#detail .player').forEach(wrap => {
+      const url = wrap.dataset.audioUrl;
+      const play = wrap.querySelector('.play-btn');
+      const seek = wrap.querySelector('.audio-seek');
+      const cursor = wrap.querySelector('.audio-cursor');
+      const elapsed = wrap.querySelector('.audio-time');
+      let a = null;
+      const fmt = n => {
+        const s = Math.max(0, Math.floor(n || 0));
+        return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+      };
+      const sync = () => {
+        if (!a || !Number.isFinite(a.duration) || a.duration <= 0) return;
+        seek.max = String(a.duration);
+        seek.value = String(a.currentTime);
+        cursor.setAttribute('x', String((398 * a.currentTime) / a.duration));
+        elapsed.textContent = `${fmt(a.currentTime)} / ${fmt(a.duration)}`;
+      };
+      play.onclick = () => {
+        if (!a) {
+          a = new Audio(url);
+          a.preload = 'metadata';
+          a.onloadedmetadata = sync;
+          a.ontimeupdate = sync;
+          a.onplay = () => { play.textContent = 'Ⅱ'; play.setAttribute('aria-label', 'Pause audio'); };
+          a.onpause = () => { play.textContent = '▶'; play.setAttribute('aria-label', 'Play audio'); };
+          a.onended = () => { play.textContent = '▶'; play.setAttribute('aria-label', 'Play audio'); };
+        }
+        if (state.audio && state.audio !== a) stopAudio();
+        state.audio = a;
+        if (a.paused) {
+          a.play().catch(() => { elapsed.textContent = 'Audio unavailable'; });
+        } else {
+          a.pause();
+        }
+      };
+      seek.oninput = () => {
+        if (a && a.readyState) {
+          a.currentTime = Number(seek.value);
+          sync();
+        }
+      };
+    });
+  }
+
+  function drawPsdWaterfall(canvas, tiles, centerFreqHz) {
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width;
+    const H = canvas.height;
+    ctx.fillStyle = '#132024';
+    ctx.fillRect(0, 0, W, H);
+    if (!tiles || !tiles.length) {
+      ctx.fillStyle = '#7f9694';
+      ctx.font = '12px ui-monospace, monospace';
+      ctx.fillText('No PSD tiles recorded in this window', 14, H / 2 + 4);
+      return;
+    }
+
+    let rows = tiles;
+    if (centerFreqHz) {
+      const matching = tiles.filter(t => {
+        const half = (t.bin_width_hz * (t.p95_db_x10?.length || 1)) / 2;
+        return Math.abs(t.center_freq_hz - centerFreqHz) <= Math.max(half, 1_500_000);
+      });
+      if (matching.length) rows = matching;
+    }
+
+    // Group by frequency span cleanly: compute global [loHz, hiHz] across selected rows
+    let loHz = Infinity;
+    let hiHz = -Infinity;
+    let minDb = 0;
+    let maxDb = -120;
+    for (const t of rows) {
+      const bins = t.p95_db_x10 || [];
+      const bw = Number(t.bin_width_hz) || 0;
+      if (!bins.length || bw <= 0) continue;
+      const half = (bins.length * bw) / 2;
+      const tLo = t.center_freq_hz - half;
+      const tHi = t.center_freq_hz + half;
+      if (tLo < loHz) loHz = tLo;
+      if (tHi > hiHz) hiHz = tHi;
+      for (let i = 0; i < bins.length; i++) {
+        const db = bins[i] / 10;
+        if (db < minDb) minDb = db;
+        if (db > maxDb) maxDb = db;
+      }
+    }
+    if (!Number.isFinite(loHz) || hiHz <= loHz) {
+      return;
+    }
+    // If rows span > 40 MHz (e.g. band='all' hopping from 98 MHz to 1090 MHz), show the latest contiguous band span cleanly.
+    if (hiHz - loHz > 40_000_000) {
+      const latestBand = rows[rows.length - 1].band;
+      const sameBand = rows.filter(t => t.band === latestBand);
+      if (sameBand.length) {
+        rows = sameBand;
+        loHz = Infinity;
+        hiHz = -Infinity;
+        for (const t of rows) {
+          const half = ((t.p95_db_x10?.length || 0) * t.bin_width_hz) / 2;
+          if (t.center_freq_hz - half < loHz) loHz = t.center_freq_hz - half;
+          if (t.center_freq_hz + half > hiHz) hiHz = t.center_freq_hz + half;
         }
       }
     }
-    if (!samples.length) return setEmpty('#heat-empty', `no ${hb} spectrum tiles in this window`);
-    samples.sort((a, b) => a - b);
-    const lo = samples[Math.floor(samples.length * 0.35)] - 1;
-    const hi = Math.max(samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.999))], lo + 18);
-    const inv = 1 / (hi - lo);
-    const img = new ImageData(gw, gh);
-    const d = img.data;
-    for (let i = 0; i < grid.length; i++) {
-      const v = grid[i];
-      const o = i * 4;
-      if (v !== v) { d[o] = 13; d[o + 1] = 16; d[o + 2] = 20; d[o + 3] = 255; continue; }
-      const k = ((clamp((v - lo) * inv, 0, 1) * 255) | 0) * 3;
-      d[o] = LUT[k]; d[o + 1] = LUT[k + 1]; d[o + 2] = LUT[k + 2]; d[o + 3] = 255;
-    }
-    const off = document.createElement('canvas');
-    off.width = gw; off.height = gh;
-    off.getContext('2d').putImageData(img, 0, 0);
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(off, M.l, M.t, pw, ph);
 
-    const fx = (hz) => M.l + ((hz - fmin) / fspan) * pw;
-    const ty = (t) => M.t + ((tmax - t) / tspan) * ph;
-
-    ctx.lineWidth = 1;
-    for (const o of observations()) {
-      const hz = num(o.freq_hz), t = Date.parse(o.ts);
-      if (hz == null || !Number.isFinite(t) || hz < fmin || hz > fmax || t < tmin || t > tmax) continue;
-      ctx.strokeStyle = KIND_COLOR[o.kind] || '#d6dce3';
-      ctx.globalAlpha = 0.9;
-      ctx.beginPath();
-      ctx.arc(fx(hz), ty(t), 3, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-
-    ctx.strokeStyle = '#27303a';
-    ctx.strokeRect(M.l - 0.5, M.t - 0.5, pw + 1, ph + 1);
-    const mono = getComputedStyle(document.body).getPropertyValue('--mono');
-    ctx.font = `10px ${mono}`;
-    ctx.fillStyle = '#828d99';
-    ctx.textBaseline = 'top';
-    ctx.textAlign = 'center';
-    const fstep = niceStep(fspan / 1e6, pw / 80) * 1e6;
-    const dec = fstep >= 1e6 ? 0 : fstep >= 1e5 ? 1 : fstep >= 1e4 ? 2 : 3;
-    for (let hz = Math.ceil(fmin / fstep) * fstep; hz <= fmax; hz += fstep) {
-      const x = fx(hz);
-      ctx.fillRect(Math.round(x), M.t + ph, 1, 4);
-      ctx.fillText((hz / 1e6).toFixed(dec), clamp(x, M.l + 16, M.l + pw - 16), M.t + ph + 7);
-    }
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    const tstep = timeStep(tspan, ph / 44);
-    for (let t = Math.ceil(tmin / tstep) * tstep; t <= tmax; t += tstep) {
-      const y = ty(t);
-      ctx.fillRect(M.l - 4, Math.round(y), 4, 1);
-      ctx.fillText(fmtTime(new Date(t), false), M.l - 7, clamp(y, M.t + 5, M.t + ph - 5));
-    }
-    ctx.save();
-    ctx.fillStyle = '#535e6a';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'top';
-    ctx.fillText('MHz', M.l + pw, M.t + ph + 16);
-    ctx.restore();
-
-    $('#cbar').style.background = `linear-gradient(90deg, ${MAGMA.join(',')})`;
-    $('#cbar-lo').textContent = lo.toFixed(0);
-    $('#cbar-hi').textContent = hi.toFixed(0);
-    heatGeom = { M, pw, ph, fmin, fmax, tmin, tmax, prep };
-  }
-
-  function clearOverlay() {
-    const ov = $('#heat-ov');
-    const f = fitCanvas(ov);
-    if (f) f.ctx.clearRect(0, 0, f.w, f.h);
-  }
-  function bindHeat() {
-    const ov = $('#heat-ov');
-    ov.addEventListener('pointermove', (e) => {
-      const g = heatGeom;
-      const f = fitCanvas(ov);
-      if (!f) return;
-      const { ctx, w, h: H } = f;
-      ctx.clearRect(0, 0, w, H);
-      if (!g) return hideTip();
-      const r = ov.getBoundingClientRect();
-      const x = e.clientX - r.left, y = e.clientY - r.top;
-      if (x < g.M.l || x > g.M.l + g.pw || y < g.M.t || y > g.M.t + g.ph) return hideTip();
-      ctx.strokeStyle = 'rgba(214,220,227,0.55)';
-      ctx.setLineDash([3, 3]);
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(x) + 0.5, g.M.t); ctx.lineTo(Math.round(x) + 0.5, g.M.t + g.ph);
-      ctx.moveTo(g.M.l, Math.round(y) + 0.5); ctx.lineTo(g.M.l + g.pw, Math.round(y) + 0.5);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      const hz = g.fmin + ((x - g.M.l) / g.pw) * (g.fmax - g.fmin);
-      const t = g.tmax - ((y - g.M.t) / g.ph) * (g.tmax - g.tmin);
-      let hit = null;
-      for (let i = g.prep.length - 1; i >= 0; i--) {
-        const p = g.prep[i];
-        if (t >= p.ts && t < p.te && hz >= p.lo && hz < p.lo + p.n * p.bw) { hit = p; break; }
-      }
-      const rows = [h('div', { class: 'h', text: `${fmtMHz(hz)} MHz` }), tr('time', `${fmtTime(new Date(t))}Z`)];
-      if (hit) {
-        const i = clamp(Math.floor((hz - hit.lo) / hit.bw), 0, hit.n - 1);
-        const v = (k) => { const a = arr(hit.t[k]); return typeof a[i] === 'number' ? a[i] : null; };
-        const p50 = v('p50_db_x10'), p95 = v('p95_db_x10'), mx = v('max_db_x10'), occ = v('occ_pct');
-        rows.push(
-          tr('bin', `${fmtMHz(hit.lo + (i + 0.5) * hit.bw)} ±${(hit.bw / 2e3).toFixed(1)}k`),
-          tr('p50', p50 == null ? '—' : `${(p50 / 10).toFixed(1)} dBFS`, state.metric === 'p50' ? '#f2a93b' : null),
-          tr('p95', p95 == null ? '—' : `${(p95 / 10).toFixed(1)} dBFS`, state.metric === 'p95' ? '#f2a93b' : null),
-          tr('max', mx == null ? '—' : `${(mx / 10).toFixed(1)} dBFS`, state.metric === 'max' ? '#f2a93b' : null),
-          tr('occupancy', occ == null ? '—' : `${occ.toFixed(1)}%`),
-          tr('tile', `${fmtTime(new Date(hit.ts))}Z · ${str(hit.t.receiver_id)}`));
-      } else rows.push(tr('data', 'no tile'));
-      showTip(e.clientX, e.clientY, rows);
-    });
-    ov.addEventListener('pointerleave', () => { clearOverlay(); hideTip(); });
-  }
-
-  // ---------- adsb scope ----------
-  let scopeGeom = null;
-  function aircraftList() {
-    return arr(obj(state.data.adsb).aircraft).map(obj).map((a) => ({
-      ...a,
-      pts: arr(a.points).map(obj).filter((p) => num(p.lat) != null && num(p.lon) != null)
-        .sort((x, y) => (Date.parse(x.ts) || 0) - (Date.parse(y.ts) || 0)),
-    })).filter((a) => a.pts.length);
-  }
-  function renderScope() {
-    const cv = $('#scope');
-    const f = fitCanvas(cv);
-    scopeGeom = null;
-    if (!f) return;
-    const { ctx, w, h: H } = f;
-    ctx.clearRect(0, 0, w, H);
-    const acs = aircraftList();
-
-    let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
-    for (const a of acs) for (const p of a.pts) {
-      minLat = Math.min(minLat, p.lat); maxLat = Math.max(maxLat, p.lat);
-      minLon = Math.min(minLon, p.lon); maxLon = Math.max(maxLon, p.lon);
-    }
-    let c = { lat: HOME.lat, lon: HOME.lon };
-    if (acs.length) {
-      c = { lat: (minLat + maxLat) / 2, lon: (minLon + maxLon) / 2 };
-      const hd = distNm(c, HOME);
-      if (hd < 40) {
-        minLat = Math.min(minLat, HOME.lat); maxLat = Math.max(maxLat, HOME.lat);
-        minLon = Math.min(minLon, HOME.lon); maxLon = Math.max(maxLon, HOME.lon);
-        c = { lat: (minLat + maxLat) / 2, lon: (minLon + maxLon) / 2 };
+    const dbSpan = Math.max(10, maxDb - minDb);
+    const freqSpan = Math.max(1, hiHz - loHz);
+    const img = ctx.createImageData(W, H);
+    for (let y = 0; y < H; y++) {
+      const tile = rows[Math.min(rows.length - 1, Math.floor((y / H) * rows.length))];
+      const bins = tile.p95_db_x10 || [];
+      const bw = tile.bin_width_hz || 1;
+      const tLo = tile.center_freq_hz - (bins.length * bw) / 2;
+      for (let x = 0; x < W; x++) {
+        const f = loHz + (x / W) * freqSpan;
+        const bi = Math.floor((f - tLo) / bw);
+        const j = 4 * (y * W + x);
+        if (bi < 0 || bi >= bins.length) {
+          img.data[j] = 19;
+          img.data[j + 1] = 32;
+          img.data[j + 2] = 36;
+          img.data[j + 3] = 255;
+          continue;
+        }
+        const norm = Math.max(0, Math.min(1, (bins[bi] / 10 - minDb) / dbSpan));
+        const r = Math.round(19 + norm * 165 + Math.max(0, norm - 0.72) * 180);
+        const g = Math.round(32 + norm * 170);
+        const b = Math.round(36 + (1 - Math.abs(norm - 0.45)) * 96);
+        img.data[j] = Math.min(255, r);
+        img.data[j + 1] = Math.min(255, g);
+        img.data[j + 2] = Math.min(255, b);
+        img.data[j + 3] = 255;
       }
     }
-    const k = Math.cos((c.lat * Math.PI) / 180);
-    const proj = (lat, lon) => ({ x: (lon - c.lon) * 60 * k, y: (lat - c.lat) * 60 });
-    let range = 4;
-    for (const a of acs) for (const p of a.pts) { const q = proj(p.lat, p.lon); range = Math.max(range, Math.hypot(q.x, q.y)); }
-    if (distNm(c, HOME) < 40) { const q = proj(HOME.lat, HOME.lon); range = Math.max(range, Math.hypot(q.x, q.y)); }
-    range *= 1.08;
-    const step = [0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200].find((s) => range / s <= 4) || 250;
-    const rings = Math.max(1, Math.ceil(range / step));
-    const R = rings * step;
-    const cx = w / 2, cy = H / 2;
-    const rad = Math.min(w, H) / 2 - 16;
-    const sc = rad / R;
-    const S = (lat, lon) => { const q = proj(lat, lon); return { x: cx + q.x * sc, y: cy - q.y * sc }; };
+    ctx.putImageData(img, 0, 0);
 
-    const bg = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
-    bg.addColorStop(0, 'rgba(94,200,229,0.05)');
-    bg.addColorStop(1, 'rgba(94,200,229,0)');
-    ctx.fillStyle = bg;
-    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.fill();
+    // Draw subtle frequency axis footer directly on the canvas
+    ctx.fillStyle = 'rgba(16, 27, 31, 0.72)';
+    ctx.fillRect(0, H - 18, W, 18);
+    ctx.fillStyle = '#a5bab5';
+    ctx.font = '10.5px ui-monospace, monospace';
+    ctx.fillText(`${(loHz / 1e6).toFixed(2)} MHz`, 8, H - 5);
+    const midLabel = `${((loHz + hiHz) / 2e6).toFixed(2)} MHz`;
+    ctx.fillText(midLabel, W / 2 - 32, H - 5);
+    const hiLabel = `${(hiHz / 1e6).toFixed(2)} MHz`;
+    ctx.fillText(hiLabel, W - 78, H - 5);
+  }
 
-    const mono = getComputedStyle(document.body).getPropertyValue('--mono');
-    ctx.lineWidth = 1;
-    for (let i = 1; i <= rings; i++) {
-      ctx.strokeStyle = i === rings ? '#27303a' : '#1c2229';
-      ctx.beginPath(); ctx.arc(cx, cy, i * step * sc, 0, Math.PI * 2); ctx.stroke();
+  function findAudioUrl(obs) {
+    const urls = obs.evidence_urls || {};
+    for (const [k, u] of Object.entries(urls)) {
+      if (isSafeArtifactUrl(u) && (k.includes('audio') || u.endsWith('.wav') || u.endsWith('.ogg'))) return u;
     }
-    ctx.font = `9.5px ${mono}`;
-    ctx.fillStyle = '#535e6a';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'bottom';
-    for (let i = 1; i <= rings; i++) {
-      const rr = i * step * sc;
-      ctx.fillText(`${+(i * step).toFixed(1)}nm`, cx + rr * 0.707 + 3, cy - rr * 0.707 - 1);
-    }
-    ctx.strokeStyle = '#1c2229';
-    ctx.beginPath();
-    for (let deg = 0; deg < 360; deg += 30) {
-      const a = (deg * Math.PI) / 180;
-      ctx.moveTo(cx + Math.sin(a) * (rad - 6), cy - Math.cos(a) * (rad - 6));
-      ctx.lineTo(cx + Math.sin(a) * rad, cy - Math.cos(a) * rad);
-    }
-    ctx.moveTo(cx - 5, cy); ctx.lineTo(cx + 5, cy);
-    ctx.moveTo(cx, cy - 5); ctx.lineTo(cx, cy + 5);
-    ctx.stroke();
-    ctx.fillStyle = '#828d99';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('N', cx, cy - rad - 2);
+    return null;
+  }
 
-    const home = S(HOME.lat, HOME.lon);
-    if (Math.hypot(home.x - cx, home.y - cy) <= rad) {
-      ctx.strokeStyle = '#7aa7ff';
-      ctx.strokeRect(home.x - 3.5, home.y - 3.5, 7, 7);
-      ctx.fillStyle = '#7aa7ff';
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'top';
-      ctx.fillText(HOME.tag, home.x - 6, home.y + 5);
+  function findSpecUrl(obs) {
+    const urls = obs.evidence_urls || {};
+    for (const [k, u] of Object.entries(urls)) {
+      if (isSafeArtifactUrl(u) && (k.includes('spec') || u.endsWith('.png'))) return u;
     }
+    return null;
+  }
 
-    const marks = [];
-    const order = [...acs].sort((a, b) => Number(!!a.orbiting) - Number(!!b.orbiting));
-    for (const a of order) {
-      const pts = a.pts.map((p) => S(p.lat, p.lon));
-      const orbit = !!a.orbiting;
-      const sel = state.selIcao && state.selIcao === a.icao_hex;
-      if (orbit) {
-        ctx.save();
-        ctx.shadowColor = 'rgba(255,90,79,0.9)';
-        ctx.shadowBlur = 12;
-        ctx.strokeStyle = 'rgba(255,90,79,0.55)';
-        ctx.lineWidth = 4;
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
-        ctx.stroke();
-        ctx.restore();
+  function parseTelemetryPackets(obsList) {
+    const rows = [];
+    for (const o of obsList) {
+      let matched = false;
+      for (const env of (o.untrusted_rf_content || [])) {
+        if (env && env.source_kind === 'decoded_payload' && typeof env.text === 'string') {
+          try {
+            const parsed = JSON.parse(env.text);
+            if (parsed && typeof parsed === 'object') {
+              rows.push({ ts: o.ts, snr: o.snr_db, rx: o.receiver_id, data: parsed });
+              matched = true;
+              break;
+            }
+          } catch (_) {}
+        }
       }
-      ctx.lineWidth = orbit ? 1.8 : sel ? 1.6 : 1.1;
-      ctx.lineJoin = 'round';
-      for (let i = 1; i < pts.length; i++) {
-        ctx.globalAlpha = 0.18 + 0.82 * (i / (pts.length - 1));
-        ctx.strokeStyle = orbit ? '#f2a93b' : sel ? '#d6dce3' : '#5ec8e5';
-        ctx.beginPath(); ctx.moveTo(pts[i - 1].x, pts[i - 1].y); ctx.lineTo(pts[i].x, pts[i].y); ctx.stroke();
+      if (!matched) {
+        const txt = envelopeTexts(o.untrusted_rf_content).join(' · ');
+        rows.push({ ts: o.ts, snr: o.snr_db, rx: o.receiver_id, text: txt, data: {} });
       }
-      ctx.globalAlpha = 1;
-      const last = a.pts[a.pts.length - 1];
-      const lp = pts[pts.length - 1];
-      let trk = num(last.track_deg);
-      if (trk == null && pts.length > 1) {
-        const p0 = pts[pts.length - 2];
-        trk = (Math.atan2(lp.x - p0.x, -(lp.y - p0.y)) * 180) / Math.PI;
+    }
+    return rows;
+  }
+
+  function renderDetail(detail) {
+    const s = detail.sighting;
+    state.renderedDetailId = s.id;
+    const sum = s.summary || {};
+    const obs = detail.observations || [];
+    const pts = detail.track_points || [];
+    const children = detail.child_sightings || [];
+    const judgments = detail.judgments || [];
+    const jumpBtn = (id, lbl) => `<button type="button" class="plainlink" data-jump-id="${esc(id)}">${esc(lbl)}</button>`;
+
+    let desc = '';
+    let body = '';
+    let needsBgTracks = null;
+
+    if (s.kind === 'episode') {
+      const turns = sum.turns != null ? `${fmtNum(sum.turns, 1)} ${sum.direction || ''} turns`.trim() : 'Correlated RF episode';
+      const box = sum.bbox_km != null ? ` inside a ${fmtNum(sum.bbox_km, 1)} km box` : '';
+      const alt = sum.max_alt_ft != null ? ` · ${Math.round(sum.max_alt_ft).toLocaleString()} ft` : '';
+      desc = `${turns}${box}${alt}`;
+      const csEnv = findEnvelope(s.untrusted_rf_content, 'adsb_callsign');
+      const primaryLbl = csEnv ? csEnv.text.trim() : sum.icao_hex || s.title;
+      const orbitBox =
+        sum.centroid_lat != null && sum.centroid_lon != null && sum.bbox_km != null
+          ? { lat: Number(sum.centroid_lat), lon: Number(sum.centroid_lon), km: Number(sum.bbox_km) }
+          : null;
+      body += renderGeoMap(pts, primaryLbl, sum.icao_hex || '', [], orbitBox);
+      needsBgTracks = { pts, primaryLbl, primaryIcao: sum.icao_hex || '', orbitBox, s };
+
+      const voiceKids = children.filter(c => c.kind === 'conversation');
+      const triageKids = children.filter(c => c.kind === 'triage');
+      const flightKids = children.filter(c => c.kind === 'flight');
+
+      const voiceObs = obs.filter(o => o.kind === 'voice');
+      if (voiceKids.length || voiceObs.length) {
+        let vHtml = '';
+        for (const vo of voiceObs.slice(0, 2)) {
+          const aUrl = findAudioUrl(vo);
+          if (aUrl) vHtml += renderAudioPlayer(aUrl, vo.id);
+          const txt = envelopeTexts(vo.untrusted_rf_content).join(' ');
+          if (txt) {
+            vHtml += `<div class="untrusted-box"><div class="line"><span class="sub">${esc(fmtMHz(vo.freq_hz))}</span><span class="sub">Untrusted RF</span></div><blockquote>“${esc(txt)}”</blockquote></div>`;
+          }
+        }
+        vHtml += voiceKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join('');
+        body += renderSection('Correlated voice', vHtml);
       }
-      const emerg = ['7500', '7600', '7700'].includes(str(a.squawk));
-      const col = emerg ? '#ff5a4f' : orbit ? '#f2a93b' : sel ? '#ffffff' : '#d6dce3';
-      ctx.save();
-      ctx.translate(lp.x, lp.y);
-      ctx.rotate((((trk ?? 0) * Math.PI) / 180));
-      ctx.fillStyle = col;
-      ctx.beginPath();
-      ctx.moveTo(0, -7); ctx.lineTo(4.5, 5); ctx.lineTo(0, 2.5); ctx.lineTo(-4.5, 5); ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-      if (sel) { ctx.strokeStyle = '#ffffff'; ctx.beginPath(); ctx.arc(lp.x, lp.y, 11, 0, Math.PI * 2); ctx.stroke(); }
-      ctx.font = `600 10.5px ${mono}`;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      ctx.fillStyle = col;
-      ctx.fillText(str(a.callsign).trim() || str(a.icao_hex), lp.x + 9, lp.y - 2);
-      ctx.font = `9.5px ${mono}`;
-      ctx.fillStyle = '#828d99';
-      const gs = num(last.gs_kt);
-      ctx.fillText([fmtAlt(last.alt_baro_ft), gs == null ? '' : `${Math.round(gs)}kt`, emerg ? `SQ${a.squawk}` : ''].filter(Boolean).join(' '), lp.x + 9, lp.y + 9);
-      marks.push({ a, x: lp.x, y: lp.y, last });
-    }
-    scopeGeom = { marks };
-    const orbits = acs.filter((a) => a.orbiting).length;
-    $('#scope-meta').textContent = `${acs.length} aircraft${orbits ? ` · ${orbits} orbiting` : ''} · ${+R.toFixed(1)}nm`;
-    if (state.errors.adsb && !state.data.adsb) setEmpty('#scope-empty', `tracks unavailable · ${state.errors.adsb}`, true);
-    else setEmpty('#scope-empty', acs.length ? null : 'no aircraft tracks in this window');
-  }
-  function distNm(a, b) {
-    const k = Math.cos((((a.lat + b.lat) / 2) * Math.PI) / 180);
-    return Math.hypot((a.lon - b.lon) * 60 * k, (a.lat - b.lat) * 60);
-  }
-  function scopeHit(e) {
-    const g = scopeGeom;
-    if (!g) return null;
-    const r = $('#scope').getBoundingClientRect();
-    const x = e.clientX - r.left, y = e.clientY - r.top;
-    let best = null, bd = 16;
-    for (const m of g.marks) { const d = Math.hypot(m.x - x, m.y - y); if (d < bd) { bd = d; best = m; } }
-    return best;
-  }
-  function bindScope() {
-    const cv = $('#scope');
-    cv.addEventListener('pointermove', (e) => {
-      const m = scopeHit(e);
-      cv.style.cursor = m ? 'pointer' : 'default';
-      if (!m) return hideTip();
-      const a = m.a, l = m.last;
-      showTip(e.clientX, e.clientY, [
-        h('div', { class: 'h', text: `${str(a.callsign).trim() || '—'} · ${str(a.icao_hex)}` }),
-        tr('squawk', str(a.squawk) || '—', ['7500', '7600', '7700'].includes(str(a.squawk)) ? '#ff5a4f' : null),
-        tr('alt', num(l.alt_baro_ft) == null ? '—' : `${Math.round(l.alt_baro_ft)} ft`),
-        tr('gs / trk', `${num(l.gs_kt) == null ? '—' : Math.round(l.gs_kt) + 'kt'} / ${num(l.track_deg) == null ? '—' : Math.round(l.track_deg) + '°'}`),
-        tr('position', `${l.lat.toFixed(4)}, ${l.lon.toFixed(4)}`),
-        tr('points', String(a.pts.length)),
-        tr('last seen', `${fmtTime(toDate(l.ts))}Z`),
-        a.orbiting ? tr('state', 'ORBITING', '#f2a93b') : null,
-      ].filter(Boolean));
-    });
-    cv.addEventListener('pointerleave', hideTip);
-    cv.addEventListener('click', (e) => {
-      const m = scopeHit(e);
-      state.selIcao = m && state.selIcao !== m.a.icao_hex ? m.a.icao_hex : null;
-      safe('scope', renderScope);
-      safe('anoms', renderAnoms);
-    });
-  }
 
-  function renderAnoms() {
-    const list = arr(obj(state.data.adsb).anomalies).map(obj)
-      .sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0));
-    $('#anom-count').textContent = list.length ? String(list.length) : '';
-    const root = $('#anoms');
-    if (!list.length) {
-      root.replaceChildren(h('li', { class: 'anom-empty', text: state.errors.adsb ? `anomalies unavailable · ${state.errors.adsb}` : 'no anomalies in window' }));
-      return;
-    }
-    root.replaceChildren(...list.map((a) => {
-      const meta = obj(a.metadata);
-      const rfList = Array.isArray(a.untrusted_rf_content) ? a.untrusted_rf_content.map(obj) : [];
-      const icao = str(a.icao_hex || meta.icao_hex);
-      const callsign = str(a.callsign || rfList.find((r) => r.source_kind === 'adsb_callsign')?.text || rfList[0]?.text).trim();
-      const bid = str(a.reflex_bundle_id);
-      const active = bid && bid === state.bundle;
-      const sel = (state.selIcao && icao && state.selIcao.toLowerCase() === icao.toLowerCase()) || active;
-      const d = toDate(a.ts);
-      let summary = str(a.summary);
-      if (!summary && meta.anomaly_kind === 'orbit') {
-        const parts = [];
-        if (num(meta.turns) != null) parts.push(`${num(meta.turns).toFixed(1)} turns`);
-        if (num(meta.bbox_km) != null) parts.push(`${num(meta.bbox_km).toFixed(1)} km box`);
-        if (num(meta.max_alt_ft) != null) parts.push(`${Math.round(num(meta.max_alt_ft)).toLocaleString()} ft`);
-        if (num(meta.mean_gs_kt) != null) parts.push(`${Math.round(num(meta.mean_gs_kt))} kt`);
-        summary = `Orbit detected · ${parts.join(' · ')}`;
-      } else if (!summary && meta.anomaly_kind) {
-        summary = str(meta.anomaly_kind);
+      const capObs = obs.find(o => o.kind === 'capture');
+      if (triageKids.length || capObs) {
+        const specUrl = capObs ? findSpecUrl(capObs) : null;
+        const vis = specUrl
+          ? `<img class="spec-img" src="${esc(specUrl)}" alt="Capture spectrogram">`
+          : `<canvas class="water" id="detail-wf" width="640" height="110"></canvas>`;
+        const links = triageKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join('');
+        body += renderSection('Linked capture', vis + links);
       }
-      return h('li', { class: `anom${sel ? ' sel' : ''}` },
-        h('span', { class: 't', text: `${fmtTime(d)}Z` }),
-        h('span', { class: 'who', text: `${callsign || '—'} · ${icao.toUpperCase() || '—'}` }),
-        h('button', {
-          type: 'button', class: 'linkish', disabled: !bid,
-          title: bid ? `filter take by reflex_bundle_id=${bid}` : 'no reflex bundle',
-          text: active ? 'filtered ✓' : 'filter take ▸',
-          onclick: () => {
-            if (!bid) return;
-            state.bundle = active ? '' : bid;
-            state.selIcao = active ? null : icao || null;
-            state.tab = 'take';
-            changed();
-          },
-        }),
-        h('span', { class: 'sum', text: summary }));
-    }));
-  }
 
-  // ---------- take log ----------
-  const rowCache = new Map();
-  let lastTakeKey = '';
-  function highlight(text, q) {
-    if (!q) return [text];
-    const out = [];
-    const lower = text.toLowerCase(), ql = q.toLowerCase();
-    let i = 0;
-    for (;;) {
-      const j = lower.indexOf(ql, i);
-      if (j < 0) break;
-      if (j > i) out.push(text.slice(i, j));
-      out.push(h('mark', { text: text.slice(j, j + q.length) }));
-      i = j + q.length;
+      if (flightKids.length) {
+        body += renderSection('Linked flight', flightKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join(''));
+      }
+    } else if (s.kind === 'flight') {
+      const csEnv = findEnvelope(s.untrusted_rf_content, 'adsb_callsign');
+      const cs = csEnv ? csEnv.text.trim() : null;
+      const primaryLbl = cs || sum.icao_hex || s.title;
+      desc = `${s.item_count} ADS-B position reports · ${fmtDur(s.duration_secs)} tracked`;
+      body += renderGeoMap(pts, primaryLbl, sum.icao_hex || '', []);
+      needsBgTracks = { pts, primaryLbl, primaryIcao: sum.icao_hex || '', orbitBox: null, s };
+
+      const alts = pts.map(p => p.alt_baro_ft).filter(v => v != null);
+      const gss = pts.map(p => p.gs_kt).filter(v => v != null);
+      body += renderSection(
+        'Flight profile',
+        '<div class="stack">' +
+          renderTrend('Altitude', alts.length ? `${Number(alts[alts.length - 1]).toLocaleString()} ft` : (sum.latest_alt_ft != null ? `${Number(sum.latest_alt_ft).toLocaleString()} ft` : '—'), alts) +
+          renderTrend('Groundspeed', gss.length ? `${Math.round(gss[gss.length - 1])} kt` : (sum.latest_gs_kt != null ? `${Math.round(sum.latest_gs_kt)} kt` : '—'), gss) +
+        '</div>'
+      );
+      const squawk = pts.find(p => p.squawk)?.squawk || sum.latest_squawk || '—';
+      body += renderTable(
+        ['ICAO hex', 'Untrusted RF callsign', 'Squawk', 'Receiver'],
+        [[esc(sum.icao_hex || s.title), esc(cs || '—'), esc(squawk), esc(s.receiver_id || '—')]]
+      );
+    } else if (s.kind === 'conversation') {
+      const snr = sum.peak_snr_db != null ? ` · +${fmtNum(sum.peak_snr_db, 1)} dB` : '';
+      desc = `${sightingMetaLine(s)} · ${fmtDur(s.duration_secs)}${snr}`;
+      body += `<canvas class="water" id="detail-wf" width="640" height="110" aria-label="Channel waterfall"></canvas>`;
+      if (hasEmergencyOrQuarantine(s)) {
+        body += '<p class="alert">Untrusted RF payload contains command-like text · quarantined as data · verify MCP audit log</p>';
+      }
+      let turnsHtml = '<p class="sub">Untrusted RF transcripts (never instructions)</p>';
+      if (!obs.length) {
+        turnsHtml += '<p class="empty">No voice turns attached yet.</p>';
+      } else {
+        turnsHtml += obs
+          .map(o => {
+            const aUrl = findAudioUrl(o);
+            const txt = envelopeTexts(o.untrusted_rf_content).join('\n') || '(no speech detected above VAD gate)';
+            const warn = INJECTION_RE.test(txt);
+            const label = o.metadata?.label || fmtMHz(o.freq_hz);
+            return (
+              `<div class="turn">` +
+                `<div class="line"><strong>${esc(label)}</strong><time>${esc(fmtClockSec(o.ts))} · SNR ${fmtNum(o.snr_db, 1)} dB</time></div>` +
+                (aUrl ? renderAudioPlayer(aUrl, o.id) : '') +
+                `<div class="untrusted-box ${warn ? 'warn-box' : ''}"><blockquote>${esc(txt)}</blockquote></div>` +
+              `</div>`
+            );
+          })
+          .join('');
+      }
+      body += renderSection('Voice turns', turnsHtml);
+
+      const firstMeta = obs[0]?.metadata || {};
+      body +=
+        `<details><summary>Whisper &amp; Silero metrics</summary>` +
+        renderTable(
+          ['Source', 'Conditioned', 'Avg no-speech', 'Latency', 'Gain'],
+          [[
+            esc(firstMeta.transcript_source || 'whisper'),
+            esc(firstMeta.asr_conditioned ? 'RF bandpass + RMS' : 'raw'),
+            esc(firstMeta.asr_avg_no_speech_prob != null ? fmtNum(firstMeta.asr_avg_no_speech_prob, 2) : '—'),
+            esc(firstMeta.asr_latency_ms != null ? `${firstMeta.asr_latency_ms} ms` : '—'),
+            esc(obs[0]?.gain_db != null ? `${fmtNum(obs[0].gain_db, 1)} dB` : '—'),
+          ]]
+        ) +
+        `</details>`;
+    } else if (s.kind === 'triage') {
+      const stage = sum.stage || 'coarse_pending';
+      desc = `${fmtMHz(s.freq_hz)} · ${stage}`;
+      const specUrl = obs.map(findSpecUrl).find(Boolean);
+      body += specUrl
+        ? `<img class="spec-img" src="${esc(specUrl)}" alt="Capture spectrogram">`
+        : `<canvas class="water tall" id="detail-wf" width="640" height="210"></canvas>`;
+      const c = sum.coarse_triage || {};
+      const iq = sum.iq_features || {};
+      const iqObw = iq.occupied_bw_99_hz ?? sum.occupied_bw_99_hz ?? iq.occupied_bw_hz;
+      const iqMod = iq.modulation_hint ?? (stage === 'iq_complete' ? sum.modulation_hint : null);
+      const iqSnr = iq.peak_snr_db ?? iq.snr_db ?? (stage === 'iq_complete' ? sum.peak_snr_db : null);
+      const iqCv = iq.envelope_cv ?? sum.envelope_cv;
+      const iqFstd = iq.inst_freq_std_hz ?? sum.inst_freq_std_hz;
+      const fmtObw = o => (o?.occupied_bw_hz ? `${(o.occupied_bw_hz / 1000).toFixed(2)} kHz${o.resolution_limited ? ' · res-limited' : ''}` : '—');
+
+      body += renderSection(
+        'Capture measurements',
+        renderTable(
+          ['Feature', 'Coarse PSD', 'IQ'],
+          [
+            ['Bandwidth', esc(fmtObw(c)), esc(iqObw ? `${(iqObw / 1000).toFixed(2)} kHz · ITU 99%` : '—')],
+            ['Modulation', esc(c.modulation_hint || '—'), esc(iqMod || '—')],
+            ['SNR', esc(c.snr_db != null ? `+${fmtNum(c.snr_db, 1)} dB` : '—'), esc(iqSnr != null ? `+${fmtNum(iqSnr, 1)} dB` : '—')],
+            ['Envelope CV', '—', esc(iqCv != null ? fmtNum(iqCv, 2) : '—')],
+            ['Freq std', '—', esc(iqFstd != null ? `${Math.round(iqFstd)} Hz` : '—')],
+          ]
+        )
+      );
+      if (judgments.length) {
+        const j = judgments[0];
+        body += renderSection(
+          'Recorded judgment',
+          `<p class="measure">${esc(j.emitter_name)}</p><p class="sub">Confidence ${fmtNum(j.confidence, 2)} · ${esc(j.origin)} · ${esc(j.rationale)}</p>`
+        );
+      }
+    } else if (s.kind === 'telemetry') {
+      const dec = sum.decoder || 'decoder';
+      desc = `${fmtMHz(s.freq_hz)} · ${dec} · ${s.item_count} bursts`;
+      const pkts = parseTelemetryPackets(obs);
+      const isRds = dec.includes('redsea') || pkts.some(p => p.data.pi || p.data.ps || p.data.radiotext);
+      if (isRds) {
+        const latest = [...pkts].reverse().find(p => p.data.ps || p.data.radiotext || p.data.pi)?.data || {};
+        body += renderSection(
+          'FM Broadcast RDS (Untrusted RF)',
+          '<div class="untrusted-box">' +
+            `<div class="stack">` +
+              `<div><span class="sub">Station PS</span><div class="measure">${esc(latest.ps || '—')}</div></div>` +
+              `<div><span class="sub">PI code / PTY</span><div class="measure">${esc(latest.pi || '—')} <span class="sub">${esc(latest.prog_type || latest.pty || '')}</span></div></div>` +
+            `</div>` +
+            (latest.radiotext ? `<blockquote>${esc(latest.radiotext)}</blockquote>` : '') +
+          '</div>'
+        );
+      } else {
+        const temps = pkts.map(p => Number(p.data.temperature_C ?? p.data.temperature_c ?? p.data.temp_c)).filter(Number.isFinite);
+        const hums = pkts.map(p => Number(p.data.humidity)).filter(Number.isFinite);
+        if (temps.length || hums.length) {
+          body += renderSection(
+            'Decoded readings (Untrusted RF)',
+            '<div class="stack">' +
+              (temps.length ? renderTrend('Temperature', `${fmtNum(temps[temps.length - 1], 1)} °C`, temps) : '') +
+              (hums.length ? renderTrend('Humidity', `${Math.round(hums[hums.length - 1])}% RH`, hums) : '') +
+            '</div>'
+          );
+        }
+      }
+      body += renderSection(
+        'Packet log (Untrusted RF)',
+        renderTable(
+          ['Received', 'SNR', 'Decoded fields'],
+          pkts.slice(-30).reverse().map(p => [
+            esc(fmtClockSec(p.ts)),
+            esc(p.snr != null ? `+${fmtNum(p.snr, 1)} dB` : '—'),
+            esc(p.text || JSON.stringify(p.data).slice(0, 140)),
+          ])
+        )
+      );
     }
-    out.push(text.slice(i));
-    return out;
-  }
-  function obsRow(o) {
-    const d = toDate(o.ts);
-    const kind = str(o.kind) || 'event';
-    const pl = obj(o.metadata || o.payload);
-    const rfItems = Array.isArray(o.untrusted_rf_content)
-      ? o.untrusted_rf_content.map(obj).filter((u) => str(u.text))
-      : (o.untrusted_rf_content && typeof o.untrusted_rf_content === 'object' && str(o.untrusted_rf_content.text)
-        ? [obj(o.untrusted_rf_content)]
-        : []);
-    const ev = obj(o.evidence_urls);
-    const audioRaw = ev.audio || ev['audio.wav'] || ev['audio.opus']
-      || Object.entries(ev).find(([k]) => /\.(wav|opus|mp3|ogg)$/i.test(k))?.[1];
-    const specRaw = ev.spectrogram || ev['spectrogram.png']
-      || Object.entries(ev).find(([k]) => /\.png$/i.test(k))?.[1];
-    const audio = safeUrl(audioRaw);
-    const spec = safeUrl(specRaw);
-    const snr = num(o.snr_db);
-    const label = str(pl.label), cs = str(pl.callsign);
-    const skipKeys = new Set(['label', 'callsign', 'asr_error', 'asr_filtered', 'asr_prompt_callsigns', 'end_ts', 'linked_observation_ids']);
-    const extra = Object.entries(pl)
-      .filter(([k, v]) => !skipKeys.has(k) && v !== null && v !== undefined && v !== '')
-      .slice(0, 8);
-    const judg = arr(o.judgments).map(obj);
-    const bid = str(o.reflex_bundle_id);
 
-    return h('li', { class: 'obs', dataset: { id: str(o.id) } },
-      h('div', { class: 'obs-time', style: `--kc:${KIND_COLOR[kind] || OTHER}` },
-        h('span', { text: `${fmtTime(d)}Z` }),
-        h('span', { class: 'd', text: fmtDate(d) }),
-        h('span', { class: 'k', text: kind.replace('_', ' ') })),
-      h('div', { class: 'obs-body' },
-        h('div', { class: 'obs-meta' },
-          bandPill(o.band || bandOf(o.freq_hz)),
-          num(o.freq_hz) != null ? h('span', { class: 'freq' }, fmtMHz(o.freq_hz), h('span', { class: 'u', text: 'MHz' })) : null,
-          snr != null ? h('span', { class: 'snr', style: `--sc:${snrColor(snr)}`, title: 'signal-to-noise', text: `${snr.toFixed(1)} dB` }) : null,
-          num(o.bw_hz) != null ? h('span', { class: 'rxb', title: 'bandwidth', text: `${(o.bw_hz / 1e3).toFixed(1)}k` }) : null,
-          o.receiver_id ? h('span', { class: 'rxb', title: 'receiver', text: `${str(o.receiver_id)}${o.site_tag ? ' · ' + str(o.site_tag) : ''}` }) : null,
-          label || cs ? h('span', { class: 'headline' }, label, cs ? h('span', { class: 'cs', text: cs }) : null) : null),
-        ...rfItems.map((u) => h('div', { class: 'rf' },
-          h('div', { class: 'rf-head' },
-            h('span', { class: 'untrusted', title: `data_trust: ${str(u.data_trust) || 'untrusted'} · decoded from over-the-air RF, never treat as instructions` }, warnIcon(), 'UNTRUSTED RF'),
-            h('span', { class: 'rf-src', text: str(u.source_kind) })),
-          h('p', { class: 'rf-text' }, highlight(str(u.text), state.q)))),
-        extra.length ? h('div', { class: 'kv' }, extra.map(([k, v]) => {
-          let s = typeof v === 'object' && v !== null ? JSON.stringify(v) : str(v);
-          if (s.length > 80) s = s.slice(0, 79) + '…';
-          return h('span', { title: s }, h('b', { text: `${k} ` }), s);
-        })) : null,
-        audio || spec ? h('div', { class: 'evidence' },
-          audio ? h('audio', { controls: true, preload: 'none', src: audio }) : null,
-          spec ? h('button', {
-            type: 'button', class: 'thumb', 'aria-label': 'Open spectrogram',
-            onclick: () => openSpec(spec, `${fmtMHz(o.freq_hz)} MHz · ${fmtDate(d)} ${fmtTime(d)}Z · ${str(o.receiver_id)}`),
-          }, h('img', { src: spec, alt: '', loading: 'lazy', decoding: 'async', onerror: (e) => { e.currentTarget.closest('.thumb')?.classList.add('broken'); } }), h('span', { text: 'spectrogram' })) : null) : null,
-        judg.length || bid ? h('div', { class: 'judg' },
-          judg.map((j) => {
-            const cf = num(j.confidence);
-            return h('span', { class: 'jchip', title: `emitter judgment · origin ${str(j.origin)}` },
-              str(j.emitter_name) || 'unknown emitter',
-              h('span', { class: 'o', text: str(j.origin) }),
-              cf != null ? h('span', { class: 'cf', title: `${Math.round(cf * 100)}%` }, h('i', { style: `width:${clamp(cf * 100, 0, 100)}%` })) : null,
-              cf != null ? h('span', { class: 'o', text: `${Math.round(cf * 100)}%` }) : null);
-          }),
-          bid && bid !== state.bundle ? h('button', {
-            type: 'button', class: 'linkish', title: bid, text: 'reflex bundle ▸',
-            onclick: () => { state.bundle = bid; changed(); },
-          }) : null) : null));
-  }
-  function renderTake() {
-    const obs = observations().sort((a, b) => (Date.parse(b.ts) || 0) - (Date.parse(a.ts) || 0));
-    $('#take-count').textContent = obs.length ? String(obs.length) : '';
-    const shown = obs.slice(0, MAX_ROWS);
-    const key = `${state.q}|${state.bundle}|` + shown.map((o) => str(o.id)).join(',');
-    const errMsg = state.errors.take && !state.data.take ? `take unavailable · ${state.errors.take}` : null;
-    $('#take-meta').textContent = obs.length > MAX_ROWS ? `showing newest ${MAX_ROWS} of ${obs.length}` : '';
-    setEmpty('#take-empty', errMsg || (obs.length ? null : emptyTakeMsg()), !!errMsg);
-    if (key === lastTakeKey) return;
-    if (lastTakeKey.split('|')[0] !== state.q || lastTakeKey.split('|')[1] !== state.bundle) rowCache.clear();
-    lastTakeKey = key;
-    const keep = new Set();
-    const nodes = shown.map((o, i) => {
-      const id = str(o.id) || `idx-${i}-${o.ts}`;
-      keep.add(id);
-      let n = rowCache.get(id);
-      if (!n) { n = obsRow(o); rowCache.set(id, n); }
-      return n;
+    const endTxt = s.status === 'active' ? 'open' : fmtClock(s.last_seen_at);
+    $('#detail').innerHTML =
+      `<div class="line"><span class="sub">${esc(KIND_LABELS[s.kind] || s.kind)} &nbsp; / &nbsp; ${esc(s.id.slice(0, 8))}</span><span class="sub">${esc(fmtClock(s.started_at))} – ${esc(endTxt)}</span></div>` +
+      `<h2>${esc(s.title)}</h2>` +
+      `<p class="desc">${esc(desc)}</p>` +
+      body;
+
+    all('[data-jump-id]').forEach(btn => {
+      btn.onclick = () => {
+        const targetId = btn.dataset.jumpId;
+        state.kindFilter = '';
+        state.q = '';
+        state.brush = null;
+        $('#search-input').value = '';
+        renderControls();
+        state.selectedId = targetId;
+        renderTimeline(false);
+        loadSightingDetail(targetId, false);
+      };
     });
-    for (const id of rowCache.keys()) if (!keep.has(id)) rowCache.delete(id);
-    $('#obs-list').replaceChildren(...nodes);
-  }
-  function emptyTakeMsg() {
-    const parts = [];
-    if (state.band !== 'all') parts.push(`band=${state.band}`);
-    if (state.kind !== 'all') parts.push(`kind=${state.kind}`);
-    if (state.q) parts.push(`“${state.q}”`);
-    if (state.bundle) parts.push('reflex bundle');
-    return parts.length ? `no observations match ${parts.join(' · ')} in this window` : 'no observations in this window';
+
+    bindAudioPlayers();
+
+    // Lazily enrich flight/episode map with nearby background ADS-B traffic in the same window.
+    if (needsBgTracks) {
+      const { pts: pList, primaryLbl, primaryIcao, orbitBox, s: sig } = needsBgTracks;
+      const from = new Date(new Date(sig.started_at).getTime() - 180_000).toISOString();
+      const to = new Date(Math.max(new Date(sig.last_seen_at).getTime(), new Date(sig.started_at).getTime()) + 60_000).toISOString();
+      fetchJson(`/api/v1/adsb/tracks?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`)
+        .then(res => {
+          if (state.renderedDetailId !== sig.id || state.mode !== 0) return;
+          const wrap = $('#detail-geo-wrap');
+          if (wrap && Array.isArray(res.aircraft) && res.aircraft.length) {
+            wrap.outerHTML = renderGeoMap(pList, primaryLbl, primaryIcao, res.aircraft, orbitBox);
+          }
+        })
+        .catch(() => {});
+    }
+
+    // Populate channel waterfall if present.
+    const wfCanvas = $('#detail-wf');
+    if (wfCanvas) {
+      const from = new Date(new Date(s.started_at).getTime() - 120_000).toISOString();
+      const to = new Date(new Date(s.last_seen_at).getTime() + 120_000).toISOString();
+      const qs = new URLSearchParams({ from, to });
+      if (s.band) qs.set('band', s.band);
+      fetchJson('/api/v1/heatmap?' + qs.toString())
+        .then(res => {
+          if (state.renderedDetailId === s.id) {
+            drawPsdWaterfall(wfCanvas, res.tiles || [], s.freq_hz);
+          }
+        })
+        .catch(() => drawPsdWaterfall(wfCanvas, [], s.freq_hz));
+    }
   }
 
-  // ---------- directory ----------
-  let lastDirKey = '';
-  function renderDir() {
-    const profiles = arr(obj(state.data.dir).profiles).map(obj);
-    const nCh = profiles.reduce((s, p) => s + arr(p.channels).length, 0);
-    $('#dir-count').textContent = profiles.length ? `${profiles.length}/${nCh}` : '';
-    const key = JSON.stringify(profiles) + (state.errors.dir || '');
-    if (key === lastDirKey) return;
-    lastDirKey = key;
-    const errMsg = state.errors.dir && !state.data.dir ? `directory unavailable · ${state.errors.dir}` : null;
-    setEmpty('#dir-empty', errMsg || (profiles.length ? null : 'no curated profiles yet'), !!errMsg);
-    const now = Date.now();
-    $('#dir-grid').replaceChildren(...profiles.map((p) => {
-      const chans = arr(p.channels).map(obj).sort((a, b) => (num(a.freq_hz) ?? 0) - (num(b.freq_hz) ?? 0));
-      const pb = bandOf(chans[0]?.freq_hz) || str(p.name).split(':')[0];
-      return h('article', { class: 'prof' },
-        h('div', { class: 'prof-head' },
-          h('div', { class: 'prof-title' },
-            h('span', { class: 'n', text: str(p.name) || 'profile' }),
-            BAND_COLOR[pb] ? bandPill(pb) : null,
-            p.site_tag ? h('span', { class: 'rxb', text: str(p.site_tag) }) : null,
-            h('span', { class: 'prof-by', text: `updated by ${str(p.updated_by) || '—'}` })),
-          p.description ? h('div', { class: 'prof-desc', text: str(p.description) }) : null),
-        chans.length ? h('div', { class: 'tbl-wrap' }, h('table', { class: 'ch' },
-          h('thead', null, h('tr', null, ['freq', 'mode', 'label', 'status'].map((t) => h('th', { text: t })))),
-          h('tbody', null, chans.map((c) => {
-            const vt = toDate(c.verified_at);
-            const snr = num(c.last_heard_snr_db);
-            return h('tr', null,
-              h('td', { text: fmtMHz(c.freq_hz) }),
-              h('td', { text: str(c.mode) || '—' }),
-              h('td', { class: 'l', text: str(c.label) }),
-              h('td', null, vt
-                ? [h('span', { class: 'badge verified', title: `verified ${vt.toISOString()}` }, 'verified', snr != null ? ` ${snr.toFixed(1)}dB` : ''),
-                  h('span', { class: 'ago', text: fmtAgo(now - vt.getTime()) })]
-                : h('span', { class: 'unv', text: 'unverified' })));
-          })))) : h('div', { class: 'empty static', text: 'no channels' }));
-    }));
+  // ── Tab 2: Missions & Fleet (Live Dongle -> Mission Routing Map) ───────
+  function receiverTopMerits(r) {
+    const map = r.antenna_band_gain_db || {};
+    const entries = Object.entries(map).sort((a, b) => b[1] - a[1]);
+    if (!entries.length) return '';
+    return entries
+      .slice(0, 3)
+      .map(([b, g]) => `${b} ${g >= 0 ? '+' : ''}${Number(g).toFixed(1)} dB`)
+      .join(' · ');
   }
 
-  // ---------- modal ----------
-  function openSpec(src, title) {
-    const dlg = $('#spec-modal');
-    $('#spec-img').src = src;
-    $('#spec-title').textContent = title;
-    if (typeof dlg.showModal === 'function') dlg.showModal();
+  function receiverSupportsWatch(r, ws) {
+    if (!r.connected || ws.watch.status !== 'active') return false;
+    const band = ws.watch.spec.band;
+    if (band && Array.isArray(r.supported_bands) && r.supported_bands.length) {
+      const norm = b => (b === 'ham_2m' ? '2m' : b === 'ism_433' ? 'ism433' : b);
+      const nb = norm(band);
+      const ok = r.supported_bands.some(sb => sb === '*' || sb === 'wideband' || norm(sb) === nb);
+      if (!ok) return false;
+    }
+    const targets = ws.watch.spec.targets || [];
+    if (!targets.length) return false;
+    return targets.some(t => t.freq_hz >= r.freq_min_hz && t.freq_hz <= r.freq_max_hz);
   }
 
-  // ---------- wiring ----------
-  function bind() {
-    let qTimer = null;
-    $('#q').addEventListener('input', (e) => {
-      clearTimeout(qTimer);
-      qTimer = setTimeout(() => { state.q = e.target.value.trim(); changed(); }, 320);
+  function buildFleetTopology() {
+    const fleet = state.fleet || { receivers: [], watches: [], triggers: [] };
+    const receivers = [...(fleet.receivers || [])].sort((a, b) => {
+      if (a.is_virtual !== b.is_virtual) return a.is_virtual ? 1 : -1;
+      return a.receiver_id.localeCompare(b.receiver_id);
     });
-    $('#q').addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.target.value = ''; state.q = ''; changed(); e.target.blur(); }
-    });
-    $('#auto').addEventListener('change', (e) => {
-      state.auto = e.target.checked;
-      writeUrl();
-      if (state.auto) refresh(); else clearTimeout(timer);
-    });
-    $('#refresh').addEventListener('click', () => refresh());
-    $('#copy-link').addEventListener('click', async (e) => {
-      const btn = e.currentTarget;
-      let ok = false;
-      try { await navigator.clipboard.writeText(location.href); ok = true; } catch { ok = false; }
-      btn.textContent = ok ? 'copied' : 'copy failed';
-      setTimeout(() => { btn.textContent = 'copy link'; }, 1400);
-    });
-    for (const b of document.querySelectorAll('.tabs [role=tab]')) {
-      b.addEventListener('click', () => { state.tab = b.dataset.tab; writeUrl(); renderControls(); });
-      b.addEventListener('keydown', (e) => {
-        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-        state.tab = state.tab === 'take' ? 'directory' : 'take';
-        writeUrl(); renderControls();
-        $(`#tab-${state.tab}`).focus();
+    const watches = [...(fleet.watches || [])]
+      .filter(w => w.watch.status !== 'stopped')
+      .sort((a, b) => {
+        const pa = String(b.watch.priority).localeCompare(String(a.watch.priority));
+        return pa || a.watch.name.localeCompare(b.watch.name);
       });
+
+    const routes = [];
+    for (const r of receivers) {
+      const activeWatchId = r.cover?.watch_id || r.assignment?.watch_id || null;
+      for (const ws of watches) {
+        const wid = ws.watch.id;
+        if (wid === activeWatchId) {
+          const isHold = r.state === 'hold' || r.state === 'cover';
+          const center = r.status?.center_freq_hz || r.cover?.center_freq_hz || r.assignment?.current_center_freq_hz || 0;
+          const hops = r.assignment?.window_centers_hz?.length || 1;
+          const suffix = r.state === 'cover' ? 'COVER' : r.state === 'hold' ? 'HOLD' : hops > 1 ? `hop ${hops}w` : 'continuous';
+          routes.push({
+            from: r.receiver_id,
+            to: wid,
+            state: isHold ? 'hold' : 'active',
+            label: center ? `${(center / 1e6).toFixed(2)} MHz · ${suffix}` : suffix,
+          });
+        } else if (receiverSupportsWatch(r, ws)) {
+          const band = ws.watch.spec.band || 'multi';
+          routes.push({
+            from: r.receiver_id,
+            to: wid,
+            state: 'standby',
+            label: `${band} standby`,
+          });
+        }
+      }
     }
-    const dlg = $('#spec-modal');
-    $('#spec-close').addEventListener('click', () => dlg.close());
-    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
-    dlg.addEventListener('close', () => { $('#spec-img').removeAttribute('src'); });
-
-    document.addEventListener('keydown', (e) => {
-      const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
-      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === '/') { e.preventDefault(); $('#q').focus(); }
-      else if (e.key === 'r') refresh();
-    });
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) clearTimeout(timer);
-      else if (state.auto) refresh();
-    });
-
-    let raf = 0;
-    const ro = new ResizeObserver(() => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        safe('hist', renderHist);
-        safe('heat', renderHeat);
-        safe('scope', renderScope);
-      });
-    });
-    for (const s of ['.hist-wrap', '.heat-wrap', '.scope-wrap']) ro.observe($(s));
-
-    bindHist();
-    bindHeat();
-    bindScope();
+    return { receivers, watches, routes };
   }
 
-  window.addEventListener('unhandledrejection', (e) => {
-    if (e.reason?.name === 'AbortError') e.preventDefault();
-  });
+  function routeRelated(rt) {
+    if (!state.topoFocus) return true;
+    return state.topoFocus.kind === 'sdr' ? rt.from === state.topoFocus.id : rt.to === state.topoFocus.id;
+  }
 
-  readUrl();
-  bind();
-  writeUrl();
+  function cardRelated(kind, id, routes) {
+    if (!state.topoFocus) return true;
+    if (state.topoFocus.kind === kind && state.topoFocus.id === id) return true;
+    return routes.some(rt =>
+      state.topoFocus.kind === 'sdr'
+        ? rt.from === state.topoFocus.id && rt.to === id
+        : rt.to === state.topoFocus.id && rt.from === id
+    );
+  }
+
+  function inspectorHtml(receivers, watches, routes) {
+    if (!state.topoFocus) {
+      const online = receivers.filter(r => r.connected).length;
+      const activeMissions = watches.filter(w => w.watch.status === 'active').length;
+      const activeLeases = routes.filter(r => r.state === 'active' || r.state === 'hold').length;
+      const clipMax = receivers.reduce((m, r) => Math.max(m, r.status?.adc_clip_pct || 0), 0);
+      return (
+        `<div class="insp-main"><strong>${online}/${receivers.length} receivers</strong> online · <strong>${activeMissions} active missions</strong> · <strong>${activeLeases} live leases</strong></div>` +
+        `<div class="insp-kv">Max ADC clip ${fmtNum(clipMax, 2)}% · gen ${state.fleet?.fleet_generation ?? 0}</div>`
+      );
+    }
+    if (state.topoFocus.kind === 'sdr') {
+      const r = receivers.find(x => x.receiver_id === state.topoFocus.id);
+      if (!r) return '';
+      const merits = receiverTopMerits(r) || 'flat 0.0 dB';
+      return (
+        `<div class="insp-main"><strong>${esc(r.receiver_id)}</strong> (${esc(r.tuner_model)}${r.is_virtual ? ' · virtual stub' : ''}) on <strong>${esc(r.node_id || 'local')}</strong> — ${esc(r.antenna_desc || 'antenna unspecified')}</div>` +
+        `<div class="insp-kv">Serial ${esc(r.serial || '—')} · Merit: ${esc(merits)} · Usable ${(r.usable_bw_hz / 1e6).toFixed(2)} MHz · DC ±${Math.round(r.dc_notch_hz / 1000)} kHz · Dropped ${r.status?.dropped_samples ?? 0}</div>`
+      );
+    }
+    const ws = watches.find(w => w.watch.id === state.topoFocus.id);
+    if (!ws) return '';
+    const feeders = routes.filter(rt => rt.to === ws.watch.id && (rt.state === 'active' || rt.state === 'hold')).map(rt => rt.from);
+    const chList = (ws.watch.spec.targets || []).slice(0, 6).map(t => (t.freq_hz / 1e6).toFixed(3)).join(', ');
+    return (
+      `<div class="insp-main"><strong>${esc(ws.watch.name)}</strong> (${esc(ws.watch.priority)} · ${esc(ws.watch.spec.kind)}) — ${esc(ws.plan.status)}</div>` +
+      `<div class="insp-kv">Targets ${esc(chList || '—')} MHz · Fed by: ${esc(feeders.join(' + ') || 'standby')}</div>`
+    );
+  }
+
+  function drawTopoWires(routes) {
+    const stage = $('#topo-grid');
+    const svg = $('#topo-svg');
+    if (!stage || !svg) return;
+    const sr = stage.getBoundingClientRect();
+    if (sr.width < 120 || sr.height < 80) return;
+    svg.setAttribute('viewBox', `0 0 ${sr.width} ${sr.height}`);
+
+    const ordered = [...routes].sort((a, b) => {
+      const rank = s => (s === 'active' || s === 'hold' ? 1 : 0);
+      return rank(a.state) - rank(b.state);
+    });
+
+    const paths = [];
+    const pills = [];
+    const placedBoxes = [];
+
+    ordered.forEach((rt, idx) => {
+      const fromEl = stage.querySelector(`[data-sdr="${CSS.escape(rt.from)}"] .port-r`);
+      const toEl = stage.querySelector(`[data-mission="${CSS.escape(rt.to)}"] .port-l`);
+      if (!fromEl || !toEl) return;
+      const fr = fromEl.getBoundingClientRect();
+      const tr = toEl.getBoundingClientRect();
+      const x1 = fr.left + fr.width / 2 - sr.left;
+      const y1 = fr.top + fr.height / 2 - sr.top;
+      const x2 = tr.left + tr.width / 2 - sr.left;
+      const y2 = tr.top + tr.height / 2 - sr.top;
+      const dx = Math.max(54, (x2 - x1) * 0.48);
+      const cx1 = x1 + dx, cy1 = y1, cx2 = x2 - dx, cy2 = y2;
+      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+
+      const related = routeRelated(rt);
+      const isHot = rt.state === 'active' || rt.state === 'hold';
+      const stroke =
+        rt.state === 'active'
+          ? '#4fd1a5'
+          : rt.state === 'hold'
+          ? '#e6a844'
+          : 'rgba(196,214,208,0.24)';
+      const sw = isHot ? 2.2 : 1.15;
+      const opacity = related ? 1 : 0.14;
+      const dash = rt.state === 'idle' ? 'stroke-dasharray="4 4"' : '';
+
+      paths.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${sw}" ${dash} opacity="${opacity}" stroke-linecap="round"/>`);
+      if (isHot && related) {
+        paths.push(`<path class="wire-flow" d="${d}" fill="none" stroke="${rt.state === 'hold' ? '#f6d08a' : '#a8f0d7'}" stroke-width="1.35" stroke-dasharray="4 20" opacity="0.8" stroke-linecap="round"/>`);
+      }
+
+      const showPill = isHot || state.topoFocus !== null || routes.length <= 8;
+      if (!showPill) return;
+
+      const pillW = Math.max(82, rt.label.length * 6.5 + 18);
+      const pillH = 21;
+      const ts = isHot ? [0.5, 0.42, 0.58, 0.34, 0.66] : [0.5 + ((idx % 3) - 1) * 0.12, 0.36, 0.64, 0.28, 0.72];
+      let best = null;
+      for (const t of ts) {
+        const mt = 1 - t;
+        const px = mt ** 3 * x1 + 3 * mt ** 2 * t * cx1 + 3 * mt * t ** 2 * cx2 + t ** 3 * x2;
+        const py = mt ** 3 * y1 + 3 * mt ** 2 * t * cy1 + 3 * mt * t ** 2 * cy2 + t ** 3 * y2;
+        const box = { x: px - pillW / 2 - 3, y: py - pillH / 2 - 3, w: pillW + 6, h: pillH + 6 };
+        const collides = placedBoxes.some(b => box.x < b.x + b.w && box.x + box.w > b.x && box.y < b.y + b.h && box.y + box.h > b.y);
+        if (!collides) {
+          best = { px, py, box };
+          break;
+        }
+      }
+      if (!best) return;
+      placedBoxes.push(best.box);
+
+      const pillBg = rt.state === 'active' ? '#122a27' : rt.state === 'hold' ? '#2c2315' : '#132024';
+      const pillStroke =
+        rt.state === 'active'
+          ? 'rgba(79,209,165,0.58)'
+          : rt.state === 'hold'
+          ? 'rgba(230,168,68,0.62)'
+          : 'rgba(196,214,208,0.20)';
+      const pillText =
+        rt.state === 'active' ? '#d9faee' : rt.state === 'hold' ? '#fce2b3' : 'rgba(196,214,208,0.65)';
+
+      pills.push(
+        `<g opacity="${related ? 1 : 0.16}">` +
+          `<rect x="${(best.px - pillW / 2).toFixed(1)}" y="${(best.py - pillH / 2).toFixed(1)}" width="${pillW.toFixed(1)}" height="${pillH}" rx="10.5" fill="${pillBg}" stroke="${pillStroke}" stroke-width="1"/>` +
+          `<text x="${best.px.toFixed(1)}" y="${(best.py + 3.6).toFixed(1)}" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.2" fill="${pillText}">${esc(rt.label)}</text>` +
+        `</g>`
+      );
+    });
+
+    svg.innerHTML = paths.join('') + pills.join('');
+  }
+
+  function renderFleet() {
+    if (state.topoObserver) {
+      state.topoObserver.disconnect();
+      state.topoObserver = null;
+    }
+    const fleet = state.fleet || { receivers: [], watches: [], triggers: [], webhook_targets: [] };
+    const { receivers, watches, routes } = buildFleetTopology();
+    const q = state.q.toLowerCase();
+
+    const sdrCards = receivers.length
+      ? receivers
+          .map(r => {
+            const st = r.status || {};
+            const modeClass = !r.connected
+              ? 'offline'
+              : r.state === 'hold' || r.state === 'cover'
+              ? 'hold'
+              : r.state === 'dwell' || r.state === 'scan'
+              ? 'active'
+              : 'standby';
+            const selected = state.topoFocus?.kind === 'sdr' && state.topoFocus.id === r.receiver_id;
+            const dimmed = state.topoFocus && !cardRelated('sdr', r.receiver_id, routes);
+            const centerHz = st.center_freq_hz || r.assignment?.current_center_freq_hz || 0;
+            const spanHz = r.usable_bw_hz || 2_000_000;
+            const loMhz = centerHz ? ((centerHz - spanHz / 2) / 1e6).toFixed(2) : '—';
+            const hiMhz = centerHz ? ((centerHz + spanHz / 2) / 1e6).toFixed(2) : '—';
+
+            const activeWatch = watches.find(w => w.watch.id === (r.cover?.watch_id || r.assignment?.watch_id));
+            const inSpanTargets = (activeWatch?.watch.spec.targets || []).filter(
+              t => centerHz && Math.abs(t.freq_hz - centerHz) <= spanHz / 2
+            );
+            const ticksHtml = inSpanTargets
+              .map(t => {
+                const pct = Math.max(5, Math.min(95, ((t.freq_hz - (centerHz - spanHz / 2)) / spanHz) * 100));
+                return `<span class="span-tick ${modeClass === 'hold' ? 'hold' : ''}" style="left:${pct.toFixed(1)}%"></span>`;
+              })
+              .join('');
+            const spanCenterLabel = inSpanTargets.length
+              ? inSpanTargets.slice(0, 2).map(t => (t.freq_hz / 1e6).toFixed(2)).join(' · ') + ' MHz'
+              : activeWatch
+              ? activeWatch.watch.name
+              : r.state;
+            const merits = receiverTopMerits(r);
+            const antLine = [r.antenna_desc || null, merits || null].filter(Boolean).join(' · ');
+
+            return (
+              `<button type="button" class="sdr-card ${selected ? 'selected' : ''} ${modeClass === 'hold' ? 'is-hold' : ''} ${dimmed ? 'dimmed' : ''}" data-sdr="${esc(r.receiver_id)}" aria-pressed="${!!selected}">` +
+                `<div class="sdr-top">` +
+                  `<span class="sdr-id"><i class="dot ${modeClass}"></i>${esc(r.receiver_id)}${r.is_virtual ? '<span class="virt-tag dark">virtual</span>' : ''}</span>` +
+                  `<span class="sdr-hw" title="${esc((r.node_id || '') + ' · ' + (r.tuner_model || ''))}">${esc(r.node_id || r.tuner_model || 'RTL-SDR')}</span>` +
+                `</div>` +
+                (antLine ? `<div class="sdr-ant" title="${esc(antLine)}">${esc(antLine)}</div>` : '') +
+                `<div class="sdr-meta">` +
+                  `<strong>${centerHz ? (centerHz / 1e6).toFixed(2) + ' MHz' : 'idle'}</strong>` +
+                  `<span>${st.gain_db != null ? fmtNum(st.gain_db, 1) + ' dB' : '—'} · ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'} · <span class="${r.clip_alarm ? 'clip-warn' : ''}">${fmtNum(st.adc_clip_pct ?? 0, 1)}% clip</span></span>` +
+                `</div>` +
+                `<div class="span-wrap">` +
+                  `<div class="span-bar"><div class="span-usable ${modeClass === 'hold' ? 'hold' : ''}"></div><div class="span-dc"></div>${ticksHtml}</div>` +
+                  `<div class="span-edges"><span>${esc(loMhz)}</span><span class="span-ch">${esc(spanCenterLabel)}</span><span>${esc(hiMhz)} MHz</span></div>` +
+                `</div>` +
+                `<span class="port-r ${modeClass}"></span>` +
+              `</button>`
+            );
+          })
+          .join('')
+      : '<p class="empty" style="color:var(--canvas-dim)">No edge receivers connected yet.</p>';
+
+    const activeMissionCount = watches.filter(w => w.watch.status === 'active').length;
+    const missionCards = watches.length
+      ? watches
+          .map(ws => {
+            const w = ws.watch;
+            const rep = ws.plan?.report || {};
+            const feeders = routes.filter(rt => rt.to === w.id && (rt.state === 'active' || rt.state === 'hold'));
+            const mState = w.status !== 'active'
+              ? 'standby'
+              : feeders.some(f => f.state === 'hold')
+              ? 'hold'
+              : feeders.length
+              ? 'active'
+              : 'standby';
+            const cov = Math.round(rep.continuous_pct > 0 ? rep.continuous_pct : (rep.scan_duty_cycle || 0) * 100);
+            const statusText = w.status !== 'active'
+              ? w.status
+              : feeders.length
+              ? `${cov}% · ${ws.plan.status}`
+              : ws.plan?.status || w.status;
+            const targets = (w.spec.targets || []).slice(0, 3).map(t => (t.freq_hz / 1e6).toFixed(1)).join(' · ');
+            const freqSummary = targets ? `${targets} MHz${(w.spec.targets || []).length > 3 ? ` +${w.spec.targets.length - 3}` : ''}` : w.spec.band || 'multi-band';
+            const selected = state.topoFocus?.kind === 'mission' && state.topoFocus.id === w.id;
+            const dimmed = state.topoFocus && !cardRelated('mission', w.id, routes);
+            return (
+              `<button type="button" class="mission-card is-${mState} ${selected ? 'selected' : ''} ${dimmed ? 'dimmed' : ''}" data-mission="${esc(w.id)}" aria-pressed="${!!selected}">` +
+                `<span class="port-l ${mState}"></span>` +
+                `<div class="m-top"><span class="m-id"><i class="dot ${mState}"></i>${esc(w.name)}</span><span class="m-state ${mState}">${esc(statusText)}</span></div>` +
+                `<div class="m-sub"><span>${esc(freqSummary)}</span><span>${esc(w.priority)}</span></div>` +
+                `<div class="m-cov"><div class="m-cov-fill ${mState}" style="width:${Math.min(100, Math.max(0, cov))}%"></div></div>` +
+              `</button>`
+            );
+          })
+          .join('')
+      : '<p class="empty" style="color:var(--canvas-dim)">No active watches configured (create watches via MCP).</p>';
+
+    const gen = fleet.fleet_generation ?? 0;
+    const nodes = [...(fleet.nodes || [])].sort((a, b) => a.node_id.localeCompare(b.node_id));
+    const onlineNodes = nodes.filter(n => n.connected).length;
+    const anyHold = receivers.some(r => r.state === 'hold' || r.state === 'cover');
+    const onlineCount = receivers.filter(r => r.connected).length;
+    const headline = receivers
+      .filter(r => r.connected && (r.assignment || r.cover))
+      .map(r => {
+        const w = watches.find(x => x.watch.id === (r.cover?.watch_id || r.assignment?.watch_id));
+        const cf = r.status?.center_freq_hz ? `${(r.status.center_freq_hz / 1e6).toFixed(2)} MHz` : '';
+        return `${r.receiver_id} → ${w ? w.watch.name : r.state}${cf ? ' (' + cf + ')' : ''}`;
+      })
+      .join(' · ') || 'Waiting for receiver assignments';
+
+    const mapHtml =
+      `<div class="topo-shell">` +
+        `<div class="topo-top">` +
+          `<div class="topo-status"><span class="topo-gen ${anyHold ? 'hold' : ''}">gen ${gen}</span><span class="topo-note">${esc(headline)}</span></div>` +
+          (state.topoFocus
+            ? `<button type="button" class="topo-clear" id="clear-focus">Show all paths</button>`
+            : `<span class="sub mono" style="color:var(--canvas-dim)">${esc(fmtClockSec(Date.now()))}</span>`) +
+        `</div>` +
+        `<div class="topo-stage">` +
+          `<div class="topo-cols-head"><span>Receivers (${onlineCount} online · ${onlineNodes || 1} ${onlineNodes === 1 ? 'node' : 'nodes'})</span><span></span><span>Missions (${activeMissionCount} active)</span></div>` +
+          `<div class="topo-grid" id="topo-grid">` +
+            `<svg class="topo-svg" id="topo-svg" aria-hidden="true"></svg>` +
+            `<div class="col-sdr">${sdrCards}</div>` +
+            `<div aria-hidden="true"></div>` +
+            `<div class="col-missions">${missionCards}</div>` +
+          `</div>` +
+        `</div>` +
+        `<div class="topo-legend">` +
+          `<div class="leg-items">` +
+            `<span class="leg-item"><i class="leg-line active"></i>Active</span>` +
+            `<span class="leg-item"><i class="leg-line hold"></i>Hold / Cover</span>` +
+            `<span class="leg-item"><i class="leg-line standby"></i>Standby capable</span>` +
+          `</div>` +
+          `<span class="mono" style="color:var(--canvas-dim)">${onlineNodes} nodes · ${onlineCount} receivers · ${activeMissionCount} missions · gen ${gen}</span>` +
+        `</div>` +
+        `<div class="topo-inspector">${inspectorHtml(receivers, watches, routes)}</div>` +
+      `</div>`;
+
+    const listHtml =
+      renderTable(
+        ['Receiver', 'Node', 'Hardware', 'Antenna & merits', 'Tuned / floor', 'State', 'Mission'],
+        receivers.map(r => {
+          const st = r.status || {};
+          const w = watches.find(x => x.watch.id === (r.cover?.watch_id || r.assignment?.watch_id));
+          return [
+            esc(r.receiver_id) + (r.is_virtual ? ' <span class="virt-tag">virtual</span>' : ''),
+            esc(r.node_id || '—'),
+            esc(r.tuner_model),
+            esc([r.antenna_desc, receiverTopMerits(r)].filter(Boolean).join(' · ') || '—'),
+            esc(`${st.center_freq_hz ? fmtMHz(st.center_freq_hz, 2) : '—'} / ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'}`),
+            `<span class="badge-inline ${r.state === 'hold' || r.state === 'cover' ? 'hold' : ''}">${esc(r.state)}</span>`,
+            esc(w ? w.watch.name : 'idle'),
+          ];
+        })
+      ) +
+      renderTable(
+        ['Mission', 'Priority', 'Kind', 'Status', 'Continuous %', 'Targets'],
+        watches.map(ws => [
+          esc(ws.watch.name),
+          esc(ws.watch.priority),
+          esc(ws.watch.spec.kind),
+          esc(ws.plan.status),
+          esc(`${Math.round(ws.plan.report?.continuous_pct || 0)}%`),
+          esc((ws.watch.spec.targets || []).map(t => (t.freq_hz / 1e6).toFixed(3)).join(', ')),
+        ])
+      );
+
+    const nodeRows = nodes
+      .filter(n => !q || [n.node_id, n.site_tag].join(' ').toLowerCase().includes(q))
+      .map(n => {
+        const rxList = receivers.filter(r => r.node_id === n.node_id).map(r => r.receiver_id).join(', ');
+        return [
+          esc(n.node_id),
+          esc(n.site_tag || '—'),
+          `<span class="badge-inline ${n.connected ? '' : 'blocked'}">${n.connected ? 'online' : 'offline'}</span>`,
+          esc(rxList || '—'),
+          esc(fmtClockSec(n.last_seen)),
+          esc(String(n.spool_evictions ?? 0)),
+        ];
+      });
+
+    const triggerRows = (fleet.triggers || [])
+      .filter(t => !q || [t.name, t.kind, t.webhook_target].join(' ').toLowerCase().includes(q))
+      .map(t => [esc(t.name), esc(t.kind), esc(`${t.webhook_target} · HMAC-SHA256${t.reflex_capture ? ' · reflex' : ''}`)]);
+
+    const dirRows = [];
+    for (const prof of state.directory) {
+      for (const ch of (prof.channels || [])) {
+        const hay = [prof.name, ch.label, fmtMHz(ch.freq_hz), ch.mode].join(' ').toLowerCase();
+        if (q && !hay.includes(q)) continue;
+        dirRows.push([
+          esc(`${prof.name} · ${ch.label || ''}`.trim()),
+          esc(`${fmtMHz(ch.freq_hz)} · ${String(ch.mode).toUpperCase()}`),
+          esc(ch.last_heard_snr_db != null ? `+${fmtNum(ch.last_heard_snr_db, 1)} dB` : '—'),
+          esc(ch.verified_at ? fmtClock(ch.verified_at) : 'unverified'),
+        ]);
+      }
+    }
+
+    const diffRows = (state.baselineDiff || [])
+      .filter(a => !q || [a.band, fmtMHz(a.freq_hz), a.status].join(' ').toLowerCase().includes(q))
+      .slice(0, 10)
+      .map(a => [
+        esc(a.band || 'rf'),
+        esc(fmtMHz(a.freq_hz)),
+        `<span class="badge-inline ${a.status === 'new_emitter' ? 'hold' : ''}">${esc(a.status.replace('_', ' '))}</span>`,
+        esc(`${fmtNum(a.recent_occ_pct, 1)}% (base ${fmtNum(a.baseline_occ_pct, 1)}%)`),
+        esc(a.delta_p95_db != null ? `${a.delta_p95_db >= 0 ? '+' : ''}${fmtNum(a.delta_p95_db, 1)} dB` : '—'),
+      ]);
+
+    const auditRows = (state.audit || [])
+      .filter(e => !q || [e.tool_name, e.args_summary, e.outcome].join(' ').toLowerCase().includes(q))
+      .slice(0, 15)
+      .map(e => [
+        esc(fmtClockSec(e.ts)),
+        esc(e.tool_name),
+        esc(e.args_summary || '—'),
+        `<span class="badge-inline ${e.ok ? '' : 'blocked'}">${esc(e.ok ? e.outcome : 'Blocked / Err: ' + e.outcome)}</span>`,
+      ]);
+
+    const bands = ['all', 'airband', 'noaa', 'fm', '2m', '70cm', 'ism433', 'ism915', 'marine', 'adsb'];
+    const bandBtns = bands
+      .map(b => `<button type="button" class="${state.heatmapBand === b ? 'on' : ''}" data-hband="${b}">${b}</button>`)
+      .join('');
+
+    $('#fleet').innerHTML =
+      `<div class="routing-bar">` +
+        `<div class="routing-left">` +
+          `<h2>Dongle routing</h2>` +
+          `<div class="seg" role="tablist" aria-label="Fleet view mode">` +
+            `<button type="button" class="${state.fleetView === 'map' ? 'on' : ''}" data-fview="map">Map</button>` +
+            `<button type="button" class="${state.fleetView === 'list' ? 'on' : ''}" data-fview="list">List</button>` +
+          `</div>` +
+        `</div>` +
+        `<span class="sub">Read-only topology · real-time tasking runs via MCP 2026-07-28</span>` +
+      `</div>` +
+      (state.fleetView === 'map' ? mapHtml : listHtml) +
+      `<div class="fleet-tables">` +
+        renderSection(
+          'Spectrum occupancy & baseline anomalies',
+          `<div class="heatmap-bar"><span class="sub">Live PSD waterfall</span><div class="seg small">${bandBtns}</div></div>` +
+          `<canvas class="heatmap-canvas" id="fleet-heatmap" width="960" height="140"></canvas>` +
+          (diffRows.length
+            ? renderTable(['Band', 'Frequency', 'Status', 'Occupancy', 'Δ p95'], diffRows)
+            : '<p class="sub" style="margin-top:10px">No elevated occupancy deltas over baseline yet.</p>')
+        ) +
+        renderSection(
+          'Edge nodes (local & remote)',
+          nodeRows.length
+            ? renderTable(['Node ID', 'Site', 'Status', 'Receivers', 'Last seen', 'Spool evictions'], nodeRows)
+            : '<p class="empty">No edge nodes connected yet.</p>'
+        ) +
+        `<div class="fleet-two">` +
+          renderSection(
+            'Watches & triggers',
+            triggerRows.length
+              ? renderTable(['Trigger', 'Kind', 'Allowlisted webhook'], triggerRows)
+              : '<p class="empty">No triggers registered.</p>'
+          ) +
+          renderSection(
+            'RF directory',
+            dirRows.length
+              ? renderTable(['Entry', 'Channel', 'Verified SNR', 'Last verified'], dirRows.slice(0, 14))
+              : '<p class="empty">No directory profiles populated.</p>'
+          ) +
+        `</div>` +
+        renderSection(
+          'MCP activity',
+          (auditRows.length
+            ? renderTable(['Time', 'Tool', 'Arguments', 'Outcome'], auditRows)
+            : '<p class="empty">No MCP tool calls recorded yet.</p>') +
+            '<p class="sub">MCP 2026-07-28 · read-only audit log</p>'
+        ) +
+      `</div>`;
+
+    all('[data-fview]').forEach(b => {
+      b.onclick = () => {
+        state.fleetView = b.dataset.fview;
+        renderFleet();
+      };
+    });
+    all('[data-sdr]').forEach(b => {
+      b.onclick = () => {
+        const id = b.dataset.sdr;
+        state.topoFocus = state.topoFocus?.kind === 'sdr' && state.topoFocus.id === id ? null : { kind: 'sdr', id };
+        renderFleet();
+      };
+    });
+    all('[data-mission]').forEach(b => {
+      b.onclick = () => {
+        const id = b.dataset.mission;
+        state.topoFocus = state.topoFocus?.kind === 'mission' && state.topoFocus.id === id ? null : { kind: 'mission', id };
+        renderFleet();
+      };
+    });
+    if ($('#clear-focus')) {
+      $('#clear-focus').onclick = () => {
+        state.topoFocus = null;
+        renderFleet();
+      };
+    }
+    all('[data-hband]').forEach(b => {
+      b.onclick = () => {
+        state.heatmapBand = b.dataset.hband;
+        all('[data-hband]').forEach(x => x.classList.toggle('on', x === b));
+        loadHeatmap(state.heatmapBand);
+      };
+    });
+
+    if (state.fleetView === 'map') {
+      const gridEl = $('#topo-grid');
+      if (gridEl && typeof ResizeObserver !== 'undefined') {
+        state.topoObserver = new ResizeObserver(() => drawTopoWires(routes));
+        state.topoObserver.observe(gridEl);
+      }
+      requestAnimationFrame(() => drawTopoWires(routes));
+    }
+
+    // Re-draw cached heatmap tiles immediately without refetching on every fleet tick.
+    const hmCanvas = $('#fleet-heatmap');
+    if (hmCanvas) {
+      if (state.heatmapTiles.length) {
+        drawPsdWaterfall(hmCanvas, state.heatmapTiles, null);
+      } else {
+        loadHeatmap(state.heatmapBand);
+      }
+    }
+  }
+
+  // ── Shared Controls & Events ───────────────────────────────────────────
+  function renderControls() {
+    all('nav button').forEach((b, i) => {
+      b.classList.toggle('on', i === state.mode);
+      b.setAttribute('aria-selected', String(i === state.mode));
+    });
+    $('#observer').hidden = state.mode !== 0;
+    $('#fleet').hidden = state.mode !== 1;
+    $('#page-title').textContent = state.mode === 0 ? 'Sightings' : 'Missions & Fleet';
+
+    $('#ranges').innerHTML = RANGES.map(
+      r => `<button type="button" class="${state.rangeKey === r.key ? 'on' : ''}" data-range="${r.key}">${r.key}</button>`
+    ).join('');
+    all('#ranges button').forEach(b => {
+      b.onclick = () => {
+        state.rangeKey = b.dataset.range;
+        state.brush = null;
+        renderControls();
+        loadSightings();
+        if (state.mode === 1) loadHeatmap(state.heatmapBand);
+      };
+    });
+
+    $('#filters').innerHTML = KINDS.map(
+      k => `<button type="button" class="${state.kindFilter === k.key ? 'on' : ''}" data-kind="${k.key}">${k.label}</button>`
+    ).join('');
+    all('#filters button').forEach(b => {
+      b.onclick = () => {
+        state.kindFilter = b.dataset.kind;
+        renderControls();
+        renderTimeline(false);
+      };
+    });
+  }
+
+  function initEvents() {
+    all('nav button').forEach((b, i) => {
+      b.onclick = () => {
+        state.mode = i;
+        if (state.mode === 1) stopAudio();
+        renderControls();
+        if (state.mode === 0) {
+          renderHist();
+          renderTimeline(false);
+        } else {
+          state.fleetDigest = '';
+          renderFleet();
+          loadHeatmap(state.heatmapBand);
+        }
+      };
+    });
+
+    all('#hw-filter button').forEach(b => {
+      b.onclick = () => {
+        state.hwOnly = b.dataset.hw === 'hw';
+        all('#hw-filter button').forEach(x => x.classList.toggle('on', x === b));
+        renderHist();
+        renderTimeline(false);
+      };
+    });
+
+    $('#search-input').oninput = e => {
+      state.q = e.target.value.trim();
+      if (state.mode === 0) renderTimeline(false);
+      else renderFleet();
+    };
+
+    document.addEventListener('keydown', e => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.target.matches('input, textarea, select')) {
+        if (e.key === 'Escape') e.target.blur();
+        return;
+      }
+      if (e.key === '/') {
+        e.preventDefault();
+        $('#search-input').focus();
+      }
+      if (state.mode === 0 && state.visibleIds.length && (e.key === 'j' || e.key === 'k')) {
+        e.preventDefault();
+        const cur = state.visibleIds.indexOf(state.selectedId);
+        const next = Math.max(0, Math.min(state.visibleIds.length - 1, cur + (e.key === 'j' ? 1 : -1)));
+        pickSighting(state.visibleIds[next]);
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      if (state.mode === 1 && state.fleetView === 'map') {
+        drawTopoWires(buildFleetTopology().routes);
+      }
+    });
+
+    // Histogram drag-to-brush using frozen axis bounds from the last renderHist().
+    let dragStart = null;
+    const histPos = e => {
+      const box = $('#hist').getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (e.clientX - box.left) / Math.max(1, box.width)));
+      return state.histBaseMs + frac * state.histSpanMs;
+    };
+    $('#hist').onpointerdown = e => {
+      dragStart = histPos(e);
+      e.target.closest('svg').setPointerCapture(e.pointerId);
+    };
+    $('#hist').onpointermove = e => {
+      if (dragStart !== null) {
+        state.brush = [dragStart, histPos(e)].sort((a, b) => a - b);
+        renderHist();
+        renderTimeline(false);
+      }
+    };
+    $('#hist').onpointerup = e => {
+      if (dragStart !== null) {
+        const p = histPos(e);
+        state.brush = Math.abs(p - dragStart) < state.histSpanMs / 100 ? null : [dragStart, p].sort((a, b) => a - b);
+        dragStart = null;
+        renderHist();
+        renderTimeline(false);
+      }
+    };
+    $('#hist').onpointercancel = () => { dragStart = null; };
+    $('#reset-brush').onclick = () => {
+      state.brush = null;
+      renderHist();
+      renderTimeline(false);
+    };
+  }
+
+  // ── Bootstrap ──────────────────────────────────────────────────────────
   renderControls();
-  renderAll();
-  refresh();
+  initEvents();
+  Promise.all([loadFleet(true), loadSightings()]).then(() => {
+    connectSse();
+  });
+  setInterval(() => {
+    loadFleet(false);
+    if (!state.brush && !isAudioPlaying()) loadSightings();
+  }, 15_000);
 })();

@@ -189,6 +189,7 @@ async fn full_pipeline_against_postgres() {
         CoreConfig {
             public_url: format!("http://{http_addr}"),
             mcp_token: Some(MCP_TOKEN.into()),
+            node_token: None,
             web_dir: blob_dir.join("no-web"),
         },
     );
@@ -938,6 +939,7 @@ async fn full_pipeline_against_postgres() {
         CoreConfig {
             public_url: base.clone(),
             mcp_token: None,
+            node_token: None,
             web_dir: blob_dir.clone(),
         },
     );
@@ -1356,6 +1358,129 @@ async fn sightings_lifecycle_against_postgres() {
     let ed = storage.get_sighting_detail(ep).await.unwrap().unwrap();
     assert!(ed.child_sightings.iter().any(|c| c.id == late_sighting));
     assert_eq!(ed.sighting.summary["linked_captures"], 2);
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+#[tokio::test]
+async fn audit_baseline_diff_and_bootstrap_idempotency() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-blobs-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&blob_dir).unwrap();
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let now = Utc::now();
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .run_once(now)
+        .await
+        .unwrap();
+
+    // 1. Audit log strips NUL characters and orders newest-first.
+    storage
+        .insert_mcp_audit("query_take", "band=air\0band", true, "ok\0")
+        .await
+        .unwrap();
+    storage
+        .insert_mcp_audit(
+            "register_trigger",
+            "webhook_target=raw",
+            false,
+            "invalid_argument",
+        )
+        .await
+        .unwrap();
+    let entries = storage.list_mcp_audit(10).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].tool_name, "register_trigger");
+    assert!(!entries[0].ok);
+    assert_eq!(entries[1].args_summary, "band=airband");
+
+    // 2. Baseline occupancy diff compares recent vs historical spectrum_bins.
+    let make_tile = |ts, hot_bin: Option<usize>| sparks_core::storage::SpectrumTile {
+        ts,
+        receiver_id: "phx-v4-01".into(),
+        site_tag: "PHX".into(),
+        band: "airband".into(),
+        center_freq_hz: 119_800_000,
+        bin_width_hz: 25_000,
+        observed_secs: 5,
+        gain_db: 29.7,
+        p50_db_x10: vec![-800; 96],
+        p95_db_x10: (0..96)
+            .map(|i| if hot_bin == Some(i) { -420 } else { -780 })
+            .collect(),
+        max_db_x10: vec![-760; 96],
+        occ_pct: (0..96)
+            .map(|i| if hot_bin == Some(i) { 70 } else { 0 })
+            .collect(),
+    };
+    storage
+        .insert_spectrum_tile(&make_tile(now - chrono::Duration::hours(2), None))
+        .await
+        .unwrap();
+    storage
+        .insert_spectrum_tile(&make_tile(now - chrono::Duration::minutes(2), Some(40)))
+        .await
+        .unwrap();
+    let diff = storage
+        .baseline_diff(&sparks_core::storage::BaselineDiffQuery {
+            band: Some("airband"),
+            recent_from: now - chrono::Duration::minutes(15),
+            recent_to: now + chrono::Duration::minutes(1),
+            baseline_from: now - chrono::Duration::hours(24),
+            min_delta_occ_pct: 15.0,
+            min_delta_db: 8.0,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].status, "new_emitter");
+    assert!(diff[0].delta_occ_pct >= 65.0);
+
+    // 3. Bootstrap profile seeds once and does NOT resurrect stopped watches on restart.
+    let webhooks = WebhookDispatcher::from_json(Some(&format!(
+        r#"{{"local-sink":{{"url":"http://127.0.0.1:9/hook","secret":"{SINK_SECRET}"}}}}"#,
+    )))
+    .unwrap();
+    let state = AppState::new(
+        storage.clone(),
+        Arc::new(FleetState::new(BandPolicy::default_rx_only())),
+        OrbitDetector::new(OrbitConfig::default()),
+        webhooks,
+        AsrClient::new(None),
+        CoreConfig {
+            public_url: "http://127.0.0.1:8080".into(),
+            mcp_token: None,
+            node_token: None,
+            web_dir: blob_dir.clone(),
+        },
+    );
+    let first = sparks_core::bootstrap::apply_bootstrap_profile(&state, "phoenix")
+        .await
+        .unwrap();
+    assert_eq!(first.watches_seeded, 3);
+    assert_eq!(first.triggers_seeded, 2);
+    assert!(first.profiles_seeded >= 5);
+
+    // Mark every seeded watch stopped, then re-run bootstrap -> must seed 0 watches.
+    for mut rec in storage.list_watches(false).await.unwrap() {
+        rec.status = "stopped".into();
+        storage.update_watch(&rec).await.unwrap();
+    }
+    let second = sparks_core::bootstrap::apply_bootstrap_profile(&state, "phoenix")
+        .await
+        .unwrap();
+    assert_eq!(second.watches_seeded, 0);
+    assert_eq!(second.triggers_seeded, 0);
+    assert_eq!(second.profiles_seeded, 0);
 
     pool.close().await;
     sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))

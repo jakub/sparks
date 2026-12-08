@@ -6,13 +6,14 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -546,17 +547,90 @@ pub fn content_type_for(path: &str) -> &'static str {
     }
 }
 
+fn parse_byte_range(raw: &str, len: u64) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(suffix);
+        Some((start, len - 1))
+    } else {
+        let start: u64 = start_s.trim().parse().ok()?;
+        if start >= len {
+            return None;
+        }
+        let end = if end_s.trim().is_empty() {
+            len - 1
+        } else {
+            end_s.trim().parse::<u64>().ok()?.min(len - 1)
+        };
+        (start <= end).then_some((start, end))
+    }
+}
+
 async fn artifact(
     State(state): State<AppState>,
     AxPath(key): AxPath<String>,
+    req_headers: HeaderMap,
 ) -> ApiResult<Response> {
     validate_blob_key(&key).map_err(|_| bad_request("invalid artifact key"))?;
-    let (file, len) = state.storage.blobs().open(&key).await?;
+    let (mut file, len) = state.storage.blobs().open(&key).await?;
     let content_type = content_type_for(&key);
-    let mut resp = Response::new(Body::from_stream(ReaderStream::new(file)));
+
+    let (status, body, content_len, content_range) =
+        if let Some(range_raw) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            let Some((start, end)) = parse_byte_range(range_raw, len) else {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                resp.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_str(&format!("bytes */{len}"))
+                        .unwrap_or_else(|_| HeaderValue::from_static("bytes */0")),
+                );
+                resp.headers_mut()
+                    .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                return Ok(resp);
+            };
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "seek failed".into()))?;
+            let count = end - start + 1;
+            let stream = ReaderStream::new(file.take(count));
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Body::from_stream(stream),
+                count,
+                Some(format!("bytes {start}-{end}/{len}")),
+            )
+        } else {
+            (
+                StatusCode::OK,
+                Body::from_stream(ReaderStream::new(file)),
+                len,
+                None,
+            )
+        };
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
     let headers = resp.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(cr) = content_range
+        && let Ok(v) = HeaderValue::from_str(&cr)
+    {
+        headers.insert(header::CONTENT_RANGE, v);
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -604,9 +678,19 @@ The API is live:</p><ul>
 <li><a href="/api/v1/adsb/tracks">/api/v1/adsb/tracks</a></li><li><a href="/api/v1/directory">/api/v1/directory</a></li>
 <li>MCP: <code>POST /mcp</code></li></ul></body></html>"#;
 
+const WEB_CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'";
+
 async fn serve_index(web_dir: &Path) -> Response {
     match tokio::fs::read(web_dir.join("index.html")).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], bytes).into_response(),
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CONTENT_SECURITY_POLICY, WEB_CSP),
+            ],
+            bytes,
+        )
+            .into_response(),
         Err(_) => Html(FALLBACK_HTML).into_response(),
     }
 }
@@ -641,7 +725,14 @@ async fn fallback(State(state): State<AppState>, uri: axum::http::Uri) -> Respon
     if let Some(full) = safe_join(&state.config.web_dir, rel)
         && let Ok(bytes) = tokio::fs::read(&full).await
     {
-        return ([(header::CONTENT_TYPE, content_type_for(rel))], bytes).into_response();
+        return (
+            [
+                (header::CONTENT_TYPE, content_type_for(rel)),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response();
     }
     serve_index(&state.config.web_dir).await
 }
@@ -717,16 +808,33 @@ mod tests {
         let ok = artifact(
             State(state.clone()),
             AxPath("obs/2026-12-07/abc/audio.wav".into()),
+            HeaderMap::new(),
         )
         .await
         .unwrap();
         assert_eq!(ok.headers()[header::CONTENT_TYPE], "audio/wav");
+        assert_eq!(ok.headers()[header::ACCEPT_RANGES], "bytes");
         assert_eq!(
             to_bytes(ok.into_body(), 1024).await.unwrap().as_ref(),
             b"RIFFdata"
         );
+        let mut rh = HeaderMap::new();
+        rh.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        let partial = artifact(
+            State(state.clone()),
+            AxPath("obs/2026-12-07/abc/audio.wav".into()),
+            rh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.headers()[header::CONTENT_RANGE], "bytes 0-3/8");
+        assert_eq!(
+            to_bytes(partial.into_body(), 1024).await.unwrap().as_ref(),
+            b"RIFF"
+        );
         for bad in ["../../etc/passwd", "obs/../x", "obs/.x.part"] {
-            let err = artifact(State(state.clone()), AxPath(bad.into()))
+            let err = artifact(State(state.clone()), AxPath(bad.into()), HeaderMap::new())
                 .await
                 .err()
                 .unwrap();
@@ -735,6 +843,7 @@ mod tests {
         let missing = artifact(
             State(state.clone()),
             AxPath("obs/2026-12-07/abc/none.png".into()),
+            HeaderMap::new(),
         )
         .await
         .err()
@@ -811,5 +920,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!((t - f).num_hours(), 1);
+    }
+
+    #[test]
+    fn byte_range_parsing_handles_standard_and_edge_cases() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=10-", 100), Some((10, 99)));
+        assert_eq!(parse_byte_range("bytes=-16", 100), Some((84, 99)));
+        assert_eq!(parse_byte_range("bytes=0-999", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=100-110", 100), None);
+        assert_eq!(parse_byte_range("bytes=20-10", 100), None);
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-5,10-15", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
     }
 }

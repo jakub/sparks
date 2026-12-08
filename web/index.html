@@ -2,121 +2,81 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#0a0c0f">
-<title>SPARKS · Full-Take</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a0c0f'/%3E%3Cpath d='M4 20h5l3-10 4 14 3-9 2 5h7' fill='none' stroke='%23f2a93b' stroke-width='2.4' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SPARKS · RF Observatory</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='5' fill='%23132024'/%3E%3Cpath d='M2 15h3l3-8 4 16 4-20 4 17 3-7h3' fill='none' stroke='%234fd1a5' stroke-width='2.6' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 <script src="app.js" defer></script>
 </head>
 <body>
-<header class="top">
-  <div class="brand">
-    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M3 20h5l3-10 4 14 3-9 2 5h9" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/></svg>
-    <span class="word">SPARKS</span>
-    <span class="sub">full-take rf historian</span>
-  </div>
-  <div class="top-ctl">
-    <span class="conn" id="conn" data-state="busy"><i class="dot"></i><span id="conn-label">connecting</span></span>
-    <span class="updated mono" id="updated">—</span>
-    <label class="toggle" title="Refresh every 5 s">
-      <input type="checkbox" id="auto" checked>
-      <span class="track"><span class="knob"></span></span>
-      <span>auto 5s</span>
-    </label>
-    <button class="btn" id="refresh" type="button" title="Refresh now (r)">refresh</button>
-    <button class="btn" id="copy-link" type="button" title="Copy a deep link to this view">copy link</button>
-  </div>
+<header>
+  <strong>
+    <svg viewBox="0 0 28 28" aria-hidden="true">
+      <g stroke="#172d29" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2 15h3l3-8 4 16 4-20 4 17 3-7h3" fill="none"/>
+      </g>
+    </svg>
+    SPARKS
+  </strong>
+  <span class="site mono" id="site-tag">PHX</span>
+  <nav role="tablist" aria-label="Primary sections">
+    <button type="button" class="on" data-mode="0" role="tab" aria-selected="true">Sightings</button>
+    <button type="button" data-mode="1" role="tab" aria-selected="false">Missions &amp; Fleet</button>
+  </nav>
+  <span class="live-pill mono" id="live-status" title="Live Server-Sent Events connection">
+    <i class="live-dot" id="live-dot"></i>
+    <span id="live-text">Connecting</span>
+  </span>
+  <div class="ranges" id="ranges" role="group" aria-label="Time window"></div>
+  <label class="search">
+    <kbd>/</kbd>
+    <input type="search" id="search-input" aria-label="Search current view" placeholder="Search" autocomplete="off" spellcheck="false">
+  </label>
 </header>
 
-<section class="fleet" id="fleet" aria-label="Receiver fleet"></section>
-
-<section class="filters" aria-label="Filters">
-  <div class="fgroup"><span class="flabel">band</span><div class="seg" id="band-seg" role="group" aria-label="Band"></div></div>
-  <div class="fgroup"><span class="flabel">window</span><div class="seg" id="win-seg" role="group" aria-label="Time window"></div></div>
-  <div class="fgroup"><span class="flabel">kind</span><div class="seg" id="kind-seg" role="group" aria-label="Observation kind"></div></div>
-  <div class="fgroup grow">
-    <label class="search">
-      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-      <input id="q" type="search" placeholder="search transcripts, callsigns, labels" autocomplete="off" spellcheck="false" aria-label="Full-text search">
-      <kbd>/</kbd>
-    </label>
+<main>
+  <div class="line masthead">
+    <h1 id="page-title">Sightings</h1>
+    <div class="mast-right">
+      <div class="seg small" id="hw-filter" hidden role="group" aria-label="Receiver filter">
+        <button type="button" class="on" data-hw="all">All receivers</button>
+        <button type="button" data-hw="hw">Hardware only</button>
+      </div>
+      <span class="stamp" id="masthead-stamp">Phoenix, AZ &nbsp; / &nbsp; Live</span>
+    </div>
   </div>
-  <div class="chips" id="active-chips"></div>
-</section>
 
-<section class="panel activity" aria-label="Activity histogram">
-  <div class="phead">
-    <h2>Activity</h2>
-    <span class="meta mono" id="hist-meta"></span>
-    <span class="hint">drag to scrub a time range · double-click to reset</span>
-    <div class="legend" id="hist-legend"></div>
+  <!-- Tab 1: Sightings -->
+  <div id="observer">
+    <div class="activity">
+      <div class="activity-head">
+        <div class="hist-legend">
+          <span class="sub">Sighting activity</span>
+          <span class="hist-key"><i class="hist-swatch" style="background:var(--routine)"></i>Routine</span>
+          <span class="hist-key"><i class="hist-swatch" style="background:var(--amber)"></i>Episode &amp; reflex</span>
+          <span class="hist-key"><i class="hist-swatch" style="background:var(--warn)"></i>Alert / Quarantined</span>
+        </div>
+        <button type="button" id="reset-brush" hidden>Clear selection ×</button>
+      </div>
+      <svg id="hist" role="img" aria-label="Sighting density across time"></svg>
+      <div class="axis" id="ticks"></div>
+    </div>
+
+    <div class="split">
+      <section class="left" aria-label="Sightings timeline">
+        <div class="line">
+          <h2>Timeline</h2>
+          <span id="count" class="sub"></span>
+        </div>
+        <div class="filters" id="filters" role="group" aria-label="Sighting kind filter"></div>
+        <div id="rows"></div>
+      </section>
+      <article class="right" id="detail" aria-label="Sighting details"></article>
+    </div>
   </div>
-  <div class="cwrap hist-wrap"><canvas id="hist"></canvas><div class="empty" id="hist-empty" hidden></div></div>
-</section>
 
-<main class="grid">
-  <section class="panel heat" aria-label="Spectrum heatmap">
-    <div class="phead">
-      <h2>Spectrum occupancy</h2>
-      <span class="meta mono" id="heat-band"></span>
-      <div class="seg small" id="metric-seg" role="group" aria-label="Heatmap statistic"></div>
-      <div class="cbar"><span class="mono" id="cbar-lo">—</span><i id="cbar"></i><span class="mono" id="cbar-hi">—</span><span class="unit">dBFS</span></div>
-    </div>
-    <div class="cwrap heat-wrap">
-      <canvas id="heat"></canvas>
-      <canvas id="heat-ov" class="ov"></canvas>
-      <div class="empty" id="heat-empty" hidden></div>
-    </div>
-  </section>
-
-  <section class="panel scope" aria-label="ADS-B airspace">
-    <div class="phead">
-      <h2>Airspace</h2>
-      <span class="meta mono" id="scope-meta"></span>
-    </div>
-    <div class="cwrap scope-wrap">
-      <canvas id="scope"></canvas>
-      <div class="empty" id="scope-empty" hidden></div>
-    </div>
-    <div class="anoms">
-      <div class="subhead"><h3>Anomalies</h3><span class="meta mono" id="anom-count"></span></div>
-      <ol id="anoms" class="anom-list"></ol>
-    </div>
-  </section>
+  <!-- Tab 2: Missions & Fleet -->
+  <div id="fleet" hidden></div>
 </main>
-
-<section class="panel log" aria-label="Full take">
-  <div class="tabs" role="tablist">
-    <button type="button" role="tab" id="tab-take" data-tab="take" aria-controls="take">Full take <span class="count mono" id="take-count"></span></button>
-    <button type="button" role="tab" id="tab-directory" data-tab="directory" aria-controls="directory">RF directory <span class="count mono" id="dir-count"></span></button>
-    <span class="tab-meta mono" id="take-meta"></span>
-  </div>
-  <div id="take" role="tabpanel" aria-labelledby="tab-take">
-    <ol class="obs-list" id="obs-list"></ol>
-    <div class="empty static" id="take-empty" hidden></div>
-  </div>
-  <div id="directory" role="tabpanel" aria-labelledby="tab-directory" hidden>
-    <div class="dir-grid" id="dir-grid"></div>
-    <div class="empty static" id="dir-empty" hidden></div>
-  </div>
-</section>
-
-<footer class="foot mono">
-  <span>sparks-core · /api/v1</span>
-  <span id="foot-range"></span>
-  <span>all times UTC</span>
-</footer>
-
-<div class="tip" id="tip" role="tooltip" hidden></div>
-
-<dialog id="spec-modal" aria-label="Spectrogram">
-  <div class="modal-head">
-    <span class="mono" id="spec-title"></span>
-    <button type="button" class="btn" id="spec-close">close</button>
-  </div>
-  <img id="spec-img" alt="Spectrogram">
-</dialog>
 </body>
 </html>
