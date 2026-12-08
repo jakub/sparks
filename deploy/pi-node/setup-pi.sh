@@ -30,7 +30,7 @@ fi
 udevadm control --reload-rules
 udevadm trigger
 
-if lsmod | grep -q dvb_usb_rtl28xxu; then
+if grep -q '^dvb_usb_rtl28xxu ' /proc/modules 2>/dev/null; then
   modprobe -r dvb_usb_rtl28xxu || true
 fi
 

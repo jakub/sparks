@@ -225,12 +225,21 @@ pub const NAMED_BANDS: &[NamedBand] = &[
 ];
 
 pub fn named_band(name: &str) -> Option<&'static NamedBand> {
-    let n = name.trim().to_ascii_lowercase();
+    let n = name.trim().to_ascii_lowercase().replace('_', ":");
+    let squashed: String = n
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' '))
+        .collect();
     let first = n.split(':').next().unwrap_or(&n);
     let last = n.rsplit(':').next().unwrap_or(&n);
-    NAMED_BANDS
-        .iter()
-        .find(|b| b.name == n || b.tag == n || b.tag == last || b.tag == first || b.name == first)
+    NAMED_BANDS.iter().find(|b| {
+        b.name == n
+            || b.tag == n
+            || b.tag == squashed
+            || b.tag == last
+            || b.tag == first
+            || b.name == first
+    })
 }
 
 pub fn band_for_freq(freq_hz: u64) -> Option<&'static NamedBand> {
@@ -386,14 +395,18 @@ impl Geometry {
 }
 
 pub fn band_compatible(caps: &pb::ReceiverCapabilities, band: Option<&str>) -> bool {
+    fn norm(b: &str) -> &str {
+        named_band(b).map_or(b, |nb| nb.tag)
+    }
     match band {
         None => true,
         Some(band) => {
+            let want = norm(band);
             caps.supported_bands.is_empty()
                 || caps
                     .supported_bands
                     .iter()
-                    .any(|s| s == band || s == "wideband" || s == "*")
+                    .any(|s| s == "wideband" || s == "*" || norm(s) == want)
         }
     }
 }
@@ -754,7 +767,7 @@ impl<'a> Planner<'a> {
         req_bands
     }
 
-    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (i32, usize, bool) {
+    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (bool, i32, usize) {
         let c = &self.receivers[ri].caps;
         let spec = if c.supported_bands.is_empty() {
             usize::MAX
@@ -762,9 +775,9 @@ impl<'a> Planner<'a> {
             c.supported_bands.len()
         };
         (
+            c.is_virtual,
             merit_sort_key(antenna_merit_db(c, bands)),
             spec,
-            c.is_virtual,
         )
     }
 
@@ -1495,6 +1508,89 @@ impl FleetState {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn apply_snapshot(
+        &self,
+        inner: &mut FleetInner,
+        snapshot: &pb::ReceiverSnapshot,
+        out: &mut Vec<Outbound>,
+    ) {
+        let present: HashSet<&str> = snapshot
+            .receivers
+            .iter()
+            .map(|r| r.receiver_id.as_str())
+            .collect();
+        let mut gone: HashSet<String> = HashSet::new();
+        let mut orphaned_holds: Vec<String> = Vec::new();
+        let mut dropped_watches: HashSet<Uuid> = HashSet::new();
+        for r in inner.receivers.values_mut() {
+            if r.node_id == snapshot.node_id && !present.contains(r.caps.receiver_id.as_str()) {
+                r.connected = false;
+                r.cover = None;
+                gone.insert(r.caps.receiver_id.clone());
+                if let Some(a) = r.assignment.take() {
+                    dropped_watches.insert(a.watch_id);
+                }
+                if let Some(hold) = r.hold_id.take() {
+                    orphaned_holds.push(hold);
+                }
+            }
+        }
+        if !gone.is_empty() {
+            for floats in inner.covers.values_mut() {
+                floats.retain(|f| !gone.contains(f));
+            }
+            inner.covers.retain(|_, floats| !floats.is_empty());
+        }
+        for hold in orphaned_holds {
+            out.extend(self.revoke_cover(inner, &hold));
+        }
+        for wid in dropped_watches {
+            if let Some(ws) = inner.watches.get_mut(&wid) {
+                ws.plan.status = PlanStatus::Degraded;
+            }
+        }
+        for caps in &snapshot.receivers {
+            let mut caps = caps.clone();
+            caps.node_id = snapshot.node_id.clone();
+            if caps.site_tag.is_empty() {
+                caps.site_tag = snapshot.site_tag.clone();
+            }
+            let entry = inner
+                .receivers
+                .entry(caps.receiver_id.clone())
+                .or_insert_with(|| ReceiverEntry {
+                    caps: caps.clone(),
+                    node_id: snapshot.node_id.clone(),
+                    connected: true,
+                    status: None,
+                    assignment: None,
+                    cover: None,
+                    hold_id: None,
+                    last_change: None,
+                    last_reconcile: None,
+                    last_error: None,
+                });
+            entry.caps = caps;
+            entry.node_id = snapshot.node_id.clone();
+            entry.connected = true;
+            entry.last_reconcile = None;
+        }
+        for status in &snapshot.statuses {
+            if let Some(r) = inner.receivers.get_mut(&status.receiver_id) {
+                r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
+                r.status = Some(status.clone());
+            }
+        }
+        let ids: Vec<String> = snapshot
+            .receivers
+            .iter()
+            .map(|r| r.receiver_id.clone())
+            .collect();
+        for id in ids {
+            out.extend(self.reconcile_receiver(inner, &id, true));
+        }
+    }
+
     pub fn connect_node(
         &self,
         snapshot: &pb::ReceiverSnapshot,
@@ -1516,69 +1612,31 @@ impl FleetState {
                     spool_evictions: snapshot.spool_evictions,
                 },
             );
-            let present: HashSet<&str> = snapshot
-                .receivers
-                .iter()
-                .map(|r| r.receiver_id.as_str())
-                .collect();
-            let mut dropped_watches: HashSet<Uuid> = HashSet::new();
-            for r in inner.receivers.values_mut() {
-                if r.node_id == snapshot.node_id && !present.contains(r.caps.receiver_id.as_str()) {
-                    r.connected = false;
-                    r.cover = None;
-                    if let Some(a) = r.assignment.take() {
-                        dropped_watches.insert(a.watch_id);
-                    }
-                }
-            }
-            for wid in dropped_watches {
-                if let Some(ws) = inner.watches.get_mut(&wid) {
-                    ws.plan.status = PlanStatus::Degraded;
-                }
-            }
-            for caps in &snapshot.receivers {
-                let mut caps = caps.clone();
-                caps.node_id = snapshot.node_id.clone();
-                if caps.site_tag.is_empty() {
-                    caps.site_tag = snapshot.site_tag.clone();
-                }
-                let entry = inner
-                    .receivers
-                    .entry(caps.receiver_id.clone())
-                    .or_insert_with(|| ReceiverEntry {
-                        caps: caps.clone(),
-                        node_id: snapshot.node_id.clone(),
-                        connected: true,
-                        status: None,
-                        assignment: None,
-                        cover: None,
-                        hold_id: None,
-                        last_change: None,
-                        last_reconcile: None,
-                        last_error: None,
-                    });
-                entry.caps = caps;
-                entry.node_id = snapshot.node_id.clone();
-                entry.connected = true;
-                entry.last_reconcile = None;
-            }
-            for status in &snapshot.statuses {
-                if let Some(r) = inner.receivers.get_mut(&status.receiver_id) {
-                    r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
-                    r.status = Some(status.clone());
-                }
-            }
-            let ids: Vec<String> = snapshot
-                .receivers
-                .iter()
-                .map(|r| r.receiver_id.clone())
-                .collect();
-            for id in ids {
-                out.extend(self.reconcile_receiver(&mut inner, &id, true));
-            }
+            self.apply_snapshot(&mut inner, snapshot, &mut out);
         }
         out.extend(self.rebalance());
         (conn_id, out)
+    }
+
+    /// Refreshes receivers from an in-session snapshot without rotating `conn_id`, so a later
+    /// `disconnect_node(&node_id, conn_id)` always matches and triggers failover.
+    pub fn refresh_node(&self, snapshot: &pb::ReceiverSnapshot, conn_id: Uuid) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        {
+            let mut inner = self.write();
+            let Some(node) = inner.nodes.get_mut(&snapshot.node_id) else {
+                return out;
+            };
+            if node.conn_id != conn_id {
+                return out;
+            }
+            node.site_tag = snapshot.site_tag.clone();
+            node.last_seen = Utc::now();
+            node.spool_evictions = snapshot.spool_evictions;
+            self.apply_snapshot(&mut inner, snapshot, &mut out);
+        }
+        out.extend(self.rebalance());
+        out
     }
 
     pub fn disconnect_node(&self, node_id: &str, conn_id: Uuid) -> Vec<Outbound> {
@@ -2167,10 +2225,31 @@ impl FleetState {
                 .any(|w| !live.contains(&w.receiver_id));
             if current.status == PlanStatus::Ok && !lost {
                 // Only migrate an already-satisfied watch onto a newly connected free receiver
-                // when it provides strictly higher antenna merit or upgrades virtual -> hardware.
+                // when no involved receiver is mid-HOLD, cooldown allows it, and the new receiver
+                // provides strictly higher antenna merit (never downgrading hardware -> virtual)
+                // or upgrades virtual -> hardware.
+                let now = Instant::now();
+                let current_locked = current.windows.iter().any(|w| {
+                    inner.receivers.get(&w.receiver_id).is_some_and(|r| {
+                        r.hold_id.is_some()
+                            || r.last_change.is_some_and(|t| {
+                                now.duration_since(t) < self.timing.preempt_cooldown
+                            })
+                    })
+                });
+                if current_locked {
+                    continue;
+                }
                 let candidate =
                     Self::plan_with(&inner, &watch, ContentionPolicy::Fail, &self.policy);
+                let cand_holding = candidate.windows.iter().any(|w| {
+                    inner
+                        .receivers
+                        .get(&w.receiver_id)
+                        .is_some_and(|r| r.hold_id.is_some())
+                });
                 if candidate.status == PlanStatus::Ok
+                    && !cand_holding
                     && candidate.report.continuous_pct >= current.report.continuous_pct - 1e-9
                     && candidate
                         .windows
@@ -2181,7 +2260,7 @@ impl FleetState {
                         Self::plan_merit_and_virtual(&inner, &watch, &current);
                     let (cand_merit, cand_virt) =
                         Self::plan_merit_and_virtual(&inner, &watch, &candidate);
-                    let merit_upgrade = cand_merit > cur_merit + 0.5;
+                    let merit_upgrade = cand_merit > cur_merit + 0.5 && !(!cur_virt && cand_virt);
                     let hw_upgrade = cur_virt && !cand_virt && cand_merit >= cur_merit - 0.5;
                     if merit_upgrade || hw_upgrade {
                         out.extend(self.install_plan(&mut inner, id, &candidate));
@@ -3263,7 +3342,13 @@ mod tests {
 
     #[test]
     fn multinode_disconnect_fails_over_and_roof_pi_reconnect_reclaims_by_merit() {
-        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let fleet = FleetState::with_timing(
+            BandPolicy::default_rx_only(),
+            FleetTiming {
+                hop_dwell: Duration::from_secs(5),
+                preempt_cooldown: Duration::ZERO,
+            },
+        );
         let (tx_local, _rx_local) = mpsc::channel(16);
         let (tx_pi, _rx_pi) = mpsc::channel(16);
 
@@ -3276,6 +3361,8 @@ mod tests {
         );
         local_v4.antenna_desc = "Indoor vertical dipole (VHF/2m)".into();
         local_v4.antenna_band_gain_db = HashMap::from([("2m".into(), 3.0), ("adsb".into(), -2.0)]);
+        assert!(band_compatible(&local_v4, Some("ham_2m")));
+        assert!(band_compatible(&local_v4, Some("ham:2m")));
 
         let mut roof_pi = caps("phx-roof-01", &["adsb"], 24_000_000, 1_766_000_000, 10_000);
         roof_pi.antenna_desc = "Roof 1090 MHz Collinear + SAW".into();
@@ -3323,6 +3410,32 @@ mod tests {
         let out_act = fleet.activate_watch(adsb_watch.clone(), plan0);
         assert!(out_act.iter().all(|o| o.node_id == "node-phx-local"));
 
+        // 1b. A virtual stub advertising higher merit must NOT steal a watch off real hardware.
+        let mut virt_adsb = caps(
+            "phx-virt-adsb",
+            &["adsb"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        virt_adsb.is_virtual = true;
+        virt_adsb.antenna_band_gain_db = HashMap::from([("adsb".into(), 12.0)]);
+        let (tx_virt, _rx_virt) = mpsc::channel(8);
+        let _ = fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-virt".into(),
+                site_tag: "PHX".into(),
+                receivers: vec![virt_adsb],
+                ..Default::default()
+            },
+            tx_virt,
+        );
+        assert_eq!(
+            fleet.watches()[0].plan.windows[0].receiver_id,
+            "phx-v4-01",
+            "virtual stub must not steal watch from physical hardware"
+        );
+
         // 2. Remote roof Raspberry Pi connects -> ads-b migrates to +8 dB roof collinear & frees local!
         let (c_pi, out_pi) = fleet.connect_node(&snap_pi, tx_pi.clone());
         assert!(
@@ -3345,6 +3458,9 @@ mod tests {
         assert_eq!(ws_after_pi[0].plan.status, PlanStatus::Ok);
         assert_eq!(ws_after_pi[0].plan.windows[0].receiver_id, "phx-roof-01");
 
+        // 2b. Mid-session snapshot from Pi must preserve conn_id so disconnect failover still fires!
+        let _ = fleet.refresh_node(&snap_pi, c_pi);
+
         // 3. Remote roof Pi drops offline -> ads-b automatically fails over back to local node!
         let out_drop = fleet.disconnect_node("node-phx-roof-pi", c_pi);
         assert!(
@@ -3359,7 +3475,7 @@ mod tests {
         assert_eq!(ws_after_drop[0].plan.status, PlanStatus::Ok);
         assert_eq!(ws_after_drop[0].plan.windows[0].receiver_id, "phx-v4-01");
         let (nodes, receivers) = fleet.snapshot();
-        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes.len(), 3);
         assert!(
             nodes
                 .iter()

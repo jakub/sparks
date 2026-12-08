@@ -23,10 +23,22 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LinkConfig {
     pub core_url: String,
     pub node_token: Option<String>,
+}
+
+impl std::fmt::Debug for LinkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkConfig")
+            .field("core_url", &self.core_url)
+            .field(
+                "node_token",
+                &self.node_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 pub fn attach_auth<T>(body: T, token: Option<&str>) -> anyhow::Result<tonic::Request<T>> {
@@ -100,9 +112,16 @@ async fn session<D: Driver>(
     config: &LinkConfig,
     backoff: &mut Backoff,
 ) -> anyhow::Result<()> {
-    let mut client = NodeControlClient::connect(config.core_url.clone())
+    let channel = tonic::transport::Endpoint::from_shared(config.core_url.clone())
+        .with_context(|| format!("invalid core_url {}", config.core_url))?
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .connect()
         .await
         .with_context(|| format!("connect {}", config.core_url))?;
+    let mut client = NodeControlClient::new(channel);
 
     let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
     event_tx

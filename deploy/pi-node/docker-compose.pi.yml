@@ -4,7 +4,7 @@
 # Quick start on the Raspberry Pi:
 #   1. Run ./setup-pi.sh once (blacklists dvb_usb_rtl28xxu + installs udev rule for rtlsdr group)
 #   2. Edit receivers.pi.json with your dongle's EEPROM serial and roof antenna merits
-#   3. Copy .env.example or export SPARKS_CORE_URL & SPARKS_NODE_TOKEN, then run:
+#   3. Export RTLSDR_GID, SPARKS_CORE_URL, and SPARKS_NODE_TOKEN, then run:
 #        RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) docker compose -f docker-compose.pi.yml up -d --build
 services:
   sparks-node:
@@ -14,7 +14,7 @@ services:
     image: sparks-node:local
     restart: unless-stopped
     group_add:
-      - "${RTLSDR_GID:-957}"
+      - "${RTLSDR_GID:?Run ./setup-pi.sh and export RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3)}"
     device_cgroup_rules:
       - "c 189:* rwm"
     environment:

@@ -257,11 +257,29 @@ impl HardwareNode {
 
         let mut receivers = Vec::new();
         let mut dongles = Vec::new();
+        let mut used_ids = std::collections::HashSet::new();
         for (descriptor, default_id) in devices.iter().zip(ids) {
             let overrides = options
                 .receiver_config
                 .resolve(&descriptor.serial, &default_id);
-            let receiver_id = overrides.receiver_id.clone().unwrap_or(default_id);
+            let base_id = overrides
+                .receiver_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or(default_id, str::to_string);
+            let receiver_id = if used_ids.insert(base_id.clone()) {
+                base_id
+            } else {
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{base_id}-{n}");
+                    if used_ids.insert(cand.clone()) {
+                        break cand;
+                    }
+                    n += 1;
+                }
+            };
             let shared_serial = devices
                 .iter()
                 .filter(|d| d.serial == descriptor.serial)

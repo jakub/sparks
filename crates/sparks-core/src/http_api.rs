@@ -551,7 +551,10 @@ fn parse_byte_range(raw: &str, len: u64) -> Option<(u64, u64)> {
     if len == 0 {
         return None;
     }
-    let spec = raw.trim().strip_prefix("bytes=")?;
+    let (unit, spec) = raw.trim().split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
     if spec.contains(',') {
         return None;
     }
@@ -678,7 +681,7 @@ The API is live:</p><ul>
 <li><a href="/api/v1/adsb/tracks">/api/v1/adsb/tracks</a></li><li><a href="/api/v1/directory">/api/v1/directory</a></li>
 <li>MCP: <code>POST /mcp</code></li></ul></body></html>"#;
 
-const WEB_CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'";
+const WEB_CSP: &str = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'";
 
 async fn serve_index(web_dir: &Path) -> Response {
     match tokio::fs::read(web_dir.join("index.html")).await {
@@ -691,7 +694,14 @@ async fn serve_index(web_dir: &Path) -> Response {
             bytes,
         )
             .into_response(),
-        Err(_) => Html(FALLBACK_HTML).into_response(),
+        Err(_) => (
+            [
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CONTENT_SECURITY_POLICY, WEB_CSP),
+            ],
+            Html(FALLBACK_HTML),
+        )
+            .into_response(),
     }
 }
 

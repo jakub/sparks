@@ -178,6 +178,9 @@ async fn main() -> anyhow::Result<()> {
     let mut grpc_shutdown = state.shutdown_rx();
     let grpc_task = tokio::spawn(async move {
         tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(Duration::from_secs(20)))
+            .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .add_service(grpc)
             .serve_with_shutdown(grpc_addr, async move {
                 let _ = grpc_shutdown.wait_for(|&stopped| stopped).await;

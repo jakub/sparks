@@ -62,11 +62,13 @@ fn check_node_token(
     let header = metadata
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Status::unauthenticated("missing node bearer token"))?;
-    let provided = header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))
-        .ok_or_else(|| Status::unauthenticated("expected Bearer node token"))?;
+        .ok_or_else(|| Status::unauthenticated("unauthorized"))?;
+    let (scheme, provided) = header
+        .split_once(' ')
+        .ok_or_else(|| Status::unauthenticated("unauthorized"))?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(Status::unauthenticated("unauthorized"));
+    }
     let a = expected.as_bytes();
     let b = provided.as_bytes();
     let mut diff = a.len() ^ b.len();
@@ -76,7 +78,7 @@ fn check_node_token(
     if diff == 0 {
         Ok(())
     } else {
-        Err(Status::unauthenticated("invalid node bearer token"))
+        Err(Status::unauthenticated("unauthorized"))
     }
 }
 
@@ -133,7 +135,7 @@ impl NodeControl for NodeControlService {
                 let fleet = &svc.state.fleet;
                 let (reason, outbound) = match event.payload {
                     Some(pb::node_event::Payload::Snapshot(s)) if s.node_id == node_id => {
-                        let (_, out) = fleet.connect_node(&s, tx.clone());
+                        let out = fleet.refresh_node(&s, conn_id);
                         (Some("snapshot"), out)
                     }
                     Some(pb::node_event::Payload::Snapshot(_)) => {

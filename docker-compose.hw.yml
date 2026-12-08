@@ -45,9 +45,7 @@ services:
       - --gain-db=29.7
 
   sparks-node-roof-sim:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.node
+    image: sparks-sparks-node:latest
     restart: unless-stopped
     depends_on:
       - sparks-core

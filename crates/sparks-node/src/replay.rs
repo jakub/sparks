@@ -522,12 +522,14 @@ mod tests {
                  "duration_secs":6,"captured_unix_ms":1,"approx_lat":33.4,"approx_lon":-112.0,
                  "antenna":"x","description":"NOAA"},
                 {"file":"b.cu8","center_freq_hz":433920000,"sample_rate_hz":2400000},
-                {"file":"c.cu8","center_freq_hz":146520000,"sample_rate_hz":2400000,"band":"ham_2m"}
+                {"file":"c.cu8","center_freq_hz":146520000,"sample_rate_hz":2400000,"band":"ham_2m"},
+                {"file":"d.cu8","center_freq_hz":98700000,"target_freq_hz":97900000,"sample_rate_hz":2400000}
             ]}"#,
         )
         .unwrap();
         let bands: Vec<_> = m.captures.iter().map(CaptureEntry::band).collect();
-        assert_eq!(bands, ["noaa", "ism433", "2m"]);
+        assert_eq!(bands, ["noaa", "ism433", "2m", "fm"]);
+        assert_eq!(m.captures[3].target_freq_hz, Some(97_900_000));
     }
 
     #[test]

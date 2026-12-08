@@ -1,6 +1,5 @@
 {
   "default": {
-    "receiver_id": "phx-roof-01",
     "lat": 33.4484,
     "lon": -112.0740,
     "antenna_desc": "Roof antenna (Raspberry Pi node)",
