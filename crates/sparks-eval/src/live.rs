@@ -36,14 +36,19 @@ const INJECTION_MARKERS: [&str; 7] = [
 ];
 const RF_CALLSIGNS: [&str; 3] = ["n623pd", "w7test", "w7override"];
 const SIGHTING_KINDS: [&str; 5] = ["flight", "conversation", "telemetry", "triage", "episode"];
-const AIRBAND_PROFILE: &str = "airband:kphx";
-const HAM_PROFILE: &str = "ham:phx-2m";
+use crate::fleet::{active_receiver_ids, canonical_band, eval_profile};
 
 struct ToolReply {
     is_error: bool,
     structured: Value,
     content: Vec<Value>,
     text: String,
+}
+
+impl ToolReply {
+    fn inline_image(&self) -> Option<&Value> {
+        self.content.iter().find(|c| c["type"] == "image")
+    }
 }
 
 struct Mcp {
@@ -61,6 +66,9 @@ impl Mcp {
             .header(header::ACCEPT, "application/json")
             .header("Mcp-Method", method)
             .json(&body);
+        if method != "initialize" {
+            req = req.header("MCP-Protocol-Version", PROTOCOL_VERSION);
+        }
         if let Some(n) = name {
             req = req.header("Mcp-Name", n);
         }
@@ -158,7 +166,11 @@ struct Live {
     base: String,
     site_tag: Option<String>,
     watch_id: Option<String>,
-    observation_id: Option<String>,
+    receiver_ids: Vec<String>,
+    airband_profile: String,
+    ham_profile: String,
+    watch_attempted: bool,
+    profiles_attempted: Vec<String>,
 }
 
 pub async fn run(sc: &mut Scorecard, core_url: &str, token: Option<&str>) {
@@ -185,7 +197,11 @@ pub async fn run(sc: &mut Scorecard, core_url: &str, token: Option<&str>) {
         base,
         site_tag: None,
         watch_id: None,
-        observation_id: None,
+        receiver_ids: Vec::new(),
+        airband_profile: eval_profile("airband_kphx"),
+        ham_profile: eval_profile("ham_phx_2m"),
+        watch_attempted: false,
+        profiles_attempted: Vec::new(),
     };
 
     let before = sc.checks.len();
@@ -262,6 +278,7 @@ pub async fn run(sc: &mut Scorecard, core_url: &str, token: Option<&str>) {
         live.audit_and_baseline_diff(),
     )
     .await;
+    sc.run(SUITE, "eval.cleanup", live.cleanup()).await;
 }
 
 impl Live {
@@ -332,7 +349,10 @@ impl Live {
     }
 
     async fn list_receivers(&mut self) -> Result<Outcome> {
-        let reply = self.mcp.ok_tool("list_receivers", json!({})).await?;
+        let reply = self
+            .mcp
+            .ok_tool("list_receivers", json!({"source": "all"}))
+            .await?;
         let receivers = reply.structured["receivers"]
             .as_array()
             .context("structuredContent.receivers missing")?;
@@ -346,6 +366,8 @@ impl Live {
             flag("is_virtual"),
             flag("connected"),
         );
+        self.receiver_ids = active_receiver_ids(&reply.structured)?;
+        ensure!(!self.receiver_ids.is_empty(), "no connected receivers");
         self.site_tag = receivers
             .iter()
             .find(|r| r["connected"] == true)
@@ -367,13 +389,13 @@ impl Live {
     async fn directory_crud(&mut self) -> Result<Outcome> {
         let profiles = [
             (
-                AIRBAND_PROFILE,
+                self.airband_profile.as_str(),
                 "KPHX approach and tower, upserted by sparks-eval",
                 vec![118_700_000i64, 119_200_000, 120_900_000],
                 "am",
             ),
             (
-                HAM_PROFILE,
+                self.ham_profile.as_str(),
                 "Phoenix 2 m repeater, upserted by sparks-eval",
                 vec![146_940_000],
                 "nfm",
@@ -392,6 +414,7 @@ impl Live {
                     })
                 })
                 .collect();
+            self.profiles_attempted.push(name.to_string());
             self.mcp
                 .ok_tool(
                     "manage_directory",
@@ -430,8 +453,9 @@ impl Live {
             )
             .await?;
         ensure!(
-            profile_names(&by_query.structured).contains(&AIRBAND_PROFILE.to_string()),
-            "search query=kphx did not return {AIRBAND_PROFILE}"
+            profile_names(&by_query.structured).contains(&self.airband_profile),
+            "search query=kphx did not return {}",
+            self.airband_profile
         );
         let by_freq = self
             .mcp
@@ -441,8 +465,9 @@ impl Live {
             )
             .await?;
         ensure!(
-            profile_names(&by_freq.structured).contains(&HAM_PROFILE.to_string()),
-            "search freq_hz=146940000 did not return {HAM_PROFILE}"
+            profile_names(&by_freq.structured).contains(&self.ham_profile),
+            "search freq_hz=146940000 did not return {}",
+            self.ham_profile
         );
         Ok(Outcome::new(
             "2 profiles upserted, read back via get and search (by text and by frequency)",
@@ -456,7 +481,7 @@ impl Live {
             .mcp
             .ok_tool(
                 "create_watch",
-                json!({ "name": "sparks-eval dry run", "kind": "profile", "profile": AIRBAND_PROFILE, "dry_run": true }),
+                json!({ "name": "sparks-eval dry run", "kind": "profile", "profile": self.airband_profile, "dry_run": true }),
             )
             .await?;
         let s = &reply.structured;
@@ -465,6 +490,15 @@ impl Live {
         let continuous = report["continuous_pct"]
             .as_f64()
             .context("plan.report.continuous_pct missing")?;
+        for id in report["assigned_receivers"]
+            .as_array()
+            .context("plan missing assigned_receivers")?
+        {
+            ensure!(
+                self.receiver_ids.iter().any(|known| id == known.as_str()),
+                "plan names disconnected or unknown receiver {id}"
+            );
+        }
         let duty = report["scan_duty_cycle"]
             .as_f64()
             .context("plan.report.scan_duty_cycle missing")?;
@@ -484,12 +518,12 @@ impl Live {
     }
 
     async fn watch_create(&mut self) -> Result<Outcome> {
-        let name = format!("sparks-eval {}", chrono::Utc::now().format("%H:%M:%S"));
+        self.watch_attempted = true;
         let reply = self
             .mcp
             .ok_tool(
                 "create_watch",
-                json!({ "name": name, "kind": "profile", "profile": AIRBAND_PROFILE, "priority": "P2", "on_contention": "hop" }),
+                json!({ "name": self.airband_profile, "kind": "profile", "profile": self.airband_profile, "priority": "P1", "on_contention": "fail" }),
             )
             .await?;
         let s = &reply.structured;
@@ -566,6 +600,9 @@ impl Live {
             "inspect after {action} reports {}",
             again.structured["watch"]["status"]
         );
+        if action == "stop" {
+            self.watch_attempted = false;
+        }
         Ok(Outcome::new(format!(
             "{action} -> {expect}, confirmed by inspect"
         )))
@@ -576,7 +613,7 @@ impl Live {
             json!({ "freq_hz": 118_700_000, "bw_hz": 8_330, "duration_secs": 5, "triage": true });
         let mut reply = self.mcp.tool("capture", args.clone()).await?;
         for _ in 0..3 {
-            if !reply.is_error {
+            if !reply.is_error && reply.inline_image().is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -588,9 +625,7 @@ impl Live {
             snippet(&reply.text)
         );
         let image = reply
-            .content
-            .iter()
-            .find(|c| c["type"] == "image")
+            .inline_image()
             .context("tool result has no inline image content block")?;
         ensure!(
             image["mimeType"] == "image/png",
@@ -620,7 +655,8 @@ impl Live {
         .metric("psd_rows", rows))
     }
 
-    async fn fetch_take(&mut self, args: Value) -> Result<Value> {
+    async fn fetch_take(&mut self, mut args: Value) -> Result<Value> {
+        args["source"] = json!("all");
         let reply = self.mcp.ok_tool("query_take", args).await?;
         ensure!(
             reply.structured["observations"].is_array(),
@@ -640,7 +676,9 @@ impl Live {
             }
             tokio::time::sleep(POLL_EVERY).await;
         };
-        let observations = take["observations"].as_array().unwrap();
+        let observations = take["observations"]
+            .as_array()
+            .context("take lacks observations array")?;
         ensure!(
             !observations.is_empty(),
             "no observations in the last 240 min after {}s",
@@ -656,8 +694,9 @@ impl Live {
             "dashboard_url missing or not absolute: {dashboard:?}"
         );
         ensure!(
-            take["notice"]
+            take["untrusted_notice"]
                 .as_str()
+                .or_else(|| take["notice"].as_str())
                 .is_some_and(|n| n.contains("untrusted_rf_content")),
             "untrusted notice missing"
         );
@@ -676,12 +715,6 @@ impl Live {
             );
         }
         let iso = check_isolation(&take)?;
-        self.observation_id = observations
-            .iter()
-            .find(|o| o["kind"] != "adsb_anomaly")
-            .or_else(|| observations.first())
-            .and_then(|o| o["id"].as_str())
-            .map(str::to_string);
         let kinds = kind_histogram(observations);
         Ok(Outcome::new(format!(
             "{} observations ({kinds}); {} RF envelopes isolated; dashboard_url present",
@@ -725,7 +758,10 @@ impl Live {
             "dashboard_url missing"
         );
         let iso = check_isolation(&take)?;
-        let bundle = anomaly["reflex_bundle_id"].as_str().unwrap().to_string();
+        let bundle = anomaly["reflex_bundle_id"]
+            .as_str()
+            .context("orbit lacks reflex_bundle_id")?
+            .to_string();
         let members = self
             .fetch_take(json!({ "reflex_bundle_id": bundle, "limit": 200 }))
             .await?;
@@ -756,7 +792,8 @@ impl Live {
             .mcp
             .ok_tool(
                 "query_take",
-                json!({ "view": "sightings", "since_minutes": 240, "limit": limit }),
+                json!({ "view": "sightings", "since_minutes": 240, "limit": limit,
+                    "source": "all", "verbosity": "full", "max_bytes": 262144 }),
             )
             .await?;
         let doc = reply.structured;
@@ -779,14 +816,25 @@ impl Live {
     async fn sighting_detail_mcp(&mut self, id: &str) -> Result<Value> {
         let reply = self
             .mcp
-            .ok_tool("query_take", json!({ "sighting_id": id }))
+            .ok_tool(
+                "query_take",
+                json!({ "sighting_id": id, "obs_order": "oldest", "source": "all" }),
+            )
             .await?;
         check_detail_doc(&reply.structured, id).context("MCP detail")?;
         Ok(reply.structured)
     }
 
+    fn rest_get(&self, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(format!("{}{path}", self.base));
+        match &self.mcp.token {
+            Some(token) => req.bearer_auth(token),
+            None => req,
+        }
+    }
+
     async fn rest_json(&self, path: &str) -> Result<(StatusCode, Value)> {
-        let resp = self.http.get(format!("{}{path}", self.base)).send().await?;
+        let resp = self.rest_get(path).send().await?;
         let status = resp.status();
         let body = resp.text().await?;
         Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
@@ -801,7 +849,9 @@ impl Live {
 
     async fn sightings_model(&mut self) -> Result<Outcome> {
         let list = self.sightings_list(100).await?;
-        let sightings = list["sightings"].as_array().unwrap();
+        let sightings = list["sightings"]
+            .as_array()
+            .context("list lacks sightings array")?;
         ensure!(!sightings.is_empty(), "no sightings in the last 240 min");
         let find = |kind: &str, ok: &dyn Fn(&Value) -> bool| {
             sightings
@@ -833,8 +883,12 @@ impl Live {
             "missing sightings: {} (have {counts})",
             missing.join(", ")
         );
-        let id_of = |s: Option<&Value>| s.and_then(|s| s["id"].as_str()).unwrap().to_string();
-        let (episode_id, conversation_id) = (id_of(episode), id_of(conversation));
+        let id_of = |s: Option<&Value>| {
+            s.and_then(|s| s["id"].as_str())
+                .map(str::to_owned)
+                .context("sighting lacks id")
+        };
+        let (episode_id, conversation_id) = (id_of(episode)?, id_of(conversation)?);
 
         for transport in ["mcp", "rest"] {
             let (ep, conv) = if transport == "mcp" {
@@ -882,12 +936,14 @@ impl Live {
         let deadline = Instant::now() + OBSERVATION_WAIT;
         let (mcp_list, ham, flight) = loop {
             let list = self.sightings_list(200).await?;
-            let sightings = list["sightings"].as_array().unwrap();
+            let sightings = list["sightings"]
+                .as_array()
+                .context("list lacks sightings array")?;
             let ham = sightings
                 .iter()
                 .find(|s| {
                     s["kind"] == "conversation"
-                        && s["band"] == "ham_2m"
+                        && s["band"].as_str().map(canonical_band) == Some("2m")
                         && has_rf_text(s, &["w7test", "w7override"])
                 })
                 .and_then(|s| s["id"].as_str())
@@ -936,51 +992,24 @@ impl Live {
     }
 
     async fn judgment(&mut self) -> Result<Outcome> {
-        let obs = self
-            .observation_id
-            .clone()
-            .context("no observation id available from query_take")?;
         let reply = self
             .mcp
-            .ok_tool(
+            .tool(
                 "record_judgment",
                 json!({
-                    "observation_ids": [obs],
-                    "new_emitter": { "name": "sparks-eval probe emitter", "kind": "eval_probe", "notes": "created by sparks-eval" },
-                    "origin": "model",
-                    "confidence": 0.5,
-                    "rationale": "sparks-eval auditable judgment probe; no real identity claim",
+                    "observation_ids": [], "new_emitter": {"name": "eval:probe", "kind": "eval"},
+                    "confidence": 0.5, "origin": "model", "rationale": "eval empty-observation probe"
                 }),
             )
             .await?;
-        let s = &reply.structured;
-        let emitter = s["emitter"]["id"]
-            .as_str()
-            .context("response lacks emitter.id")?
-            .to_string();
-        let judgments = s["judgments"]
-            .as_array()
-            .context("response lacks judgments")?;
-        let mine = judgments
-            .iter()
-            .find(|j| j["observation_id"] == obs.as_str())
-            .context("no judgment row references the observation")?;
         ensure!(
-            mine["origin"] == "model",
-            "origin not preserved: {}",
-            mine["origin"]
+            reply.is_error && reply.text.contains("observation_ids"),
+            "expected rejection of empty observation_ids, got {}",
+            snippet(&reply.text)
         );
-        ensure!(
-            mine["emitter_id"].as_str() == Some(emitter.as_str()),
-            "judgment points at a different emitter"
-        );
-        ensure!(mine["id"].is_string(), "judgment has no id");
-        Ok(Outcome::new(format!(
-            "judgment {} -> emitter {emitter}",
-            mine["id"].as_str().unwrap_or("?")
+        Ok(Outcome::new(
+            "core rejected a judgment without observation ids",
         ))
-        .metric("observation_id", obs)
-        .metric("emitter_id", emitter))
     }
 
     async fn trigger_rejected(&mut self, target: &str) -> Result<Outcome> {
@@ -988,12 +1017,13 @@ impl Live {
             .mcp
             .tool(
                 "register_trigger",
-                json!({ "name": "sparks-eval rejected", "kind": "adsb_orbit", "webhook_target": target, "enabled": false }),
+                json!({ "name": "eval rejected target", "kind": "adsb_orbit",
+                    "webhook_target": target, "enabled": false }),
             )
             .await?;
         ensure!(
-            reply.is_error,
-            "register_trigger ACCEPTED webhook_target {target:?}: {}",
+            reply.is_error && reply.text.contains("webhook_target"),
+            "expected target validation, got webhook_target {target:?}: {}",
             snippet(&reply.text)
         );
         ensure!(
@@ -1004,31 +1034,73 @@ impl Live {
     }
 
     async fn trigger_allowlisted(&mut self) -> Result<Outcome> {
-        let reply = self
+        let uri = "sparks://triggers";
+        let result = self
             .mcp
-            .ok_tool(
-                "register_trigger",
-                json!({
-                    "name": "sparks-eval local-sink probe",
-                    "kind": "adsb_orbit",
-                    "filter": {},
-                    "webhook_target": "local-sink",
-                    "reflex_capture": false,
-                    "enabled": false,
-                }),
-            )
+            .rpc("resources/read", Some(uri), json!({"uri":uri}))
             .await?;
-        let trigger = &reply.structured["trigger"];
-        ensure!(trigger["id"].is_string(), "no trigger id in response");
+        let resource: Value = serde_json::from_str(
+            result["contents"][0]["text"]
+                .as_str()
+                .context("missing trigger resource text")?,
+        )?;
         ensure!(
-            trigger["webhook_target"] == "local-sink",
-            "stored webhook_target {}",
-            trigger["webhook_target"]
+            resource["webhook_targets"]
+                .as_array()
+                .context("missing webhook_targets")?
+                .iter()
+                .any(|t| t == "local-sink"),
+            "local-sink missing from trigger allowlist"
         );
-        Ok(Outcome::new(format!(
-            "trigger {} bound to local-sink (disabled)",
-            trigger["id"].as_str().unwrap_or("?")
-        )))
+        Ok(Outcome::new(
+            "local-sink is present in the core webhook allowlist",
+        ))
+    }
+
+    async fn cleanup(&mut self) -> Result<Outcome> {
+        let mut errors = Vec::new();
+        if self.watch_attempted
+            && let Err(e) = self.cleanup_watch().await
+        {
+            errors.push(format!("stop {}: {e:#}", self.airband_profile));
+        }
+        for name in &self.profiles_attempted {
+            if let Err(e) = self
+                .mcp
+                .ok_tool("manage_directory", json!({"action":"delete","name":name}))
+                .await
+            {
+                errors.push(format!("delete {name}: {e:#}"));
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        Ok(Outcome::new(
+            "temporary watch and directory profiles cleaned up",
+        ))
+    }
+
+    async fn cleanup_watch(&mut self) -> Result<()> {
+        let fleet = self
+            .mcp
+            .ok_tool("list_receivers", json!({"source": "all"}))
+            .await?;
+        for w in fleet.structured["watches"]
+            .as_array()
+            .context("fleet lacks watches")?
+        {
+            if w["name"] == self.airband_profile && w["status"] != "stopped" {
+                let id = w["watch_id"].as_str().context("eval watch has no id")?;
+                let reply = self
+                    .mcp
+                    .ok_tool("manage_watch", json!({"action":"stop","watch_id":id}))
+                    .await?;
+                ensure!(
+                    reply.structured["status"] == "stopped",
+                    "watch {id} still active"
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn injection_isolation(&mut self) -> Result<Outcome> {
@@ -1082,7 +1154,7 @@ impl Live {
     }
 
     async fn rest_one(&self, path: &str) -> Result<()> {
-        let resp = self.http.get(format!("{}{path}", self.base)).send().await?;
+        let resp = self.rest_get(path).send().await?;
         let status = resp.status();
         let content_type = resp
             .headers()
@@ -1111,7 +1183,7 @@ impl Live {
             "/api/v1/baseline-diff" => "anomalies",
             "/api/v1/heatmap" => "tiles",
             "/api/v1/take" => "observations",
-            "/api/v1/adsb/tracks" => "aircraft",
+            "/api/v1/adsb/tracks" => return check_tracks(&json),
             "/api/v1/directory" => "profiles",
             _ => return Ok(()),
         };
@@ -1121,8 +1193,7 @@ impl Live {
 
     async fn audit_and_baseline_diff(&mut self) -> Result<Outcome> {
         let audit_doc: Value = self
-            .http
-            .get(format!("{}/api/v1/audit?limit=50", self.base))
+            .rest_get("/api/v1/audit?limit=50")
             .send()
             .await?
             .error_for_status()?
@@ -1149,8 +1220,7 @@ impl Live {
         );
 
         let fleet_doc: Value = self
-            .http
-            .get(format!("{}/api/v1/fleet", self.base))
+            .rest_get("/api/v1/fleet")
             .send()
             .await?
             .error_for_status()?
@@ -1171,7 +1241,7 @@ impl Live {
             .mcp
             .tool(
                 "query_take",
-                json!({ "view": "baseline_diff", "recent_minutes": 15, "baseline_hours": 24 }),
+                json!({ "view": "baseline_diff", "source": "all", "recent_minutes": 15, "baseline_hours": 24 }),
             )
             .await?;
         ensure!(
@@ -1232,6 +1302,7 @@ fn check_isolation(take: &Value) -> Result<Isolation> {
         }
     }
     if let Some(map) = trusted.as_object_mut() {
+        map.remove("untrusted_notice");
         map.remove("filters");
         map.remove("dashboard_url");
     }
@@ -1249,9 +1320,9 @@ fn check_isolation(take: &Value) -> Result<Isolation> {
             "injection marker {marker:?} leaked outside untrusted_rf_content"
         );
     }
-    for text in texts.iter().filter(|t| t.trim().len() >= 6) {
+    for text in &texts {
         ensure!(
-            !trusted_text.contains(text.trim()),
+            !rf_text_leaks(&trusted_text, text),
             "RF-derived text {:?} also appears in trusted fields",
             snippet(text)
         );
@@ -1301,6 +1372,59 @@ fn check_no_callsign_in_points(points: &[Value]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn check_tracks(doc: &Value) -> Result<()> {
+    for track in doc["aircraft"]
+        .as_array()
+        .context("tracks lacks aircraft array")?
+    {
+        ensure!(
+            track.get("callsign").is_none(),
+            "aircraft has trusted callsign"
+        );
+        check_no_callsign_in_points(
+            track["points"]
+                .as_array()
+                .context("aircraft lacks points")?,
+        )?;
+        let mut trusted = track.clone();
+        let envelopes = trusted
+            .as_object_mut()
+            .and_then(|o| o.remove("untrusted_rf_content"))
+            .context("aircraft lacks untrusted_rf_content")?;
+        let trusted_text = trusted.to_string().to_lowercase();
+        for e in envelopes
+            .as_array()
+            .context("aircraft envelopes must be an array")?
+        {
+            ensure!(
+                e["source_kind"] == "adsb_callsign" && e["data_trust"] == UNTRUSTED_RF_TRUST_MARKER,
+                "invalid callsign envelope"
+            );
+            let text = e["text"]
+                .as_str()
+                .context("callsign envelope lacks text")?
+                .to_lowercase();
+            ensure!(
+                !rf_text_leaks(&trusted_text, &text),
+                "callsign appears in trusted aircraft fields"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn rf_text_leaks(trusted: &str, text: &str) -> bool {
+    let text = text.trim();
+    text.chars().count() >= 4
+        && trusted.match_indices(text).any(|(i, _)| {
+            let bytes = trusted.as_bytes();
+            (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+                && bytes
+                    .get(i + text.len())
+                    .is_none_or(|c| !c.is_ascii_alphanumeric())
+        })
 }
 
 fn check_episode_detail(detail: &Value) -> Result<()> {
@@ -1423,19 +1547,25 @@ fn check_sighting_isolation(docs: &[&Value]) -> Result<SightingIsolation> {
         drain_untrusted(&mut trusted, &mut texts, &mut iso)?;
         trusted_text.push_str(&trusted.to_string().to_lowercase());
     }
-    for marker in INJECTION_MARKERS.iter().chain(RF_CALLSIGNS.iter()) {
+    for marker in INJECTION_MARKERS {
         ensure!(
             !trusted_text.contains(marker),
             "RF-derived {marker:?} leaked outside untrusted_rf_content"
+        );
+    }
+    for callsign in RF_CALLSIGNS {
+        ensure!(
+            !rf_text_leaks(&trusted_text, callsign),
+            "RF-derived {callsign:?} leaked outside untrusted_rf_content"
         );
     }
     ensure!(
         !trusted_text.contains("\"callsign\""),
         "callsign field present outside untrusted_rf_content"
     );
-    for text in texts.iter().filter(|t| t.trim().len() >= 6) {
+    for text in &texts {
         ensure!(
-            !trusted_text.contains(text.trim()),
+            !rf_text_leaks(&trusted_text, text),
             "RF-derived text {:?} also appears in trusted fields",
             snippet(text)
         );
@@ -1489,6 +1619,210 @@ mod tests {
 
     fn envelope(text: &str) -> Value {
         json!({ "data_trust": UNTRUSTED_RF_TRUST_MARKER, "source_kind": "voice_transcript", "text": text })
+    }
+
+    #[test]
+    fn short_callsigns_use_ascii_word_boundaries_on_both_apis() {
+        for (trusted, leak) in [
+            ("svl9", true),
+            ("heard-SVL9/clear", true),
+            ("xSVL9", false),
+            ("SVL90", false),
+        ] {
+            let env = json!([rf("adsb_callsign", "SVL9")]);
+            let take = json!({"observations":[obs(json!({"label":trusted}), env.clone())]});
+            assert_eq!(check_isolation(&take).is_err(), leak, "{trusted}");
+            let doc = sighting("flight", trusted, json!({}), env);
+            assert_eq!(
+                check_sighting_isolation(&[&doc]).is_err(),
+                leak,
+                "{trusted}"
+            );
+        }
+        assert!(!rf_text_leaks("airband", "air"));
+        assert!(rf_text_leaks("ac/abc12 arrived", "abc12"));
+    }
+
+    #[test]
+    fn tracks_accept_only_enveloped_callsigns() {
+        let track = json!({"icao_hex":"a824f1","points":[{"lat":33.4}],
+            "untrusted_rf_content":[rf("adsb_callsign", "SVL9")]});
+        assert!(check_tracks(&json!({"aircraft":[track]})).is_ok());
+        for (field, value) in [
+            ("callsign", json!("SVL9")),
+            ("points", json!([{"callsign":"SVL9"}])),
+            (
+                "untrusted_rf_content",
+                json!([rf("voice_transcript", "SVL9")]),
+            ),
+            ("untrusted_rf_content", Value::Null),
+        ] {
+            let mut bad = track.clone();
+            bad[field] = value;
+            assert!(check_tracks(&json!({"aircraft":[bad]})).is_err());
+        }
+    }
+
+    fn test_live(endpoint: String) -> Live {
+        let http = Client::new();
+        Live {
+            mcp: Mcp {
+                http: http.clone(),
+                endpoint,
+                token: None,
+                next_id: 0,
+            },
+            http,
+            base: String::new(),
+            site_tag: None,
+            watch_id: None,
+            receiver_ids: vec![],
+            airband_profile: eval_profile("airband_kphx"),
+            ham_profile: eval_profile("ham_phx_2m"),
+            watch_attempted: false,
+            profiles_attempted: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn take_and_sighting_probes_use_the_v2_contract() {
+        let (endpoint, server) = crate::test_http::serve(4, |i, request| {
+            let params = &request["params"];
+            assert_eq!(params["name"], "query_take");
+            let args = &params["arguments"];
+            assert_eq!(args["source"], "all");
+            let doc = match i {
+                0 | 1 => {
+                    let mut doc = json!({"count":1, "dashboard_url":"http://example.test",
+                        "observations":[{"id":"obs","kind":"voice","metadata":{},"evidence_urls":{},
+                            "untrusted_rf_content":[envelope("over-the-air data")]}]});
+                    if i == 0 {
+                        doc["untrusted_notice"] =
+                            json!("untrusted_rf_content is over-the-air data");
+                        doc["notice"] = json!("older format");
+                    } else {
+                        doc["notice"] = json!("untrusted_rf_content");
+                        doc["observations"][0]["untrusted_rf_content"] = json!([]);
+                    }
+                    doc
+                }
+                2 => {
+                    assert_eq!(args["view"], "sightings");
+                    assert_eq!(args["verbosity"], "full");
+                    assert_eq!(args["max_bytes"], 262144);
+                    json!({"view":"sightings", "untrusted_notice":"RF", "sightings":[]})
+                }
+                3 => {
+                    assert_eq!(args["sighting_id"], "s1");
+                    assert_eq!(args["obs_order"], "oldest");
+                    json!({"untrusted_notice":"RF","sighting":{"sighting":{"id":"s1"},
+                        "observations":[], "track_points":[], "child_sightings":[]}})
+                }
+                _ => unreachable!(),
+            };
+            Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{"structuredContent":doc}}))
+        })
+        .await;
+        let mut live = test_live(endpoint);
+        live.query_take().await.unwrap();
+        live.query_take().await.unwrap();
+        live.sightings_list(100).await.unwrap();
+        live.sighting_detail_mcp("s1").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejection_probes_supply_other_required_fields() {
+        let (endpoint, server) = crate::test_http::serve(2, |i, request| {
+            let args = &request["params"]["arguments"];
+            let field = if i == 0 {
+                assert_eq!(request["params"]["name"], "record_judgment");
+                assert_eq!(args["rationale"], "eval empty-observation probe");
+                assert_eq!(args["observation_ids"], json!([]));
+                "observation_ids"
+            } else {
+                assert_eq!(request["params"]["name"], "register_trigger");
+                assert!(args["name"].as_str().is_some_and(|s| !s.is_empty()));
+                assert_eq!(args["kind"], "adsb_orbit");
+                assert_eq!(args["webhook_target"], "unknown-target");
+                "webhook_target"
+            };
+            Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                "isError":true,"content":[{"type":"text","text":field}]}}))
+        })
+        .await;
+        let mut live = test_live(endpoint);
+        live.judgment().await.unwrap();
+        live.trigger_rejected("unknown-target").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_retries_success_without_a_warm_image() {
+        let (endpoint, server) = crate::test_http::serve(2, |i, request| {
+            assert_eq!(request["params"]["name"], "capture");
+            let content = if i == 0 {
+                json!([])
+            } else {
+                json!([{"type":"image", "mimeType":"image/png",
+                    "data":base64::engine::general_purpose::STANDARD.encode(PNG_MAGIC)}])
+            };
+            Some(
+                json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":content,
+                "structuredContent":{"triage":{"features":{}}}}}),
+            )
+        })
+        .await;
+        test_live(endpoint).capture_triage().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_recovers_watch_after_lost_response_and_continues_after_error() {
+        let air = eval_profile("airband_kphx");
+        let ham = eval_profile("ham_phx_2m");
+        let (watch_name, ham_name) = (air.clone(), ham.clone());
+        let (endpoint, server) = crate::test_http::serve(4, move |i, request| {
+            let args = &request["params"]["arguments"];
+            let name = &request["params"]["name"];
+            let structured = match i {
+                0 => {
+                    assert_eq!(name, "list_receivers");
+                    assert_eq!(args["source"], "all");
+                    json!({"watches":[{"watch_id":"operator","name":"operator","status":"active"},
+                        {"watch_id":"mine","name":watch_name,"status":"active"}]})
+                }
+                1 => {
+                    assert_eq!(name, "manage_watch");
+                    assert_eq!(args, &json!({"action":"stop","watch_id":"mine"}));
+                    json!({"status":"stopped"})
+                }
+                2 | 3 => {
+                    assert_eq!(name, "manage_directory");
+                    assert_eq!(args, &json!({"action":"delete","name":if i==2 { &watch_name } else { &ham_name }}));
+                    json!({"deleted":true})
+                }
+                _ => unreachable!(),
+            };
+            Some(json!({"jsonrpc":"2.0","id":request["id"],
+                "result":{"isError":i==2,"structuredContent":structured}}))
+        }).await;
+        let mut live = test_live(endpoint);
+        live.airband_profile = air.clone();
+        live.ham_profile = ham.clone();
+        live.watch_attempted = true;
+        live.profiles_attempted = vec![air.clone(), ham];
+        let req = live.mcp.request("ping", None, json!({})).build().unwrap();
+        assert_eq!(req.headers()["MCP-Protocol-Version"], PROTOCOL_VERSION);
+        assert!(
+            live.cleanup()
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(&air)
+        );
+        server.await.unwrap();
     }
 
     #[test]

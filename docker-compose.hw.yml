@@ -12,6 +12,12 @@
 # To accept remote Raspberry Pi nodes over LAN/Tailscale:
 #   SPARKS_GRPC_BIND=0.0.0.0 SPARKS_NODE_TOKEN=<secret> RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 #     docker compose -f docker-compose.yml -f docker-compose.hw.yml up -d
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   postgres:
     restart: unless-stopped
@@ -32,7 +38,7 @@ services:
     device_cgroup_rules:
       - "c 189:* rwm"
     environment:
-      RUST_LOG: info,sparks_node=debug
+      RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
       SPARKS_VIRTUAL_STUBS: "${SPARKS_LOCAL_STUBS:-1}"
       SPARKS_RECEIVER_CONFIG: /etc/sparks/receivers.json
@@ -51,12 +57,16 @@ services:
       - --gain-db=29.7
 
   sparks-node-roof-sim:
-    image: sparks-sparks-node:latest
+    logging: *logging
+    mem_limit: 512m
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.node
     restart: unless-stopped
     depends_on:
       - sparks-core
     environment:
-      RUST_LOG: info,sparks_node=debug
+      RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
       SPARKS_VIRTUAL_STUBS: "1"
       SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"

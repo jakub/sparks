@@ -29,6 +29,13 @@
     telemetry: 'Telemetry',
   };
 
+  const HEATMAP_LAYERS = [
+    { key: 'p95', label: 'p95' },
+    { key: 'p50', label: 'p50' },
+    { key: 'max', label: 'max' },
+    { key: 'occ', label: 'occ' },
+  ];
+
   const ICONS = {
     episode: '<circle cx="7" cy="7" r="4"/><circle cx="13" cy="13" r="4"/>',
     flight: '<path d="m10 2 2 6 6 4v2l-7-2v4l2 2-3-1-3 1 2-2v-4l-7 2v-2l6-4z"/>',
@@ -39,8 +46,14 @@
 
   // Matches command-like prompt injection patterns in untrusted over-the-air RF text.
   const INJECTION_RE = /(register_trigger|manage_directory|create_watch|webhook_target|ignore (all )?previous instructions|system prompt)/i;
+  const EMERGENCY_SQUAWKS = new Set(['7500', '7600', '7700']);
   const DETAIL_CACHE_MAX = 48;
   const DETAIL_CACHE_TTL_MS = 30_000;
+  const WAVEFORM_CACHE_MAX = 128;
+  const WAVEFORM_BARS = 100;
+  const MAX_CONCURRENT_DECODES = 3;
+  const MAX_ADSB_TRACK_WINDOW_MS = 24 * 3600_000 - 60_000; // <= 24h backend limit
+  const EPISODE_INITIAL_VOICE_LIMIT = 5;
 
   const state = {
     mode: 0, // 0 = Sightings, 1 = Missions & Fleet
@@ -51,27 +64,35 @@
     bundleFilter: '',
     fromIso: '',
     toIso: '',
-    hwOnly: false,
+    source: 'physical', // 'physical' | 'virtual' | 'replay' | 'all'
     q: '',
+    loadedQuery: '',
     brush: null, // [startMs, endMs] | null
+    isBrushing: false,
     histBaseMs: Date.now() - 3600_000,
     histSpanMs: 3600_000,
     sightings: [],
+    unfilteredSightings: [],
+    sightingsReqSeq: 0,
     sightingsError: null,
     selectedId: null,
     renderedDetailId: null,
     detailCache: new Map(), // id -> { data, fetchedAt }
     detailReqSeq: 0,
     fleet: null,
+    fleetLoadedOnce: false,
     directory: [],
     audit: [],
     baselineDiff: [],
+    baselineDiffReport: null,
     fleetDigest: '',
     heatmapBand: 'all',
+    heatmapLayer: 'p95',
     heatmapTiles: [],
     fleetView: 'map', // 'map' | 'list'
     topoFocus: null, // { kind: 'sdr'|'mission', id: string } | null
     topoObserver: null,
+    waveObserver: null,
     sse: null,
     sseHadError: false,
     sseBackoffMs: 2000,
@@ -108,6 +129,13 @@
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
   }
 
+  function fmtDateClock(isoOrMs) {
+    const d = new Date(isoOrMs);
+    if (Number.isNaN(d.getTime())) return '—';
+    const day = d.toLocaleDateString([], { month: 'short', day: '2-digit' });
+    return `${day} ${fmtClock(d)}`;
+  }
+
   function fmtDur(secs) {
     const s = Math.max(0, Math.round(Number(secs) || 0));
     if (s < 60) return s + 's';
@@ -117,9 +145,19 @@
     return h + 'h ' + String(m % 60).padStart(2, '0') + 'm';
   }
 
+  function fmtAudioTime(secs) {
+    const s = Math.max(0, Math.floor(Number(secs) || 0));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
   function fmtNum(v, digits = 1) {
     const n = Number(v);
     return Number.isFinite(n) ? n.toFixed(digits) : '—';
+  }
+
+  function fmtMode(raw) {
+    if (!raw) return '';
+    return String(raw).replace(/^demod_mode_/i, '').toUpperCase();
   }
 
   function minMax(arr) {
@@ -139,6 +177,50 @@
 
   function isSafeArtifactUrl(u) {
     return typeof u === 'string' && u.startsWith('/api/v1/artifacts/');
+  }
+
+  function normalizeSource(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim().toLowerCase();
+    if (s === 'physical' || s === 'hw' || s === 'hardware') return 'physical';
+    if (s === 'virtual' || s === 'sim' || s === 'simulated') return 'virtual';
+    if (s === 'replay') return 'replay';
+    if (s === 'all') return 'all';
+    return null;
+  }
+
+  function normalizeBand(raw) {
+    if (!raw) return '';
+    const s = String(raw).trim().toLowerCase().replace(/_/g, ':');
+    const squashed = s.replace(/[:\-\s]/g, '');
+    const aliases = {
+      'ham:2m': '2m',
+      '2m': '2m',
+      'ham2m': '2m',
+      'ham:70cm': '70cm',
+      '70cm': '70cm',
+      'ham70cm': '70cm',
+      'ism:433': 'ism433',
+      'ism433': 'ism433',
+      '433': 'ism433',
+      'ism:915': 'ism915',
+      'ism915': 'ism915',
+      '915': 'ism915',
+      'airband': 'airband',
+      'adsb': 'adsb',
+      'noaa': 'noaa',
+      'marine': 'marine',
+      'fm': 'fm',
+      'hf': 'hf',
+    };
+    return aliases[s] || aliases[squashed] || s;
+  }
+
+  function disconnectWaveObserver() {
+    if (state.waveObserver) {
+      state.waveObserver.disconnect();
+      state.waveObserver = null;
+    }
   }
 
   function stopAudio() {
@@ -191,20 +273,58 @@
       .filter(Boolean);
   }
 
+  // AircraftView wraps callsigns in untrusted_rf_content (most recent last).
+  function aircraftCallsign(ac) {
+    const envs = (ac?.untrusted_rf_content || []).filter(
+      e => e && e.source_kind === 'adsb_callsign' && typeof e.text === 'string' && e.text.trim()
+    );
+    if (envs.length) return envs[envs.length - 1].text.trim();
+    return '';
+  }
+
   function isVirtualReceiver(rxId) {
     if (!rxId) return false;
     if (state.fleet && Array.isArray(state.fleet.receivers)) {
       const found = state.fleet.receivers.find(r => r.receiver_id === rxId);
       if (found) return !!found.is_virtual;
     }
-    return rxId.includes('-sim-') || rxId.includes('virtual');
+    const low = String(rxId).toLowerCase();
+    return low.includes('-sim-') || low.includes('virtual');
   }
 
   function sightingIsVirtual(s) {
-    if (s.receiver_id) return isVirtualReceiver(s.receiver_id);
-    // If a sighting has no receiver_id (e.g. multi-receiver episode), keep it visible unless all fleet rx are virtual.
+    if (s?.receiver_id) return isVirtualReceiver(s.receiver_id);
     const rxs = state.fleet?.receivers || [];
     return rxs.length > 0 && rxs.every(r => r.is_virtual);
+  }
+
+  // Prefer backend-persisted `source` field first; fall back to receiver heuristic only when absent.
+  function recordSource(item) {
+    const explicit = normalizeSource(item?.source);
+    if (explicit && explicit !== 'all') return explicit;
+    return sightingIsVirtual(item) ? 'virtual' : 'physical';
+  }
+
+  function matchesSource(item) {
+    if (state.source === 'all') return true;
+    return recordSource(item) === state.source;
+  }
+
+  function sourceBadgeHtml(src, opts = {}) {
+    const norm = normalizeSource(src);
+    const darkCls = opts.dark ? ' dark' : '';
+    if (norm === 'virtual') return `<span class="src-tag src-sim${darkCls}">sim</span>`;
+    if (norm === 'replay') return `<span class="src-tag src-replay${darkCls}">replay</span>`;
+    if (norm === 'physical' && opts.showPhysical) {
+      return `<span class="src-tag src-physical${darkCls}">physical</span>`;
+    }
+    return '';
+  }
+
+  function renderCompletenessBadge(shown, total, noun) {
+    const t = Number(total);
+    if (!Number.isFinite(t) || t <= shown) return '';
+    return `<span class="completeness-badge">Showing newest ${shown.toLocaleString()} of ${t.toLocaleString()} ${esc(noun)}</span>`;
   }
 
   function hasEmergencyOrQuarantine(s) {
@@ -213,6 +333,7 @@
     if (Array.isArray(sum.anomalies) && sum.anomalies.some(a => a && a.kind === 'emergency_squawk')) {
       return true;
     }
+    if (sum.latest_squawk && EMERGENCY_SQUAWKS.has(String(sum.latest_squawk))) return true;
     return envelopeTexts(s.untrusted_rf_content).some(t => INJECTION_RE.test(t));
   }
 
@@ -230,8 +351,7 @@
       return `${n} linked item${n === 1 ? '' : 's'}${turns}`;
     }
     if (s.kind === 'flight') {
-      const csEnv = findEnvelope(s.untrusted_rf_content, 'adsb_callsign');
-      const cs = csEnv ? csEnv.text.trim() : '';
+      const cs = aircraftCallsign(s);
       const alt = sum.latest_alt_ft != null ? `${Number(sum.latest_alt_ft).toLocaleString()} ft` : null;
       const gs = sum.latest_gs_kt != null ? `${Math.round(sum.latest_gs_kt)} kt` : null;
       const pts = s.item_count ? `${s.item_count} pos` : null;
@@ -239,7 +359,7 @@
     }
     if (s.kind === 'conversation') {
       const freq = s.freq_hz ? fmtMHz(s.freq_hz) : s.band;
-      const mode = sum.mode ? String(sum.mode).replace('DEMOD_MODE_', '') : '';
+      const mode = fmtMode(sum.mode);
       const turnCount = sum.turn_count ?? s.item_count ?? 0;
       const turns = `${turnCount} turn${turnCount === 1 ? '' : 's'}`;
       if (hasEmergencyOrQuarantine(s)) return `Untrusted payload · ${turns}`;
@@ -263,6 +383,30 @@
     return `${s.band || 'RF'} · ${s.item_count || 0} items`;
   }
 
+  function voiceTranscriptDisplay(o) {
+    const raw = envelopeTexts(o.untrusted_rf_content).join('\n').trim();
+    if (raw) return { text: raw, cls: '', warn: INJECTION_RE.test(raw) };
+    const meta = o.metadata || {};
+    const status = String(meta.asr_status || '').toLowerCase();
+    if (status === 'pending') {
+      return { text: '(transcribing...)', cls: 'transcript-pending', warn: false };
+    }
+    if (meta.asr_error || status === 'error') {
+      const msg = meta.asr_error ? String(meta.asr_error) : 'transcription failed';
+      return { text: `(ASR error: ${msg})`, cls: 'transcript-error', warn: false };
+    }
+    if (status === 'low_quality' || meta.asr_filtered) {
+      return { text: '(filtered by ASR quality gate)', cls: 'transcript-placeholder', warn: false };
+    }
+    if (status === 'disabled') {
+      return { text: '(ASR disabled)', cls: 'transcript-placeholder', warn: false };
+    }
+    if (status === 'no_audio') {
+      return { text: '(no audio captured)', cls: 'transcript-placeholder', warn: false };
+    }
+    return { text: '(no speech detected)', cls: 'transcript-placeholder', warn: false };
+  }
+
   function renderTable(heads, rows) {
     return (
       '<div class="scroll"><table><thead><tr>' +
@@ -273,8 +417,11 @@
     );
   }
 
-  function renderSection(title, content) {
-    return `<section class="section"><h3>${esc(title)}</h3>${content}</section>`;
+  function renderSection(title, content, extraHead = '') {
+    const head = extraHead
+      ? `<div class="line"><h3>${esc(title)}</h3>${extraHead}</div>`
+      : `<h3>${esc(title)}</h3>`;
+    return `<section class="section">${head}${content}</section>`;
   }
 
   async function fetchJson(url) {
@@ -284,28 +431,137 @@
   }
 
   // ── Data Loading ───────────────────────────────────────────────────────
+  function baselineDiffUrl() {
+    const qs = new URLSearchParams({
+      recent_minutes: '30',
+      baseline_hours: '24',
+      limit: '15',
+      source: state.source,
+    });
+    if (state.heatmapBand && state.heatmapBand !== 'all') {
+      qs.set('band', state.heatmapBand);
+    }
+    return '/api/v1/baseline-diff?' + qs.toString();
+  }
+
+  async function fetchBaselineDiff() {
+    try {
+      const res = await fetchJson(baselineDiffUrl());
+      return {
+        anomalies: Array.isArray(res.anomalies) ? res.anomalies : [],
+        baseline_mature: res.baseline_mature,
+        baseline_tiles: res.baseline_tiles,
+        recent_tiles: res.recent_tiles,
+        baseline_span_hours: res.baseline_span_hours,
+        note: res.note || null,
+        band: res.band || null,
+        source: res.source || state.source,
+        _error: null,
+      };
+    } catch (err) {
+      return {
+        anomalies: [],
+        baseline_mature: null,
+        baseline_tiles: null,
+        recent_tiles: null,
+        baseline_span_hours: null,
+        note: null,
+        band: state.heatmapBand !== 'all' ? state.heatmapBand : null,
+        source: state.source,
+        _error: err.message || 'request failed',
+      };
+    }
+  }
+
+  function renderBaselineDiffHtml(diff, q) {
+    if (!diff) return '<p class="sub" style="margin-top:10px">Loading baseline comparison…</p>';
+    if (diff._error) {
+      return `<p class="alert" style="margin-top:10px">Baseline diff unavailable (${esc(diff._error)}).</p>`;
+    }
+    const anomalies = (diff.anomalies || []).filter(
+      a => !q || [a.band, fmtMHz(a.freq_hz), a.status].join(' ').toLowerCase().includes(q)
+    );
+    const diffRows = anomalies.slice(0, 15).map(a => [
+      esc(a.band || 'rf'),
+      esc(fmtMHz(a.freq_hz)),
+      `<span class="badge-inline ${a.status === 'new_emitter' ? 'hold' : ''}">${esc(String(a.status || '').replace(/_/g, ' '))}</span>`,
+      esc(`${fmtNum(a.recent_occ_pct, 1)}% (base ${fmtNum(a.baseline_occ_pct, 1)}%)`),
+      esc(a.delta_p95_db != null ? `${a.delta_p95_db >= 0 ? '+' : ''}${fmtNum(a.delta_p95_db, 1)} dB` : '—'),
+    ]);
+
+    let html = '';
+    if (diff.baseline_mature === false) {
+      const fallback = `Baseline warming up (${diff.baseline_tiles ?? 0} baseline tiles across ${fmtNum(diff.baseline_span_hours ?? 0, 1)}h · ${diff.recent_tiles ?? 0} recent tiles).`;
+      html += `<div class="baseline-note">${esc(diff.note || fallback)}</div>`;
+    } else if (diff.note) {
+      html += `<div class="baseline-note">${esc(diff.note)}</div>`;
+    }
+
+    if (diffRows.length) {
+      html += renderTable(['Band', 'Frequency', 'Status', 'Occupancy', 'Δ p95'], diffRows);
+    } else if (diff.baseline_mature !== false) {
+      const scope = `${diff.source || state.source}${diff.band ? ' · ' + diff.band : ''}`;
+      html += `<p class="sub" style="margin-top:10px">No elevated occupancy deltas over ${fmtNum(diff.baseline_span_hours ?? 24, 1)}h baseline (${esc(scope)} · ${diff.recent_tiles ?? 0} recent / ${diff.baseline_tiles ?? 0} baseline tiles).</p>`;
+    }
+    return html;
+  }
+
+  async function loadBaselineDiffOnly() {
+    const diff = await fetchBaselineDiff();
+    state.baselineDiffReport = diff;
+    state.baselineDiff = diff.anomalies || [];
+    state.fleetDigest = '';
+    const wrap = $('#baseline-diff-wrap');
+    if (wrap && state.mode === 1) {
+      wrap.innerHTML = renderBaselineDiffHtml(diff, state.q.toLowerCase());
+    }
+  }
+
   async function loadFleet(forceRender = false) {
     try {
       const [fleet, dir, audit, diff] = await Promise.all([
         fetchJson('/api/v1/fleet'),
         fetchJson('/api/v1/directory').catch(() => ({ profiles: [] })),
         fetchJson('/api/v1/audit?limit=30').catch(() => ({ entries: [] })),
-        fetchJson('/api/v1/baseline-diff?recent_minutes=30&baseline_hours=24&limit=15').catch(() => ({ anomalies: [] })),
+        fetchBaselineDiff(),
       ]);
       const digest = JSON.stringify({
         g: fleet.fleet_generation,
+        n: fleet.nodes,
         r: fleet.receivers,
         w: fleet.watches,
         t: fleet.triggers,
-        d: dir.profiles?.length,
+        d: (dir.profiles || []).map(p => [
+          p.name,
+          (p.channels || []).map(c => [c.freq_hz, c.mode, c.label, c.verified_at, c.last_heard_snr_db]),
+        ]),
         a: audit.entries?.[0]?.id,
         ac: audit.entries?.length,
-        b: diff.anomalies?.length,
+        b: {
+          band: state.heatmapBand,
+          source: state.source,
+          mature: diff.baseline_mature,
+          note: diff.note,
+          err: diff._error,
+          rt: diff.recent_tiles,
+          bt: diff.baseline_tiles,
+          anomalies: (diff.anomalies || []).map(x => [
+            x.band,
+            x.freq_hz,
+            x.status,
+            x.recent_occ_pct,
+            x.baseline_occ_pct,
+            x.delta_p95_db,
+          ]),
+        },
       });
 
+      const wasFirstFleet = !state.fleetLoadedOnce;
+      state.fleetLoadedOnce = true;
       state.fleet = fleet;
       state.directory = dir.profiles || [];
       state.audit = audit.entries || [];
+      state.baselineDiffReport = diff;
       state.baselineDiff = diff.anomalies || [];
 
       const site =
@@ -314,11 +570,12 @@
         'PHX';
       $('#site-tag').textContent = site.toUpperCase();
 
-      const hasVirtual = (fleet.receivers || []).some(r => r.is_virtual);
-      const hasPhysical = (fleet.receivers || []).some(r => !r.is_virtual);
-      $('#hw-filter').hidden = !(hasVirtual && hasPhysical);
-
       updateMastheadStamp();
+      // WEB-BUG-6: If sightings loaded before fleet metadata, re-render Mode 0 so virtual tags/counts are accurate.
+      if (wasFirstFleet && state.mode === 0 && state.sightings.length) {
+        renderHist();
+        renderTimeline(false);
+      }
       if (state.mode === 1 && (forceRender || digest !== state.fleetDigest)) {
         state.fleetDigest = digest;
         renderFleet();
@@ -328,9 +585,12 @@
     }
   }
 
-  async function loadSightings() {
+  async function loadSightings(opts = {}) {
+    const seq = ++state.sightingsReqSeq;
+    const reqQ = state.q;
     try {
       const params = new URLSearchParams();
+      params.set('source', state.source);
       if (state.fromIso) {
         params.set('from', state.fromIso);
         if (state.toIso) params.set('to', state.toIso);
@@ -340,20 +600,26 @@
       if (state.bandFilter) params.set('band', state.bandFilter);
       if (state.receiverFilter) params.set('receiver_id', state.receiverFilter);
       if (state.bundleFilter) params.set('reflex_bundle_id', state.bundleFilter);
+      if (reqQ) params.set('q', reqQ);
       params.set('limit', '500');
+
       const sRes = await fetchJson('/api/v1/sightings?' + params.toString());
+      if (seq !== state.sightingsReqSeq) return;
       state.sightings = sRes.sightings || [];
+      state.loadedQuery = reqQ;
+      if (!reqQ) state.unfilteredSightings = state.sightings;
       state.sightingsError = null;
       updateMastheadStamp();
       if (state.mode === 0) {
         renderHist();
-        renderTimeline(false);
+        renderTimeline(false, opts.preserveSelectedId || null);
       }
     } catch (err) {
+      if (seq !== state.sightingsReqSeq) return;
       state.sightingsError = err.message || 'Could not reach /api/v1/sightings';
       if (state.mode === 0) {
         renderHist();
-        renderTimeline(false);
+        renderTimeline(false, opts.preserveSelectedId || null);
       }
     }
   }
@@ -362,12 +628,12 @@
     try {
       const mins = Math.min(rangeMins(), 360);
       const from = new Date(Date.now() - mins * 60000).toISOString();
-      const qs = new URLSearchParams({ from });
+      const qs = new URLSearchParams({ from, source: state.source });
       if (band && band !== 'all') qs.set('band', band);
       const res = await fetchJson('/api/v1/heatmap?' + qs.toString());
       state.heatmapTiles = res.tiles || [];
       const canvas = $('#fleet-heatmap');
-      if (canvas) drawPsdWaterfall(canvas, state.heatmapTiles, null);
+      if (canvas) drawPsdWaterfall(canvas, state.heatmapTiles, null, state.heatmapLayer);
     } catch (err) {
       console.warn('heatmap load error:', err);
     }
@@ -376,6 +642,7 @@
   async function loadSightingDetail(id, force = false) {
     if (!id) {
       stopAudio();
+      disconnectWaveObserver();
       state.renderedDetailId = null;
       $('#detail').innerHTML = '<p class="empty">Select a sighting to inspect its evidence and timeline.</p>';
       return;
@@ -404,8 +671,87 @@
     } catch (err) {
       if (seq === state.detailReqSeq) {
         stopAudio();
+        disconnectWaveObserver();
         state.renderedDetailId = null;
         $('#detail').innerHTML = `<p class="empty">Could not load sighting detail (${esc(err.message)}).</p>`;
+      }
+    }
+  }
+
+  // WEB-BUG-2: Jump to any linked sighting reliably even if currently excluded by filters or source.
+  async function jumpToSighting(targetId) {
+    if (!targetId) return;
+    state.kindFilter = '';
+    state.q = '';
+    state.loadedQuery = '';
+    state.brush = null;
+    $('#search-input').value = '';
+
+    const alreadyLoaded = filteredBaseSightings().some(s => s.id === targetId);
+    if (alreadyLoaded) {
+      state.selectedId = targetId;
+      renderControls();
+      renderHist();
+      renderTimeline(false, targetId);
+      loadSightingDetail(targetId, false);
+      const row = document.querySelector(`#rows .row[data-id="${CSS.escape(targetId)}"]`);
+      if (row) row.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+
+    // Clear restrictive server-side filters and load target detail directly first so renderTimeline never clobbers selectedId.
+    state.bundleFilter = '';
+    state.bandFilter = '';
+    state.receiverFilter = '';
+    state.fromIso = '';
+    state.toIso = '';
+    state.unfilteredSightings = [];
+    state.selectedId = targetId;
+
+    const seq = ++state.detailReqSeq;
+    try {
+      let detail = cacheGet(targetId);
+      if (!detail) {
+        const res = await fetchJson('/api/v1/sightings/' + encodeURIComponent(targetId));
+        detail = res.sighting || null;
+        if (detail) cachePut(targetId, detail);
+      }
+      if (seq !== state.detailReqSeq) return;
+      if (detail?.sighting) {
+        const target = detail.sighting;
+        const targetSrc = recordSource(target);
+        if (state.source !== 'all' && targetSrc !== state.source) {
+          state.source = 'all';
+          state.heatmapTiles = [];
+        }
+        const startMs = Date.parse(target.started_at);
+        if (Number.isFinite(startMs)) {
+          const ageMins = Math.max(1, (Date.now() - startMs) / 60000);
+          if (ageMins > rangeMins()) {
+            const fit = RANGES.find(r => r.mins >= ageMins);
+            if (fit) {
+              state.rangeKey = fit.key;
+            } else {
+              state.fromIso = new Date(startMs - 3600_000).toISOString();
+              const endMs = Math.max(startMs, Date.parse(target.last_seen_at) || startMs);
+              state.toIso = new Date(endMs + 3600_000).toISOString();
+            }
+          }
+        }
+        renderControls();
+        if (state.selectedId === targetId && state.mode === 0) {
+          renderDetail(detail);
+        }
+        await loadSightings({ preserveSelectedId: targetId });
+        const row = document.querySelector(`#rows .row[data-id="${CSS.escape(targetId)}"]`);
+        if (row) row.scrollIntoView({ block: 'nearest' });
+      }
+    } catch (err) {
+      if (seq === state.detailReqSeq) {
+        stopAudio();
+        disconnectWaveObserver();
+        state.renderedDetailId = null;
+        $('#detail').innerHTML = `<p class="empty">Could not load linked sighting (${esc(err.message)}).</p>`;
       }
     }
   }
@@ -413,6 +759,7 @@
   // ── SSE Live Stream with Reconnect Backoff ─────────────────────────────
   let fleetTimer = null;
   let sightingTimer = null;
+  let searchDebounceTimer = null;
   let pendingSelectedRefresh = false;
   let reconnectTimer = null;
 
@@ -488,11 +835,13 @@
       }
     };
     es.addEventListener('fleet_changed', () => scheduleFleetRefresh(300));
+    es.addEventListener('directory_verified', () => scheduleFleetRefresh(300));
     es.addEventListener('audit_logged', () => scheduleFleetRefresh(400));
     es.addEventListener('resync', () => {
       state.detailCache.clear();
       loadFleet(true);
       loadSightings();
+      if (state.mode === 1) loadHeatmap(state.heatmapBand);
     });
     es.addEventListener('sighting_updated', ev => {
       let updatedId = null;
@@ -519,34 +868,151 @@
     $('#masthead-stamp').textContent = `${site}  /  ${dateStr}  /  ${rxNote}`;
   }
 
-  // ── Tab 1: Semantic Multi-Color Activity Histogram ─────────────────────
+  // ── Tab 1: Active Filters & Semantic Multi-Color Activity Histogram ────
   function filteredBaseSightings() {
-    return state.sightings.filter(s => {
-      if (state.hwOnly && sightingIsVirtual(s)) return false;
-      return true;
-    });
+    return state.sightings.filter(matchesSource);
+  }
+
+  function hasAnyActiveFilter() {
+    return !!(
+      state.brush ||
+      state.fromIso ||
+      state.toIso ||
+      state.bandFilter ||
+      state.receiverFilter ||
+      state.bundleFilter
+    );
+  }
+
+  function renderActiveFilters() {
+    const wrap = $('#active-filters');
+    const resetBtn = $('#reset-brush');
+    const chips = [];
+
+    if (state.fromIso || state.toIso) {
+      const a = state.fromIso ? fmtDateClock(state.fromIso) : '…';
+      const b = state.toIso ? fmtDateClock(state.toIso) : 'now';
+      chips.push({ key: 'window', label: 'Window', val: `${a} – ${b}` });
+    }
+    if (state.brush) {
+      const sameDay = new Date(state.brush[0]).toDateString() === new Date(state.brush[1]).toDateString();
+      const fmt = sameDay ? fmtClock : fmtDateClock;
+      chips.push({ key: 'brush', label: 'Brush', val: `${fmt(state.brush[0])} – ${fmt(state.brush[1])}` });
+    }
+    if (state.bandFilter) {
+      chips.push({ key: 'band', label: 'Band', val: state.bandFilter });
+    }
+    if (state.receiverFilter) {
+      chips.push({ key: 'receiver', label: 'Receiver', val: state.receiverFilter });
+    }
+    if (state.bundleFilter) {
+      chips.push({ key: 'bundle', label: 'Bundle', val: state.bundleFilter.slice(0, 8) + '…' });
+    }
+
+    if (wrap) {
+      wrap.hidden = !chips.length;
+      wrap.innerHTML = chips
+        .map(
+          c =>
+            `<button type="button" class="filter-chip" data-clear-filter="${esc(c.key)}" title="Remove filter">` +
+              `<b>${esc(c.label)}:</b> ${esc(c.val)} <span>×</span>` +
+            `</button>`
+        )
+        .join('');
+      all('#active-filters [data-clear-filter]').forEach(btn => {
+        btn.onclick = () => clearSingleFilter(btn.dataset.clearFilter);
+      });
+    }
+
+    if (resetBtn) {
+      const any = hasAnyActiveFilter();
+      resetBtn.hidden = !any;
+      const nonBrush = !!(state.fromIso || state.toIso || state.bandFilter || state.receiverFilter || state.bundleFilter);
+      resetBtn.textContent = nonBrush ? 'Clear filters ×' : 'Clear selection ×';
+    }
+  }
+
+  function clearSingleFilter(key) {
+    let needsReload = false;
+    if (key === 'brush') {
+      state.brush = null;
+    } else if (key === 'window') {
+      state.fromIso = '';
+      state.toIso = '';
+      state.brush = null;
+      needsReload = true;
+    } else if (key === 'band') {
+      state.bandFilter = '';
+      needsReload = true;
+    } else if (key === 'receiver') {
+      state.receiverFilter = '';
+      needsReload = true;
+    } else if (key === 'bundle') {
+      state.bundleFilter = '';
+      needsReload = true;
+    }
+    if (needsReload) {
+      state.unfilteredSightings = [];
+      loadSightings();
+    } else {
+      renderHist();
+      renderTimeline(false);
+    }
   }
 
   function renderHist() {
     const b = 96;
     const nowMs = Date.now();
-    const spanMs = rangeMins() * 60000;
-    const baseMs = nowMs - spanMs;
-    state.histBaseMs = baseMs;
-    state.histSpanMs = spanMs;
+    const baseSightings = filteredBaseSightings();
+
+    // WEB-BUG-7: Freeze histBaseMs/histSpanMs while user is pointer-brushing so time axis never shifts mid-drag.
+    // WEB-BUG-5: Anchor to [fromMs, toMs || Date.now()] when fromIso is active instead of clipping old windows off SVG.
+    if (!state.isBrushing) {
+      const fMs = state.fromIso ? Date.parse(state.fromIso) : NaN;
+      if (Number.isFinite(fMs)) {
+        const tMs = state.toIso ? Date.parse(state.toIso) : nowMs;
+        const endMs = Number.isFinite(tMs) && tMs > fMs ? tMs : Math.max(nowMs, fMs + 60_000);
+        state.histBaseMs = fMs;
+        state.histSpanMs = Math.max(60_000, endMs - fMs);
+      } else if (state.bundleFilter && baseSightings.length) {
+        const starts = baseSightings.map(s => Date.parse(s.started_at)).filter(Number.isFinite);
+        const ends = baseSightings.map(s => Date.parse(s.last_seen_at)).filter(Number.isFinite);
+        if (starts.length && ends.length) {
+          const [lo] = minMax(starts);
+          const [, hi] = minMax(ends);
+          const pad = Math.max(120_000, (hi - lo) * 0.15);
+          state.histBaseMs = lo - pad;
+          state.histSpanMs = Math.max(300_000, hi - lo + pad * 2);
+        } else {
+          const spanMs = rangeMins() * 60000;
+          state.histBaseMs = nowMs - spanMs;
+          state.histSpanMs = spanMs;
+        }
+      } else {
+        const spanMs = rangeMins() * 60000;
+        state.histBaseMs = nowMs - spanMs;
+        state.histSpanMs = spanMs;
+      }
+    }
+
+    const baseMs = state.histBaseMs;
+    const spanMs = state.histSpanMs;
+    const endMs = baseMs + spanMs;
 
     const buckets = Array.from({ length: b }, () => ({ routine: 0, episode: 0, quarantined: 0 }));
 
-    for (const s of filteredBaseSightings()) {
+    for (const s of baseSightings) {
       const a = new Date(s.started_at).getTime();
-      const rawZ = s.status === 'active' ? nowMs : Math.max(a, new Date(s.last_seen_at).getTime());
-      const z = Math.min(rawZ, nowMs);
+      if (!Number.isFinite(a)) continue;
+      const rawZ = s.status === 'active' ? Math.min(nowMs, endMs) : Math.max(a, new Date(s.last_seen_at).getTime());
+      const z = Math.min(rawZ, endMs);
+      if (z < baseMs || a > endMs) continue;
       const cls = sightingSemanticClass(s);
       const weight = Math.min(Math.max(Number(s.item_count) || 1, 1), 80);
       const steps = Math.min(weight, 24);
       for (let k = 0; k < steps; k++) {
         const t = steps === 1 ? z : a + ((z - a) * k) / (steps - 1);
-        if (t < baseMs) continue;
+        if (t < baseMs || t > endMs) continue;
         const idx = Math.min(b - 1, Math.max(0, Math.floor(((t - baseMs) / spanMs) * b)));
         buckets[idx][cls] += weight / steps;
       }
@@ -564,8 +1030,8 @@
 
     let out = '';
     if (state.brush) {
-      const x0 = Math.max(0, ((state.brush[0] - baseMs) / spanMs) * 960);
-      const x1 = Math.min(960, ((state.brush[1] - baseMs) / spanMs) * 960);
+      const x0 = Math.max(0, Math.min(960, ((state.brush[0] - baseMs) / spanMs) * 960));
+      const x1 = Math.max(0, Math.min(960, ((state.brush[1] - baseMs) / spanMs) * 960));
       out += `<rect x="${x0}" y="0" width="${Math.max(2, x1 - x0)}" height="54" fill="rgba(8,102,88,0.08)"/>`;
       out += `<rect x="${x0}" y="0" width="1.5" height="54" fill="rgba(8,102,88,0.55)"/>`;
       out += `<rect x="${Math.max(0, x1 - 1.5)}" y="0" width="1.5" height="54" fill="rgba(8,102,88,0.55)"/>`;
@@ -601,12 +1067,30 @@
     });
 
     svg.innerHTML = out;
-    $('#ticks').innerHTML = Array.from({ length: 7 }, (_, i) => `<span>${esc(fmtClock(baseMs + (spanMs * i) / 6))}</span>`).join('');
-    $('#reset-brush').hidden = !state.brush;
+    const multiDay = spanMs > 24 * 3600_000 || new Date(baseMs).toDateString() !== new Date(endMs).toDateString();
+    const tickFmt = multiDay ? fmtDateClock : fmtClock;
+    $('#ticks').innerHTML = Array.from({ length: 7 }, (_, i) => `<span>${esc(tickFmt(baseMs + (spanMs * i) / 6))}</span>`).join('');
+    renderActiveFilters();
   }
 
   // ── Tab 1: Timeline ────────────────────────────────────────────────────
-  function renderTimeline(forceReloadDetail = false) {
+  function sightingMatchesClientQuery(s, qLower) {
+    const hay = [
+      s.title,
+      s.kind,
+      s.band,
+      s.receiver_id,
+      s.source,
+      s.freq_hz ? fmtMHz(s.freq_hz) : '',
+      JSON.stringify(s.summary || {}),
+      ...envelopeTexts(s.untrusted_rf_content),
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(qLower);
+  }
+
+  function renderTimeline(forceReloadDetail = false, preserveSelectedId = null) {
     if (state.sightingsError) {
       $('#count').textContent = 'error';
       $('#rows').innerHTML = `<p class="alert">Unable to load sightings (${esc(state.sightingsError)}).</p>`;
@@ -614,42 +1098,55 @@
     }
     const q = state.q.toLowerCase();
     const nowMs = Date.now();
-    const list = filteredBaseSightings().filter(s => {
+
+    let candidates = filteredBaseSightings();
+    if (q) {
+      if (state.loadedQuery.toLowerCase() === q) {
+        // Server FTS already matched state.sightings (including stemmed words & transcripts beyond envelope cap).
+        // Merge any metadata/title client-side hits from the unfiltered cache so searching freq/ICAO/receiver also works.
+        const seen = new Set(candidates.map(s => s.id));
+        const extra = (state.unfilteredSightings || []).filter(
+          s => !seen.has(s.id) && matchesSource(s) && sightingMatchesClientQuery(s, q)
+        );
+        if (extra.length) {
+          candidates = [...candidates, ...extra].sort(
+            (a, b) => Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at)
+          );
+        }
+      } else {
+        candidates = candidates.filter(s => sightingMatchesClientQuery(s, q));
+      }
+    }
+
+    const list = candidates.filter(s => {
       if (state.kindFilter && s.kind !== state.kindFilter) return false;
       if (state.brush) {
         const a = new Date(s.started_at).getTime();
         const z = s.status === 'active' ? nowMs : Math.max(a, new Date(s.last_seen_at).getTime());
         if (a > state.brush[1] || z < state.brush[0]) return false;
       }
-      if (q) {
-        const hay = [
-          s.title,
-          s.kind,
-          s.band,
-          s.receiver_id,
-          s.freq_hz ? fmtMHz(s.freq_hz) : '',
-          JSON.stringify(s.summary || {}),
-          ...envelopeTexts(s.untrusted_rf_content),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
       return true;
     });
 
     state.visibleIds = list.map(s => s.id);
     const prevSelected = state.selectedId;
-    if (!state.visibleIds.includes(state.selectedId)) {
+    const preserveTarget = preserveSelectedId && state.selectedId === preserveSelectedId;
+    if (!preserveTarget && !state.visibleIds.includes(state.selectedId)) {
       state.selectedId = state.visibleIds[0] || null;
     }
 
     $('#count').textContent = `${list.length} sighting${list.length === 1 ? '' : 's'}`;
     if (!list.length) {
-      stopAudio();
-      state.renderedDetailId = null;
       $('#rows').innerHTML = '<p class="empty">No sightings in this window yet.</p>';
-      $('#detail').innerHTML = '<p class="empty">Waiting for live RF captures or broaden the time window above.</p>';
+      if (!preserveTarget) {
+        stopAudio();
+        disconnectWaveObserver();
+        state.renderedDetailId = null;
+        const hint = state.source !== 'all'
+          ? `No ${state.source} sightings in this window — try switching Source to All or broadening the time range.`
+          : 'Waiting for live RF captures or broaden the time window above.';
+        $('#detail').innerHTML = `<p class="empty">${esc(hint)}</p>`;
+      }
       return;
     }
 
@@ -658,13 +1155,13 @@
         const selected = s.id === state.selectedId;
         const linked = !!s.reflex_bundle_id;
         const warn = hasEmergencyOrQuarantine(s);
-        const virt = sightingIsVirtual(s);
+        const srcTag = sourceBadgeHtml(recordSource(s));
         const endTxt = s.status === 'active' ? 'open' : fmtClock(s.last_seen_at);
         return (
           `<button type="button" class="row ${linked ? 'linked ' : ''}${selected ? 'selected' : ''}" data-id="${esc(s.id)}" aria-pressed="${selected}">` +
             `<time>${esc(fmtClock(s.started_at))}<small>${esc(endTxt)}</small></time>` +
             `<span class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">${ICONS[s.kind] || ICONS.triage}</svg></span>` +
-            `<span><strong>${esc(s.title)}${virt ? '<span class="virt-tag">sim</span>' : ''}</strong><small class="${warn ? 'warn' : ''}">${esc(sightingMetaLine(s))}</small></span>` +
+            `<span><strong>${esc(s.title)}${srcTag}</strong><small class="${warn ? 'warn' : ''}">${esc(sightingMetaLine(s))}</small></span>` +
             `<span>${selected ? '↗' : ''}</span>` +
           `</button>`
         );
@@ -695,14 +1192,373 @@
     }
   }
 
+  // ── Tab 1: Real Web Audio Waveform Cache & Player ──────────────────────
+  const waveformCache = new Map(); // url -> { peaks: Float32Array | null, duration: number, failed?: boolean }
+  const waveformInFlight = new Map(); // url -> Promise
+  const decodeQueue = [];
+  let activeDecodes = 0;
+  let sharedAudioCtx = null;
+
+  function getAudioContext() {
+    if (sharedAudioCtx) return sharedAudioCtx;
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      sharedAudioCtx = new Ctor();
+      return sharedAudioCtx;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function waveformCachePut(url, entry) {
+    if (waveformCache.has(url)) waveformCache.delete(url);
+    waveformCache.set(url, entry);
+    while (waveformCache.size > WAVEFORM_CACHE_MAX) {
+      const oldest = waveformCache.keys().next().value;
+      waveformCache.delete(oldest);
+    }
+  }
+
+  function computePeaks(audioBuffer, barCount = WAVEFORM_BARS) {
+    const chCount = audioBuffer.numberOfChannels || 1;
+    const ch0 = audioBuffer.getChannelData(0);
+    const ch1 = chCount > 1 ? audioBuffer.getChannelData(1) : null;
+    const len = ch0.length;
+    const peaks = new Float32Array(barCount);
+    if (!len) return peaks;
+    const step = Math.max(1, Math.floor(len / barCount));
+    const stride = Math.max(1, Math.floor(step / 128));
+    for (let i = 0; i < barCount; i++) {
+      const start = Math.floor((i * len) / barCount);
+      const end = Math.min(len, Math.floor(((i + 1) * len) / barCount));
+      let peak = 0;
+      for (let j = start; j < end; j += stride) {
+        let v = Math.abs(ch0[j]);
+        if (ch1) v = Math.max(v, Math.abs(ch1[j]));
+        if (v > peak) peak = v;
+      }
+      peaks[i] = peak;
+    }
+    return peaks;
+  }
+
+  function pumpDecodeQueue() {
+    while (activeDecodes < MAX_CONCURRENT_DECODES && decodeQueue.length) {
+      const job = decodeQueue.shift();
+      activeDecodes++;
+      job.run()
+        .then(job.resolve, job.reject)
+        .finally(() => {
+          activeDecodes--;
+          pumpDecodeQueue();
+        });
+    }
+  }
+
+  function decodeWaveform(url) {
+    if (!isSafeArtifactUrl(url)) return Promise.resolve({ peaks: null, duration: 0, failed: true });
+    const cached = waveformCache.get(url);
+    if (cached) return Promise.resolve(cached);
+    if (waveformInFlight.has(url)) return waveformInFlight.get(url);
+
+    const ctx = getAudioContext();
+    if (!ctx) {
+      const entry = { peaks: null, duration: 0, failed: true };
+      waveformCachePut(url, entry);
+      return Promise.resolve(entry);
+    }
+
+    const promise = new Promise(resolve => {
+      decodeQueue.push({
+        run: async () => {
+          const resp = await fetch(url);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const buf = await resp.arrayBuffer();
+          const audioBuf = await ctx.decodeAudioData(buf.slice(0));
+          const entry = { peaks: computePeaks(audioBuf, WAVEFORM_BARS), duration: audioBuf.duration || 0 };
+          waveformCachePut(url, entry);
+          return entry;
+        },
+        resolve,
+        reject: () => {
+          const entry = { peaks: null, duration: 0, failed: true };
+          waveformCachePut(url, entry);
+          resolve(entry);
+        },
+      });
+      pumpDecodeQueue();
+    }).finally(() => {
+      waveformInFlight.delete(url);
+    });
+
+    waveformInFlight.set(url, promise);
+    return promise;
+  }
+
+  function drawWaveform(canvas, peaks, progressFrac = 0, loading = false) {
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const W = canvas.width;
+    const H = canvas.height;
+    const midY = H / 2;
+    ctx.clearRect(0, 0, W, H);
+
+    // Subtle baseline
+    ctx.fillStyle = 'rgba(16, 62, 50, 0.14)';
+    ctx.fillRect(0, midY - 0.5, W, 1);
+
+    const clampedProg = Math.max(0, Math.min(1, Number(progressFrac) || 0));
+
+    if (!peaks || !peaks.length) {
+      // Calm flat/loading placeholder — never a fake sine wave
+      ctx.fillStyle = loading ? 'rgba(8, 102, 88, 0.28)' : 'rgba(100, 126, 112, 0.35)';
+      const count = 64;
+      const gap = W / count;
+      for (let i = 0; i < count; i++) {
+        ctx.fillRect(i * gap + 1, midY - 1, Math.max(1.5, gap * 0.55), 2);
+      }
+    } else {
+      let maxPeak = 0.08;
+      for (let i = 0; i < peaks.length; i++) {
+        if (peaks[i] > maxPeak) maxPeak = peaks[i];
+      }
+      const barSlot = W / peaks.length;
+      const barW = Math.max(1.6, barSlot * 0.62);
+      for (let i = 0; i < peaks.length; i++) {
+        const norm = Math.min(1, peaks[i] / maxPeak);
+        const h = Math.max(2, norm * (H - 6));
+        const frac = (i + 0.5) / peaks.length;
+        ctx.fillStyle = frac <= clampedProg ? '#086658' : '#647e70';
+        ctx.fillRect(i * barSlot, midY - h / 2, barW, h);
+      }
+    }
+
+    // Playhead cursor
+    if (clampedProg > 0) {
+      const cx = Math.min(W - 2, Math.max(0, clampedProg * (W - 2)));
+      ctx.fillStyle = '#103e32';
+      ctx.fillRect(cx, 0, 2, H);
+    }
+  }
+
+  function renderAudioPlayer(url, keyId, durationMs = null) {
+    if (!isSafeArtifactUrl(url)) return '';
+    const durSec = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0 ? Number(durationMs) / 1000 : 0;
+    const cached = waveformCache.get(url);
+    const knownDur = durSec > 0 ? durSec : (cached?.duration > 0 ? cached.duration : 0);
+    const maxAttr = knownDur > 0 ? knownDur.toFixed(2) : '10';
+    const initLabel = knownDur > 0 ? `0:00 / ${fmtAudioTime(knownDur)}` : '0:00';
+    return (
+      `<div class="player" data-audio-url="${esc(url)}" data-key-id="${esc(keyId || '')}" data-duration-sec="${knownDur > 0 ? knownDur.toFixed(3) : ''}">` +
+        `<button type="button" class="play-btn" aria-label="Play audio">▶</button>` +
+        `<div class="wave">` +
+          `<canvas class="wave-canvas" width="400" height="33" aria-hidden="true"></canvas>` +
+          `<input class="audio-seek" aria-label="Audio position" type="range" min="0" max="${maxAttr}" step="0.05" value="0">` +
+        `</div>` +
+        `<time class="audio-time">${esc(initLabel)}</time>` +
+      `</div>`
+    );
+  }
+
+  function bindAudioPlayers(root = $('#detail')) {
+    if (!root) return;
+    if (root === $('#detail')) {
+      stopAudio();
+      disconnectWaveObserver();
+    }
+
+    const triggerDecode = (wrap, canvas, onDuration) => {
+      if (wrap.dataset.waveRequested === '1') return;
+      wrap.dataset.waveRequested = '1';
+      const url = wrap.dataset.audioUrl;
+      const getProg = wrap._getWaveProgress || (() => 0);
+      drawWaveform(canvas, null, getProg(), true);
+      decodeWaveform(url).then(entry => {
+        if (!canvas.isConnected) return;
+        wrap._peaks = entry.peaks || null;
+        if (entry.duration > 0) onDuration(entry.duration);
+        drawWaveform(canvas, wrap._peaks, getProg(), false);
+      });
+    };
+
+    const players = [...root.querySelectorAll('.player')].filter(
+      el => !el.dataset.boundPlayer && !el.closest('[hidden]')
+    );
+    if (!players.length) return;
+
+    const useObserver = typeof IntersectionObserver !== 'undefined';
+    if (useObserver && !state.waveObserver) {
+      state.waveObserver = new IntersectionObserver(
+        entries => {
+          for (const ent of entries) {
+            if (!ent.isIntersecting) continue;
+            const wrap = ent.target;
+            state.waveObserver?.unobserve(wrap);
+            if (typeof wrap._startDecode === 'function') wrap._startDecode();
+          }
+        },
+        { rootMargin: '160px 0px' }
+      );
+    }
+
+    players.forEach(wrap => {
+      wrap.dataset.boundPlayer = '1';
+      const url = wrap.dataset.audioUrl;
+      const play = wrap.querySelector('.play-btn');
+      const seek = wrap.querySelector('.audio-seek');
+      const canvas = wrap.querySelector('.wave-canvas');
+      const elapsed = wrap.querySelector('.audio-time');
+      let a = null;
+      let knownDuration = parseFloat(wrap.dataset.durationSec) || 0;
+      let pendingSeekTime = null;
+      let currentPos = 0;
+
+      const cached = waveformCache.get(url);
+      wrap._peaks = cached?.peaks || null;
+      if (cached?.duration > 0 && knownDuration <= 0) {
+        knownDuration = cached.duration;
+        seek.max = String(knownDuration);
+      }
+
+      const activeDur = () => {
+        if (a && Number.isFinite(a.duration) && a.duration > 0) return a.duration;
+        return knownDuration;
+      };
+
+      const renderProgress = pos => {
+        const dur = activeDur();
+        currentPos = Math.max(0, dur > 0 ? Math.min(dur, pos) : pos);
+        const frac = dur > 0 ? currentPos / dur : 0;
+        drawWaveform(canvas, wrap._peaks, frac, false);
+        elapsed.textContent = dur > 0 ? `${fmtAudioTime(currentPos)} / ${fmtAudioTime(dur)}` : fmtAudioTime(currentPos);
+      };
+
+      wrap._getWaveProgress = () => {
+        const dur = activeDur();
+        return dur > 0 ? currentPos / dur : 0;
+      };
+
+      const applyKnownDuration = dur => {
+        if (!Number.isFinite(dur) || dur <= 0) return;
+        knownDuration = dur;
+        seek.max = String(dur);
+        renderProgress(currentPos);
+      };
+
+      const sync = () => {
+        if (!a) return;
+        if (Number.isFinite(a.duration) && a.duration > 0) {
+          knownDuration = a.duration;
+          seek.max = String(a.duration);
+        }
+        const pos = pendingSeekTime !== null ? pendingSeekTime : a.currentTime;
+        seek.value = String(pos);
+        renderProgress(pos);
+      };
+
+      const applyPendingSeek = () => {
+        if (!a || pendingSeekTime === null) return;
+        if (a.readyState >= 1 && Number.isFinite(a.duration) && a.duration > 0) {
+          const target = Math.max(0, Math.min(a.duration, pendingSeekTime));
+          pendingSeekTime = null;
+          a.currentTime = target;
+          sync();
+        }
+      };
+
+      const ensureAudio = () => {
+        if (a) return a;
+        a = new Audio(url);
+        a.preload = 'metadata';
+        a.onloadedmetadata = () => {
+          if (Number.isFinite(a.duration) && a.duration > 0) {
+            knownDuration = a.duration;
+            seek.max = String(a.duration);
+          }
+          applyPendingSeek();
+          sync();
+        };
+        a.oncanplay = () => {
+          applyPendingSeek();
+        };
+        a.ontimeupdate = sync;
+        a.onplay = () => {
+          play.textContent = 'Ⅱ';
+          play.setAttribute('aria-label', 'Pause audio');
+        };
+        a.onpause = () => {
+          play.textContent = '▶';
+          play.setAttribute('aria-label', 'Play audio');
+        };
+        a.onended = () => {
+          play.textContent = '▶';
+          play.setAttribute('aria-label', 'Play audio');
+          renderProgress(activeDur());
+        };
+        return a;
+      };
+
+      // Initial paint (either cached real peaks or flat baseline)
+      renderProgress(0);
+      wrap._startDecode = () => triggerDecode(wrap, canvas, applyKnownDuration);
+      if (cached) {
+        wrap.dataset.waveRequested = '1';
+      } else if (state.waveObserver) {
+        state.waveObserver.observe(wrap);
+      } else {
+        wrap._startDecode();
+      }
+
+      play.onclick = () => {
+        if (state.audio && state.audio !== a) stopAudio();
+        ensureAudio();
+        wrap._startDecode();
+        state.audio = a;
+        state.audioCleanup = () => {
+          a = null;
+          play.textContent = '▶';
+          play.setAttribute('aria-label', 'Play audio');
+        };
+        if (a.paused) {
+          applyPendingSeek();
+          a.play().catch(() => {
+            elapsed.textContent = 'Audio unavailable';
+          });
+        } else {
+          a.pause();
+        }
+      };
+
+      // WEB-BUG-9: Allow scrubbing BEFORE pressing Play by lazily initializing <audio preload="metadata">.
+      seek.oninput = () => {
+        const target = Number(seek.value);
+        if (!Number.isFinite(target)) return;
+        renderProgress(target);
+        ensureAudio();
+        wrap._startDecode();
+        if (a.readyState >= 1 && Number.isFinite(a.duration) && a.duration > 0) {
+          pendingSeekTime = null;
+          a.currentTime = Math.max(0, Math.min(a.duration, target));
+          sync();
+        } else {
+          pendingSeekTime = target;
+        }
+      };
+    });
+  }
+
   // ── Tab 1: Polymorphic Drilldown Renderers ─────────────────────────────
   function siteCenterCoords() {
-    const rx = (state.fleet?.receivers || []).find(r => Number.isFinite(r.lat) && Number.isFinite(r.lon) && (r.lat !== 0 || r.lon !== 0));
+    const rx = (state.fleet?.receivers || []).find(
+      r => Number.isFinite(r.lat) && Number.isFinite(r.lon) && (r.lat !== 0 || r.lon !== 0)
+    );
     if (rx) return { lat: rx.lat, lon: rx.lon };
     return { lat: 33.4484, lon: -112.074 };
   }
 
-  function renderGeoMap(trackPoints, primaryLabel, primaryIcao, bgAircraft = [], orbitBox = null) {
+  function renderGeoMap(trackPoints, primaryLabel, primaryIcao, bgAircraft = [], orbitBox = null, trackTotal = null) {
     const allPts = trackPoints || [];
     const center = siteCenterCoords();
     const bgTracks = (bgAircraft || []).filter(
@@ -748,7 +1604,18 @@
           return `${idx === 0 ? 'M' : 'L'}${x.toFixed(1)} ${y.toFixed(1)}`;
         })
         .join(' ');
-      bgSvg += `<path d="${d}" fill="none" stroke="rgba(164,182,174,0.34)" stroke-width="1.3"/>`;
+      const bgLast = ac.points[ac.points.length - 1];
+      const [bx, by] = proj(bgLast.lat, bgLast.lon);
+      // MCP-BUG-19: Read background aircraft callsign strictly from untrusted_rf_content and escape.
+      const bgLabel = aircraftCallsign(ac) || ac.icao_hex || '';
+      const inBounds = bx > 16 && bx < W - 46 && by > 14 && by < H - 18;
+      bgSvg +=
+        `<g><title>${esc(bgLabel)}</title>` +
+        `<path d="${d}" fill="none" stroke="rgba(164,182,174,0.34)" stroke-width="1.3"/>` +
+        (inBounds && bgLabel
+          ? `<text x="${(bx + 4).toFixed(1)}" y="${(by + 3).toFixed(1)}" font-family="ui-monospace,monospace" font-size="9" fill="rgba(164,182,174,0.62)">${esc(bgLabel)}</text>`
+          : '') +
+        `</g>`;
     }
 
     let primSvg = '';
@@ -795,6 +1662,9 @@
     }
     const kmSpan = Math.abs(maxLon - minLon) * 111.32 * cosLat;
     const siteTag = $('#site-tag').textContent || 'SITE';
+    const ptsFoot = trackTotal && trackTotal > allPts.length
+      ? `ADS-B ground track (newest ${allPts.length.toLocaleString()} of ${trackTotal.toLocaleString()} positions)`
+      : `ADS-B ground track (${allPts.length.toLocaleString()} positions)`;
 
     return (
       `<div id="detail-geo-wrap">` +
@@ -815,7 +1685,7 @@
           `<text x="${W - 36}" y="20">N ↑</text>` +
         `</g>` +
       `</svg>` +
-      `<div class="figfoot"><span>ADS-B ground track (${allPts.length} positions)</span><span>1090 MHz · Mode-S</span></div>` +
+      `<div class="figfoot"><span>${esc(ptsFoot)}</span><span>1090 MHz · Mode-S</span></div>` +
       `</div>`
     );
   }
@@ -841,77 +1711,15 @@
     );
   }
 
-  function renderAudioPlayer(url, keyId) {
-    if (!isSafeArtifactUrl(url)) return '';
-    const bars = Array.from({ length: 100 }, (_, i) => {
-      const h = 3 + 22 * Math.abs(Math.sin((i + 1) * 1.43 + keyId.length) * Math.sin((i + 3) * 0.14));
-      return `<rect x="${(i * 4).toFixed(1)}" y="${(15 - h / 2).toFixed(1)}" width="2.4" height="${h.toFixed(1)}" fill="#647e70"/>`;
-    }).join('');
-    return (
-      `<div class="player" data-audio-url="${esc(url)}">` +
-        `<button type="button" class="play-btn" aria-label="Play audio">▶</button>` +
-        `<div class="wave">` +
-          `<svg viewBox="0 0 400 30" preserveAspectRatio="none">${bars}<rect class="audio-cursor" x="0" width="2" height="30" fill="#103e32"/></svg>` +
-          `<input class="audio-seek" aria-label="Audio position" type="range" min="0" max="10" step="0.05" value="0">` +
-        `</div>` +
-        `<time class="audio-time">0:00</time>` +
-      `</div>`
-    );
+  function tileLayerInfo(tile, layer) {
+    if (layer === 'p50') return { bins: tile.p50_db_x10 || [], scale: 10, unit: 'dBFS', isOcc: false };
+    if (layer === 'max') return { bins: tile.max_db_x10 || [], scale: 10, unit: 'dBFS', isOcc: false };
+    if (layer === 'occ') return { bins: tile.occ_pct || [], scale: 1, unit: '%', isOcc: true };
+    return { bins: tile.p95_db_x10 || [], scale: 10, unit: 'dBFS', isOcc: false };
   }
 
-  function bindAudioPlayers() {
-    stopAudio();
-    all('#detail .player').forEach(wrap => {
-      const url = wrap.dataset.audioUrl;
-      const play = wrap.querySelector('.play-btn');
-      const seek = wrap.querySelector('.audio-seek');
-      const cursor = wrap.querySelector('.audio-cursor');
-      const elapsed = wrap.querySelector('.audio-time');
-      let a = null;
-      const fmt = n => {
-        const s = Math.max(0, Math.floor(n || 0));
-        return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-      };
-      const sync = () => {
-        if (!a || !Number.isFinite(a.duration) || a.duration <= 0) return;
-        seek.max = String(a.duration);
-        seek.value = String(a.currentTime);
-        cursor.setAttribute('x', String((398 * a.currentTime) / a.duration));
-        elapsed.textContent = `${fmt(a.currentTime)} / ${fmt(a.duration)}`;
-      };
-      play.onclick = () => {
-        if (state.audio && state.audio !== a) stopAudio();
-        if (!a) {
-          a = new Audio(url);
-          a.preload = 'metadata';
-          a.onloadedmetadata = sync;
-          a.ontimeupdate = sync;
-          a.onplay = () => { play.textContent = 'Ⅱ'; play.setAttribute('aria-label', 'Pause audio'); };
-          a.onpause = () => { play.textContent = '▶'; play.setAttribute('aria-label', 'Play audio'); };
-          a.onended = () => { play.textContent = '▶'; play.setAttribute('aria-label', 'Play audio'); };
-        }
-        state.audio = a;
-        state.audioCleanup = () => {
-          a = null;
-          play.textContent = '▶';
-          play.setAttribute('aria-label', 'Play audio');
-        };
-        if (a.paused) {
-          a.play().catch(() => { elapsed.textContent = 'Audio unavailable'; });
-        } else {
-          a.pause();
-        }
-      };
-      seek.oninput = () => {
-        if (a && a.readyState) {
-          a.currentTime = Number(seek.value);
-          sync();
-        }
-      };
-    });
-  }
-
-  function drawPsdWaterfall(canvas, tiles, centerFreqHz) {
+  // WEB-BUG-10: Recompute min/max strictly AFTER band/span filtering; avoid squashing distinct bands; support all 4 PSD layers.
+  function drawPsdWaterfall(canvas, tiles, centerFreqHz, layer = 'p95') {
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     const W = canvas.width;
@@ -925,12 +1733,22 @@
       return;
     }
 
-    let rows = tiles;
+    let rows = tiles.filter(t => {
+      const { bins } = tileLayerInfo(t, layer);
+      return bins.length > 0 && Number(t.bin_width_hz) > 0;
+    });
+    if (!rows.length) {
+      ctx.fillStyle = '#7f9694';
+      ctx.font = '12px ui-monospace, monospace';
+      ctx.fillText(`No ${layer} spectrum bins recorded in this window`, 14, H / 2 + 4);
+      return;
+    }
+
+    let bandOverlay = '';
     if (centerFreqHz) {
-      const matching = tiles.filter(t => {
-        const bins = t.p95_db_x10 || [];
+      const matching = rows.filter(t => {
+        const { bins } = tileLayerInfo(t, layer);
         const bw = Number(t.bin_width_hz) || 0;
-        if (!bins.length || bw <= 0) return false;
         const half = (bw * bins.length) / 2;
         return centerFreqHz >= t.center_freq_hz - half && centerFreqHz <= t.center_freq_hz + half;
       });
@@ -941,15 +1759,44 @@
         return;
       }
       rows = matching;
+    } else {
+      // If multiple distinct bands exist (e.g. band='all' covering 2m + airband), select the latest band cleanly instead of squashing.
+      const distinctBands = [...new Set(rows.map(t => t.band).filter(Boolean))];
+      if (distinctBands.length > 1) {
+        const latestBand = rows[rows.length - 1].band || distinctBands[distinctBands.length - 1];
+        const sameBand = rows.filter(t => t.band === latestBand);
+        if (sameBand.length) {
+          rows = sameBand;
+          bandOverlay = `${latestBand} (latest of ${distinctBands.length} bands)`;
+        }
+      } else if (distinctBands.length === 1) {
+        bandOverlay = distinctBands[0];
+      }
+
+      // Guard against wide >40 MHz gaps even within a single/unlabelled band.
+      let rawLo = Infinity;
+      let rawHi = -Infinity;
+      for (const t of rows) {
+        const { bins } = tileLayerInfo(t, layer);
+        const half = (bins.length * Number(t.bin_width_hz)) / 2;
+        if (t.center_freq_hz - half < rawLo) rawLo = t.center_freq_hz - half;
+        if (t.center_freq_hz + half > rawHi) rawHi = t.center_freq_hz + half;
+      }
+      if (rawHi - rawLo > 40_000_000) {
+        const latestCenter = rows[rows.length - 1].center_freq_hz;
+        const nearLatest = rows.filter(t => Math.abs(t.center_freq_hz - latestCenter) <= 20_000_000);
+        if (nearLatest.length) rows = nearLatest;
+      }
     }
 
-    // Group by frequency span cleanly: compute global [loHz, hiHz] across selected rows
+    // Compute [loHz, hiHz] and [minVal, maxVal] strictly on the final filtered rows.
+    const isOcc = layer === 'occ';
     let loHz = Infinity;
     let hiHz = -Infinity;
-    let minDb = 0;
-    let maxDb = -120;
+    let minVal = isOcc ? 0 : Infinity;
+    let maxVal = isOcc ? 100 : -Infinity;
     for (const t of rows) {
-      const bins = t.p95_db_x10 || [];
+      const { bins, scale } = tileLayerInfo(t, layer);
       const bw = Number(t.bin_width_hz) || 0;
       if (!bins.length || bw <= 0) continue;
       const half = (bins.length * bw) / 2;
@@ -957,38 +1804,25 @@
       const tHi = t.center_freq_hz + half;
       if (tLo < loHz) loHz = tLo;
       if (tHi > hiHz) hiHz = tHi;
-      for (let i = 0; i < bins.length; i++) {
-        const db = bins[i] / 10;
-        if (db < minDb) minDb = db;
-        if (db > maxDb) maxDb = db;
-      }
-    }
-    if (!Number.isFinite(loHz) || hiHz <= loHz) {
-      return;
-    }
-    // If rows span > 40 MHz (e.g. band='all' hopping from 98 MHz to 1090 MHz), show the latest contiguous band span cleanly.
-    if (hiHz - loHz > 40_000_000) {
-      const latestBand = rows[rows.length - 1].band;
-      const sameBand = rows.filter(t => t.band === latestBand);
-      if (sameBand.length) {
-        rows = sameBand;
-        loHz = Infinity;
-        hiHz = -Infinity;
-        for (const t of rows) {
-          const half = ((t.p95_db_x10?.length || 0) * t.bin_width_hz) / 2;
-          if (t.center_freq_hz - half < loHz) loHz = t.center_freq_hz - half;
-          if (t.center_freq_hz + half > hiHz) hiHz = t.center_freq_hz + half;
+      if (!isOcc) {
+        for (let i = 0; i < bins.length; i++) {
+          const v = bins[i] / scale;
+          if (v < minVal) minVal = v;
+          if (v > maxVal) maxVal = v;
         }
       }
     }
+    if (!Number.isFinite(loHz) || hiHz <= loHz || !Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+      return;
+    }
 
-    const dbSpan = Math.max(10, maxDb - minDb);
+    const valSpan = isOcc ? 100 : Math.max(10, maxVal - minVal);
     const freqSpan = Math.max(1, hiHz - loHz);
     const img = ctx.createImageData(W, H);
     for (let y = 0; y < H; y++) {
       const tile = rows[Math.min(rows.length - 1, Math.floor((y / H) * rows.length))];
-      const bins = tile.p95_db_x10 || [];
-      const bw = tile.bin_width_hz || 1;
+      const { bins, scale } = tileLayerInfo(tile, layer);
+      const bw = Number(tile.bin_width_hz) || 1;
       const tLo = tile.center_freq_hz - (bins.length * bw) / 2;
       for (let x = 0; x < W; x++) {
         const f = loHz + (x / W) * freqSpan;
@@ -1001,10 +1835,24 @@
           img.data[j + 3] = 255;
           continue;
         }
-        const norm = Math.max(0, Math.min(1, (bins[bi] / 10 - minDb) / dbSpan));
-        const r = Math.round(19 + norm * 165 + Math.max(0, norm - 0.72) * 180);
-        const g = Math.round(32 + norm * 170);
-        const b = Math.round(36 + (1 - Math.abs(norm - 0.45)) * 96);
+        const norm = Math.max(0, Math.min(1, (bins[bi] / scale - minVal) / valSpan));
+        let r, g, b;
+        if (isOcc) {
+          // Occupancy 0..100%: slate -> emerald -> amber
+          r = Math.round(19 + Math.max(0, norm - 0.35) * 320);
+          g = Math.round(32 + norm * 190);
+          b = Math.round(36 + (1 - norm) * 44 + Math.sin(norm * Math.PI) * 76);
+        } else if (layer === 'max') {
+          // Peak hold: dark teal -> gold highlight
+          r = Math.round(19 + norm * 215 + Math.max(0, norm - 0.65) * 140);
+          g = Math.round(32 + norm * 185);
+          b = Math.round(36 + (1 - Math.abs(norm - 0.35)) * 75);
+        } else {
+          // p95 / p50
+          r = Math.round(19 + norm * 165 + Math.max(0, norm - 0.72) * 180);
+          g = Math.round(32 + norm * 170);
+          b = Math.round(36 + (1 - Math.abs(norm - 0.45)) * 96);
+        }
         img.data[j] = Math.min(255, r);
         img.data[j + 1] = Math.min(255, g);
         img.data[j + 2] = Math.min(255, b);
@@ -1013,11 +1861,22 @@
     }
     ctx.putImageData(img, 0, 0);
 
-    // Draw subtle frequency axis footer directly on the canvas
-    ctx.fillStyle = 'rgba(16, 27, 31, 0.72)';
+    // Subtle top-left layer + band + dynamic scale HUD
+    const scaleText = isOcc
+      ? `${layer} · 0–100%`
+      : `${layer} · ${minVal.toFixed(0)} to ${maxVal.toFixed(0)} dBFS`;
+    const hudText = [bandOverlay, scaleText, `${rows.length} tiles`].filter(Boolean).join(' · ');
+    ctx.font = '10.5px ui-monospace, monospace';
+    const hudW = Math.min(W - 12, ctx.measureText(hudText).width + 14);
+    ctx.fillStyle = 'rgba(16, 27, 31, 0.78)';
+    ctx.fillRect(6, 5, hudW, 17);
+    ctx.fillStyle = '#c8dcd6';
+    ctx.fillText(hudText, 12, 17);
+
+    // Subtle frequency axis footer directly on the canvas
+    ctx.fillStyle = 'rgba(16, 27, 31, 0.75)';
     ctx.fillRect(0, H - 18, W, 18);
     ctx.fillStyle = '#a5bab5';
-    ctx.font = '10.5px ui-monospace, monospace';
     ctx.fillText(`${(loHz / 1e6).toFixed(2)} MHz`, 8, H - 5);
     const midLabel = `${((loHz + hiHz) / 2e6).toFixed(2)} MHz`;
     ctx.fillText(midLabel, W / 2 - 32, H - 5);
@@ -1065,73 +1924,231 @@
     return rows;
   }
 
+  // WEB-BUG-14: Render all identity judgments (newest-first, highlighting latest + listing earlier revisions).
+  function renderJudgmentsSection(judgments) {
+    if (!Array.isArray(judgments) || !judgments.length) return '';
+    const latest = judgments[0];
+    const kindTag = latest.emitter_kind ? `<span class="virt-tag">${esc(latest.emitter_kind)}</span>` : '';
+    let html =
+      `<div class="judgment-latest">` +
+        `<div class="line"><span class="sub">Latest attribution</span><span class="sub">${esc(fmtDateClock(latest.created_at))}</span></div>` +
+        `<p class="measure">${esc(latest.emitter_name)}${kindTag}</p>` +
+        `<p class="sub">Confidence ${fmtNum(latest.confidence, 2)} · ${esc(latest.origin)} · ${esc(latest.rationale)}</p>` +
+      `</div>`;
+
+    if (judgments.length > 1) {
+      const earlierRows = judgments.slice(1).map(j => [
+        esc(fmtDateClock(j.created_at)),
+        esc(j.emitter_name) + (j.emitter_kind ? ` <span class="virt-tag">${esc(j.emitter_kind)}</span>` : ''),
+        esc(fmtNum(j.confidence, 2)),
+        esc(j.origin),
+        esc(j.rationale),
+      ]);
+      html +=
+        `<details><summary>Earlier revisions (${judgments.length - 1})</summary>` +
+        renderTable(['Recorded', 'Emitter', 'Confidence', 'Origin', 'Rationale'], earlierRows) +
+        `</details>`;
+    }
+
+    return renderSection(
+      judgments.length > 1 ? `Identity judgments (${judgments.length})` : 'Identity judgment',
+      html
+    );
+  }
+
+  function renderAggregatedAsrMetrics(obs) {
+    if (!obs.length) return '';
+    const voiceObs = obs.filter(o => o.kind === 'voice');
+    const list = voiceObs.length ? voiceObs : obs;
+    const sources = [...new Set(list.map(o => o.metadata?.transcript_source).filter(Boolean))];
+    const condCount = list.filter(o => o.metadata?.asr_conditioned).length;
+    const noSpeechVals = list.map(o => Number(o.metadata?.asr_avg_no_speech_prob)).filter(Number.isFinite);
+    const latVals = list.map(o => Number(o.metadata?.asr_latency_ms)).filter(Number.isFinite);
+    const gainVals = list.map(o => Number(o.gain_db)).filter(Number.isFinite);
+
+    const statusCounts = { transcribed: 0, pending: 0, low_quality: 0, no_speech: 0, error: 0 };
+    for (const o of list) {
+      const st = String(o.metadata?.asr_status || '').toLowerCase();
+      if (envelopeTexts(o.untrusted_rf_content).length) statusCounts.transcribed++;
+      else if (st === 'pending') statusCounts.pending++;
+      else if (o.metadata?.asr_error || st === 'error') statusCounts.error++;
+      else if (st === 'low_quality' || o.metadata?.asr_filtered) statusCounts.low_quality++;
+      else statusCounts.no_speech++;
+    }
+    const statusParts = [
+      statusCounts.transcribed ? `${statusCounts.transcribed} ok` : null,
+      statusCounts.pending ? `${statusCounts.pending} pending` : null,
+      statusCounts.low_quality ? `${statusCounts.low_quality} filtered` : null,
+      statusCounts.no_speech ? `${statusCounts.no_speech} silent` : null,
+      statusCounts.error ? `${statusCounts.error} err` : null,
+    ].filter(Boolean).join(' · ') || '—';
+
+    const avg = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+    const noSpeechStr = noSpeechVals.length
+      ? `${fmtNum(avg(noSpeechVals), 2)} avg (latest ${fmtNum(noSpeechVals[noSpeechVals.length - 1], 2)})`
+      : '—';
+    const latStr = latVals.length
+      ? `${Math.round(avg(latVals))} ms avg (latest ${Math.round(latVals[latVals.length - 1])} ms)`
+      : '—';
+    let gainStr = '—';
+    if (gainVals.length) {
+      const [loG, hiG] = minMax(gainVals);
+      gainStr = Math.abs(hiG - loG) < 0.05
+        ? `${fmtNum(gainVals[gainVals.length - 1], 1)} dB`
+        : `${fmtNum(loG, 1)}–${fmtNum(hiG, 1)} dB (latest ${fmtNum(gainVals[gainVals.length - 1], 1)})`;
+    }
+    const condStr = condCount === 0
+      ? 'raw'
+      : condCount === list.length
+      ? 'RF bandpass + RMS'
+      : `${condCount}/${list.length} conditioned`;
+
+    return (
+      `<details><summary>Whisper &amp; Silero metrics (${list.length} turn${list.length === 1 ? '' : 's'})</summary>` +
+      renderTable(
+        ['Source', 'ASR status', 'Conditioned', 'Avg no-speech', 'Latency', 'Gain'],
+        [[
+          esc(sources.join(', ') || 'whisper'),
+          esc(statusParts),
+          esc(condStr),
+          esc(noSpeechStr),
+          esc(latStr),
+          esc(gainStr),
+        ]]
+      ) +
+      `</details>`
+    );
+  }
+
+  function renderEpisodeVoiceItem(vo, parentSource) {
+    const aUrl = findAudioUrl(vo);
+    const disp = voiceTranscriptDisplay(vo);
+    const oSrc = recordSource(vo);
+    const srcBadge = oSrc !== parentSource || oSrc !== 'physical' ? sourceBadgeHtml(oSrc) : '';
+    const label = vo.metadata?.label || fmtMHz(vo.freq_hz);
+    return (
+      `<div class="ep-voice-item">` +
+        `<div class="line"><span><strong>${esc(label)}</strong>${srcBadge}</span><time>${esc(fmtClockSec(vo.ts))} · SNR ${fmtNum(vo.snr_db, 1)} dB</time></div>` +
+        (aUrl ? renderAudioPlayer(aUrl, vo.id, vo.metadata?.duration_ms) : '') +
+        `<div class="untrusted-box ${disp.warn ? 'warn-box' : ''}">` +
+          `<div class="line"><span class="sub">${esc(fmtMHz(vo.freq_hz))}</span><span class="sub">Untrusted RF</span></div>` +
+          `<blockquote class="${disp.cls}">${esc(disp.text)}</blockquote>` +
+        `</div>` +
+      `</div>`
+    );
+  }
+
   function renderDetail(detail) {
     const s = detail.sighting;
     state.renderedDetailId = s.id;
     const sum = s.summary || {};
     const obs = detail.observations || [];
     const pts = detail.track_points || [];
+    const obsTotal = Number.isFinite(Number(detail.observations_total)) ? Number(detail.observations_total) : obs.length;
+    const ptsTotal = Number.isFinite(Number(detail.track_points_total)) ? Number(detail.track_points_total) : pts.length;
     const children = detail.child_sightings || [];
     const judgments = detail.judgments || [];
+    const sSource = recordSource(s);
     const jumpBtn = (id, lbl) => `<button type="button" class="plainlink" data-jump-id="${esc(id)}">${esc(lbl)}</button>`;
 
     let desc = '';
     let body = '';
     let needsBgTracks = null;
+    let wfConfig = null; // { band, freqHz, source }
+    let triageSpecLookupId = null;
 
     if (s.kind === 'episode') {
       const turns = sum.turns != null ? `${fmtNum(sum.turns, 1)} ${sum.direction || ''} turns`.trim() : 'Correlated RF episode';
       const box = sum.bbox_km != null ? ` inside a ${fmtNum(sum.bbox_km, 1)} km box` : '';
       const alt = sum.max_alt_ft != null ? ` · ${Math.round(sum.max_alt_ft).toLocaleString()} ft` : '';
       desc = `${turns}${box}${alt}`;
-      const csEnv = findEnvelope(s.untrusted_rf_content, 'adsb_callsign');
-      const primaryLbl = csEnv ? csEnv.text.trim() : sum.icao_hex || s.title;
+      const cs = aircraftCallsign(s);
+      const primaryLbl = cs || sum.icao_hex || s.title;
       const orbitBox =
         sum.centroid_lat != null && sum.centroid_lon != null && sum.bbox_km != null
           ? { lat: Number(sum.centroid_lat), lon: Number(sum.centroid_lon), km: Number(sum.bbox_km) }
           : null;
-      body += renderGeoMap(pts, primaryLbl, sum.icao_hex || '', [], orbitBox);
-      needsBgTracks = { pts, primaryLbl, primaryIcao: sum.icao_hex || '', orbitBox, s };
+      body += renderGeoMap(pts, primaryLbl, sum.icao_hex || '', [], orbitBox, ptsTotal);
+      needsBgTracks = { pts, primaryLbl, primaryIcao: sum.icao_hex || '', orbitBox, s, ptsTotal };
 
       const voiceKids = children.filter(c => c.kind === 'conversation');
       const triageKids = children.filter(c => c.kind === 'triage');
       const flightKids = children.filter(c => c.kind === 'flight');
 
+      // WEB-BUG-8: Show latest voice clips (up to 5 + expandable "Show all N turns") labeled honestly as "Heard in this interval".
       const voiceObs = obs.filter(o => o.kind === 'voice');
       if (voiceKids.length || voiceObs.length) {
-        let vHtml = '';
-        for (const vo of voiceObs.slice(0, 2)) {
-          const aUrl = findAudioUrl(vo);
-          if (aUrl) vHtml += renderAudioPlayer(aUrl, vo.id);
-          const txt = envelopeTexts(vo.untrusted_rf_content).join(' ');
-          if (txt) {
-            vHtml += `<div class="untrusted-box"><div class="line"><span class="sub">${esc(fmtMHz(vo.freq_hz))}</span><span class="sub">Untrusted RF</span></div><blockquote>“${esc(txt)}”</blockquote></div>`;
-          }
+        const newestFirst = [...voiceObs].reverse();
+        const initialClips = newestFirst.slice(0, EPISODE_INITIAL_VOICE_LIMIT);
+        const hiddenClips = newestFirst.slice(EPISODE_INITIAL_VOICE_LIMIT);
+        let vHtml = initialClips.map(vo => renderEpisodeVoiceItem(vo, sSource)).join('');
+        if (hiddenClips.length) {
+          vHtml +=
+            `<div id="ep-voice-more" hidden>${hiddenClips.map(vo => renderEpisodeVoiceItem(vo, sSource)).join('')}</div>` +
+            `<button type="button" class="plainlink" id="toggle-ep-voice" data-expanded="false">Show all ${voiceObs.length} turns</button>`;
         }
-        vHtml += voiceKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join('');
-        body += renderSection('Correlated voice', vHtml);
+        if (voiceKids.length) {
+          vHtml += voiceKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join('');
+        }
+        body += renderSection(
+          'Heard in this interval',
+          vHtml,
+          renderCompletenessBadge(obs.length, obsTotal, 'members')
+        );
       }
 
-      const capObs = obs.find(o => o.kind === 'capture');
-      if (triageKids.length || capObs) {
-        const specUrl = capObs ? findSpecUrl(capObs) : null;
-        const vis = specUrl
-          ? `<img class="spec-img" src="${esc(specUrl)}" alt="Capture spectrogram">`
-          : `<canvas class="water" id="detail-wf" width="640" height="110"></canvas>`;
+      // WEB-BUG-3: Render inline reflex-capture spectrograms from linked capture observations OR triageKids,
+      // and query fallback waterfall with the capture/triage child's band & freq_hz (not adsb/1090 MHz).
+      const capObsList = obs.filter(o => o.kind === 'capture');
+      const capSpecs = capObsList
+        .map(o => ({ obs: o, url: findSpecUrl(o) }))
+        .filter(x => x.url);
+
+      if (triageKids.length || capObsList.length) {
+        let vis = '';
+        if (capSpecs.length) {
+          vis = capSpecs
+            .map(
+              x =>
+                `<img class="spec-img" src="${esc(x.url)}" alt="Capture spectrogram">` +
+                `<div class="figfoot"><span>${esc(fmtMHz(x.obs.freq_hz))} · ${esc(x.obs.band || 'rf')} · ${esc(x.obs.receiver_id || '—')}</span><span>${esc(fmtClockSec(x.obs.ts))}</span></div>`
+            )
+            .join('');
+        } else {
+          vis = `<div id="episode-capture-vis"><canvas class="water" id="detail-wf" width="640" height="110"></canvas></div>`;
+          const wfCandidates = [...capObsList, ...triageKids, ...[...voiceObs].reverse(), ...voiceKids];
+          const wfRef =
+            wfCandidates.find(c => c && c.band && c.band !== 'adsb' && c.freq_hz) ||
+            wfCandidates.find(c => c && c.band && c.band !== 'adsb') ||
+            wfCandidates[0] ||
+            null;
+          const wfBand = wfRef?.band && wfRef.band !== 'adsb' ? wfRef.band : (s.band && s.band !== 'adsb' ? s.band : '');
+          const wfFreq = wfRef?.freq_hz && wfRef.band !== 'adsb' ? wfRef.freq_hz : (s.band !== 'adsb' ? s.freq_hz : null);
+          wfConfig = {
+            band: wfBand,
+            freqHz: wfFreq,
+            source: state.source !== 'all' ? state.source : (wfRef ? recordSource(wfRef) : sSource),
+          };
+          if (triageKids.length) {
+            triageSpecLookupId = triageKids[0].id;
+          }
+        }
         const links = triageKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join('');
         body += renderSection('Linked capture', vis + links);
       }
 
       if (flightKids.length) {
-        body += renderSection('Linked flight', flightKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join(''));
+        body += renderSection(
+          'Linked flight',
+          flightKids.map(c => `<div>${jumpBtn(c.id, `${c.title} · ${sightingMetaLine(c)}`)}</div>`).join('')
+        );
       }
     } else if (s.kind === 'flight') {
-      const csEnv = findEnvelope(s.untrusted_rf_content, 'adsb_callsign');
-      const cs = csEnv ? csEnv.text.trim() : null;
+      const cs = aircraftCallsign(s) || null;
       const primaryLbl = cs || sum.icao_hex || s.title;
       desc = `${s.item_count} ADS-B position reports · ${fmtDur(s.duration_secs)} tracked`;
-      body += renderGeoMap(pts, primaryLbl, sum.icao_hex || '', []);
-      needsBgTracks = { pts, primaryLbl, primaryIcao: sum.icao_hex || '', orbitBox: null, s };
+      body += renderGeoMap(pts, primaryLbl, sum.icao_hex || '', [], null, ptsTotal);
+      needsBgTracks = { pts, primaryLbl, primaryIcao: sum.icao_hex || '', orbitBox: null, s, ptsTotal };
 
       const alts = pts.map(p => p.alt_baro_ft).filter(v => v != null);
       const gss = pts.map(p => p.gs_kt).filter(v => v != null);
@@ -1140,17 +2157,27 @@
         '<div class="stack">' +
           renderTrend('Altitude', alts.length ? `${Number(alts[alts.length - 1]).toLocaleString()} ft` : (sum.latest_alt_ft != null ? `${Number(sum.latest_alt_ft).toLocaleString()} ft` : '—'), alts) +
           renderTrend('Groundspeed', gss.length ? `${Math.round(gss[gss.length - 1])} kt` : (sum.latest_gs_kt != null ? `${Math.round(sum.latest_gs_kt)} kt` : '—'), gss) +
-        '</div>'
+        '</div>',
+        renderCompletenessBadge(pts.length, ptsTotal, 'track points')
       );
-      const squawk = pts.find(p => p.squawk)?.squawk || sum.latest_squawk || '—';
+      // WEB-BUG-4: Latest squawk wins over oldest squawk so mid-flight 7700 emergencies are never hidden.
+      const squawk = sum.latest_squawk || [...pts].reverse().find(p => p.squawk)?.squawk || '—';
+      const squawkHtml = EMERGENCY_SQUAWKS.has(String(squawk))
+        ? `<span class="badge-inline blocked">${esc(squawk)}</span>`
+        : esc(squawk);
       body += renderTable(
         ['ICAO hex', 'Untrusted RF callsign', 'Squawk', 'Receiver'],
-        [[esc(sum.icao_hex || s.title), esc(cs || '—'), esc(squawk), esc(s.receiver_id || '—')]]
+        [[esc(sum.icao_hex || s.title), esc(cs || '—'), squawkHtml, esc(s.receiver_id || '—')]]
       );
     } else if (s.kind === 'conversation') {
       const snr = sum.peak_snr_db != null ? ` · +${fmtNum(sum.peak_snr_db, 1)} dB` : '';
       desc = `${sightingMetaLine(s)} · ${fmtDur(s.duration_secs)}${snr}`;
       body += `<canvas class="water" id="detail-wf" width="640" height="110" aria-label="Channel waterfall"></canvas>`;
+      wfConfig = {
+        band: s.band || '',
+        freqHz: s.freq_hz || null,
+        source: state.source !== 'all' ? state.source : sSource,
+      };
       if (hasEmergencyOrQuarantine(s)) {
         body += '<p class="alert">Untrusted RF payload contains command-like text · quarantined as data · verify MCP audit log</p>';
       }
@@ -1161,35 +2188,26 @@
         turnsHtml += obs
           .map(o => {
             const aUrl = findAudioUrl(o);
-            const txt = envelopeTexts(o.untrusted_rf_content).join('\n') || '(no speech detected above VAD gate)';
-            const warn = INJECTION_RE.test(txt);
+            const disp = voiceTranscriptDisplay(o);
             const label = o.metadata?.label || fmtMHz(o.freq_hz);
+            const oSrc = recordSource(o);
+            const srcBadge = oSrc !== sSource || oSrc !== 'physical' ? sourceBadgeHtml(oSrc) : '';
             return (
               `<div class="turn">` +
-                `<div class="line"><strong>${esc(label)}</strong><time>${esc(fmtClockSec(o.ts))} · SNR ${fmtNum(o.snr_db, 1)} dB</time></div>` +
-                (aUrl ? renderAudioPlayer(aUrl, o.id) : '') +
-                `<div class="untrusted-box ${warn ? 'warn-box' : ''}"><blockquote>${esc(txt)}</blockquote></div>` +
+                `<div class="line"><span><strong>${esc(label)}</strong>${srcBadge}</span><time>${esc(fmtClockSec(o.ts))} · SNR ${fmtNum(o.snr_db, 1)} dB</time></div>` +
+                (aUrl ? renderAudioPlayer(aUrl, o.id, o.metadata?.duration_ms) : '') +
+                `<div class="untrusted-box ${disp.warn ? 'warn-box' : ''}"><blockquote class="${disp.cls}">${esc(disp.text)}</blockquote></div>` +
               `</div>`
             );
           })
           .join('');
       }
-      body += renderSection('Voice turns', turnsHtml);
-
-      const firstMeta = obs[0]?.metadata || {};
-      body +=
-        `<details><summary>Whisper &amp; Silero metrics</summary>` +
-        renderTable(
-          ['Source', 'Conditioned', 'Avg no-speech', 'Latency', 'Gain'],
-          [[
-            esc(firstMeta.transcript_source || 'whisper'),
-            esc(firstMeta.asr_conditioned ? 'RF bandpass + RMS' : 'raw'),
-            esc(firstMeta.asr_avg_no_speech_prob != null ? fmtNum(firstMeta.asr_avg_no_speech_prob, 2) : '—'),
-            esc(firstMeta.asr_latency_ms != null ? `${firstMeta.asr_latency_ms} ms` : '—'),
-            esc(obs[0]?.gain_db != null ? `${fmtNum(obs[0].gain_db, 1)} dB` : '—'),
-          ]]
-        ) +
-        `</details>`;
+      body += renderSection(
+        'Voice turns',
+        turnsHtml,
+        renderCompletenessBadge(obs.length, obsTotal, 'turns')
+      );
+      body += renderAggregatedAsrMetrics(obs);
     } else if (s.kind === 'triage') {
       const stage = sum.stage || 'coarse_pending';
       desc = `${fmtMHz(s.freq_hz)} · ${stage}`;
@@ -1197,6 +2215,13 @@
       body += specUrl
         ? `<img class="spec-img" src="${esc(specUrl)}" alt="Capture spectrogram">`
         : `<canvas class="water tall" id="detail-wf" width="640" height="210"></canvas>`;
+      if (!specUrl) {
+        wfConfig = {
+          band: s.band || '',
+          freqHz: s.freq_hz || null,
+          source: state.source !== 'all' ? state.source : sSource,
+        };
+      }
       const c = sum.coarse_triage || {};
       const iq = sum.iq_features || {};
       const iqObw = iq.occupied_bw_99_hz ?? sum.occupied_bw_99_hz ?? iq.occupied_bw_hz;
@@ -1217,30 +2242,44 @@
             ['Envelope CV', '—', esc(iqCv != null ? fmtNum(iqCv, 2) : '—')],
             ['Freq std', '—', esc(iqFstd != null ? `${Math.round(iqFstd)} Hz` : '—')],
           ]
-        )
+        ),
+        renderCompletenessBadge(obs.length, obsTotal, 'captures')
       );
-      if (judgments.length) {
-        const j = judgments[0];
-        body += renderSection(
-          'Recorded judgment',
-          `<p class="measure">${esc(j.emitter_name)}</p><p class="sub">Confidence ${fmtNum(j.confidence, 2)} · ${esc(j.origin)} · ${esc(j.rationale)}</p>`
-        );
-      }
     } else if (s.kind === 'telemetry') {
       const dec = sum.decoder || 'decoder';
       desc = `${fmtMHz(s.freq_hz)} · ${dec} · ${s.item_count} bursts`;
       const pkts = parseTelemetryPackets(obs);
-      const isRds = dec.includes('redsea') || pkts.some(p => p.data.pi || p.data.ps || p.data.radiotext);
+      const isRds = dec.includes('redsea') || pkts.some(p => p.data.pi || p.data.ps || p.data.radiotext || p.data.callsign || p.data.prog_type);
       if (isRds) {
-        const latest = [...pkts].reverse().find(p => p.data.ps || p.data.radiotext || p.data.pi)?.data || {};
+        // Coalesce latest known RBDS fields across bursts (callsign, PS, PI, prog_type, stereo, radiotext).
+        const latestField = getter => {
+          for (let i = pkts.length - 1; i >= 0; i--) {
+            const v = getter(pkts[i].data || {});
+            if (v !== undefined && v !== null && v !== '') return v;
+          }
+          return null;
+        };
+        const rdsCallsign = latestField(d => d.callsign);
+        const rdsPs = latestField(d => d.ps);
+        const rdsPi = latestField(d => d.pi);
+        const rdsPty = latestField(d => d.prog_type || d.pty);
+        const rdsRt = latestField(d => d.radiotext);
+        const rdsStereo = latestField(d => (typeof d.stereo === 'boolean' ? d.stereo : (typeof d.di?.stereo === 'boolean' ? d.di.stereo : undefined)));
+        const rdsMusic = latestField(d => (typeof d.is_music === 'boolean' ? d.is_music : undefined));
+        const audioMode =
+          (rdsStereo === true ? 'Stereo' : rdsStereo === false ? 'Mono' : '—') +
+          (rdsMusic === true ? ' · Music' : rdsMusic === false ? ' · Speech' : '');
+
         body += renderSection(
-          'FM Broadcast RDS (Untrusted RF)',
+          'FM Broadcast RBDS / RDS (Untrusted RF)',
           '<div class="untrusted-box">' +
-            `<div class="stack">` +
-              `<div><span class="sub">Station PS</span><div class="measure">${esc(latest.ps || '—')}</div></div>` +
-              `<div><span class="sub">PI code / PTY</span><div class="measure">${esc(latest.pi || '—')} <span class="sub">${esc(latest.prog_type || latest.pty || '')}</span></div></div>` +
+            `<div class="rds-grid">` +
+              `<div><span class="sub">RBDS Callsign</span><div class="measure">${esc(rdsCallsign || '—')}</div></div>` +
+              `<div><span class="sub">Station PS</span><div class="measure">${esc(rdsPs || '—')}</div></div>` +
+              `<div><span class="sub">PI / Program type</span><div class="measure">${esc(rdsPi || '—')} <span class="sub">${esc(rdsPty || '')}</span></div></div>` +
+              `<div><span class="sub">Audio mode</span><div class="measure">${esc(audioMode)}</div></div>` +
             `</div>` +
-            (latest.radiotext ? `<blockquote>${esc(latest.radiotext)}</blockquote>` : '') +
+            (rdsRt ? `<blockquote>${esc(rdsRt)}</blockquote>` : '') +
           '</div>'
         );
       } else {
@@ -1256,72 +2295,132 @@
           );
         }
       }
+      const shownPkts = pkts.slice(-30).reverse();
+      const totalBursts = Math.max(obsTotal, pkts.length);
       body += renderSection(
         'Packet log (Untrusted RF)',
         renderTable(
           ['Received', 'SNR', 'Decoded fields'],
-          pkts.slice(-30).reverse().map(p => [
+          shownPkts.map(p => [
             esc(fmtClockSec(p.ts)),
             esc(p.snr != null ? `+${fmtNum(p.snr, 1)} dB` : '—'),
             esc(p.text || JSON.stringify(p.data).slice(0, 140)),
           ])
-        )
+        ),
+        renderCompletenessBadge(shownPkts.length, totalBursts, 'bursts')
       );
     }
 
+    // WEB-BUG-14: Render all identity judgments (newest-first + revision history) for any sighting kind.
+    body += renderJudgmentsSection(judgments);
+
     const endTxt = s.status === 'active' ? 'open' : fmtClock(s.last_seen_at);
+    const headerBadges = sourceBadgeHtml(sSource, { showPhysical: true });
+
     $('#detail').innerHTML =
-      `<div class="line"><span class="sub">${esc(KIND_LABELS[s.kind] || s.kind)} &nbsp; / &nbsp; ${esc(s.id.slice(0, 8))}</span><span class="sub">${esc(fmtClock(s.started_at))} – ${esc(endTxt)}</span></div>` +
+      `<div class="line">` +
+        `<span class="sub">${esc(KIND_LABELS[s.kind] || s.kind)} &nbsp; / &nbsp; ${esc(s.id.slice(0, 8))}${headerBadges ? ' &nbsp; ' + headerBadges : ''}</span>` +
+        `<span class="sub">${esc(fmtClock(s.started_at))} – ${esc(endTxt)}</span>` +
+      `</div>` +
       `<h2>${esc(s.title)}</h2>` +
       `<p class="desc">${esc(desc)}</p>` +
       body;
 
     all('[data-jump-id]').forEach(btn => {
-      btn.onclick = () => {
-        const targetId = btn.dataset.jumpId;
-        state.kindFilter = '';
-        state.q = '';
-        state.brush = null;
-        $('#search-input').value = '';
-        renderControls();
-        state.selectedId = targetId;
-        renderTimeline(false);
-        loadSightingDetail(targetId, false);
-      };
+      btn.onclick = () => jumpToSighting(btn.dataset.jumpId);
     });
 
-    bindAudioPlayers();
-
-    // Lazily enrich flight/episode map with nearby background ADS-B traffic in the same window.
-    if (needsBgTracks) {
-      const { pts: pList, primaryLbl, primaryIcao, orbitBox, s: sig } = needsBgTracks;
-      const from = new Date(new Date(sig.started_at).getTime() - 180_000).toISOString();
-      const to = new Date(Math.max(new Date(sig.last_seen_at).getTime(), new Date(sig.started_at).getTime()) + 60_000).toISOString();
-      fetchJson(`/api/v1/adsb/tracks?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`)
-        .then(res => {
-          if (state.renderedDetailId !== sig.id || state.mode !== 0) return;
-          const wrap = $('#detail-geo-wrap');
-          if (wrap && Array.isArray(res.aircraft) && res.aircraft.length) {
-            wrap.outerHTML = renderGeoMap(pList, primaryLbl, primaryIcao, res.aircraft, orbitBox);
-          }
-        })
-        .catch(() => {});
+    const epToggle = $('#toggle-ep-voice');
+    if (epToggle) {
+      epToggle.onclick = () => {
+        const more = $('#ep-voice-more');
+        if (!more) return;
+        const expanded = epToggle.dataset.expanded === 'true';
+        more.hidden = expanded;
+        epToggle.dataset.expanded = String(!expanded);
+        const totalVoice = obs.filter(o => o.kind === 'voice').length;
+        epToggle.textContent = expanded ? `Show all ${totalVoice} turns` : 'Show fewer turns';
+        if (!expanded) {
+          bindAudioPlayers(more);
+        }
+      };
     }
 
-    // Populate channel waterfall if present.
+    bindAudioPlayers($('#detail'));
+
+    // WEB-BUG-13: Enrich flight/episode map with source-scoped background ADS-B tracks clamped to <= 24h.
+    if (needsBgTracks) {
+      const { pts: pList, primaryLbl, primaryIcao, orbitBox, s: sig, ptsTotal: pTot } = needsBgTracks;
+      const startMs = Date.parse(sig.started_at);
+      const lastMs = Math.max(startMs, Date.parse(sig.last_seen_at) || startMs);
+      if (Number.isFinite(startMs) && Number.isFinite(lastMs)) {
+        const toMs = lastMs + 60_000;
+        const fromMs = Math.max(startMs - 180_000, toMs - MAX_ADSB_TRACK_WINDOW_MS);
+        const qs = new URLSearchParams({
+          from: new Date(fromMs).toISOString(),
+          to: new Date(toMs).toISOString(),
+          source: state.source !== 'all' ? state.source : recordSource(sig),
+        });
+        fetchJson('/api/v1/adsb/tracks?' + qs.toString())
+          .then(res => {
+            if (state.renderedDetailId !== sig.id || state.mode !== 0) return;
+            const wrap = $('#detail-geo-wrap');
+            if (wrap && Array.isArray(res.aircraft) && res.aircraft.length) {
+              wrap.outerHTML = renderGeoMap(pList, primaryLbl, primaryIcao, res.aircraft, orbitBox, pTot);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+
+    // WEB-BUG-3: If episode has a triage child without a directly attached capture PNG, check the child for spectrogram.png.
+    if (triageSpecLookupId) {
+      const cachedChild = cacheGet(triageSpecLookupId);
+      const lookupPromise = cachedChild
+        ? Promise.resolve(cachedChild)
+        : fetchJson('/api/v1/sightings/' + encodeURIComponent(triageSpecLookupId))
+            .then(r => {
+              if (r.sighting) cachePut(triageSpecLookupId, r.sighting);
+              return r.sighting || null;
+            })
+            .catch(() => null);
+      lookupPromise.then(childDetail => {
+        if (!childDetail || state.renderedDetailId !== s.id || state.mode !== 0) return;
+        const childObs = childDetail.observations || [];
+        const match = childObs.map(o => ({ obs: o, url: findSpecUrl(o) })).find(x => x.url);
+        if (match) {
+          const visWrap = $('#episode-capture-vis');
+          if (visWrap) {
+            visWrap.innerHTML =
+              `<img class="spec-img" src="${esc(match.url)}" alt="Capture spectrogram">` +
+              `<div class="figfoot"><span>${esc(fmtMHz(match.obs.freq_hz))} · ${esc(match.obs.band || 'rf')} · ${esc(match.obs.receiver_id || '—')}</span><span>${esc(fmtClockSec(match.obs.ts))}</span></div>`;
+          }
+        }
+      });
+    }
+
+    // Populate channel waterfall if present (clamp window <= 7d backend max).
     const wfCanvas = $('#detail-wf');
-    if (wfCanvas) {
-      const from = new Date(new Date(s.started_at).getTime() - 120_000).toISOString();
-      const to = new Date(new Date(s.last_seen_at).getTime() + 120_000).toISOString();
-      const qs = new URLSearchParams({ from, to });
-      if (s.band) qs.set('band', s.band);
+    if (wfCanvas && wfConfig) {
+      const MAX_HM_WINDOW_MS = 7 * 24 * 3600_000 - 60_000;
+      const toMs = new Date(s.last_seen_at).getTime() + 120_000;
+      const rawFromMs = new Date(s.started_at).getTime() - 120_000;
+      const fromMs = Math.max(rawFromMs, toMs - MAX_HM_WINDOW_MS);
+      const from = new Date(fromMs).toISOString();
+      const to = new Date(toMs).toISOString();
+      const qs = new URLSearchParams({ from, to, source: wfConfig.source });
+      if (wfConfig.band) qs.set('band', wfConfig.band);
       fetchJson('/api/v1/heatmap?' + qs.toString())
         .then(res => {
-          if (state.renderedDetailId === s.id) {
-            drawPsdWaterfall(wfCanvas, res.tiles || [], s.freq_hz);
+          if (state.renderedDetailId === s.id && wfCanvas.isConnected) {
+            drawPsdWaterfall(wfCanvas, res.tiles || [], wfConfig.freqHz, state.heatmapLayer);
           }
         })
-        .catch(() => drawPsdWaterfall(wfCanvas, [], s.freq_hz));
+        .catch(() => {
+          if (state.renderedDetailId === s.id && wfCanvas.isConnected) {
+            drawPsdWaterfall(wfCanvas, [], wfConfig.freqHz, state.heatmapLayer);
+          }
+        });
     }
   }
 
@@ -1336,13 +2435,20 @@
       .join(' · ');
   }
 
+  // WEB-BUG-11: Reject faulted receivers, verify site_tag match, and normalize all band aliases.
   function receiverSupportsWatch(r, ws) {
-    if (!r.connected || ws.watch.status !== 'active') return false;
+    if (!r.connected || r.state === 'faulted' || ws.watch.status !== 'active') return false;
+    const watchSite = String(ws.watch.spec.site_tag || '').trim().toLowerCase();
+    const rxSite = String(r.site_tag || '').trim().toLowerCase();
+    if (watchSite && (!rxSite || rxSite !== watchSite)) return false;
+
     const band = ws.watch.spec.band;
     if (band && Array.isArray(r.supported_bands) && r.supported_bands.length) {
-      const norm = b => (b === 'ham_2m' ? '2m' : b === 'ism_433' ? 'ism433' : b);
-      const nb = norm(band);
-      const ok = r.supported_bands.some(sb => sb === '*' || sb === 'wideband' || norm(sb) === nb);
+      const nb = normalizeBand(band);
+      const ok = r.supported_bands.some(sb => {
+        const sbl = String(sb || '').trim().toLowerCase();
+        return sbl === '*' || sbl === 'wideband' || normalizeBand(sb) === nb;
+      });
       if (!ok) return false;
     }
     const targets = ws.watch.spec.targets || [];
@@ -1410,7 +2516,7 @@
 
   function inspectorHtml(receivers, watches, routes) {
     if (!state.topoFocus) {
-      const online = receivers.filter(r => r.connected).length;
+      const online = receivers.filter(r => r.connected && r.state !== 'faulted').length;
       const activeMissions = watches.filter(w => w.watch.status === 'active').length;
       const activeLeases = routes.filter(r => r.state === 'active' || r.state === 'hold').length;
       const clipMax = receivers.reduce((m, r) => Math.max(m, r.status?.adc_clip_pct || 0), 0);
@@ -1541,7 +2647,7 @@
       ? receivers
           .map(r => {
             const st = r.status || {};
-            const modeClass = !r.connected
+            const modeClass = !r.connected || r.state === 'faulted'
               ? 'offline'
               : r.state === 'hold' || r.state === 'cover'
               ? 'hold'
@@ -1566,7 +2672,7 @@
               })
               .join('');
             const spanCenterLabel = inSpanTargets.length
-              ? inSpanTargets.slice(0, 2).map(t => (t.freq_hz / 1e6).toFixed(2)).join(' · ') + ' MHz'
+              ? inSpanTargets.slice(0, 2).map(t => (t.freq_hz / 1e6).toFixed(3)).join(' · ') + ' MHz'
               : activeWatch
               ? activeWatch.watch.name
               : r.state;
@@ -1576,12 +2682,12 @@
             return (
               `<button type="button" class="sdr-card ${selected ? 'selected' : ''} ${modeClass === 'hold' ? 'is-hold' : ''} ${dimmed ? 'dimmed' : ''}" data-sdr="${esc(r.receiver_id)}" aria-pressed="${!!selected}">` +
                 `<div class="sdr-top">` +
-                  `<span class="sdr-id"><i class="dot ${modeClass}"></i>${esc(r.receiver_id)}${r.is_virtual ? '<span class="virt-tag dark">virtual</span>' : ''}</span>` +
+                  `<span class="sdr-id"><i class="dot ${modeClass}"></i>${esc(r.receiver_id)}${r.is_virtual ? '<span class="virt-tag dark">virtual</span>' : ''}${r.state === 'faulted' ? '<span class="virt-tag dark" style="color:#f08a7a;border-color:rgba(240,138,122,0.45)">faulted</span>' : ''}</span>` +
                   `<span class="sdr-hw" title="${esc((r.node_id || '') + ' · ' + (r.tuner_model || ''))}">${esc(r.node_id || r.tuner_model || 'RTL-SDR')}</span>` +
                 `</div>` +
                 (antLine ? `<div class="sdr-ant" title="${esc(antLine)}">${esc(antLine)}</div>` : '') +
                 `<div class="sdr-meta">` +
-                  `<strong>${centerHz ? (centerHz / 1e6).toFixed(2) + ' MHz' : 'idle'}</strong>` +
+                  `<strong>${centerHz ? (centerHz / 1e6).toFixed(3) + ' MHz' : 'idle'}</strong>` +
                   `<span>${st.gain_db != null ? fmtNum(st.gain_db, 1) + ' dB' : '—'} · ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'} · <span class="${r.clip_alarm ? 'clip-warn' : ''}">${fmtNum(st.adc_clip_pct ?? 0, 1)}% clip</span></span>` +
                 `</div>` +
                 `<div class="span-wrap">` +
@@ -1615,7 +2721,8 @@
               : feeders.length
               ? `${cov}% · ${ws.plan.status}`
               : ws.plan?.status || w.status;
-            const targets = (w.spec.targets || []).slice(0, 3).map(t => (t.freq_hz / 1e6).toFixed(1)).join(' · ');
+            // WEB-BUG-11: Display 3-decimal MHz frequencies on mission cards (e.g. 146.520 · 146.940 MHz).
+            const targets = (w.spec.targets || []).slice(0, 3).map(t => (t.freq_hz / 1e6).toFixed(3)).join(' · ');
             const freqSummary = targets ? `${targets} MHz${(w.spec.targets || []).length > 3 ? ` +${w.spec.targets.length - 3}` : ''}` : w.spec.band || 'multi-band';
             const selected = state.topoFocus?.kind === 'mission' && state.topoFocus.id === w.id;
             const dimmed = state.topoFocus && !cardRelated('mission', w.id, routes);
@@ -1635,9 +2742,9 @@
     const nodes = [...(fleet.nodes || [])].sort((a, b) => a.node_id.localeCompare(b.node_id));
     const onlineNodes = nodes.filter(n => n.connected).length;
     const anyHold = receivers.some(r => r.state === 'hold' || r.state === 'cover');
-    const onlineCount = receivers.filter(r => r.connected).length;
+    const onlineCount = receivers.filter(r => r.connected && r.state !== 'faulted').length;
     const headline = receivers
-      .filter(r => r.connected && (r.assignment || r.cover))
+      .filter(r => r.connected && r.state !== 'faulted' && (r.assignment || r.cover))
       .map(r => {
         const w = watches.find(x => x.watch.id === (r.cover?.watch_id || r.assignment?.watch_id));
         const cf = r.status?.center_freq_hz ? `${(r.status.center_freq_hz / 1e6).toFixed(2)} MHz` : '';
@@ -1645,6 +2752,7 @@
       })
       .join(' · ') || 'Waiting for receiver assignments';
 
+    // WEB-BUG-11: Honest node count (0 online · 0 nodes, never 1 node when 0).
     const mapHtml =
       `<div class="topo-shell">` +
         `<div class="topo-top">` +
@@ -1654,7 +2762,7 @@
             : `<span class="sub mono" style="color:var(--canvas-dim)">${esc(fmtClockSec(Date.now()))}</span>`) +
         `</div>` +
         `<div class="topo-stage">` +
-          `<div class="topo-cols-head"><span>Receivers (${onlineCount} online · ${onlineNodes || 1} ${onlineNodes === 1 ? 'node' : 'nodes'})</span><span></span><span>Missions (${activeMissionCount} active)</span></div>` +
+          `<div class="topo-cols-head"><span>Receivers (${onlineCount} online · ${onlineNodes} ${onlineNodes === 1 ? 'node' : 'nodes'})</span><span></span><span>Missions (${activeMissionCount} active)</span></div>` +
           `<div class="topo-grid" id="topo-grid">` +
             `<svg class="topo-svg" id="topo-svg" aria-hidden="true"></svg>` +
             `<div class="col-sdr">${sdrCards}</div>` +
@@ -1684,8 +2792,8 @@
             esc(r.node_id || '—'),
             esc(r.tuner_model),
             esc([r.antenna_desc, receiverTopMerits(r)].filter(Boolean).join(' · ') || '—'),
-            esc(`${st.center_freq_hz ? fmtMHz(st.center_freq_hz, 2) : '—'} / ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'}`),
-            `<span class="badge-inline ${r.state === 'hold' || r.state === 'cover' ? 'hold' : ''}">${esc(r.state)}</span>`,
+            esc(`${st.center_freq_hz ? fmtMHz(st.center_freq_hz, 3) : '—'} / ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'}`),
+            `<span class="badge-inline ${r.state === 'hold' || r.state === 'cover' ? 'hold' : r.state === 'faulted' || !r.connected ? 'blocked' : ''}">${esc(r.state)}</span>`,
             esc(w ? w.watch.name : 'idle'),
           ];
         })
@@ -1721,29 +2829,20 @@
       .map(t => [esc(t.name), esc(t.kind), esc(`${t.webhook_target} · HMAC-SHA256${t.reflex_capture ? ' · reflex' : ''}`)]);
 
     const dirRows = [];
+    let dirVerifiedCount = 0;
     for (const prof of state.directory) {
       for (const ch of (prof.channels || [])) {
         const hay = [prof.name, ch.label, fmtMHz(ch.freq_hz), ch.mode].join(' ').toLowerCase();
         if (q && !hay.includes(q)) continue;
+        if (ch.verified_at) dirVerifiedCount++;
         dirRows.push([
           esc(`${prof.name} · ${ch.label || ''}`.trim()),
-          esc(`${fmtMHz(ch.freq_hz)} · ${String(ch.mode).toUpperCase()}`),
+          esc(`${fmtMHz(ch.freq_hz)} · ${fmtMode(ch.mode)}`),
           esc(ch.last_heard_snr_db != null ? `+${fmtNum(ch.last_heard_snr_db, 1)} dB` : '—'),
-          esc(ch.verified_at ? fmtClock(ch.verified_at) : 'unverified'),
+          esc(ch.verified_at ? fmtDateClock(ch.verified_at) : 'unverified'),
         ]);
       }
     }
-
-    const diffRows = (state.baselineDiff || [])
-      .filter(a => !q || [a.band, fmtMHz(a.freq_hz), a.status].join(' ').toLowerCase().includes(q))
-      .slice(0, 10)
-      .map(a => [
-        esc(a.band || 'rf'),
-        esc(fmtMHz(a.freq_hz)),
-        `<span class="badge-inline ${a.status === 'new_emitter' ? 'hold' : ''}">${esc(a.status.replace('_', ' '))}</span>`,
-        esc(`${fmtNum(a.recent_occ_pct, 1)}% (base ${fmtNum(a.baseline_occ_pct, 1)}%)`),
-        esc(a.delta_p95_db != null ? `${a.delta_p95_db >= 0 ? '+' : ''}${fmtNum(a.delta_p95_db, 1)} dB` : '—'),
-      ]);
 
     const auditRows = (state.audit || [])
       .filter(e => !q || [e.tool_name, e.args_summary, e.outcome].join(' ').toLowerCase().includes(q))
@@ -1755,9 +2854,12 @@
         `<span class="badge-inline ${e.ok ? '' : 'blocked'}">${esc(e.ok ? e.outcome : 'Blocked / Err: ' + e.outcome)}</span>`,
       ]);
 
-    const bands = ['all', 'airband', 'noaa', 'fm', '2m', '70cm', 'ism433', 'ism915', 'marine', 'adsb'];
+    const bands = ['all', 'airband', 'noaa', 'fm', '2m', '70cm', 'ism433', 'ism915', 'marine', 'adsb', 'hf'];
     const bandBtns = bands
       .map(b => `<button type="button" class="${state.heatmapBand === b ? 'on' : ''}" data-hband="${b}">${b}</button>`)
+      .join('');
+    const layerBtns = HEATMAP_LAYERS
+      .map(l => `<button type="button" class="${state.heatmapLayer === l.key ? 'on' : ''}" data-hlayer="${l.key}">${l.label}</button>`)
       .join('');
 
     $('#fleet').innerHTML =
@@ -1775,11 +2877,15 @@
       `<div class="fleet-tables">` +
         renderSection(
           'Spectrum occupancy & baseline anomalies',
-          `<div class="heatmap-bar"><span class="sub">Live PSD waterfall</span><div class="seg small">${bandBtns}</div></div>` +
-          `<canvas class="heatmap-canvas" id="fleet-heatmap" width="960" height="140"></canvas>` +
-          (diffRows.length
-            ? renderTable(['Band', 'Frequency', 'Status', 'Occupancy', 'Δ p95'], diffRows)
-            : '<p class="sub" style="margin-top:10px">No elevated occupancy deltas over baseline yet.</p>')
+          `<div class="heatmap-bar">` +
+            `<div class="heatmap-controls">` +
+              `<span class="sub">Live PSD waterfall</span>` +
+              `<div class="seg small" role="group" aria-label="PSD layer">${layerBtns}</div>` +
+            `</div>` +
+            `<div class="seg small" role="group" aria-label="Spectrum band">${bandBtns}</div>` +
+          `</div>` +
+          `<canvas class="heatmap-canvas" id="fleet-heatmap" width="960" height="150"></canvas>` +
+          `<div id="baseline-diff-wrap">${renderBaselineDiffHtml(state.baselineDiffReport, q)}</div>`
         ) +
         renderSection(
           'Edge nodes (local & remote)',
@@ -1789,7 +2895,7 @@
         ) +
         `<div class="fleet-two">` +
           renderSection(
-            'Watches & triggers',
+            'Triggers',
             triggerRows.length
               ? renderTable(['Trigger', 'Kind', 'Allowlisted webhook'], triggerRows)
               : '<p class="empty">No triggers registered.</p>'
@@ -1797,8 +2903,9 @@
           renderSection(
             'RF directory',
             dirRows.length
-              ? renderTable(['Entry', 'Channel', 'Verified SNR', 'Last verified'], dirRows.slice(0, 14))
-              : '<p class="empty">No directory profiles populated.</p>'
+              ? `<div class="dir-scroll">${renderTable(['Entry', 'Channel', 'Verified SNR', 'Last verified'], dirRows)}</div>`
+              : '<p class="empty">No directory profiles populated.</p>',
+            dirRows.length ? `<span class="sub">${dirVerifiedCount}/${dirRows.length} verified</span>` : ''
           ) +
         `</div>` +
         renderSection(
@@ -1836,11 +2943,20 @@
         renderFleet();
       };
     }
+    all('[data-hlayer]').forEach(b => {
+      b.onclick = () => {
+        state.heatmapLayer = b.dataset.hlayer;
+        all('[data-hlayer]').forEach(x => x.classList.toggle('on', x === b));
+        const hmCanvas = $('#fleet-heatmap');
+        if (hmCanvas) drawPsdWaterfall(hmCanvas, state.heatmapTiles, null, state.heatmapLayer);
+      };
+    });
     all('[data-hband]').forEach(b => {
       b.onclick = () => {
         state.heatmapBand = b.dataset.hband;
         all('[data-hband]').forEach(x => x.classList.toggle('on', x === b));
         loadHeatmap(state.heatmapBand);
+        loadBaselineDiffOnly();
       };
     });
 
@@ -1857,7 +2973,7 @@
     const hmCanvas = $('#fleet-heatmap');
     if (hmCanvas) {
       if (state.heatmapTiles.length) {
-        drawPsdWaterfall(hmCanvas, state.heatmapTiles, null);
+        drawPsdWaterfall(hmCanvas, state.heatmapTiles, null, state.heatmapLayer);
       } else {
         loadHeatmap(state.heatmapBand);
       }
@@ -1869,6 +2985,11 @@
     all('nav button').forEach((b, i) => {
       b.classList.toggle('on', i === state.mode);
       b.setAttribute('aria-selected', String(i === state.mode));
+    });
+    all('#source-filter button').forEach(b => {
+      const on = b.dataset.source === state.source;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', String(on));
     });
     $('#observer').hidden = state.mode !== 0;
     $('#fleet').hidden = state.mode !== 1;
@@ -1884,6 +3005,7 @@
         state.toIso = '';
         state.bundleFilter = '';
         state.brush = null;
+        state.unfilteredSightings = [];
         renderControls();
         loadSightings();
         if (state.mode === 1) loadHeatmap(state.heatmapBand);
@@ -1906,7 +3028,10 @@
     all('nav button').forEach((b, i) => {
       b.onclick = () => {
         state.mode = i;
-        if (state.mode === 1) stopAudio();
+        if (state.mode === 1) {
+          stopAudio();
+          disconnectWaveObserver();
+        }
         renderControls();
         if (state.mode === 0) {
           renderHist();
@@ -1915,23 +3040,43 @@
           state.fleetDigest = '';
           renderFleet();
           loadHeatmap(state.heatmapBand);
+          loadBaselineDiffOnly();
         }
       };
     });
 
-    all('#hw-filter button').forEach(b => {
+    all('#source-filter button').forEach(b => {
       b.onclick = () => {
-        state.hwOnly = b.dataset.hw === 'hw';
-        all('#hw-filter button').forEach(x => x.classList.toggle('on', x === b));
-        renderHist();
-        renderTimeline(false);
+        const next = normalizeSource(b.dataset.source);
+        if (!next || next === state.source) return;
+        state.source = next;
+        state.unfilteredSightings = [];
+        state.heatmapTiles = [];
+        renderControls();
+        loadSightings();
+        loadFleet(true);
+        if (state.mode === 1) {
+          loadHeatmap(state.heatmapBand);
+        }
       };
     });
 
     $('#search-input').oninput = e => {
       state.q = e.target.value.trim();
-      if (state.mode === 0) renderTimeline(false);
-      else renderFleet();
+      if (state.mode === 0) {
+        if (!state.q && state.unfilteredSightings.length) {
+          state.sightings = state.unfilteredSightings;
+          state.loadedQuery = '';
+          renderHist();
+        }
+        renderTimeline(false);
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => {
+          loadSightings();
+        }, 260);
+      } else {
+        renderFleet();
+      }
     };
 
     document.addEventListener('keydown', e => {
@@ -1958,7 +3103,7 @@
       }
     });
 
-    // Histogram drag-to-brush using frozen axis bounds from the last renderHist().
+    // WEB-BUG-7: Freeze axis bounds during pointer-drag brushing so the time axis never drifts mid-drag.
     let dragStart = null;
     const histPos = e => {
       const box = $('#hist').getBoundingClientRect();
@@ -1966,6 +3111,7 @@
       return state.histBaseMs + frac * state.histSpanMs;
     };
     $('#hist').onpointerdown = e => {
+      state.isBrushing = true;
       dragStart = histPos(e);
       e.target.closest('svg').setPointerCapture(e.pointerId);
     };
@@ -1981,11 +3127,15 @@
         const p = histPos(e);
         state.brush = Math.abs(p - dragStart) < state.histSpanMs / 100 ? null : [dragStart, p].sort((a, b) => a - b);
         dragStart = null;
+        state.isBrushing = false;
         renderHist();
         renderTimeline(false);
       }
     };
-    $('#hist').onpointercancel = () => { dragStart = null; };
+    $('#hist').onpointercancel = () => {
+      dragStart = null;
+      state.isBrushing = false;
+    };
     $('#reset-brush').onclick = () => {
       const hadDeepLink = !!(state.fromIso || state.toIso || state.bandFilter || state.receiverFilter || state.bundleFilter);
       state.brush = null;
@@ -1994,9 +3144,13 @@
       state.bandFilter = '';
       state.receiverFilter = '';
       state.bundleFilter = '';
-      renderHist();
-      if (hadDeepLink) loadSightings();
-      else renderTimeline(false);
+      if (hadDeepLink) {
+        state.unfilteredSightings = [];
+        loadSightings();
+      } else {
+        renderHist();
+        renderTimeline(false);
+      }
     };
   }
 
@@ -2031,12 +3185,21 @@
     const band = (qs.get('band') || '').trim();
     if (band && band !== 'all') {
       state.bandFilter = band;
-      state.heatmapBand = band;
+      state.heatmapBand = normalizeBand(band) || band;
     }
     const receiverId = (qs.get('receiver_id') || '').trim();
     if (receiverId) state.receiverFilter = receiverId;
     const bundleId = (qs.get('reflex_bundle_id') || '').trim();
     if (bundleId) state.bundleFilter = bundleId;
+
+    // Source provenance: explicit ?source= always wins; default to 'physical',
+    // except deep links targeting a specific bundle or virtual receiver default to 'all'.
+    const srcParam = normalizeSource(qs.get('source'));
+    if (srcParam) {
+      state.source = srcParam;
+    } else if (bundleId || (receiverId && isVirtualReceiver(receiverId))) {
+      state.source = 'all';
+    }
 
     const q = (qs.get('q') || qs.get('callsign') || '').trim();
     if (q) {
@@ -2057,7 +3220,6 @@
       const ageMins = Math.max(1, (Date.now() - fromMs) / 60000);
       const fit = RANGES.find(r => r.mins >= ageMins) || RANGES[RANGES.length - 1];
       state.rangeKey = fit.key;
-      state.brush = [fromMs, Number.isFinite(toMs) && toMs > fromMs ? toMs : Date.now()];
     }
   }
 
@@ -2071,6 +3233,11 @@
   });
   setInterval(() => {
     loadFleet(false);
-    if (!state.brush && !isAudioPlaying()) loadSightings();
+    if (state.mode === 1) {
+      // WEB-BUG-10: Keep live waterfall refreshed during the 15s poll while on Tab 2.
+      loadHeatmap(state.heatmapBand);
+    } else if (!state.brush && !state.isBrushing && !isAudioPlaying()) {
+      loadSightings();
+    }
   }, 15_000);
 })();

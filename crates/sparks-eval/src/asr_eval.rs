@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sparks_proto::{sanitize_adsb_callsign, verbalize_callsign};
 
@@ -321,6 +321,11 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedWav> {
             .map(|s| s.map(f64::from))
             .collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
+            ensure!(
+                matches!(spec.bits_per_sample, 8 | 16 | 24 | 32),
+                "unsupported PCM bit depth {}",
+                spec.bits_per_sample
+            );
             let scale = (1u64 << (spec.bits_per_sample - 1)) as f64;
             reader
                 .samples::<i32>()
@@ -648,6 +653,32 @@ pub struct VariantReport {
     pub results: Vec<ClipResult>,
 }
 
+impl VariantReport {
+    pub fn check_thresholds(&self, max_wer: f64, max_hallucination_rate: f64) -> Result<()> {
+        ensure!(
+            self.wer_pct.is_some() || self.noise_halluc_pct.is_some(),
+            "manifest provides neither reference words nor noise clips to score"
+        );
+        for (name, measured, limit) in [
+            ("WER", self.wer_pct, max_wer),
+            (
+                "noise hallucination rate",
+                self.noise_halluc_pct,
+                max_hallucination_rate,
+            ),
+        ] {
+            if let Some(pct) = measured {
+                ensure!(
+                    pct / 100.0 <= limit,
+                    "{name} {pct:.2}% exceeds {:.2}%",
+                    limit * 100.0
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn score_clip(
     entry: &ManifestEntry,
     hypothesis: String,
@@ -973,6 +1004,15 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_pcm_depth_is_an_error() {
+        let mut wav = Vec::from(*b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0");
+        for depth in [0u16, 12, 65] {
+            wav[34..36].copy_from_slice(&depth.to_le_bytes());
+            assert!(decode_wav(&wav).is_err());
+        }
+    }
+
+    #[test]
     fn manifest_parses_with_defaults_and_relative_paths() {
         let text = concat!(
             r#"{"id":"atco2_001","wav":"clips/atco2_001.wav","reference":"lufthansa five two alpha climb","callsigns":["DLH52A"],"spoken_callsigns":["lufthansa five two alpha"],"band":"airband","is_noise":false}"#,
@@ -1082,6 +1122,14 @@ mod tests {
         ];
         let r = aggregate(Variant::Raw, results);
         assert_eq!(r.clips, 3);
+        assert!(r.check_thresholds(0.25, 0.5).is_ok());
+        assert!(r.check_thresholds(0.24, 0.5).is_err());
+        assert!(r.check_thresholds(0.25, 0.49).is_err());
+        assert!(
+            aggregate(Variant::Raw, vec![])
+                .check_thresholds(0.75, 0.25)
+                .is_err()
+        );
         assert!((r.wer_pct.unwrap() - 100.0 / 4.0).abs() < 1e-9);
         assert_eq!(r.callsign_recall_pct, Some(100.0));
         assert_eq!(r.noise_halluc_pct, Some(50.0));

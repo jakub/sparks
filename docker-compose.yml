@@ -1,9 +1,17 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   postgres:
+    logging: *logging
+    mem_limit: 1g
     image: postgres:17-alpine
     environment:
       POSTGRES_USER: sparks
-      POSTGRES_PASSWORD: sparks-dev-password
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-sparks-dev-password}"
       POSTGRES_DB: sparks
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sparks -d sparks"]
@@ -14,6 +22,8 @@ services:
       - pgdata:/var/lib/postgresql/data
 
   sparks-asr:
+    logging: *logging
+    mem_limit: 2g
     build:
       context: .
       dockerfile: docker/Dockerfile.asr
@@ -21,20 +31,28 @@ services:
         WHISPER_BACKEND: "${SPARKS_WHISPER_BACKEND:-cpu}"
     environment:
       SPARKS_ASR_MODEL: "${SPARKS_ASR_MODEL:-ggml-small.en-q5_1.bin}"
+      SPARKS_ASR_MODEL_URL: "${SPARKS_ASR_MODEL_URL:-}"
+      SPARKS_ASR_MODEL_SHA256: "${SPARKS_ASR_MODEL_SHA256:-}"
+      SPARKS_VAD_MODEL: "${SPARKS_VAD_MODEL:-}"
+      SPARKS_VAD_MODEL_URL: "${SPARKS_VAD_MODEL_URL:-}"
+      SPARKS_VAD_MODEL_SHA256: "${SPARKS_VAD_MODEL_SHA256:-}"
       SPARKS_VAD_ENABLED: "${SPARKS_VAD_ENABLED:-true}"
       SPARKS_VAD_THRESHOLD: "${SPARKS_VAD_THRESHOLD:-0.45}"
       SPARKS_ASR_THREADS: "${SPARKS_ASR_THREADS:-4}"
     ports:
       - "127.0.0.1:8081:8081"
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8081/health || curl -sf http://127.0.0.1:8081/ >/dev/null"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/health"]
       interval: 5s
       timeout: 3s
       retries: 40
+      start_period: 180s
     volumes:
       - asr_models:/models
 
   sparks-core:
+    logging: *logging
+    mem_limit: 1g
     build:
       context: .
       dockerfile: docker/Dockerfile.core
@@ -42,10 +60,11 @@ services:
       postgres:
         condition: service_healthy
       sparks-asr:
-        condition: service_started
+        condition: service_healthy
     environment:
-      RUST_LOG: info,sparks_core=debug
-      DATABASE_URL: postgres://sparks:sparks-dev-password@postgres:5432/sparks
+      RUST_LOG: "${RUST_LOG:-info}"
+      DATABASE_URL: postgres://sparks@postgres:5432/sparks
+      PGPASSWORD: "${POSTGRES_PASSWORD:-sparks-dev-password}"
       SPARKS_HTTP_ADDR: 0.0.0.0:8080
       SPARKS_GRPC_ADDR: 0.0.0.0:50051
       SPARKS_BLOB_DIR: /data/blobs
@@ -54,9 +73,15 @@ services:
       SPARKS_ASR_URL: http://sparks-asr:8081
       SPARKS_BOOTSTRAP_PROFILE: "${SPARKS_BOOTSTRAP_PROFILE:-none}"
       SPARKS_HOP_DWELL_SECS: "${SPARKS_HOP_DWELL_SECS:-5}"
+      SPARKS_ALLOW_UNAUTHENTICATED_MCP: "${SPARKS_ALLOW_UNAUTHENTICATED_MCP:-true}"
       SPARKS_MCP_TOKEN: "${SPARKS_MCP_TOKEN:-}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
-      SPARKS_WEBHOOK_TARGETS: '{"local-sink":{"url":"http://127.0.0.1:8080/api/v1/webhooks/local-sink","secret":"sparks-demo-hmac-secret"}}'
+      SPARKS_WEBHOOK_SECRET: "${SPARKS_WEBHOOK_SECRET:-sparks-demo-hmac-secret}"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     ports:
       - "${SPARKS_HTTP_BIND:-127.0.0.1}:8080:8080"
       - "${SPARKS_GRPC_BIND:-127.0.0.1}:50051:50051"
@@ -64,13 +89,15 @@ services:
       - blobs:/data/blobs
 
   sparks-node:
+    logging: *logging
+    mem_limit: 1g
     build:
       context: .
       dockerfile: docker/Dockerfile.node
     depends_on:
       - sparks-core
     environment:
-      RUST_LOG: info,sparks_node=debug
+      RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
     command:
       - run

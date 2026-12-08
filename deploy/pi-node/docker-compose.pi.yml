@@ -6,8 +6,16 @@
 #   2. Edit receivers.pi.json with your dongle's EEPROM serial and roof antenna merits
 #   3. Export RTLSDR_GID, SPARKS_CORE_URL, and SPARKS_NODE_TOKEN, then run:
 #        RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) docker compose -f docker-compose.pi.yml up -d --build
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   sparks-node:
+    logging: *logging
+    mem_limit: 1g
     build:
       context: ../..
       dockerfile: docker/Dockerfile.node
@@ -18,7 +26,7 @@ services:
     device_cgroup_rules:
       - "c 189:* rwm"
     environment:
-      RUST_LOG: "${RUST_LOG:-info,sparks_node=debug}"
+      RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_CORE_URL: "${SPARKS_CORE_URL:?Set SPARKS_CORE_URL, e.g. http://100.x.y.z:50051 or http://192.168.1.50:50051}"
       SPARKS_NODE_ID: "${SPARKS_NODE_ID:-node-phx-roof-pi}"
       SPARKS_SITE_TAG: "${SPARKS_SITE_TAG:-PHX}"

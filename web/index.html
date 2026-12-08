@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SPARKS · RF Observatory</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='5' fill='%23132024'/%3E%3Cpath d='M2 15h3l3-8 4 16 4-20 4 17 3-7h3' fill='none' stroke='%234fd1a5' stroke-width='2.6' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="style.css">
-<script src="app.js" defer></script>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
 </head>
 <body>
 <header>
@@ -38,9 +38,11 @@
   <div class="line masthead">
     <h1 id="page-title">Sightings</h1>
     <div class="mast-right">
-      <div class="seg small" id="hw-filter" hidden role="group" aria-label="Receiver filter">
-        <button type="button" class="on" data-hw="all">All receivers</button>
-        <button type="button" data-hw="hw">Hardware only</button>
+      <div class="seg small" id="source-filter" role="group" aria-label="Source provenance filter">
+        <button type="button" class="on" data-source="physical">Physical</button>
+        <button type="button" data-source="virtual">Sim</button>
+        <button type="button" data-source="replay">Replay</button>
+        <button type="button" data-source="all">All</button>
       </div>
       <span class="stamp" id="masthead-stamp">Phoenix, AZ &nbsp; / &nbsp; Live</span>
     </div>
@@ -58,6 +60,7 @@
         </div>
         <button type="button" id="reset-brush" hidden>Clear selection ×</button>
       </div>
+      <div class="active-filters" id="active-filters" hidden role="region" aria-label="Active filters"></div>
       <svg id="hist" role="img" aria-label="Sighting density across time"></svg>
       <div class="axis" id="ticks"></div>
     </div>

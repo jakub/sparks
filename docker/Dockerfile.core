@@ -9,7 +9,7 @@ COPY crates ./crates
 RUN cargo build --release -p sparks-core
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m sparks \
     && mkdir -p /data/blobs /app/web \
     && chown -R sparks:sparks /data /app
@@ -17,7 +17,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=builder /src/target/release/sparks-core /app/sparks-core
 COPY web /app/web
+COPY --chmod=755 docker/core-entrypoint.sh /app/core-entrypoint.sh
 
 USER sparks
 EXPOSE 8080 50051
-ENTRYPOINT ["/app/sparks-core"]
+ENTRYPOINT ["/app/core-entrypoint.sh", "/app/sparks-core"]

@@ -1,16 +1,23 @@
 FROM rust:1-bookworm AS native-deps
 WORKDIR /src
 
+ARG RTLSDR_BLOG_REV=67d4a4ed54e964be128a69c05bf95625a16c52d2
+ARG REDSEA_REV=b16943e17f6b954c87a70a35307691fc1bf5b735
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
       protobuf-compiler cmake git pkg-config libusb-1.0-0-dev \
       meson ninja-build g++ libliquid-dev libsndfile1-dev nlohmann-json3-dev \
     && rm -rf /var/lib/apt/lists/* \
-    && git clone --depth 1 https://github.com/rtlsdrblog/rtl-sdr-blog.git /tmp/rtl-sdr-blog \
+    && git init /tmp/rtl-sdr-blog \
+    && git -C /tmp/rtl-sdr-blog fetch --depth 1 https://github.com/rtlsdrblog/rtl-sdr-blog.git "$RTLSDR_BLOG_REV" \
+    && git -C /tmp/rtl-sdr-blog checkout --detach FETCH_HEAD \
     && cmake -S /tmp/rtl-sdr-blog -B /tmp/rtl-sdr-blog/build -DDETACH_KERNEL_DRIVER=ON -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
     && cmake --build /tmp/rtl-sdr-blog/build -j"$(nproc)" \
     && cmake --install /tmp/rtl-sdr-blog/build \
     && rm -rf /tmp/rtl-sdr-blog \
-    && git clone --depth 1 https://github.com/windytan/redsea.git /tmp/redsea \
+    && git init /tmp/redsea \
+    && git -C /tmp/redsea fetch --depth 1 https://github.com/windytan/redsea.git "$REDSEA_REV" \
+    && git -C /tmp/redsea checkout --detach FETCH_HEAD \
     && meson setup /tmp/redsea/build /tmp/redsea --prefix=/usr/local \
     && ninja -C /tmp/redsea/build \
     && ninja -C /tmp/redsea/build install \

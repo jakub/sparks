@@ -2,6 +2,8 @@ FROM debian:bookworm-slim AS builder
 
 ARG WHISPER_BACKEND=cpu
 
+ARG WHISPER_CPP_REV=45acbbae461c975622bdb6093176b6ddabd1b9ff
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential cmake git ca-certificates pkg-config \
     && if [ "$WHISPER_BACKEND" = "vulkan" ]; then \
@@ -9,7 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        fi \
     && rm -rf /var/lib/apt/lists/*
 
-RUN git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git /src/whisper.cpp
+RUN git init /src/whisper.cpp \
+    && git -C /src/whisper.cpp fetch --depth 1 https://github.com/ggml-org/whisper.cpp.git "$WHISPER_CPP_REV" \
+    && git -C /src/whisper.cpp checkout --detach FETCH_HEAD
 
 WORKDIR /src/whisper.cpp
 RUN EXTRA_FLAGS="" \

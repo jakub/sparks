@@ -17,17 +17,35 @@ THREADS="${SPARKS_ASR_THREADS:-4}"
 
 mkdir -p "$MODEL_DIR"
 
-download_if_missing() {
-  local dest="$1"
-  local url="$2"
-  if [ ! -f "$dest" ]; then
-    echo "Downloading $(basename "$dest") from $url ..."
-    curl -fSL --retry 3 --retry-delay 2 -o "${dest}.tmp" "$url"
-    mv "${dest}.tmp" "$dest"
+verify_model() (
+  local dest="$1" url="$2" digest="$3"
+  if [[ ! "$digest" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "a 64-digit sha256 is required for $(basename "$dest")" >&2
+    exit 1
   fi
-}
+  if [[ -f "$dest" ]]; then
+    printf '%s  %s\n' "$digest" "$dest" | sha256sum --check --status || {
+      echo "cached model checksum mismatch: $dest" >&2
+      exit 1
+    }
+    return
+  fi
+  local tmp
+  tmp=$(mktemp -- "$dest.XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  curl -fSL --retry 3 --retry-delay 2 -o "$tmp" "$url"
+  printf '%s  %s\n' "$digest" "$tmp" | sha256sum --check --status || {
+    echo "downloaded model checksum mismatch: $dest" >&2
+    exit 1
+  }
+  mv -- "$tmp" "$dest"
+)
 
-download_if_missing "${MODEL_DIR}/${MODEL_FILE}" "$MODEL_URL"
+model_digest="${SPARKS_ASR_MODEL_SHA256:-}"
+if [[ -z "$model_digest" && "$MODEL_FILE" == "ggml-small.en-q5_1.bin" ]]; then
+  model_digest=bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30
+fi
+verify_model "${MODEL_DIR}/${MODEL_FILE}" "$MODEL_URL" "$model_digest"
 
 ARGS=(
   --host "$HOST"
@@ -38,8 +56,13 @@ ARGS=(
 )
 
 if [ "$VAD_ENABLED" = "true" ]; then
-  download_if_missing "${MODEL_DIR}/${VAD_FILE}" "$VAD_URL"
-  if /app/whisper-server --help 2>&1 | grep -q -- "--vad-model"; then
+  vad_digest="${SPARKS_VAD_MODEL_SHA256:-}"
+  if [[ -z "$vad_digest" && "$VAD_FILE" == "ggml-silero-v5.1.2.bin" ]]; then
+    vad_digest=29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf
+  fi
+  verify_model "${MODEL_DIR}/${VAD_FILE}" "$VAD_URL" "$vad_digest"
+  help_out=$(/app/whisper-server --help 2>&1 || true)
+  if grep -q -- "--vad-model" <<<"$help_out"; then
     ARGS+=(--vad --vad-model "${MODEL_DIR}/${VAD_FILE}" --vad-threshold "$VAD_THRESHOLD" --vad-speech-pad-ms "$VAD_PAD_MS")
   else
     echo "Warning: whisper-server build does not expose --vad-model; running without built-in VAD"

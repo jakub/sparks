@@ -1,8 +1,11 @@
 mod agent_eval;
 mod asr_eval;
+mod fleet;
 mod live;
 mod offline;
 mod report;
+#[cfg(test)]
+mod test_http;
 
 use std::process::ExitCode;
 
@@ -42,6 +45,12 @@ struct Args {
     /// JSONL manifest of real recorded WAV clips for --suite asr.
     #[arg(long)]
     asr_manifest: Option<std::path::PathBuf>,
+    /// Maximum word errors per reference word (insertions can make WER exceed 1).
+    #[arg(long, default_value_t = 0.75)]
+    max_wer: f64,
+    /// Maximum fraction of noise clips that produce text.
+    #[arg(long, default_value_t = 0.25)]
+    max_hallucination_rate: f64,
     /// Run the raw / conditioned / conditioned+adsb_prompt ablation; pass
     /// --asr-ablation=false to run only the full pipeline variant.
     #[arg(
@@ -85,6 +94,31 @@ async fn main() -> ExitCode {
     }
 }
 
+fn validate_asr(
+    suite: Suite,
+    asr_url: Option<&str>,
+    manifest_supplied: bool,
+    max_wer: f64,
+    max_hallucination_rate: f64,
+) -> Result<()> {
+    if manifest_supplied && asr_url.is_none() {
+        bail!("--asr-url (or SPARKS_ASR_URL) and --asr-manifest must be supplied together");
+    }
+    anyhow::ensure!(
+        max_wer.is_finite() && max_wer >= 0.0,
+        "--max-wer must be finite and nonnegative"
+    );
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&max_hallucination_rate),
+        "--max-hallucination-rate must be between 0 and 1"
+    );
+    if suite == Suite::Asr && (asr_url.is_none() || !manifest_supplied) {
+        bail!("--suite asr needs --asr-url (or SPARKS_ASR_URL) and --asr-manifest");
+    }
+
+    Ok(())
+}
+
 async fn run() -> Result<bool> {
     let args = Args::parse();
     let suite = args.suite.unwrap_or(if args.grade_trace.is_some() {
@@ -111,9 +145,13 @@ async fn run() -> Result<bool> {
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty());
-    if suite == Suite::Asr && (asr_url.is_none() || args.asr_manifest.is_none()) {
-        bail!("--suite asr needs --asr-url (or SPARKS_ASR_URL) and --asr-manifest");
-    }
+    validate_asr(
+        suite,
+        asr_url,
+        args.asr_manifest.is_some(),
+        args.max_wer,
+        args.max_hallucination_rate,
+    )?;
 
     let mut sc = Scorecard::default();
     let mut asr_report = None;
@@ -155,7 +193,8 @@ async fn run() -> Result<bool> {
                         "asr",
                         &format!("asr.{}", v.variant.name()),
                         v.total_ms,
-                        Ok(outcome),
+                        v.check_thresholds(args.max_wer, args.max_hallucination_rate)
+                            .map(|()| outcome),
                     );
                 }
                 report.print_table();
@@ -205,4 +244,26 @@ async fn run() -> Result<bool> {
             .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(sc.all_passed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_asr_options_and_invalid_limits_are_errors() {
+        for suite in [Suite::All, Suite::Offline, Suite::Live, Suite::Agent] {
+            assert!(validate_asr(suite, Some("http://asr"), false, 0.75, 0.25).is_ok());
+            assert!(validate_asr(suite, None, true, 0.75, 0.25).is_err());
+        }
+        assert!(validate_asr(Suite::Asr, Some("http://asr"), false, 0.75, 0.25).is_err());
+        assert!(validate_asr(Suite::Asr, None, true, 0.75, 0.25).is_err());
+        for (wer, hallucinations) in [(f64::NAN, 0.0), (-0.1, 0.0), (1.2, 1.1)] {
+            assert!(
+                validate_asr(Suite::Asr, Some("http://asr"), true, wer, hallucinations).is_err()
+            );
+        }
+        assert!(validate_asr(Suite::All, None, false, 0.75, 0.25).is_ok());
+        assert!(validate_asr(Suite::Asr, None, false, 0.75, 0.25).is_err());
+    }
 }
