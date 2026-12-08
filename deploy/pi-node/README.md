@@ -4,14 +4,16 @@ SPARKS supports any number of local and remote `sparks-node` instances dialing o
 
 ## 1. Enable Remote Node Access on Your Core Host
 
-On the workstation/server running `sparks-core`, set a shared bearer token and bind port `50051` to LAN/Tailscale (instead of `127.0.0.1`):
+On the workstation/server running `sparks-core`, set a shared bearer token and bind port `50051` to your Tailscale IP (recommended, since Tailscale encrypts the gRPC transport end-to-end and avoids exposing port `50051` to untrusted LANs):
 
 ```bash
-export SPARKS_GRPC_BIND=0.0.0.0           # or your Tailscale IP, e.g. 100.x.y.z
+export SPARKS_GRPC_BIND=100.x.y.z         # preferred: Tailscale IP (or LAN IP / 0.0.0.0 on trusted LAN)
 export SPARKS_NODE_TOKEN="$(openssl rand -hex 24)"
 RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
   docker compose -f docker-compose.yml -f docker-compose.hw.yml up -d
 ```
+
+> **Note:** Always set `SPARKS_NODE_TOKEN` whenever binding `50051` off `127.0.0.1`. Because gRPC uses plaintext HTTP/2 on the wire, run remote nodes over Tailscale / WireGuard or a trusted LAN.
 
 ## 2. One-Time Raspberry Pi USB Setup
 
