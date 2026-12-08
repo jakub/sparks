@@ -169,6 +169,17 @@ fn voice_event(
     })
 }
 
+fn tag_replay_packet(mut p: pb::DecodedPacketEvent) -> pb::DecodedPacketEvent {
+    if let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(&p.payload_json) {
+        obj.insert(
+            "source".into(),
+            serde_json::Value::String("corpus_replay".into()),
+        );
+        p.payload_json = serde_json::Value::Object(obj).to_string();
+    }
+    p
+}
+
 fn psd_item(
     summary: PsdSummary,
     entry: &CaptureEntry,
@@ -255,12 +266,14 @@ pub fn replay_capture(
                 out.extend(
                     rds.drain(wall(k))
                         .into_iter()
+                        .map(tag_replay_packet)
                         .map(pb::telemetry_item::Item::DecodedPacket),
                 );
             }
             out.extend(
                 rds.finish(CHILD_FINISH, wall(chunks.len()))
                     .into_iter()
+                    .map(tag_replay_packet)
                     .map(pb::telemetry_item::Item::DecodedPacket),
             );
         }
@@ -278,12 +291,14 @@ pub fn replay_capture(
                 out.extend(
                     ism.drain(wall(k))
                         .into_iter()
+                        .map(tag_replay_packet)
                         .map(pb::telemetry_item::Item::DecodedPacket),
                 );
             }
             out.extend(
                 ism.finish(CHILD_FINISH, wall(chunks.len()))
                     .into_iter()
+                    .map(tag_replay_packet)
                     .map(pb::telemetry_item::Item::DecodedPacket),
             );
         }
@@ -598,5 +613,22 @@ mod tests {
             .collect();
         assert!(!adsb.is_empty());
         assert!(adsb.iter().all(|a| a.icao_hex == "40621D" && a.lat != 0.0));
+    }
+
+    #[test]
+    fn tag_replay_packet_marks_json_objects_and_leaves_non_objects_untouched() {
+        let tagged = tag_replay_packet(pb::DecodedPacketEvent {
+            payload_json: r#"{"pi":"0x54A8","ps":"KJZZ"}"#.into(),
+            ..Default::default()
+        });
+        let val: serde_json::Value = serde_json::from_str(&tagged.payload_json).unwrap();
+        assert_eq!(val["source"], "corpus_replay");
+        assert_eq!(val["ps"], "KJZZ");
+
+        let non_obj = tag_replay_packet(pb::DecodedPacketEvent {
+            payload_json: "raw".into(),
+            ..Default::default()
+        });
+        assert_eq!(non_obj.payload_json, "raw");
     }
 }

@@ -671,6 +671,8 @@ pub struct BaselineDiffQuery<'a> {
     pub baseline_from: DateTime<Utc>,
     pub min_delta_occ_pct: f32,
     pub min_delta_db: f32,
+    pub min_baseline_tiles: usize,
+    pub require_mature: bool,
     pub limit: usize,
 }
 
@@ -1130,10 +1132,11 @@ impl Storage {
         site_tag: Option<&str>,
     ) -> Result<u64> {
         let res = sqlx::query(
-            "UPDATE directory_channels c SET verified_at = now(), last_heard_snr_db = $2 \
+            "UPDATE directory_channels c SET verified_at = now(), \
+             last_heard_snr_db = COALESCE($2, c.last_heard_snr_db) \
              FROM directory_profiles p WHERE p.name = c.profile_name \
              AND abs(c.freq_hz - $1) <= greatest(c.bw_hz / 2, 2500) \
-             AND ($3::text IS NULL OR p.site_tag IS NULL OR p.site_tag = $3)",
+             AND ($3::text IS NULL OR p.site_tag IS NULL OR lower(p.site_tag) = lower($3))",
         )
         .bind(freq_hz)
         .bind(snr_db)
@@ -1376,21 +1379,98 @@ impl Storage {
         .await?)
     }
 
+    async fn baseline_window_stats(
+        &self,
+        band: Option<&str>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<(i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT count(*)::bigint, min(ts), max(ts) FROM spectrum_bins WHERE ts >= ",
+        );
+        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        if let Some(band) = band.filter(|b| !b.is_empty() && *b != "all") {
+            qb.push(" AND band = ").push_bind(band.to_string());
+        }
+        Ok(qb.build_query_as().fetch_one(&self.pool).await?)
+    }
+
+    async fn baseline_sample(
+        &self,
+        band: Option<&str>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        total_tiles: i64,
+        limit: i64,
+    ) -> Result<Vec<SpectrumTile>> {
+        let limit = limit.clamp(1, 5_000);
+        if total_tiles <= limit {
+            return self.heatmap_recent(band, from, to, limit).await;
+        }
+        // Aim slightly below `limit` so the hash sample spans the entire baseline window
+        // without truncating the oldest tail and without aliasing periodic multi-receiver cycles.
+        let target = ((limit * 9) / 10).max(1);
+        let stride = ((total_tiles + target - 1) / target).max(1);
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, \
+                    observed_secs, gain_db, p50_db_x10, p95_db_x10, max_db_x10, occ_pct \
+             FROM spectrum_bins WHERE ts >= ",
+        );
+        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        if let Some(band) = band.filter(|b| !b.is_empty() && *b != "all") {
+            qb.push(" AND band = ").push_bind(band.to_string());
+        }
+        qb.push(
+            " AND abs(hashtext(ts::text || '|' || receiver_id || '|' || center_freq_hz::text)::bigint) % ",
+        )
+        .push_bind(stride)
+        .push(" = 0 ORDER BY ts DESC LIMIT ")
+        .push_bind(limit);
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
     pub async fn baseline_diff(
         &self,
         q: &BaselineDiffQuery<'_>,
-    ) -> Result<Vec<crate::spectrogram::BaselineAnomaly>> {
+    ) -> Result<crate::spectrogram::BaselineDiffReport> {
+        let (total_baseline, min_ts, max_ts) = self
+            .baseline_window_stats(q.band, q.baseline_from, q.recent_from)
+            .await?;
+        let total_baseline_usize = usize::try_from(total_baseline.max(0)).unwrap_or(usize::MAX);
+        let span_hours = match (min_ts, max_ts) {
+            (Some(lo), Some(hi)) => {
+                let span_secs = (hi - lo).num_seconds().max(0) as f64;
+                ((span_secs / 3600.0) * 100.0).round() / 100.0
+            }
+            _ => 0.0,
+        };
+        let requested_hours =
+            (q.recent_from - q.baseline_from).num_seconds().max(0) as f64 / 3600.0;
         let recent = self
             .heatmap_recent(q.band, q.recent_from, q.recent_to, 2_500)
             .await?;
-        let baseline = self
-            .heatmap_recent(q.band, q.baseline_from, q.recent_from, 5_000)
-            .await?;
-        Ok(crate::spectrogram::compute_baseline_diff(
+        let baseline = if total_baseline > 0 {
+            self.baseline_sample(
+                q.band,
+                q.baseline_from,
+                q.recent_from,
+                total_baseline,
+                5_000,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        Ok(crate::spectrogram::compute_baseline_diff_report(
             &recent,
             &baseline,
+            Some(total_baseline_usize),
+            Some(span_hours),
+            requested_hours,
             q.min_delta_occ_pct,
             q.min_delta_db,
+            q.min_baseline_tiles,
+            q.require_mature,
             q.limit.clamp(1, 200),
         ))
     }

@@ -1289,7 +1289,7 @@ async fn query_baseline_diff(state: &AppState, args: &Value) -> ToolResult {
     let band = args_str(args, "band");
     let recent_from = now - Duration::minutes(recent_minutes);
     let baseline_from = recent_from - Duration::hours(baseline_hours);
-    let anomalies = state
+    let report = state
         .storage
         .baseline_diff(&crate::storage::BaselineDiffQuery {
             band,
@@ -1298,18 +1298,28 @@ async fn query_baseline_diff(state: &AppState, args: &Value) -> ToolResult {
             baseline_from,
             min_delta_occ_pct: 10.0,
             min_delta_db: 6.0,
+            min_baseline_tiles: crate::spectrogram::DEFAULT_MIN_BASELINE_BIN_TILES,
+            require_mature: true,
             limit,
         })
         .await?;
-    Ok(ToolOutput::json(json!({
+    let mut body = json!({
         "view": "baseline_diff",
         "band": band,
         "recent_from": recent_from,
         "recent_to": now,
         "baseline_from": baseline_from,
-        "count": anomalies.len(),
-        "anomalies": anomalies,
-    })))
+        "recent_tiles": report.recent_tiles,
+        "baseline_tiles": report.baseline_tiles,
+        "baseline_span_hours": report.baseline_span_hours,
+        "baseline_mature": report.baseline_mature,
+        "count": report.anomalies.len(),
+        "anomalies": report.anomalies,
+    });
+    if let Some(note) = report.note {
+        body["note"] = Value::String(note);
+    }
+    Ok(ToolOutput::json(body))
 }
 
 async fn record_judgment(state: &AppState, args: &Value) -> ToolResult {

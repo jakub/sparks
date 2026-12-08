@@ -655,7 +655,8 @@ pub(crate) fn capture_scene(req: &pb::CaptureRequest) -> anyhow::Result<Captured
     let heard = SCENES
         .iter()
         .flat_map(|scene| scene.stations.iter())
-        .find(|s| s.freq_hz.abs_diff(req.freq_hz) <= half_bw)
+        .filter(|s| s.freq_hz.abs_diff(req.freq_hz) <= half_bw)
+        .min_by_key(|s| s.freq_hz.abs_diff(req.freq_hz))
         .copied();
 
     let mut iq = VirtualIq::new(rate, req.freq_hz ^ 0xCA97).noise_floor_dbfs(-48.0);

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -865,8 +865,46 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Shifts a chosen window's `left` edge so the covered targets' `[min_lo, max_hi]` span sits
+    /// away from the passband rolloff edges while preserving the exact `mask`, DC notch, and policy.
+    fn center_window_left(&self, ri: usize, g: &Geometry, mask: u128, fallback_left: i64) -> i64 {
+        let mut min_lo = i64::MAX;
+        let mut max_hi = i64::MIN;
+        for bit in 0..self.order.len() {
+            if mask & (1 << bit) != 0 {
+                let t = self.target(bit);
+                min_lo = min_lo.min(t.lo());
+                max_hi = max_hi.max(t.hi());
+            }
+        }
+        if min_lo >= max_hi {
+            return fallback_left;
+        }
+        let span_mid = min_lo + (max_hi - min_lo) / 2;
+        let sub = g.sub_width();
+        let nudge = g.notch.max(10_000) + 25_000;
+        let candidates = [
+            // 1. Symmetric center of the full usable span (ideal for multi-channel clusters & notch-tolerant modes).
+            span_mid - g.width / 2,
+            // 2. Center of upper half-window (ideal for narrow single-channel targets avoiding DC notch).
+            span_mid - g.width + sub / 2,
+            // 3. Center of lower half-window (fallback if upper hits blocked band or freq_min).
+            span_mid - sub / 2,
+            // 4. Small nudges around symmetric center when a middle target in a cluster lands on DC.
+            span_mid - g.width / 2 - nudge,
+            span_mid - g.width / 2 + nudge,
+        ];
+        for cand in candidates {
+            if self.span_allowed(g, cand) && (self.mask_for(ri, g, cand) & mask == mask) {
+                return cand;
+            }
+        }
+        fallback_left
+    }
+
     fn window(&self, ri: usize, left: i64, mask: u128, dwell: f64) -> PlannedWindow {
         let g = self.geoms[ri].expect("candidate receivers have geometry");
+        let left = self.center_window_left(ri, &g, mask, left);
         let mut targets = Vec::new();
         let mut labels = Vec::new();
         for bit in 0..self.order.len() {
@@ -1362,6 +1400,14 @@ pub struct CaptureRecord {
     pub requested_at: DateTime<Utc>,
 }
 
+const MAX_PENDING_COMMANDS: usize = 1_024;
+
+#[derive(Debug, Clone)]
+struct PendingCommand {
+    receiver_id: String,
+    is_allocation: bool,
+}
+
 #[derive(Default)]
 struct FleetInner {
     nodes: HashMap<String, NodeEntry>,
@@ -1369,6 +1415,36 @@ struct FleetInner {
     watches: HashMap<Uuid, WatchState>,
     covers: HashMap<String, Vec<String>>,
     captures: HashMap<String, CaptureRecord>,
+    pending_commands: HashMap<String, PendingCommand>,
+    pending_command_order: VecDeque<String>,
+}
+
+impl FleetInner {
+    fn record_command(&mut self, cmd_id: &str, receiver_id: &str, is_allocation: bool) {
+        self.pending_commands.insert(
+            cmd_id.to_string(),
+            PendingCommand {
+                receiver_id: receiver_id.to_string(),
+                is_allocation,
+            },
+        );
+        self.pending_command_order.push_back(cmd_id.to_string());
+        while self.pending_commands.len() > MAX_PENDING_COMMANDS {
+            let Some(old) = self.pending_command_order.pop_front() else {
+                break;
+            };
+            self.pending_commands.remove(&old);
+        }
+        while self.pending_command_order.len() > MAX_PENDING_COMMANDS * 2 {
+            let Some(front) = self.pending_command_order.pop_front() else {
+                break;
+            };
+            if self.pending_commands.contains_key(&front) {
+                self.pending_command_order.push_back(front);
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1520,6 +1596,7 @@ impl FleetState {
         &self,
         inner: &mut FleetInner,
         snapshot: &pb::ReceiverSnapshot,
+        force_reconcile: bool,
         out: &mut Vec<Outbound>,
     ) {
         let present: HashSet<&str> = snapshot
@@ -1581,11 +1658,20 @@ impl FleetState {
             entry.caps = caps;
             entry.node_id = snapshot.node_id.clone();
             entry.connected = true;
-            entry.last_reconcile = None;
+            if force_reconcile {
+                entry.last_reconcile = None;
+            }
         }
         for status in &snapshot.statuses {
             if let Some(r) = inner.receivers.get_mut(&status.receiver_id) {
                 r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
+                let matches_expected = match &r.assignment {
+                    Some(a) => a.allocation_id == status.active_allocation_id,
+                    None => status.active_allocation_id.is_empty(),
+                };
+                if matches_expected {
+                    r.last_error = None;
+                }
                 r.status = Some(status.clone());
             }
         }
@@ -1595,7 +1681,7 @@ impl FleetState {
             .map(|r| r.receiver_id.clone())
             .collect();
         for id in ids {
-            out.extend(self.reconcile_receiver(inner, &id, true));
+            out.extend(self.reconcile_receiver(inner, &id, force_reconcile));
         }
     }
 
@@ -1620,7 +1706,7 @@ impl FleetState {
                     spool_evictions: snapshot.spool_evictions,
                 },
             );
-            self.apply_snapshot(&mut inner, snapshot, &mut out);
+            self.apply_snapshot(&mut inner, snapshot, true, &mut out);
         }
         out.extend(self.rebalance());
         (conn_id, out)
@@ -1641,7 +1727,7 @@ impl FleetState {
             node.site_tag = snapshot.site_tag.clone();
             node.last_seen = Utc::now();
             node.spool_evictions = snapshot.spool_evictions;
-            self.apply_snapshot(&mut inner, snapshot, &mut out);
+            self.apply_snapshot(&mut inner, snapshot, false, &mut out);
         }
         out.extend(self.rebalance());
         out
@@ -1701,17 +1787,19 @@ impl FleetState {
 
     fn apply_command(
         &self,
-        inner: &FleetInner,
+        inner: &mut FleetInner,
         receiver_id: &str,
         alloc: pb::AllocationSpec,
     ) -> Option<Outbound> {
-        let r = inner.receivers.get(receiver_id)?;
-        let tx = Self::node_tx(inner, &r.node_id)?;
+        let node_id = inner.receivers.get(receiver_id)?.node_id.clone();
+        let tx = Self::node_tx(inner, &node_id)?;
+        let cmd_id = command_id();
+        inner.record_command(&cmd_id, receiver_id, true);
         Some(Outbound {
-            node_id: r.node_id.clone(),
+            node_id,
             tx,
             command: pb::ControlCommand {
-                command_id: command_id(),
+                command_id: cmd_id,
                 payload: Some(pb::control_command::Payload::ApplyAllocation(
                     pb::ApplyAllocation {
                         expected_generation: alloc.receiver_generation,
@@ -1724,22 +1812,27 @@ impl FleetState {
 
     fn release_command(
         &self,
-        inner: &FleetInner,
+        inner: &mut FleetInner,
         receiver_id: &str,
         allocation_id: &str,
     ) -> Option<Outbound> {
-        let r = inner.receivers.get(receiver_id)?;
-        let tx = Self::node_tx(inner, &r.node_id)?;
+        let (node_id, expected_generation) = {
+            let r = inner.receivers.get(receiver_id)?;
+            (r.node_id.clone(), r.generation())
+        };
+        let tx = Self::node_tx(inner, &node_id)?;
+        let cmd_id = command_id();
+        inner.record_command(&cmd_id, receiver_id, true);
         Some(Outbound {
-            node_id: r.node_id.clone(),
+            node_id,
             tx,
             command: pb::ControlCommand {
-                command_id: command_id(),
+                command_id: cmd_id,
                 payload: Some(pb::control_command::Payload::ReleaseAllocation(
                     pb::ReleaseAllocation {
                         receiver_id: receiver_id.to_string(),
                         allocation_id: allocation_id.to_string(),
-                        expected_generation: r.generation(),
+                        expected_generation,
                     },
                 )),
             },
@@ -1818,17 +1911,19 @@ impl FleetState {
         })
     }
 
-    fn current_apply(&self, inner: &FleetInner, receiver_id: &str) -> Option<Outbound> {
-        let r = inner.receivers.get(receiver_id)?;
-        let a = r.assignment.as_ref()?;
-        let window = a.windows.get(a.current)?;
-        let lease = Lease {
-            watch_id: a.watch_id,
-            priority: a.priority,
-            allocation_id: &a.allocation_id,
-            hold_id: None,
+    fn current_apply(&self, inner: &mut FleetInner, receiver_id: &str) -> Option<Outbound> {
+        let alloc = {
+            let r = inner.receivers.get(receiver_id)?;
+            let a = r.assignment.as_ref()?;
+            let window = a.windows.get(a.current)?;
+            let lease = Lease {
+                watch_id: a.watch_id,
+                priority: a.priority,
+                allocation_id: &a.allocation_id,
+                hold_id: None,
+            };
+            self.build_allocation(inner, receiver_id, window, lease)?
         };
-        let alloc = self.build_allocation(inner, receiver_id, window, lease)?;
         self.apply_command(inner, receiver_id, alloc)
     }
 
@@ -1888,20 +1983,45 @@ impl FleetState {
             return Vec::new();
         }
         r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
+        let matches_expected = match &r.assignment {
+            Some(a) => a.allocation_id == status.active_allocation_id,
+            None => status.active_allocation_id.is_empty(),
+        };
+        if matches_expected {
+            r.last_error = None;
+        }
         r.status = Some(status);
         self.reconcile_receiver(&mut inner, &id, false)
     }
 
     pub fn apply_command_result(&self, node_id: &str, result: &pb::CommandResult) {
+        let mut inner = self.write();
+        let pending = inner.pending_commands.remove(&result.command_id);
         if result.accepted {
+            if let Some(p) = pending
+                && p.is_allocation
+                && let Some(r) = inner.receivers.get_mut(&p.receiver_id)
+                && r.node_id == node_id
+            {
+                r.last_error = None;
+            }
             return;
         }
-        tracing::warn!(node_id, command_id = %result.command_id, error = %result.error, "node rejected command");
-        let mut inner = self.write();
-        for r in inner.receivers.values_mut() {
-            if r.node_id == node_id {
-                r.last_error = Some(result.error.clone());
-            }
+        tracing::warn!(
+            node_id,
+            receiver_id = pending
+                .as_ref()
+                .map(|p| p.receiver_id.as_str())
+                .unwrap_or("unknown"),
+            command_id = %result.command_id,
+            error = %result.error,
+            "node rejected command"
+        );
+        if let Some(p) = pending
+            && let Some(r) = inner.receivers.get_mut(&p.receiver_id)
+            && r.node_id == node_id
+        {
+            r.last_error = Some(result.error.clone());
         }
     }
 
@@ -2341,7 +2461,7 @@ impl FleetState {
             if let Some(r) = inner.receivers.get_mut(&id) {
                 r.last_reconcile = Some(now);
             }
-            out.extend(self.current_apply(&inner, &id));
+            out.extend(self.current_apply(&mut inner, &id));
         }
         out
     }
@@ -2504,11 +2624,13 @@ impl FleetState {
             f.last_reconcile = None;
             let node_id = f.node_id.clone();
             if let Some(tx) = Self::node_tx(inner, &node_id) {
+                let cmd_id = command_id();
+                inner.record_command(&cmd_id, &fid, true);
                 out.push(Outbound {
                     node_id,
                     tx,
                     command: pb::ControlCommand {
-                        command_id: command_id(),
+                        command_id: cmd_id,
                         payload: Some(pb::control_command::Payload::RevokeHoldCover(
                             pb::RevokeHoldCover {
                                 receiver_id: fid.clone(),
@@ -2680,13 +2802,15 @@ impl FleetState {
             .insert(record.capture_id.clone(), record.clone());
         let cutoff = Utc::now() - chrono::Duration::hours(1);
         inner.captures.retain(|_, c| c.requested_at > cutoff);
+        let cmd_id = command_id();
+        inner.record_command(&cmd_id, &record.receiver_id, false);
         Some((
             record,
             Outbound {
                 node_id,
                 tx,
                 command: pb::ControlCommand {
-                    command_id: command_id(),
+                    command_id: cmd_id,
                     payload: Some(pb::control_command::Payload::CaptureRequest(req)),
                 },
             },
@@ -3547,5 +3671,223 @@ mod tests {
             fleet.watches()[0].plan.windows[0].receiver_id,
             "phx-roof-01"
         );
+    }
+
+    #[test]
+    fn command_error_is_receiver_scoped_and_clears_on_accept() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(16);
+        let r1 = caps(
+            "phx-v4-01",
+            &["airband", "noaa"],
+            500_000,
+            1_766_000_000,
+            10_000,
+        );
+        let r2 = caps(
+            "phx-sim-01",
+            &["airband"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-phx-local".into(),
+                site_tag: "PHX".into(),
+                receivers: vec![r1, r2],
+                ..Default::default()
+            },
+            tx,
+        );
+        let w = Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "noaa".into(),
+            priority: Priority::P2,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::Pinned,
+                band: Some("noaa".into()),
+                profile: None,
+                site_tag: Some("PHX".into()),
+                targets: vec![Target {
+                    label: "NOAA".into(),
+                    freq_hz: 162_550_000,
+                    bw_hz: 25_000,
+                    mode: TapMode::Nfm,
+                    dynamic_energy: false,
+                }],
+                on_contention: ContentionPolicy::Fail,
+            },
+            created_at: Utc::now(),
+        };
+        let w_id = w.id;
+        let plan = fleet.plan_watch(&w);
+        let out = fleet.activate_watch(w, plan);
+        let cmd_id = out[0].command.command_id.clone();
+
+        // Reject command for phx-v4-01 -> must NOT stamp phx-sim-01 on the same node.
+        fleet.apply_command_result(
+            "node-phx-local",
+            &pb::CommandResult {
+                command_id: cmd_id.clone(),
+                accepted: false,
+                error: "stale generation".into(),
+                receiver_generation: 2,
+            },
+        );
+        let (_, rxs) = fleet.snapshot();
+        assert_eq!(
+            rxs.iter()
+                .find(|r| r.receiver_id == "phx-v4-01")
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("stale generation")
+        );
+        assert!(
+            rxs.iter()
+                .find(|r| r.receiver_id == "phx-sim-01")
+                .unwrap()
+                .last_error
+                .is_none(),
+            "sibling receiver on same node must not inherit last_error"
+        );
+
+        // An accepted capture command must not mask a live allocation error.
+        let (_, cap_out) = fleet
+            .request_capture(
+                pb::CaptureRequest {
+                    capture_id: sparks_proto::new_uuid_v7().to_string(),
+                    receiver_id: "phx-v4-01".into(),
+                    freq_hz: 162_550_000,
+                    bw_hz: 25_000,
+                    ..Default::default()
+                },
+                "noaa",
+            )
+            .unwrap();
+        fleet.apply_command_result(
+            "node-phx-local",
+            &pb::CommandResult {
+                command_id: cap_out.command.command_id,
+                accepted: true,
+                error: String::new(),
+                receiver_generation: 2,
+            },
+        );
+        let (_, rxs2) = fleet.snapshot();
+        assert_eq!(
+            rxs2.iter()
+                .find(|r| r.receiver_id == "phx-v4-01")
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("stale generation")
+        );
+
+        // Next accepted allocation/release command for phx-v4-01 clears last_error.
+        let stop_out = fleet.deactivate_watch(w_id, WatchStatus::Stopped);
+        let rel_cmd_id = stop_out
+            .iter()
+            .find_map(|o| match &o.command.payload {
+                Some(pb::control_command::Payload::ReleaseAllocation(rel))
+                    if rel.receiver_id == "phx-v4-01" =>
+                {
+                    Some(o.command.command_id.clone())
+                }
+                _ => None,
+            })
+            .expect("expected ReleaseAllocation for phx-v4-01");
+        fleet.apply_command_result(
+            "node-phx-local",
+            &pb::CommandResult {
+                command_id: rel_cmd_id,
+                accepted: true,
+                error: String::new(),
+                receiver_generation: 3,
+            },
+        );
+        let (_, rxs3) = fleet.snapshot();
+        assert!(
+            rxs3.iter()
+                .find(|r| r.receiver_id == "phx-v4-01")
+                .unwrap()
+                .last_error
+                .is_none(),
+            "accepted allocation/release command must clear last_error"
+        );
+    }
+
+    #[test]
+    fn windows_center_targets_away_from_passband_edge_and_preserve_overlap() {
+        let rx = caps(
+            "phx-v4-01",
+            &["airband", "noaa", "ism433", "2m"],
+            500_000,
+            1_766_000_000,
+            10_000,
+        );
+        let views = vec![view(rx, None)];
+        let policy = BandPolicy::default_rx_only();
+
+        // Single narrow target (NOAA 162.550) should sit deep inside a half-window, not on the edge.
+        let noaa = vec![Target {
+            label: "NOAA".into(),
+            freq_hz: 162_550_000,
+            bw_hz: 25_000,
+            mode: TapMode::Nfm,
+            dynamic_energy: false,
+        }];
+        let p_noaa = plan_coverage(
+            &req(&noaa, Some("noaa"), Priority::P2, ContentionPolicy::Fail),
+            &views,
+            &policy,
+        );
+        let c_noaa = p_noaa.windows[0].center_freq_hz as i64;
+        let offset = (162_550_000 - c_noaa).abs();
+        assert!(
+            (400_000..=600_000).contains(&offset),
+            "NOAA should be centered in half-window (~500 kHz offset), got offset {offset} (center {c_noaa})"
+        );
+
+        // Notch-tolerant ISM 433.920 centers directly on 433.920 MHz.
+        let ism = vec![Target {
+            label: "ISM".into(),
+            freq_hz: 433_920_000,
+            bw_hz: 250_000,
+            mode: TapMode::RawIq,
+            dynamic_energy: false,
+        }];
+        let p_ism = plan_coverage(
+            &req(&ism, Some("ism433"), Priority::P2, ContentionPolicy::Fail),
+            &views,
+            &policy,
+        );
+        assert_eq!(p_ism.windows[0].center_freq_hz, 433_920_000);
+
+        // 3-channel KPHX airband (118.7, 119.2, 120.9) keeps 119.2 covered cleanly with edge margin.
+        let air = vec![
+            chan("South", 118.7),
+            chan("Approach", 119.2),
+            chan("North", 120.9),
+        ];
+        let p_air = plan_coverage(
+            &req(&air, Some("airband"), Priority::P2, ContentionPolicy::Hop),
+            &views,
+            &policy,
+        );
+        assert_eq!(p_air.windows.len(), 2);
+        for w in &p_air.windows {
+            let lo = w.center_freq_hz as i64 - 1_000_000;
+            let hi = w.center_freq_hz as i64 + 1_000_000;
+            for &ti in &w.targets {
+                let f = air[ti].freq_hz as i64;
+                assert!(
+                    f - lo >= 100_000 && hi - f >= 100_000,
+                    "target {f} too close to window edges [{lo}, {hi}]"
+                );
+            }
+        }
     }
 }

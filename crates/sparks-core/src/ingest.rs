@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
+
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sparks_proto::{UntrustedRfContent, pb};
@@ -14,6 +18,15 @@ use crate::views::dashboard_url;
 
 const REFLEX_LOOKBACK: Duration = Duration::minutes(5);
 const REFLEX_CAPTURE_SECS: i64 = 60;
+const ADSB_FREQ_HZ: i64 = 1_090_000_000;
+const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
+const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
+const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
+const MIN_REFLEX_BW_HZ: u32 = 10_000;
+
+fn is_corpus_replay_receiver(receiver_id: Option<&str>) -> bool {
+    receiver_id.is_some_and(|id| id.to_ascii_lowercase().contains("corpus"))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
@@ -88,14 +101,79 @@ fn item_event_id(item: &pb::TelemetryItem) -> String {
     }
 }
 
+fn select_reflex_target(
+    receiver_id: &str,
+    center_hz: u64,
+    rate_hz: u32,
+    candidates: &[(Option<&str>, u64, u32)],
+) -> (u64, u32) {
+    let half_span = u64::from(rate_hz) / 2;
+    let in_span = |freq: u64| freq > 0 && freq.abs_diff(center_hz) <= half_span;
+    let chosen = candidates
+        .iter()
+        .find(|(rx, freq, _)| rx.is_some_and(|id| id == receiver_id) && in_span(*freq))
+        .or_else(|| candidates.iter().find(|(_, freq, _)| in_span(*freq)));
+    match chosen {
+        Some(&(_, freq, bw)) => {
+            let bw = if bw == 0 { DEFAULT_REFLEX_BW_HZ } else { bw };
+            (freq, bw.clamp(MIN_REFLEX_BW_HZ.min(rate_hz), rate_hz))
+        }
+        None => (center_hz, rate_hz),
+    }
+}
+
+type VerifyCache = Arc<Mutex<HashMap<(i64, Option<String>), Instant>>>;
+
 #[derive(Clone)]
 pub struct Ingestor {
     state: AppState,
+    verify_last: VerifyCache,
 }
 
 impl Ingestor {
     pub fn new(state: AppState) -> Self {
-        Self { state }
+        Self {
+            state,
+            verify_last: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn should_verify_throttled(&self, freq_hz: i64, site_tag: Option<&str>, now: Instant) -> bool {
+        let mut last = self.verify_last.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (freq_hz, site_tag.map(|s| s.to_ascii_lowercase()));
+        if let Some(&prev) = last.get(&key)
+            && now.duration_since(prev) < DIRECTORY_VERIFY_COOLDOWN
+        {
+            return false;
+        }
+        if last.len() >= MAX_VERIFY_CACHE_ENTRIES {
+            last.retain(|_, ts| now.duration_since(*ts) < DIRECTORY_VERIFY_COOLDOWN);
+            if last.len() >= MAX_VERIFY_CACHE_ENTRIES {
+                last.clear();
+            }
+        }
+        last.insert(key, now);
+        true
+    }
+
+    async fn mark_directory_verified(
+        &self,
+        receiver_id: Option<&str>,
+        freq_hz: i64,
+        snr_db: Option<f32>,
+        site_tag: Option<&str>,
+    ) {
+        if freq_hz <= 0 || is_corpus_replay_receiver(receiver_id) {
+            return;
+        }
+        if let Err(err) = self
+            .state
+            .storage
+            .directory_mark_verified(freq_hz, snr_db, site_tag)
+            .await
+        {
+            tracing::warn!(freq_hz, error = %err, "directory verify stamp failed");
+        }
     }
 
     pub async fn process_batch(&self, batch: pb::TelemetryBatch) -> pb::TelemetryAck {
@@ -238,18 +316,13 @@ impl Ingestor {
         self.state
             .notify_sighting_updated(sighting_id, "conversation");
         if let Some(text) = transcript.as_ref().and_then(|t| t.text.as_deref()) {
-            if let Err(err) = self
-                .state
-                .storage
-                .directory_mark_verified(
-                    clip.freq_hz as i64,
-                    Some(clip.snr_db),
-                    obs.site_tag.as_deref(),
-                )
-                .await
-            {
-                tracing::warn!(error = %err, "directory verify stamp failed");
-            }
+            self.mark_directory_verified(
+                obs.receiver_id.as_deref(),
+                clip.freq_hz as i64,
+                Some(clip.snr_db),
+                obs.site_tag.as_deref(),
+            )
+            .await;
             let event = TriggerEvent::Transcript {
                 band: &band,
                 freq_hz: clip.freq_hz,
@@ -277,7 +350,12 @@ impl Ingestor {
             };
             let fired = self.state.fire_triggers(&event, ctx).await;
             if fired.iter().any(|t| t.reflex_capture) {
-                self.reflex_capture(&band, sparks_proto::new_uuid_v7(), ts)
+                let targets = [(
+                    obs.receiver_id.as_deref(),
+                    clip.freq_hz,
+                    clip.bw_hz.max(MIN_REFLEX_BW_HZ),
+                )];
+                self.reflex_capture(&band, sparks_proto::new_uuid_v7(), ts, &targets)
                     .await;
             }
         }
@@ -291,6 +369,15 @@ impl Ingestor {
         if self.state.storage.insert_adsb_point(&point).await? {
             let sighting_id = self.state.storage.record_flight_sighting(&point).await?;
             self.state.notify_sighting_updated(sighting_id, "flight");
+            let site = opt_str(&point.site_tag);
+            let rx = opt_str(&point.receiver_id);
+            if !is_corpus_replay_receiver(rx.as_deref())
+                && self.should_verify_throttled(ADSB_FREQ_HZ, site.as_deref(), Instant::now())
+            {
+                let snr = (frame.snr_db.is_finite() && frame.snr_db != 0.0).then_some(frame.snr_db);
+                self.mark_directory_verified(rx.as_deref(), ADSB_FREQ_HZ, snr, site.as_deref())
+                    .await;
+            }
         }
         let events = self.state.orbit().ingest(point.clone());
         for event in events {
@@ -379,7 +466,20 @@ impl Ingestor {
         self.state.notify_sighting_updated(ep_id, "episode");
         tracing::info!(icao = %a.icao_hex, turns = a.turns, bbox_km = a.bbox_km, %bundle, "ADS-B orbit anomaly");
 
-        self.reflex_capture("airband", bundle, a.detected_at).await;
+        let targets: Vec<(Option<&str>, u64, u32)> = recent
+            .iter()
+            .filter_map(|o| {
+                let freq = u64::try_from(o.freq_hz?).ok()?;
+                let bw = o
+                    .bw_hz
+                    .and_then(|b| u32::try_from(b).ok())
+                    .filter(|&b| b > 0)
+                    .unwrap_or(DEFAULT_REFLEX_BW_HZ);
+                Some((o.receiver_id.as_deref(), freq, bw))
+            })
+            .collect();
+        self.reflex_capture("airband", bundle, a.detected_at, &targets)
+            .await;
         let ctx = TriggerContext {
             event: "adsb_orbit",
             observation_id: Some(obs.id),
@@ -455,20 +555,27 @@ impl Ingestor {
             .fire_triggers(&TriggerEvent::Emergency(e), ctx)
             .await;
         if fired.iter().any(|t| t.reflex_capture) {
-            self.reflex_capture("airband", sparks_proto::new_uuid_v7(), e.detected_at)
+            self.reflex_capture("airband", sparks_proto::new_uuid_v7(), e.detected_at, &[])
                 .await;
         }
         Ok(())
     }
 
-    async fn reflex_capture(&self, band: &str, bundle: Uuid, at: chrono::DateTime<Utc>) {
+    async fn reflex_capture(
+        &self,
+        band: &str,
+        bundle: Uuid,
+        at: chrono::DateTime<Utc>,
+        targets: &[(Option<&str>, u64, u32)],
+    ) {
         let mut outbound = Vec::new();
         for (receiver_id, center, rate) in self.state.fleet.band_receivers(band) {
+            let (freq_hz, bw_hz) = select_reflex_target(&receiver_id, center, rate, targets);
             let req = pb::CaptureRequest {
                 capture_id: sparks_proto::new_uuid_v7().to_string(),
                 receiver_id,
-                freq_hz: center,
-                bw_hz: rate,
+                freq_hz,
+                bw_hz,
                 t0_unix_ms: (at - Duration::seconds(REFLEX_CAPTURE_SECS)).timestamp_millis(),
                 t1_unix_ms: at.timestamp_millis(),
                 include_iq: false,
@@ -525,6 +632,22 @@ impl Ingestor {
             .record_telemetry_sighting(&obs.to_row(), &p.decoder, &hint)
             .await?;
         self.state.notify_sighting_updated(sighting_id, "telemetry");
+        if !is_corpus_replay_receiver(obs.receiver_id.as_deref())
+            && self.should_verify_throttled(
+                p.freq_hz as i64,
+                obs.site_tag.as_deref(),
+                Instant::now(),
+            )
+        {
+            let snr = (p.snr_db.is_finite() && p.snr_db != 0.0).then_some(p.snr_db);
+            self.mark_directory_verified(
+                obs.receiver_id.as_deref(),
+                p.freq_hz as i64,
+                snr,
+                obs.site_tag.as_deref(),
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -539,5 +662,37 @@ impl Ingestor {
         });
         self.state.storage.insert_observation(&obs).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflex_target_prefers_receiver_local_channel_in_span_and_falls_back_to_wideband() {
+        let candidates = [
+            (Some("phx-sim-01"), 119_200_000, 25_000),
+            (Some("phx-v4-01"), 118_700_000, 25_000),
+        ];
+        assert_eq!(
+            select_reflex_target("phx-sim-01", 119_687_500, 2_400_000, &candidates),
+            (119_200_000, 25_000)
+        );
+        assert_eq!(
+            select_reflex_target("phx-v4-01", 118_950_000, 2_400_000, &candidates),
+            (118_700_000, 25_000)
+        );
+        // Another airband receiver without its own recent clip inherits the newest in-span channel.
+        assert_eq!(
+            select_reflex_target("phx-other", 119_687_500, 2_400_000, &candidates),
+            (119_200_000, 25_000)
+        );
+        // Out-of-span candidates fall back to the receiver's wideband center/rate.
+        let out_of_span = [(Some("phx-sim-01"), 146_940_000, 12_500)];
+        assert_eq!(
+            select_reflex_target("phx-sim-01", 119_687_500, 2_400_000, &out_of_span),
+            (119_687_500, 2_400_000)
+        );
     }
 }

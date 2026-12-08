@@ -268,6 +268,9 @@ pub fn features(tiles: &[SpectrumTile], freq_hz: u64, bw_hz: u32) -> RfFeatures 
     }
 }
 
+pub const DEFAULT_MIN_BASELINE_BIN_TILES: usize = 10;
+pub const MATURE_BASELINE_MIN_TILES: usize = 60;
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BaselineAnomaly {
     pub band: String,
@@ -284,17 +287,30 @@ pub struct BaselineAnomaly {
     pub status: &'static str,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BaselineDiffReport {
+    pub anomalies: Vec<BaselineAnomaly>,
+    pub recent_tiles: usize,
+    pub baseline_tiles: usize,
+    pub baseline_span_hours: f64,
+    pub baseline_mature: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Default)]
 struct BinAccum {
     occ_sum: f64,
     p95_sum: f64,
-    count: usize,
+    sample_count: usize,
+    tile_count: usize,
+    last_tile_idx: Option<usize>,
     bin_width_hz: i32,
 }
 
 fn accumulate_bins(tiles: &[SpectrumTile]) -> BTreeMap<(String, i64), BinAccum> {
     let mut map: BTreeMap<(String, i64), BinAccum> = BTreeMap::new();
-    for tile in tiles {
+    for (tile_idx, tile) in tiles.iter().enumerate() {
         let bw = i64::from(tile.bin_width_hz);
         if bw <= 0 {
             continue;
@@ -313,7 +329,11 @@ fn accumulate_bins(tiles: &[SpectrumTile]) -> BTreeMap<(String, i64), BinAccum> 
             let entry = map.entry((tile.band.clone(), bucket)).or_default();
             entry.occ_sum += f64::from(tile.occ_pct[i]);
             entry.p95_sum += f64::from(tile.p95_db_x10[i]) / 10.0;
-            entry.count += 1;
+            entry.sample_count += 1;
+            if entry.last_tile_idx != Some(tile_idx) {
+                entry.last_tile_idx = Some(tile_idx);
+                entry.tile_count += 1;
+            }
             if entry.bin_width_hz == 0 {
                 entry.bin_width_hz = grid as i32;
             }
@@ -323,36 +343,85 @@ fn accumulate_bins(tiles: &[SpectrumTile]) -> BTreeMap<(String, i64), BinAccum> 
 }
 
 /// Compare recent spectrum occupancy and p95 power against a historical baseline window
-/// to flag newly active emitters or elevated channels.
-pub fn compute_baseline_diff(
+/// to flag newly active emitters or elevated channels, while reporting baseline maturity.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_baseline_diff_report(
     recent: &[SpectrumTile],
     baseline: &[SpectrumTile],
+    baseline_total_tiles: Option<usize>,
+    baseline_span_hours_override: Option<f64>,
+    requested_baseline_hours: f64,
     min_delta_occ_pct: f32,
     min_delta_db: f32,
+    min_baseline_bin_tiles: usize,
+    require_mature: bool,
     limit: usize,
-) -> Vec<BaselineAnomaly> {
-    if recent.is_empty() || baseline.is_empty() || limit == 0 {
-        return Vec::new();
+) -> BaselineDiffReport {
+    let recent_tiles = recent.len();
+    let baseline_tiles = baseline_total_tiles.unwrap_or(baseline.len());
+    let baseline_span_hours = baseline_span_hours_override.unwrap_or_else(|| {
+        match (
+            baseline.iter().map(|t| t.ts).min(),
+            baseline.iter().map(|t| t.ts).max(),
+        ) {
+            (Some(lo), Some(hi)) => {
+                let span_secs = (hi - lo).num_seconds().max(0) as f64;
+                ((span_secs / 3600.0) * 100.0).round() / 100.0
+            }
+            _ => 0.0,
+        }
+    });
+    let required_span_hours = (requested_baseline_hours.max(0.0) * 0.25).clamp(0.5, 4.0);
+    let baseline_mature =
+        baseline_tiles >= MATURE_BASELINE_MIN_TILES && baseline_span_hours >= required_span_hours;
+
+    let immature_note = (!baseline_mature).then(|| {
+        if require_mature {
+            format!(
+                "Baseline immature ({baseline_span_hours:.2}h / {baseline_tiles} tiles observed; need >= {required_span_hours:.1}h and >= {MATURE_BASELINE_MIN_TILES} tiles). Anomalies suppressed until baseline matures."
+            )
+        } else {
+            format!(
+                "Baseline immature ({baseline_span_hours:.2}h / {baseline_tiles} tiles observed; recommended >= {required_span_hours:.1}h and >= {MATURE_BASELINE_MIN_TILES} tiles)."
+            )
+        }
+    });
+
+    if recent.is_empty()
+        || baseline.is_empty()
+        || limit == 0
+        || (require_mature && !baseline_mature)
+    {
+        return BaselineDiffReport {
+            anomalies: Vec::new(),
+            recent_tiles,
+            baseline_tiles,
+            baseline_span_hours,
+            baseline_mature,
+            note: immature_note,
+        };
     }
+
+    let min_bin_tiles = min_baseline_bin_tiles.max(1);
     let rec_map = accumulate_bins(recent);
     let base_map = accumulate_bins(baseline);
 
     let mut out = Vec::new();
     for ((band, freq_hz), r) in rec_map {
-        if r.count == 0 {
+        if r.sample_count == 0 {
             continue;
         }
-        let recent_occ = (r.occ_sum / r.count as f64) as f32;
-        let recent_p95 = (r.p95_sum / r.count as f64) as f32;
+        let recent_occ = (r.occ_sum / r.sample_count as f64) as f32;
+        let recent_p95 = (r.p95_sum / r.sample_count as f64) as f32;
         let Some(b) = base_map
             .get(&(band.clone(), freq_hz))
-            .filter(|b| b.count > 0)
+            .filter(|b| b.sample_count > 0 && b.tile_count >= min_bin_tiles)
         else {
-            // Do not fabricate a "new_emitter" when the baseline never sampled this frequency bucket.
+            // Do not fabricate anomalies when the baseline has insufficient samples for this frequency bucket.
             continue;
         };
-        let base_occ = (b.occ_sum / b.count as f64) as f32;
-        let base_p95 = (b.p95_sum / b.count as f64) as f32;
+        let base_occ = (b.occ_sum / b.sample_count as f64) as f32;
+        let base_p95 = (b.p95_sum / b.sample_count as f64) as f32;
         let delta_occ = recent_occ - base_occ;
         let delta_db = recent_p95 - base_p95;
         let status = if base_occ < 2.0 && recent_occ >= min_delta_occ_pct {
@@ -373,8 +442,8 @@ pub fn compute_baseline_diff(
             recent_p95_db: (recent_p95 * 10.0).round() / 10.0,
             baseline_p95_db: Some((base_p95 * 10.0).round() / 10.0),
             delta_p95_db: Some((delta_db * 10.0).round() / 10.0),
-            recent_tiles: r.count,
-            baseline_tiles: b.count,
+            recent_tiles: r.tile_count,
+            baseline_tiles: b.tile_count,
             status,
         });
     }
@@ -390,7 +459,38 @@ pub fn compute_baseline_diff(
             .then_with(|| a.freq_hz.cmp(&b.freq_hz))
     });
     out.truncate(limit);
-    out
+    BaselineDiffReport {
+        anomalies: out,
+        recent_tiles,
+        baseline_tiles,
+        baseline_span_hours,
+        baseline_mature,
+        note: immature_note,
+    }
+}
+
+/// Compare recent spectrum occupancy and p95 power against a historical baseline window
+/// to flag newly active emitters or elevated channels.
+pub fn compute_baseline_diff(
+    recent: &[SpectrumTile],
+    baseline: &[SpectrumTile],
+    min_delta_occ_pct: f32,
+    min_delta_db: f32,
+    limit: usize,
+) -> Vec<BaselineAnomaly> {
+    compute_baseline_diff_report(
+        recent,
+        baseline,
+        None,
+        None,
+        0.0,
+        min_delta_occ_pct,
+        min_delta_db,
+        1,
+        false,
+        limit,
+    )
+    .anomalies
 }
 
 #[cfg(test)]
@@ -606,5 +706,73 @@ mod tests {
         assert!(!anomalies.is_empty());
         assert_eq!(anomalies[0].status, "new_emitter");
         assert!(anomalies[0].delta_occ_pct >= 20.0);
+    }
+
+    #[test]
+    fn baseline_diff_suppresses_immature_baseline_and_enforces_min_bin_tiles() {
+        let now = Utc::now();
+        let mut rec = coarse_tile(&[160]);
+        rec.ts = now;
+        rec.occ_pct[160] = 65;
+        rec.p95_db_x10[160] = -420;
+
+        // Only 1 hour of history for a 24h baseline -> immature; anomalies suppressed.
+        let mut short_base: Vec<SpectrumTile> = (0..65)
+            .map(|i| {
+                let mut t = coarse_tile(&[]);
+                t.ts = now - chrono::Duration::minutes(15 + i);
+                t
+            })
+            .collect();
+        let immature = compute_baseline_diff_report(
+            &[rec.clone()],
+            &short_base,
+            None,
+            None,
+            24.0,
+            10.0,
+            6.0,
+            DEFAULT_MIN_BASELINE_BIN_TILES,
+            true,
+            10,
+        );
+        assert!(!immature.baseline_mature);
+        assert!(immature.anomalies.is_empty());
+        assert!(immature.note.as_deref().unwrap_or("").contains("immature"));
+
+        // Extend oldest tile to 5h ago so span >= 4.0h and >= 60 tiles -> mature!
+        short_base[0].ts = now - chrono::Duration::hours(5);
+        let mature = compute_baseline_diff_report(
+            &[rec.clone()],
+            &short_base,
+            None,
+            None,
+            24.0,
+            10.0,
+            6.0,
+            DEFAULT_MIN_BASELINE_BIN_TILES,
+            true,
+            10,
+        );
+        assert!(mature.baseline_mature);
+        assert!(mature.note.is_none());
+        assert!(!mature.anomalies.is_empty());
+        assert_eq!(mature.anomalies[0].status, "new_emitter");
+
+        // A frequency bucket with too few baseline tiles is ignored even on a mature baseline.
+        let thin_bucket = compute_baseline_diff_report(
+            &[rec],
+            &short_base[..5],
+            Some(100),
+            Some(6.0),
+            24.0,
+            10.0,
+            6.0,
+            DEFAULT_MIN_BASELINE_BIN_TILES,
+            true,
+            10,
+        );
+        assert!(thin_bucket.baseline_mature);
+        assert!(thin_bucket.anomalies.is_empty());
     }
 }

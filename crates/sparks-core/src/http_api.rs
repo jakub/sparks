@@ -302,7 +302,7 @@ async fn baseline_diff(
     let limit = p.limit.unwrap_or(25).clamp(1, 200);
     let recent_from = now - Duration::minutes(recent_minutes);
     let baseline_from = recent_from - Duration::hours(baseline_hours);
-    let anomalies = state
+    let report = state
         .storage
         .baseline_diff(&crate::storage::BaselineDiffQuery {
             band: p.band.as_deref(),
@@ -311,17 +311,27 @@ async fn baseline_diff(
             baseline_from,
             min_delta_occ_pct: 10.0,
             min_delta_db: 6.0,
+            min_baseline_tiles: crate::spectrogram::DEFAULT_MIN_BASELINE_BIN_TILES,
+            require_mature: true,
             limit,
         })
         .await?;
-    Ok(Json(json!({
+    let mut body = json!({
         "band": p.band,
         "recent_from": recent_from,
         "recent_to": now,
         "baseline_from": baseline_from,
-        "count": anomalies.len(),
-        "anomalies": anomalies,
-    })))
+        "recent_tiles": report.recent_tiles,
+        "baseline_tiles": report.baseline_tiles,
+        "baseline_span_hours": report.baseline_span_hours,
+        "baseline_mature": report.baseline_mature,
+        "count": report.anomalies.len(),
+        "anomalies": report.anomalies,
+    });
+    if let Some(note) = report.note {
+        body["note"] = Value::String(note);
+    }
+    Ok(Json(body))
 }
 
 async fn heatmap(

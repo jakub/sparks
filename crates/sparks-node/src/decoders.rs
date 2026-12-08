@@ -22,7 +22,8 @@ const INPUT_QUEUE_CHUNKS: usize = 8;
 const OUTPUT_QUEUE_LINES: usize = 4_096;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_UNTRUSTED_TEXT: usize = 160;
-pub const RDS_REPEAT_MS: i64 = 5_000;
+pub const RDS_MIN_EMIT_MS: i64 = 15_000;
+pub const RDS_REPEAT_MS: i64 = 60_000;
 const PILOT_MIN_SAMPLES: usize = 4_096;
 const ISM_BW_HZ: u32 = 250_000;
 const RDS_BW_HZ: u32 = 200_000;
@@ -399,14 +400,80 @@ impl Rtl433Pipe {
 #[derive(Debug, Default, Clone)]
 struct RdsStation {
     ps: String,
+    pending_ps: Option<String>,
     radiotext: String,
     prog_type: String,
+    last_obj: Option<Map<String, Value>>,
     last_fingerprint: Option<(String, String, String)>,
     last_emit_ms: i64,
+    has_emitted: bool,
 }
 
-/// Merges redsea's per-group JSON into per-station state (keyed by PI) and throttles identical
-/// station state to one event per [`RDS_REPEAT_MS`].
+fn clean_rds_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    let raw = obj.get(key).and_then(Value::as_str)?;
+    if raw
+        .chars()
+        .any(|c| c == '\u{FFFD}' || (c.is_control() && !matches!(c, '\t' | '\r' | '\n')))
+    {
+        return None;
+    }
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&normalized, 64))
+}
+
+fn build_rds_event(
+    station: &RdsStation,
+    mut obj: Map<String, Value>,
+    ctx: &DecoderContext,
+    now_ms: i64,
+    pilot_snr_db: f32,
+) -> pb::DecodedPacketEvent {
+    for (key, value) in [
+        ("ps", &station.ps),
+        ("radiotext", &station.radiotext),
+        ("prog_type", &station.prog_type),
+    ] {
+        if value.is_empty() {
+            obj.remove(key);
+        } else {
+            obj.insert(key.into(), Value::String(value.clone()));
+        }
+    }
+    let text = [station.ps.trim(), station.radiotext.trim()]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    pb::DecodedPacketEvent {
+        event_id: event_id(),
+        ts_unix_ms: now_ms,
+        receiver_id: ctx.receiver_id.clone(),
+        site_tag: ctx.site_tag.clone(),
+        watch_id: ctx.watch_id.clone(),
+        band: ctx.band.clone(),
+        freq_hz: ctx.freq_hz,
+        bw_hz: RDS_BW_HZ,
+        snr_db: if pilot_snr_db.is_finite() {
+            pilot_snr_db
+        } else {
+            0.0
+        },
+        gain_db: ctx.gain_db,
+        kind: "rds".into(),
+        decoder: "redsea".into(),
+        untrusted_text: truncate_chars(&text, MAX_UNTRUSTED_TEXT),
+        payload_json: Value::Object(obj).to_string(),
+    }
+}
+
+/// Merges redsea's per-group JSON into per-station state (keyed by PI), requires two
+/// consecutive matching PS frames before promoting a new PS string (rejecting single-group
+/// bit-corrupted fragments), and rate-limits emissions per PI to at most one update per
+/// [`RDS_MIN_EMIT_MS`] (or [`RDS_REPEAT_MS`] when unchanged).
 #[derive(Debug, Default)]
 pub struct RdsAssembler {
     stations: HashMap<String, RdsStation>,
@@ -420,29 +487,31 @@ impl RdsAssembler {
         now_ms: i64,
         pilot_snr_db: f32,
     ) -> Option<pb::DecodedPacketEvent> {
-        let Value::Object(mut obj) = serde_json::from_str::<Value>(line.trim()).ok()? else {
+        let Value::Object(obj) = serde_json::from_str::<Value>(line.trim()).ok()? else {
             return None;
         };
         let pi = obj.get("pi").and_then(Value::as_str)?.trim().to_string();
         if pi.is_empty() {
             return None;
         }
-        let field = |obj: &Map<String, Value>, key: &str| {
-            obj.get(key)
-                .and_then(Value::as_str)
-                .map(|s| truncate_chars(s.trim_end(), 64))
-        };
         let (ps, rt, pty) = (
-            field(&obj, "ps"),
-            field(&obj, "radiotext"),
-            field(&obj, "prog_type"),
+            clean_rds_field(&obj, "ps"),
+            clean_rds_field(&obj, "radiotext"),
+            clean_rds_field(&obj, "prog_type"),
         );
         if ps.is_none() && rt.is_none() && pty.is_none() {
             return None;
         }
         let station = self.stations.entry(pi.clone()).or_default();
         if let Some(ps) = ps {
-            station.ps = ps;
+            if ps == station.ps {
+                station.pending_ps = None;
+            } else if station.pending_ps.as_deref() == Some(ps.as_str()) {
+                station.ps = ps;
+                station.pending_ps = None;
+            } else {
+                station.pending_ps = Some(ps);
+            }
         }
         if let Some(rt) = rt {
             station.radiotext = rt;
@@ -450,53 +519,72 @@ impl RdsAssembler {
         if let Some(pty) = pty {
             station.prog_type = pty;
         }
+        station.last_obj = Some(obj.clone());
+        if station.ps.is_empty() && station.radiotext.is_empty() {
+            return None;
+        }
         let fingerprint = (
             station.ps.clone(),
             station.radiotext.clone(),
             station.prog_type.clone(),
         );
+        let elapsed_ms = now_ms.saturating_sub(station.last_emit_ms);
         let repeat = station.last_fingerprint.as_ref() == Some(&fingerprint);
-        if repeat && now_ms - station.last_emit_ms < RDS_REPEAT_MS {
-            return None;
+        // Allow an immediate one-time upgrade when radiotext first locks onto a station
+        // that previously emitted PS-only state.
+        let first_radiotext_upgrade = !station.radiotext.is_empty()
+            && station
+                .last_fingerprint
+                .as_ref()
+                .is_some_and(|(_, prev_rt, _)| prev_rt.is_empty());
+        if station.has_emitted && !first_radiotext_upgrade {
+            let min_gap = if repeat {
+                RDS_REPEAT_MS
+            } else {
+                RDS_MIN_EMIT_MS
+            };
+            if elapsed_ms < min_gap {
+                return None;
+            }
         }
         station.last_fingerprint = Some(fingerprint);
         station.last_emit_ms = now_ms;
+        station.has_emitted = true;
+        Some(build_rds_event(station, obj, ctx, now_ms, pilot_snr_db))
+    }
 
-        for (key, value) in [
-            ("ps", &station.ps),
-            ("radiotext", &station.radiotext),
-            ("prog_type", &station.prog_type),
-        ] {
-            if !value.is_empty() {
-                obj.insert(key.into(), Value::String(value.clone()));
+    /// Emits any stations whose confirmed text changed since their last emitted event
+    /// (for example trailing radiotext or PS updates at the end of an offline replay).
+    pub fn flush(
+        &mut self,
+        ctx: &DecoderContext,
+        now_ms: i64,
+        pilot_snr_db: f32,
+    ) -> Vec<pb::DecodedPacketEvent> {
+        let mut out = Vec::new();
+        for (pi, station) in &mut self.stations {
+            if station.ps.is_empty() && station.radiotext.is_empty() {
+                continue;
             }
+            let fingerprint = (
+                station.ps.clone(),
+                station.radiotext.clone(),
+                station.prog_type.clone(),
+            );
+            if station.last_fingerprint.as_ref() == Some(&fingerprint) {
+                continue;
+            }
+            let obj = station.last_obj.clone().unwrap_or_else(|| {
+                let mut m = Map::new();
+                m.insert("pi".into(), Value::String(pi.clone()));
+                m
+            });
+            station.last_fingerprint = Some(fingerprint);
+            station.last_emit_ms = now_ms;
+            station.has_emitted = true;
+            out.push(build_rds_event(station, obj, ctx, now_ms, pilot_snr_db));
         }
-        let text = [station.ps.trim(), station.radiotext.trim()]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" ");
-        Some(pb::DecodedPacketEvent {
-            event_id: event_id(),
-            ts_unix_ms: now_ms,
-            receiver_id: ctx.receiver_id.clone(),
-            site_tag: ctx.site_tag.clone(),
-            watch_id: ctx.watch_id.clone(),
-            band: ctx.band.clone(),
-            freq_hz: ctx.freq_hz,
-            bw_hz: RDS_BW_HZ,
-            snr_db: if pilot_snr_db.is_finite() {
-                pilot_snr_db
-            } else {
-                0.0
-            },
-            gain_db: ctx.gain_db,
-            kind: "rds".into(),
-            decoder: "redsea".into(),
-            untrusted_text: truncate_chars(&text, MAX_UNTRUSTED_TEXT),
-            payload_json: Value::Object(obj).to_string(),
-        })
+        out
     }
 }
 
@@ -511,7 +599,12 @@ pub struct RdsPipe {
 
 impl RdsPipe {
     pub fn args() -> Vec<String> {
-        vec!["-r".into(), WFM_MPX_RATE_HZ.to_string(), "-u".into()]
+        vec![
+            "-r".into(),
+            WFM_MPX_RATE_HZ.to_string(),
+            "-u".into(),
+            "--no-fec".into(),
+        ]
     }
 
     pub fn spawn(
@@ -576,11 +669,13 @@ impl RdsPipe {
             pilot_snr_db,
             ..
         } = self;
-        child
+        let mut out: Vec<_> = child
             .finish(timeout)
             .iter()
             .filter_map(|l| assembler.accept(l, &ctx, now_ms, pilot_snr_db))
-            .collect()
+            .collect();
+        out.extend(assembler.flush(&ctx, now_ms, pilot_snr_db));
+        out
     }
 }
 
@@ -717,7 +812,9 @@ mod tests {
         let ps = r#"{"pi":"0x54A8","group":"0A","tp":false,"prog_type":"News","ps":"KJZZ    "}"#;
         let rt = r#"{"pi":"0x54A8","group":"2A","radiotext":"Morning Edition on KJZZ"}"#;
 
-        let first = asm.accept(ps, &c, 0, 21.5).unwrap();
+        // First PS observation stays pending until a second matching frame confirms it.
+        assert!(asm.accept(ps, &c, 0, 21.5).is_none());
+        let first = asm.accept(ps, &c, 400, 21.5).unwrap();
         assert_eq!(first.kind, "rds");
         assert_eq!(first.decoder, "redsea");
         assert_eq!(first.freq_hz, 98_700_000);
@@ -728,6 +825,7 @@ mod tests {
             asm.accept(ps, &c, 1_000, 21.5).is_none(),
             "identical repeat"
         );
+        // First radiotext acquisition upgrades immediately even within RDS_MIN_EMIT_MS.
         let merged = asm.accept(rt, &c, 1_100, 21.5).unwrap();
         assert_eq!(merged.untrusted_text, "KJZZ Morning Edition on KJZZ");
         let payload: Value = serde_json::from_str(&merged.payload_json).unwrap();
@@ -735,14 +833,28 @@ mod tests {
         assert_eq!(payload["ps"], "KJZZ");
         assert_eq!(payload["prog_type"], "News");
 
-        assert!(asm.accept(ps, &c, 3_000, 21.5).is_none());
-        assert!(asm.accept(rt, &c, 6_099, 21.5).is_none());
-        assert!(asm.accept(rt, &c, 6_100, 21.5).is_some(), "5 s heartbeat");
+        // Subsequent RT changes respect RDS_MIN_EMIT_MS.
+        let rt2 = r#"{"pi":"0x54A8","group":"2A","radiotext":"All Things\nConsidered"}"#;
+        assert!(asm.accept(rt2, &c, 2_000, 21.5).is_none());
+        let updated = asm.accept(rt2, &c, 1_100 + RDS_MIN_EMIT_MS, 21.5).unwrap();
+        assert_eq!(updated.untrusted_text, "KJZZ All Things Considered");
+
+        assert!(asm.accept(ps, &c, 20_000, 21.5).is_none());
+        assert!(
+            asm.accept(rt2, &c, 1_100 + RDS_MIN_EMIT_MS + RDS_REPEAT_MS - 1, 21.5)
+                .is_none()
+        );
+        assert!(
+            asm.accept(rt2, &c, 1_100 + RDS_MIN_EMIT_MS + RDS_REPEAT_MS, 21.5)
+                .is_some(),
+            "unchanged heartbeat after RDS_REPEAT_MS"
+        );
 
         let other = r#"{"pi":"0x1234","ps":"KBAQ"}"#;
+        assert!(asm.accept(other, &c, 6_200, 21.5).is_none());
         assert!(
-            asm.accept(other, &c, 6_200, 21.5).is_some(),
-            "per-station state"
+            asm.accept(other, &c, 6_500, 21.5).is_some(),
+            "per-station state confirms independently"
         );
 
         for bad in [
@@ -750,14 +862,86 @@ mod tests {
             r#"{"pi":"0x54A8","group":"1A"}"#,
             r#"{"group":"0A","ps":"NOPI"}"#,
             r#"{"pi":"0x54A8","ps":"#,
+            r#"{"pi":"0x54A8","ps":"   "}"#,
+            r#"{"pi":"0x54A8","ps":"bad\u0007ps"}"#,
             "[]",
         ] {
-            assert!(asm.accept(bad, &c, 9_000, 0.0).is_none(), "{bad}");
+            assert!(asm.accept(bad, &c, 90_000, 0.0).is_none(), "{bad}");
         }
+        assert!(
+            asm.accept(r#"{"pi":"0x9999","ps":"X"}"#, &c, 90_000, f32::NAN)
+                .is_none()
+        );
         let nan = asm
-            .accept(r#"{"pi":"0x9999","ps":"X"}"#, &c, 9_000, f32::NAN)
+            .accept(r#"{"pi":"0x9999","ps":"X"}"#, &c, 90_300, f32::NAN)
             .unwrap();
         assert_eq!(nan.snr_db, 0.0);
+    }
+
+    #[test]
+    fn rds_rejects_single_corrupted_ps_and_rate_limits_scrolling_ps() {
+        assert!(RdsPipe::args().iter().any(|a| a == "--no-fec"));
+        let c = ctx("fm", 97_900_000);
+        let mut asm = RdsAssembler::default();
+
+        // Confirm legitimate PS "98KUPD".
+        assert!(
+            asm.accept(r#"{"pi":"0x2E1A","ps":"98KUPD  "}"#, &c, 0, 18.0)
+                .is_none()
+        );
+        let ev = asm
+            .accept(r#"{"pi":"0x2E1A","ps":"98KUPD  "}"#, &c, 500, 18.0)
+            .unwrap();
+        assert_eq!(ev.untrusted_text, "98KUPD");
+
+        // Single-frame corrupted fragments never overwrite station PS or leak into payload_json.
+        assert!(
+            asm.accept(
+                r#"{"pi":"0x2E1A","ps":"The Goy ","radiotext":"98KUPD Real Rock"}"#,
+                &c,
+                500 + RDS_MIN_EMIT_MS,
+                18.0
+            )
+            .is_some_and(|e| {
+                let p: Value = serde_json::from_str(&e.payload_json).unwrap();
+                e.untrusted_text == "98KUPD 98KUPD Real Rock" && p["ps"] == "98KUPD"
+            })
+        );
+        assert!(
+            asm.accept(
+                r#"{"pi":"0x2E1A","ps":"977-199@"}"#,
+                &c,
+                500 + RDS_MIN_EMIT_MS * 2,
+                18.0
+            )
+            .is_none()
+        );
+
+        // Rapid scrolling PS pages (2-of-2 confirmed) are still capped to RDS_MIN_EMIT_MS.
+        let t = 500 + RDS_MIN_EMIT_MS * 2 + 1_000;
+        assert!(
+            asm.accept(r#"{"pi":"0x2E1A","ps":"ROCK    "}"#, &c, t, 18.0)
+                .is_none()
+        );
+        let page1 = asm
+            .accept(r#"{"pi":"0x2E1A","ps":"ROCK    "}"#, &c, t + 400, 18.0)
+            .unwrap();
+        assert_eq!(page1.untrusted_text, "ROCK 98KUPD Real Rock");
+
+        // Next scrolling page 2 seconds later confirms internally, but does not spam the archive.
+        assert!(
+            asm.accept(r#"{"pi":"0x2E1A","ps":"PHX     "}"#, &c, t + 2_000, 18.0)
+                .is_none()
+        );
+        assert!(
+            asm.accept(r#"{"pi":"0x2E1A","ps":"PHX     "}"#, &c, t + 2_400, 18.0)
+                .is_none()
+        );
+        // flush() emits pending confirmed changes (e.g. at end of short corpus replay).
+        let flushed = asm.flush(&c, t + 2_500, 18.0);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].untrusted_text, "PHX 98KUPD Real Rock");
+        assert!(asm.flush(&c, t + 2_600, 18.0).is_empty());
     }
 
     fn fake_decoder(name: &str, body: &str) -> PathBuf {

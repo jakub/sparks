@@ -1429,6 +1429,26 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         .insert_spectrum_tile(&make_tile(now - chrono::Duration::minutes(2), Some(40)))
         .await
         .unwrap();
+    // With require_mature = true, a 1-tile baseline is reported immature and suppressed.
+    let immature = storage
+        .baseline_diff(&sparks_core::storage::BaselineDiffQuery {
+            band: Some("airband"),
+            recent_from: now - chrono::Duration::minutes(15),
+            recent_to: now + chrono::Duration::minutes(1),
+            baseline_from: now - chrono::Duration::hours(24),
+            min_delta_occ_pct: 15.0,
+            min_delta_db: 8.0,
+            min_baseline_tiles: 10,
+            require_mature: true,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(!immature.baseline_mature);
+    assert!(immature.anomalies.is_empty());
+    assert!(immature.note.is_some());
+
+    // With require_mature = false and min_baseline_tiles = 1, the new emitter surfaces.
     let diff = storage
         .baseline_diff(&sparks_core::storage::BaselineDiffQuery {
             band: Some("airband"),
@@ -1437,13 +1457,15 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
             baseline_from: now - chrono::Duration::hours(24),
             min_delta_occ_pct: 15.0,
             min_delta_db: 8.0,
+            min_baseline_tiles: 1,
+            require_mature: false,
             limit: 10,
         })
         .await
         .unwrap();
-    assert_eq!(diff.len(), 1);
-    assert_eq!(diff[0].status, "new_emitter");
-    assert!(diff[0].delta_occ_pct >= 65.0);
+    assert_eq!(diff.anomalies.len(), 1);
+    assert_eq!(diff.anomalies[0].status, "new_emitter");
+    assert!(diff.anomalies[0].delta_occ_pct >= 65.0);
 
     // 3. Bootstrap profile seeds once and does NOT resurrect stopped watches on restart.
     let webhooks = WebhookDispatcher::from_json(Some(&format!(
