@@ -732,12 +732,20 @@ impl<'a> Planner<'a> {
         &self.req.targets[self.order[bit]]
     }
 
-    fn mask_for(&self, g: &Geometry, left: i64) -> u128 {
+    fn mask_for(&self, ri: usize, g: &Geometry, left: i64) -> u128 {
+        let caps = &self.receivers[ri].caps;
         let mut mask = 0u128;
         for bit in 0..self.order.len() {
-            if g.covers(left, self.target(bit)) {
-                mask |= 1 << bit;
+            let t = self.target(bit);
+            if !g.covers(left, t) {
+                continue;
             }
+            if self.req.band.is_none()
+                && !band_compatible(caps, band_for_freq(t.freq_hz).map(|b| b.tag))
+            {
+                continue;
+            }
+            mask |= 1 << bit;
         }
         mask
     }
@@ -767,7 +775,7 @@ impl<'a> Planner<'a> {
         req_bands
     }
 
-    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (bool, i32, usize) {
+    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (i32, usize, bool) {
         let c = &self.receivers[ri].caps;
         let spec = if c.supported_bands.is_empty() {
             usize::MAX
@@ -775,9 +783,9 @@ impl<'a> Planner<'a> {
             c.supported_bands.len()
         };
         (
-            c.is_virtual,
             merit_sort_key(antenna_merit_db(c, bands)),
             spec,
+            c.is_virtual,
         )
     }
 
@@ -806,7 +814,7 @@ impl<'a> Planner<'a> {
                     if !self.span_allowed(g, left) {
                         continue;
                     }
-                    let mask = self.mask_for(g, left);
+                    let mask = self.mask_for(ri, g, left);
                     if mask != 0 && seen.insert((ri, mask)) {
                         out.push(Candidate {
                             receiver: ri,
@@ -886,7 +894,7 @@ impl<'a> Planner<'a> {
     fn compatible_left(&self, ri: usize, center: i64, mask: u128) -> Option<i64> {
         let g = self.geoms[ri]?;
         let left = center - g.width / 2;
-        (self.mask_for(&g, left) & mask == mask && self.span_allowed(&g, left)).then_some(left)
+        (self.mask_for(ri, &g, left) & mask == mask && self.span_allowed(&g, left)).then_some(left)
     }
 
     fn continuous_plan(
@@ -3410,7 +3418,8 @@ mod tests {
         let out_act = fleet.activate_watch(adsb_watch.clone(), plan0);
         assert!(out_act.iter().all(|o| o.node_id == "node-phx-local"));
 
-        // 1b. A virtual stub advertising higher merit must NOT steal a watch off real hardware.
+        // 1b. A virtual stub advertising equal/higher merit must NOT steal a watch off real hardware,
+        // and a 1090-only SAW receiver cannot cover VHF targets of a multi-band (band: None) watch.
         let mut virt_adsb = caps(
             "phx-virt-adsb",
             &["adsb"],
@@ -3419,9 +3428,9 @@ mod tests {
             10_000,
         );
         virt_adsb.is_virtual = true;
-        virt_adsb.antenna_band_gain_db = HashMap::from([("adsb".into(), 12.0)]);
+        virt_adsb.antenna_band_gain_db = HashMap::from([("adsb".into(), 8.0)]);
         let (tx_virt, _rx_virt) = mpsc::channel(8);
-        let _ = fleet.connect_node(
+        let (c_virt, _) = fleet.connect_node(
             &pb::ReceiverSnapshot {
                 node_id: "node-virt".into(),
                 site_tag: "PHX".into(),
@@ -3435,6 +3444,36 @@ mod tests {
             "phx-v4-01",
             "virtual stub must not steal watch from physical hardware"
         );
+        let vhf_patrol = Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "vhf-check".into(),
+            priority: Priority::P2,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::BandWatch,
+                band: None,
+                profile: None,
+                site_tag: Some("PHX".into()),
+                targets: vec![Target {
+                    label: "KUPD 97.9 FM".into(),
+                    freq_hz: 97_900_000,
+                    bw_hz: 200_000,
+                    mode: TapMode::WfmMpx,
+                    dynamic_energy: false,
+                }],
+                on_contention: ContentionPolicy::Fail,
+            },
+            created_at: Utc::now(),
+        };
+        let vhf_plan = fleet.plan_watch(&vhf_patrol);
+        assert!(
+            vhf_plan
+                .windows
+                .iter()
+                .all(|w| w.receiver_id != "phx-virt-adsb"),
+            "1090-only receiver must never cover FM target in band-agnostic watch"
+        );
+        let _ = fleet.disconnect_node("node-virt", c_virt);
 
         // 2. Remote roof Raspberry Pi connects -> ads-b migrates to +8 dB roof collinear & frees local!
         let (c_pi, out_pi) = fleet.connect_node(&snap_pi, tx_pi.clone());
