@@ -15,6 +15,15 @@ use crate::control::{Driver, execute, receiver_generation};
 use crate::uplink::Uplink;
 use crate::util::{lock, now_unix_ms};
 
+const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CAPTURES: usize = 4;
+
+#[derive(Default)]
+struct Captures {
+    tasks: JoinSet<pb::CommandResult>,
+    unsent: Option<pb::CommandResult>,
+}
+
 const EVENT_QUEUE: usize = 128;
 const BATCH_QUEUE: usize = 8;
 const MAX_BATCH_ITEMS: usize = 32;
@@ -86,8 +95,9 @@ impl Default for Backoff {
 /// Dials Core forever, reconnecting with exponential backoff.
 pub async fn run<D: Driver>(driver: Arc<D>, uplink: Uplink, config: LinkConfig) {
     let mut backoff = Backoff::new();
+    let mut captures = Captures::default();
     loop {
-        match session(&driver, &uplink, &config, &mut backoff).await {
+        match session(&driver, &uplink, &config, &mut backoff, &mut captures).await {
             Ok(()) => info!("core closed the control stream"),
             Err(error) => warn!("core session ended: {error:#}"),
         }
@@ -97,7 +107,9 @@ pub async fn run<D: Driver>(driver: Arc<D>, uplink: Uplink, config: LinkConfig) 
         info!("reconnecting to {} in {delay:?}", config.core_url);
         let deadline = tokio::time::Instant::now() + delay;
         loop {
-            expire_offline(driver.clone()).await;
+            if let Err(error) = expire_offline(driver.clone()).await {
+                warn!(%error,"offline expiry failed");
+            }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
@@ -107,9 +119,10 @@ pub async fn run<D: Driver>(driver: Arc<D>, uplink: Uplink, config: LinkConfig) 
     }
 }
 
-async fn expire_offline<D: Driver>(driver: Arc<D>) {
-    let _ = tokio::task::spawn_blocking(move || {
+async fn expire_offline<D: Driver>(driver: Arc<D>) -> anyhow::Result<bool> {
+    tokio::task::spawn_blocking(move || {
         let expired = lock(driver.plane()).expire_offline_allocations(now_unix_ms());
+        let changed = !expired.is_empty();
         for (receiver_id, tuning) in expired {
             info!(
                 receiver_id,
@@ -122,8 +135,10 @@ async fn expire_offline<D: Driver>(driver: Arc<D>) {
                 );
             }
         }
+        changed
     })
-    .await;
+    .await
+    .context("offline expiry worker failed")
 }
 
 fn event(payload: pb::node_event::Payload) -> pb::NodeEvent {
@@ -142,9 +157,11 @@ async fn session<D: Driver>(
     uplink: &Uplink,
     config: &LinkConfig,
     backoff: &mut Backoff,
+    captures: &mut Captures,
 ) -> anyhow::Result<()> {
     let channel = tonic::transport::Endpoint::from_shared(config.core_url.clone())
         .with_context(|| format!("invalid core_url {}", config.core_url))?
+        .connect_timeout(SESSION_OPEN_TIMEOUT)
         .http2_keep_alive_interval(Duration::from_secs(20))
         .keep_alive_timeout(Duration::from_secs(10))
         .keep_alive_while_idle(true)
@@ -154,30 +171,43 @@ async fn session<D: Driver>(
         .with_context(|| format!("connect {}", config.core_url))?;
     let mut client = NodeControlClient::new(channel);
 
+    expire_offline(driver.clone()).await?;
     let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
     event_tx
         .send(snapshot_event(driver.as_ref(), uplink))
         .await
         .context("queue initial snapshot")?;
-    let inbound = client
-        .control_stream(attach_auth(
+    let inbound = tokio::time::timeout(
+        SESSION_OPEN_TIMEOUT,
+        client.control_stream(attach_auth(
             ReceiverStream::new(event_rx),
             config.node_token.as_deref(),
-        )?)
-        .await
-        .context("open control stream")?
-        .into_inner();
+        )?),
+    )
+    .await
+    .context("control_stream handshake timed out")?
+    .context("open control stream")?
+    .into_inner();
 
     let (batch_tx, batch_rx) = mpsc::channel(BATCH_QUEUE);
-    let acks = client
-        .telemetry_stream(attach_auth(
+    let acks = tokio::time::timeout(
+        SESSION_OPEN_TIMEOUT,
+        client.telemetry_stream(attach_auth(
             ReceiverStream::new(batch_rx),
             config.node_token.as_deref(),
-        )?)
-        .await
-        .context("open telemetry stream")?
-        .into_inner();
+        )?),
+    )
+    .await
+    .context("telemetry_stream handshake timed out")?
+    .context("open telemetry stream")?
+    .into_inner();
 
+    if expire_offline(driver.clone()).await? {
+        event_tx
+            .send(snapshot_event(driver.as_ref(), uplink))
+            .await
+            .context("refresh snapshot after handshake")?;
+    }
     backoff.reset();
     info!("connected to {}", config.core_url);
     lock(driver.plane()).set_online(true, now_unix_ms());
@@ -193,6 +223,7 @@ async fn session<D: Driver>(
         acks,
         event_tx,
         batch_tx,
+        captures,
     )
     .await
 }
@@ -207,6 +238,7 @@ async fn serve<D: Driver>(
     mut acks: tonic::Streaming<pb::TelemetryAck>,
     event_tx: mpsc::Sender<pb::NodeEvent>,
     batch_tx: mpsc::Sender<pb::TelemetryBatch>,
+    captures: &mut Captures,
 ) -> anyhow::Result<()> {
     let node_id = lock(driver.plane()).node_id().to_string();
     let site_tag = lock(driver.plane()).site_tag().to_string();
@@ -254,13 +286,28 @@ async fn serve<D: Driver>(
         }
     });
 
-    let mut captures: JoinSet<()> = JoinSet::new();
     let mut status_tick = interval(STATUS_INTERVAL);
     status_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     status_tick.tick().await;
 
     loop {
+        if let Some(result) = &captures.unsent {
+            event_tx
+                .send(event(pb::node_event::Payload::CommandResult(
+                    result.clone(),
+                )))
+                .await
+                .context("send capture result")?;
+            captures.unsent = None;
+        }
         tokio::select! {
+            biased;
+            Some(finished) = captures.tasks.join_next(), if !captures.tasks.is_empty() => {
+                match finished {
+                    Ok(result) => captures.unsent = Some(result),
+                    Err(error) => warn!(%error, "capture worker panicked"),
+                }
+            }
             message = inbound.message() => {
                 let Some(command) = message.context("control stream")? else {
                     return Ok(());
@@ -272,7 +319,7 @@ async fn serve<D: Driver>(
                     node_token.as_deref(),
                     &event_tx,
                     &site_tag,
-                    &mut captures,
+                    captures,
                     command,
                 )
                 .await?;
@@ -290,11 +337,7 @@ async fn serve<D: Driver>(
                 finished.context("session task panicked")??;
                 bail!("session task exited");
             }
-            Some(finished) = captures.join_next(), if !captures.is_empty() => {
-                if let Err(error) = finished {
-                    warn!("capture task failed: {error}");
-                }
-            }
+
         }
     }
 }
@@ -333,20 +376,32 @@ async fn dispatch<D: Driver>(
     node_token: Option<&str>,
     event_tx: &mpsc::Sender<pb::NodeEvent>,
     site_tag: &str,
-    captures: &mut JoinSet<()>,
+    captures: &mut Captures,
     command: pb::ControlCommand,
 ) -> anyhow::Result<()> {
     use pb::control_command::Payload;
 
     if let Some(Payload::CaptureRequest(request)) = &command.payload {
+        if captures.tasks.len() >= MAX_CAPTURES {
+            let result = pb::CommandResult {
+                command_id: command.command_id,
+                error: "capture workers busy".into(),
+                receiver_generation: receiver_generation(driver.as_ref(), &request.receiver_id),
+                accepted: false,
+            };
+            event_tx
+                .send(event(pb::node_event::Payload::CommandResult(result)))
+                .await
+                .context("report capture limit")?;
+            return Ok(());
+        }
         let driver = driver.clone();
         let mut client = client.clone();
         let node_token = node_token.map(str::to_string);
-        let event_tx = event_tx.clone();
         let command_id = command.command_id.clone();
         let request = request.clone();
         let site_tag = site_tag.to_string();
-        captures.spawn(async move {
+        captures.tasks.spawn(async move {
             let outcome = run_capture(
                 driver.as_ref(),
                 &mut client,
@@ -358,15 +413,12 @@ async fn dispatch<D: Driver>(
             if let Err(error) = &outcome {
                 warn!(capture_id = %request.capture_id, "capture failed: {error:#}");
             }
-            let result = pb::CommandResult {
+            pb::CommandResult {
                 command_id,
                 accepted: outcome.is_ok(),
                 error: outcome.err().map(|e| format!("{e:#}")).unwrap_or_default(),
                 receiver_generation: receiver_generation(driver.as_ref(), &request.receiver_id),
-            };
-            let _ = event_tx
-                .send(event(pb::node_event::Payload::CommandResult(result)))
-                .await;
+            }
         });
         return Ok(());
     }
@@ -437,14 +489,14 @@ async fn upload_artifact_with_retry(
     node_token: Option<&str>,
     request: &pb::CaptureRequest,
     site_tag: &str,
-    artifact: &crate::capture::Artifact,
+    artifact: Arc<crate::capture::Artifact>,
     metadata_json: &str,
 ) -> anyhow::Result<pb::ArtifactReceipt> {
     let mut delays = UPLOAD_RETRY_DELAYS.iter().copied();
     let mut attempt = 0usize;
     loop {
         attempt += 1;
-        let chunks = chunk_artifact(request, site_tag, artifact, metadata_json);
+        let chunks = chunk_artifact(request, site_tag, artifact.clone(), metadata_json);
         match client
             .upload_artifact(attach_auth(tokio_stream::iter(chunks), node_token)?)
             .await
@@ -481,7 +533,7 @@ async fn run_capture<D: Driver>(
 ) -> anyhow::Result<()> {
     let iq = driver.capture(request).await?;
     let request_owned = request.clone();
-    let bundle = tokio::task::spawn_blocking(move || build_bundle(&request_owned, &iq))
+    let bundle = tokio::task::spawn_blocking(move || build_bundle(&request_owned, iq))
         .await
         .context("capture worker panicked")??;
 
@@ -491,13 +543,14 @@ async fn run_capture<D: Driver>(
         peak_snr_db = bundle.features.peak_snr_db,
         "features extracted"
     );
-    for artifact in &bundle.artifacts {
+    for artifact in bundle.artifacts {
+        let artifact = Arc::new(artifact);
         let receipt = upload_artifact_with_retry(
             client,
             node_token,
             request,
             site_tag,
-            artifact,
+            artifact.clone(),
             &bundle.metadata_json,
         )
         .await?;
@@ -581,7 +634,8 @@ mod session_tests {
         events: mpsc::UnboundedSender<pb::NodeEvent>,
         batches: mpsc::UnboundedSender<pb::TelemetryBatch>,
         uploads: mpsc::UnboundedSender<pb::ArtifactChunk>,
-        commands: Mutex<Option<mpsc::Receiver<pb::ControlCommand>>>,
+        commands: Mutex<std::collections::VecDeque<mpsc::Receiver<pb::ControlCommand>>>,
+        upload_gate: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     #[tonic::async_trait]
@@ -601,8 +655,8 @@ mod session_tests {
                 }
             });
             let mut commands = lock(&self.commands)
-                .take()
-                .ok_or_else(|| Status::failed_precondition("one session only"))?;
+                .pop_front()
+                .ok_or_else(|| Status::failed_precondition("no test session"))?;
             let (tx, rx) = mpsc::channel(8);
             tokio::spawn(async move {
                 while let Some(command) = commands.recv().await {
@@ -651,6 +705,9 @@ mod session_tests {
                 capture_id.clone_from(&chunk.capture_id);
                 let _ = self.uploads.send(chunk);
             }
+            if let Some(gate) = &self.upload_gate {
+                gate.acquire().await.unwrap().forget();
+            }
             Ok(Response::new(pb::ArtifactReceipt {
                 capture_id,
                 observation_id: "obs-1".into(),
@@ -693,7 +750,8 @@ mod session_tests {
             events: events_tx,
             batches: batches_tx,
             uploads: uploads_tx,
-            commands: Mutex::new(Some(command_rx)),
+            commands: Mutex::new([command_rx].into()),
+            upload_gate: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -743,7 +801,8 @@ mod session_tests {
                     }
                     Item::AdsbFrame(_) => seen.2 += 1,
                     Item::DecodedPacket(p) => {
-                        assert_eq!(p.band, "ism_433");
+                        assert_eq!(p.band, "ism433");
+                        assert_eq!(p.kind, "ism");
                         seen.3 += 1;
                     }
                     Item::Gap(_) => seen.4 += 1,
@@ -835,6 +894,105 @@ mod session_tests {
         }
         assert!(last_seen);
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capture_limit_and_results_survive_stream_replacement() {
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        let (upload_tx, mut uploads) = mpsc::unbounded_channel();
+        let (first, first_rx) = mpsc::channel(8);
+        let (_second, second_rx) = mpsc::channel(8);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mock = MockCore {
+            events: event_tx,
+            uploads: upload_tx,
+            batches: mpsc::unbounded_channel().0,
+            commands: Mutex::new([first_rx, second_rx].into()),
+            upload_gate: Some(gate.clone()),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(NodeControlServer::new(mock))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let node = VirtualNode::new("test", "test");
+        let stale = pb::AllocationSpec {
+            receiver_id: V4.into(),
+            allocation_id: "expired".into(),
+            center_freq_hz: 119_500_000,
+            band: "airband".into(),
+            sample_rate_hz: 2_400_000,
+            fixed_gain_db: 29.7,
+            offline_deadline_unix_ms: now_unix_ms() - 1000,
+            ..Default::default()
+        };
+        lock(node.plane()).set_online(true, now_unix_ms());
+        lock(node.plane())
+            .apply(&pb::ApplyAllocation {
+                allocation: Some(stale),
+                expected_generation: 1,
+            })
+            .unwrap();
+        lock(node.plane()).set_online(false, now_unix_ms());
+        let worker = tokio::spawn(run(
+            node,
+            Uplink::new(),
+            LinkConfig {
+                core_url: format!("http://{addr}"),
+                node_token: None,
+            },
+        ));
+        let snapshot =
+            |e: &pb::NodeEvent| matches!(e.payload, Some(pb::node_event::Payload::Snapshot(_)));
+        let initial = next(&mut events, snapshot).await;
+        assert!(
+            matches!(initial.payload,Some(pb::node_event::Payload::Snapshot(s)) if s.statuses.iter().all(|r| r.active_allocation_id.is_empty()))
+        );
+        for i in 0..=MAX_CAPTURES {
+            first
+                .send(pb::ControlCommand {
+                    command_id: i.to_string(),
+                    payload: Some(pb::control_command::Payload::CaptureRequest(
+                        pb::CaptureRequest {
+                            capture_id: i.to_string(),
+                            receiver_id: V4.into(),
+                            freq_hz: 118_700_000,
+                            t0_unix_ms: 1000,
+                            t1_unix_ms: 1020,
+                            include_iq: true,
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await
+                .unwrap();
+        }
+        let busy = next(
+            &mut events,
+            |e| matches!(&e.payload,Some(pb::node_event::Payload::CommandResult(r)) if !r.accepted),
+        )
+        .await;
+        assert_eq!(command_result(busy).command_id, MAX_CAPTURES.to_string());
+        for _ in 0..MAX_CAPTURES {
+            next(&mut uploads, |chunk| chunk.is_last).await;
+        }
+        drop(first);
+        next(&mut events, snapshot).await;
+        gate.add_permits(MAX_CAPTURES);
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..MAX_CAPTURES {
+            let result = command_result(
+                next(&mut events, |e| {
+                    matches!(e.payload, Some(pb::node_event::Payload::CommandResult(_)))
+                })
+                .await,
+            );
+            assert!(result.accepted, "{}", result.error);
+            assert!(ids.insert(result.command_id));
+        }
+        worker.abort();
     }
 
     struct FlakyUploadCore {
@@ -934,22 +1092,24 @@ mod session_tests {
             receiver_id: "rx-1".into(),
             ..Default::default()
         };
-        let artifact = crate::capture::Artifact {
+        let artifact = Arc::new(crate::capture::Artifact {
             name: "spectrogram.png".into(),
             content_type: "image/png",
             data: b"png-bytes".to_vec(),
-        };
+        });
 
-        let receipt = upload_artifact_with_retry(&mut client, None, &req, "PHX", &artifact, "{}")
-            .await
-            .expect("should recover on 3rd attempt");
+        let receipt =
+            upload_artifact_with_retry(&mut client, None, &req, "PHX", artifact.clone(), "{}")
+                .await
+                .expect("should recover on 3rd attempt");
         assert_eq!(receipt.observation_id, "obs-retry");
         assert_eq!(flaky.attempts.load(Ordering::Acquire), 3);
 
         // Permanent PermissionDenied must not retry.
-        let err = upload_artifact_with_retry(&mut client, None, &req, "PHX", &artifact, "{}")
-            .await
-            .expect_err("permission denied must fail immediately");
+        let err =
+            upload_artifact_with_retry(&mut client, None, &req, "PHX", artifact.clone(), "{}")
+                .await
+                .expect_err("permission denied must fail immediately");
         assert!(format!("{err:#}").contains("no grant"), "{err:#}");
         assert_eq!(flaky.attempts.load(Ordering::Acquire), 4);
     }

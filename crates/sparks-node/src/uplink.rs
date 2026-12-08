@@ -89,3 +89,32 @@ impl Default for Uplink {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_appears_as_a_gap_after_ack_frees_capacity() {
+        let link = Uplink::with_capacity(1);
+        for id in ["old", "kept"] {
+            link.emit(pb::telemetry_item::Item::DecodedPacket(
+                pb::DecodedPacketEvent {
+                    event_id: id.into(),
+                    ..Default::default()
+                },
+            ));
+        }
+        let retained = link.next_batch("node", 10).unwrap();
+        link.ack(&pb::TelemetryAck {
+            batch_seq: retained.batch_seq,
+            committed_event_ids: vec!["kept".into()],
+            ..Default::default()
+        });
+        let gap = link.next_batch("node", 10).unwrap();
+        assert!(
+            matches!(&gap.items[0].item,Some(pb::telemetry_item::Item::Gap(g)) if g.dropped_events == 1 && !g.event_id.is_empty())
+        );
+        assert_eq!(link.spool_evictions(), 1);
+    }
+}

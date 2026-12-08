@@ -224,6 +224,10 @@ mod tests {
 
         let pi = root.join("deploy/pi-node/receivers.pi.json");
         let pi_cfg = ReceiverConfig::load(pi.to_str()).expect("pi config valid");
+        let pi = pi_cfg.resolve("unknown", "roof");
+        assert_eq!((pi.lat, pi.lon, v4.lat, v4.lon), (None, None, None, None));
+        let gains = pi.fixed_gain_table.unwrap();
+        assert_eq!((gains["70cm"], gains["ism915"]), (36.4, 32.8));
         let roof = pi_cfg.resolve("PHXROOF01", "phx-rtl-PHXROOF01");
         assert_eq!(roof.receiver_id.as_deref(), Some("phx-roof-01"));
         assert_eq!(roof.antenna_band_gain_db.as_ref().unwrap()["adsb"], 8.0);

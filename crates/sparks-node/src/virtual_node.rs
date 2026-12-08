@@ -96,7 +96,7 @@ const SCENES: [Scene; 3] = [
         stations: &AIRBAND,
     },
     Scene {
-        band: "ham_2m",
+        band: "2m",
         receiver_id: NOO1,
         center_freq_hz: HAM_CENTER_HZ,
         gain_db: 32.8,
@@ -157,7 +157,7 @@ pub(crate) const SCRIPTS: [Script; 6] = [
     Script {
         label: "W7ARA Repeater",
         receiver_id: NOO1,
-        band: "ham_2m",
+        band: "2m",
         station: HAM_2M[0],
         gain_db: 32.8,
         snr_db: 31.0,
@@ -167,7 +167,7 @@ pub(crate) const SCRIPTS: [Script; 6] = [
     Script {
         label: "146.520 Simplex",
         receiver_id: NOO1,
-        band: "ham_2m",
+        band: "2m",
         station: HAM_2M[1],
         gain_db: 32.8,
         snr_db: 17.0,
@@ -177,7 +177,7 @@ pub(crate) const SCRIPTS: [Script; 6] = [
     Script {
         label: "146.520 Simplex",
         receiver_id: NOO1,
-        band: "ham_2m",
+        band: "2m",
         station: HAM_2M[1],
         gain_db: 32.8,
         snr_db: 19.0,
@@ -196,12 +196,12 @@ const PROFILE_DISCONE: ReceiverProfile = ReceiverProfile {
     tuner_model: "r828d_v4",
     freq_range_hz: (500_000, 1_766_000_000),
     antenna_desc: "Wideband Discone",
-    bands: &["airband", "ham_2m", "noaa", "hf"],
+    bands: &["airband", "2m", "noaa", "hf"],
     filters: &["am_notch", "fm_notch", "dab_notch"],
     bias_t_allowed: true,
     gains_db: &[
         ("airband", 29.7),
-        ("ham_2m", 32.8),
+        ("2m", 32.8),
         ("noaa", 29.7),
         ("hf", 29.7),
     ],
@@ -212,10 +212,10 @@ const PROFILE_WHIP_2M_70CM: ReceiverProfile = ReceiverProfile {
     tuner_model: "r820t2",
     freq_range_hz: (24_000_000, 1_700_000_000),
     antenna_desc: "2m/70cm Whip",
-    bands: &["ham_2m", "ism_433", "airband"],
+    bands: &["2m", "ism433", "airband"],
     filters: &[],
     bias_t_allowed: false,
-    gains_db: &[("airband", 29.7), ("ham_2m", 32.8), ("ism_433", 32.8)],
+    gains_db: &[("airband", 29.7), ("2m", 32.8), ("ism433", 32.8)],
     band_merits: &[],
 };
 
@@ -254,7 +254,7 @@ fn receivers(node_id: &str, site_tag: &str) -> Vec<ReceiverState> {
         ReceiverState::new(
             PROFILE_WHIP_2M_70CM.capabilities(&identity(NOO1, "VIRT-NOO-01")),
             tuning(HAM_CENTER_HZ, 32.8),
-            "ham_2m",
+            "2m",
         ),
         ReceiverState::new(
             PROFILE_ADSB_WHIP.capabilities(&identity(NOO2, "VIRT-NOO-02")),
@@ -430,12 +430,12 @@ fn ism_packet(tick: u64) -> pb::DecodedPacketEvent {
         receiver_id: NOO1.into(),
         site_tag: String::new(),
         watch_id: String::new(),
-        band: "ism_433".into(),
+        band: "ism433".into(),
         freq_hz: 433_920_000,
         bw_hz: 250_000,
         snr_db: 22.0,
         gain_db: 32.8,
-        kind: "weather_station".into(),
+        kind: "ism".into(),
         decoder: "rtl_433".into(),
         untrusted_text: format!("Acurite-Tower id 2914 ch B {temp_c:.1} C {humidity}%"),
         payload_json: payload.to_string(),
@@ -490,7 +490,11 @@ impl VirtualNode {
             end_unix_ms: now,
             receiver_id: script.receiver_id.into(),
             site_tag: self.site_tag.clone(),
-            watch_id: String::new(),
+            watch_id: lock(&self.plane)
+                .receiver(script.receiver_id)
+                .and_then(|r| crate::stub::matching_tap(r, script.station))
+                .map(|tap| tap.watch_id.clone())
+                .unwrap_or_default(),
             band: script.band.into(),
             freq_hz: script.station.freq_hz,
             bw_hz: if script.station.mode == DemodMode::Am {
@@ -647,7 +651,9 @@ pub(crate) fn capture_scene(req: &pb::CaptureRequest) -> anyhow::Result<Captured
         CLIP_RATE_HZ
     };
     let window_ms = if req.t1_unix_ms > req.t0_unix_ms {
-        (req.t1_unix_ms - req.t0_unix_ms).min(CAPTURE_MAX_MS)
+        req.t1_unix_ms
+            .saturating_sub(req.t0_unix_ms)
+            .min(CAPTURE_MAX_MS)
     } else {
         CAPTURE_DEFAULT_MS
     };
@@ -678,7 +684,7 @@ pub(crate) fn capture_scene(req: &pb::CaptureRequest) -> anyhow::Result<Captured
         } else {
             now_unix_ms() - window_ms
         },
-        partial_coverage: false,
+        partial_coverage: req.t1_unix_ms.saturating_sub(req.t0_unix_ms) > CAPTURE_MAX_MS,
     })
 }
 
@@ -837,11 +843,8 @@ mod tests {
                 ("phx-noo-02", "r820t2", true),
             ]
         );
-        assert_eq!(
-            rx[0].caps.supported_bands,
-            ["airband", "ham_2m", "noaa", "hf"]
-        );
-        assert_eq!(rx[1].caps.supported_bands, ["ham_2m", "ism_433", "airband"]);
+        assert_eq!(rx[0].caps.supported_bands, ["airband", "2m", "noaa", "hf"]);
+        assert_eq!(rx[1].caps.supported_bands, ["2m", "ism433", "airband"]);
         assert_eq!(rx[2].caps.supported_bands, ["adsb"]);
         assert_eq!(rx[0].caps.antenna_desc, "Wideband Discone");
     }
@@ -897,6 +900,15 @@ mod tests {
             ..Default::default()
         };
         let iq = capture_scene(&req).unwrap();
+        assert!(!iq.partial_coverage);
+        let long = capture_scene(&pb::CaptureRequest {
+            t0_unix_ms: 100,
+            t1_unix_ms: 8100,
+            ..req.clone()
+        })
+        .unwrap();
+        assert!(long.partial_coverage);
+        assert_eq!(long.samples_cu8.len(), long.sample_rate_hz as usize * 8);
         assert_eq!(iq.center_freq_hz, 118_700_000);
         assert_eq!(iq.sample_rate_hz, CLIP_RATE_HZ);
         assert_eq!(iq.samples_cu8.len(), CLIP_RATE_HZ as usize * 2 * 2);

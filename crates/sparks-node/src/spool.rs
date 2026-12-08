@@ -40,6 +40,7 @@ pub struct Spool {
     inflight_bytes: usize,
     next_seq: u64,
     evictions: u64,
+    gap: Option<pb::GapEvent>,
 }
 
 impl Spool {
@@ -57,6 +58,7 @@ impl Spool {
             inflight_bytes: 0,
             next_seq: 1,
             evictions: 0,
+            gap: None,
         }
     }
 
@@ -87,21 +89,79 @@ impl Spool {
         self.queued_bytes + self.inflight_bytes
     }
 
+    fn record_loss(&mut self, item: &pb::TelemetryItem) {
+        self.evictions += 1;
+        use pb::telemetry_item::Item;
+        let (rx, start, end, count) = match &item.item {
+            Some(Item::PsdTile(v)) => (&v.receiver_id, v.ts_unix_ms, v.ts_unix_ms, 1),
+            Some(Item::VoiceClip(v)) => (&v.receiver_id, v.start_unix_ms, v.end_unix_ms, 1),
+            Some(Item::DecodedPacket(v)) => (&v.receiver_id, v.ts_unix_ms, v.ts_unix_ms, 1),
+            Some(Item::AdsbFrame(v)) => (&v.receiver_id, v.ts_unix_ms, v.ts_unix_ms, 1),
+            Some(Item::Gap(v)) => (
+                &v.receiver_id,
+                v.start_unix_ms,
+                v.end_unix_ms,
+                v.dropped_events.max(1),
+            ),
+            None => return,
+        };
+        let start = if start > 0 {
+            start
+        } else {
+            crate::util::now_unix_ms()
+        };
+        let gap = self.gap.get_or_insert_with(|| pb::GapEvent {
+            event_id: crate::util::event_id(),
+            reason: "spool_eviction".into(),
+            start_unix_ms: start,
+            receiver_id: rx.clone(),
+            ..Default::default()
+        });
+        if gap.receiver_id != *rx {
+            gap.receiver_id.clear();
+        }
+        gap.start_unix_ms = gap.start_unix_ms.min(start);
+        gap.end_unix_ms = gap.end_unix_ms.max(end.max(start));
+        gap.dropped_events = gap.dropped_events.saturating_add(count);
+    }
+
     pub fn push(&mut self, item: pb::TelemetryItem) {
         let bytes = item_bytes(&item);
+        if self.inflight_bytes.saturating_add(bytes) > self.max_bytes
+            || self.retained() - self.queue.len() >= self.capacity
+        {
+            self.record_loss(&item);
+            return;
+        }
         while (self.retained() >= self.capacity
             || self.retained_bytes().saturating_add(bytes) > self.max_bytes)
             && let Some(old) = self.queue.pop_front()
         {
             self.queued_bytes = self.queued_bytes.saturating_sub(item_bytes(&old));
-            self.evictions += 1;
+            self.record_loss(&old);
         }
         self.queued_bytes = self.queued_bytes.saturating_add(bytes);
         self.queue.push_back(item);
     }
 
     pub fn next_batch(&mut self, node_id: &str, max_items: usize) -> Option<pb::TelemetryBatch> {
-        if self.inflight.len() >= MAX_INFLIGHT_BATCHES || self.queue.is_empty() {
+        if self.inflight.len() >= MAX_INFLIGHT_BATCHES {
+            return None;
+        }
+        if self.retained() < self.capacity
+            && let Some(gap) = &self.gap
+        {
+            let item = pb::TelemetryItem {
+                item: Some(pb::telemetry_item::Item::Gap(gap.clone())),
+            };
+            let bytes = item_bytes(&item);
+            if self.retained_bytes().saturating_add(bytes) <= self.max_bytes {
+                self.queued_bytes += bytes;
+                self.queue.push_back(item);
+                self.gap = None;
+            }
+        }
+        if self.queue.is_empty() {
             return None;
         }
         let take = max_items.max(1).min(self.queue.len());
@@ -275,7 +335,23 @@ mod tests {
         assert_eq!(spool.queued(), 2);
         assert!(spool.queued_bytes() <= 1_500);
         let batch = spool.next_batch("n", 10).unwrap();
-        assert_eq!(ids(&batch), ["b", "c"]);
+        assert_eq!(ids(&batch)[..2], ["b", "c"]);
+        assert!(
+            matches!(&batch.items[2].item, Some(pb::telemetry_item::Item::Gap(g)) if g.dropped_events == 1)
+        );
+        spool.push(clip("too-large", 900));
+        assert_eq!(spool.evictions(), 2);
+        assert!(spool.retained_bytes() <= 1500);
+        assert_eq!(spool.queued(), 0);
+        spool.ack(&pb::TelemetryAck {
+            batch_seq: batch.batch_seq,
+            committed_event_ids: ids(&batch).into_iter().map(str::to_owned).collect(),
+            ..Default::default()
+        });
+        let summary = spool.next_batch("n", 10).unwrap();
+        assert!(
+            matches!(&summary.items[0].item,Some(pb::telemetry_item::Item::Gap(g)) if g.reason == "spool_eviction" && g.dropped_events == 1)
+        );
         assert_eq!(spool.queued_bytes(), 0);
     }
 }

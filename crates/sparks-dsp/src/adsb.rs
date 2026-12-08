@@ -11,7 +11,7 @@ pub const MODES_LONG_BYTES: usize = 14;
 pub const ADSB_MAX_TRACKS: usize = 4_096;
 pub const ADSB_TRACK_TTL_MS: i64 = 300_000;
 pub const CPR_PAIR_WINDOW_MS: i64 = 10_000;
-pub const LOCAL_CPR_MAX_RANGE_KM: f64 = 450.0;
+pub const LOCAL_CPR_MAX_RANGE_KM: f64 = 180.0;
 /// Global (even/odd pair) fixes beyond this are mis-paired frames: no aircraft is above the radio
 /// horizon that far out.
 pub const GLOBAL_CPR_MAX_RANGE_KM: f64 = 600.0;
@@ -333,6 +333,7 @@ struct Track {
     surface: bool,
     position: Option<Fix>,
     alt_baro_ft: Option<i32>,
+    alt_baro_ms: i64,
     alt_geom_ft: Option<i32>,
     gs_kt: Option<f32>,
     track_deg: Option<f32>,
@@ -725,12 +726,31 @@ impl AdsbDecoder {
             msg[bit / 8] ^= 0x80 >> (bit % 8);
         }
         let cf_or_ca = bits(&msg, 5, 3);
-        let non_icao = df == 18 && matches!(cf_or_ca, 1 | 5);
+        let tc = bits(&msg, 32, 5) as u8;
+        let imf_bit = match tc {
+            0 | 9..=18 | 20..=22 => Some(39),
+            5..=8 => Some(52),
+            19 if (1..=4).contains(&bits(&msg, 37, 3)) => Some(40),
+            28 if bits(&msg, 37, 3) == 1 => Some(87),
+            29 => Some(82),
+            31 => Some(87),
+            _ => None,
+        };
+        let non_icao = df == 18
+            && (matches!(cf_or_ca, 1 | 5)
+                || matches!(cf_or_ca, 2 | 6) && imf_bit.is_some_and(|b| bits(&msg, b, 1) == 1));
         if df == 18 && !matches!(cf_or_ca, 0 | 1 | 2 | 5 | 6) {
             return None;
         }
         let addr = bits(&msg, 8, 24);
         let key = addr | (u32::from(non_icao) << 24);
+        if self
+            .tracks
+            .get(&key)
+            .is_some_and(|t| wall_unix_ms.saturating_sub(t.last_seen_ms) > ADSB_TRACK_TTL_MS)
+        {
+            self.tracks.remove(&key);
+        }
         if corrected && snr_db < CRC_FIX_MIN_SNR_DB && !self.tracks.contains_key(&key) {
             return None;
         }
@@ -746,7 +766,9 @@ impl AdsbDecoder {
                 _ => {}
             }
         }
-        let tc = bits(&msg, 32, 5) as u8;
+        if wall_unix_ms.saturating_sub(track.alt_baro_ms) > ADSB_TRACK_TTL_MS {
+            track.alt_baro_ft = None;
+        }
         let position_updated = apply_me(track, &msg, tc, wall_unix_ms, receiver);
 
         self.accepted += 1;
@@ -827,7 +849,10 @@ fn apply_me(
         }
         9..=18 => {
             track.on_ground = false;
-            track.alt_baro_ft = decode_ac12(bits(msg, 40, 12)).or(track.alt_baro_ft);
+            if let Some(alt) = decode_ac12(bits(msg, 40, 12)) {
+                track.alt_baro_ft = Some(alt);
+                track.alt_baro_ms = now_ms;
+            }
             apply_position(track, msg, now_ms, receiver, false)
         }
         20..=22 => {
@@ -852,10 +877,18 @@ fn apply_me(
 
 fn apply_velocity(track: &mut Track, msg: &[u8; MODES_LONG_BYTES]) {
     let subtype = bits(msg, 37, 3);
-    if subtype != 1 && subtype != 2 {
+    if !(1..=4).contains(&subtype) {
         return;
     }
     track.on_ground = false;
+    let vr = bits(msg, 69, 9);
+    if vr != 0 {
+        let sign = if bits(msg, 68, 1) == 1 { -1 } else { 1 };
+        track.vert_rate_fpm = Some(sign * (vr as i32 - 1) * 64);
+    }
+    if subtype != 1 && subtype != 2 {
+        return;
+    }
     let scale = if subtype == 2 { 4.0 } else { 1.0 };
     let (vew, vns) = (bits(msg, 46, 10), bits(msg, 57, 10));
     if vew != 0 && vns != 0 {
@@ -864,11 +897,6 @@ fn apply_velocity(track: &mut Track, msg: &[u8; MODES_LONG_BYTES]) {
         let vy = sign(bits(msg, 56, 1)) * f64::from(vns - 1) * scale;
         track.gs_kt = Some(vx.hypot(vy) as f32);
         track.track_deg = Some(vx.atan2(vy).to_degrees().rem_euclid(360.0) as f32);
-    }
-    let vr = bits(msg, 69, 9);
-    if vr != 0 {
-        let sign = if bits(msg, 68, 1) == 1 { -1 } else { 1 };
-        track.vert_rate_fpm = Some(sign * (vr as i32 - 1) * 64);
     }
 }
 
@@ -923,7 +951,14 @@ fn apply_position(
     };
     let span = if surface { 90.0 } else { 360.0 };
     let (lat, lon) = cpr_local(reference.0, reference.1, frame, odd, span);
-    if in_range((lat, lon), LOCAL_CPR_MAX_RANGE_KM) {
+    if haversine_km(reference, (lat, lon))
+        <= if surface {
+            45.0
+        } else {
+            LOCAL_CPR_MAX_RANGE_KM
+        }
+        && in_range((lat, lon), GLOBAL_CPR_MAX_RANGE_KM)
+    {
         track.position = Some(Fix {
             lat,
             lon,
@@ -1065,7 +1100,8 @@ mod tests {
         // ~400 km south: farther than half an odd CPR zone, so the lone odd frame lands a zone off.
         let mut dec = AdsbDecoder::new(48.66, 3.92);
         let odd = dec.decode_frame_bytes(&frame(POS_ODD), 30.0, 0).unwrap();
-        assert!(odd.lat.unwrap() < 50.0);
+        assert_eq!(odd.lat, None);
+        assert!(!odd.position_updated);
         let even = dec
             .decode_frame_bytes(&frame(POS_EVEN), 30.0, 2_000)
             .unwrap();
@@ -1138,6 +1174,66 @@ mod tests {
         let mut seen = AdsbDecoder::new(REF.0, REF.1);
         seen.decode_frame_bytes(&frame(CALLSIGN), 30.0, 0).unwrap();
         assert!(seen.decode_frame_bytes(&damaged, 5.0, 1).is_some());
+    }
+
+    #[test]
+    fn df18_imf_and_airspeed_vertical_rates_follow_message_layout() {
+        for cf in [2, 6] {
+            for (tc, sub, bit) in [
+                (11, 0, 39),
+                (5, 0, 52),
+                (19, 3, 40),
+                (19, 4, 40),
+                (28, 1, 87),
+                (29, 0, 82),
+                (31, 0, 87),
+            ] {
+                let mut msg = [0; MODES_LONG_BYTES];
+                msg[0] = 18 << 3 | cf;
+                msg[4] = tc << 3 | sub;
+                set_bit(&mut msg, bit);
+                set_bit(&mut msg, 76);
+                let parity = crc24(&msg[..11]).to_be_bytes();
+                msg[11..].copy_from_slice(&parity[1..]);
+                let f = AdsbDecoder::new(0.0, 0.0)
+                    .decode_frame_bytes(&msg, 30.0, 0)
+                    .unwrap();
+                assert!(f.icao_hex.starts_with('~'));
+                if tc == 19 {
+                    assert_eq!(f.vert_rate_fpm, Some(64));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expired_address_cannot_authorize_crc_repair_or_supply_altitude() {
+        let mut d = AdsbDecoder::new(0.0, 0.0);
+        let mut msg = frame(POS_ODD);
+        d.decode_frame_bytes(&msg, 30.0, 0).unwrap();
+        msg[8] ^= 1;
+        assert!(
+            d.decode_frame_bytes(&msg, 0.0, ADSB_TRACK_TTL_MS + 1)
+                .is_none()
+        );
+        msg = frame(POS_ODD);
+        d.decode_frame_bytes(&msg, 30.0, 0).unwrap();
+        msg[5] = 0;
+        msg[6] &= 15;
+        let crc = crc24(&msg[..11]).to_be_bytes();
+        msg[11..].copy_from_slice(&crc[1..]);
+        assert_eq!(
+            d.decode_frame_bytes(&msg, 30.0, ADSB_TRACK_TTL_MS / 2)
+                .unwrap()
+                .alt_baro_ft,
+            Some(38_000)
+        );
+        assert_eq!(
+            d.decode_frame_bytes(&msg, 30.0, ADSB_TRACK_TTL_MS + 2)
+                .unwrap()
+                .alt_baro_ft,
+            None
+        );
     }
 
     #[test]

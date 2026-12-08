@@ -201,7 +201,8 @@ impl PsdTileBuilder {
         let mut tile = pb::PsdTile {
             center_freq_hz: self.center_freq_hz,
             bin_width_hz: self.sample_rate_hz / PSD_TILE_BINS as u32,
-            observed_secs: (self.samples as f64 / f64::from(self.sample_rate_hz)).round() as u32,
+            observed_secs: ((self.samples as f64 / f64::from(self.sample_rate_hz)).round() as u32)
+                .max(u32::from(self.samples > 0)),
             gain_db: self.gain_db,
             ..Default::default()
         };
@@ -310,6 +311,20 @@ mod tests {
     const RATE: u32 = 1_024_000;
     const CENTER: u64 = 162_000_000;
     const NOISE_DBFS: f32 = -40.0;
+
+    #[test]
+    fn positive_subsecond_observation_rounds_up() {
+        assert_eq!(
+            compute_psd_tile(&[128; 512], 1024, CENTER, 0.0)
+                .tile
+                .observed_secs,
+            1
+        );
+        assert_eq!(
+            compute_psd_tile(&[], 1024, CENTER, 0.0).tile.observed_secs,
+            0
+        );
+    }
 
     fn expected_noise_density_dbfs() -> f32 {
         // Thermal noise plus uniform cu8 quantization noise (two components, step 1/127.5).

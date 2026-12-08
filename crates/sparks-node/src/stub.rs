@@ -112,6 +112,23 @@ pub enum StubAction {
     Hold { hold_id: String, active: bool },
 }
 
+pub(crate) fn matching_tap(state: &ReceiverState, station: Station) -> Option<&pb::TapSpec> {
+    state
+        .allocation
+        .as_ref()?
+        .taps
+        .iter()
+        .filter(|tap| tap.mode() == station.mode)
+        .filter(|tap| {
+            if tap.dynamic_energy {
+                (tap.subband_start_hz..=tap.subband_end_hz).contains(&station.freq_hz)
+            } else {
+                tap.freq_hz == station.freq_hz
+            }
+        })
+        .min_by_key(|tap| (tap.dynamic_energy, tap.freq_hz.abs_diff(station.freq_hz)))
+}
+
 fn in_window(state: &ReceiverState, freq_hz: u64) -> bool {
     freq_hz.abs_diff(state.tuning.center_freq_hz) <= STUB_HALF_SPAN_HZ
 }
@@ -137,7 +154,11 @@ impl StubBrain {
             let airband: Vec<usize> = SCRIPTS
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.band == "airband" && in_window(state, s.station.freq_hz))
+                .filter(|(_, s)| {
+                    s.band == "airband"
+                        && in_window(state, s.station.freq_hz)
+                        && (state.allocation.is_none() || matching_tap(state, s.station).is_some())
+                })
                 .map(|(i, _)| i)
                 .collect();
             if !airband.is_empty() {
@@ -147,7 +168,11 @@ impl StubBrain {
         }
 
         let wants_hold = state.allocation.is_some()
-            && state.hold_id.is_empty()
+            && (state.hold_id.is_empty()
+                || self
+                    .synthetic_hold
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &state.hold_id))
             && matches!(band.as_str(), "airband" | "2m");
         match self.synthetic_hold.take() {
             Some((hold_id, opened)) if !wants_hold || tick - opened >= STUB_HOLD_TICKS => {
@@ -217,7 +242,7 @@ pub fn stub_psd_tile(state: &ReceiverState, seed: u64) -> (pb::PsdTile, f32) {
     tile.ts_unix_ms = now_unix_ms();
     tile.receiver_id = state.caps.receiver_id.clone();
     tile.site_tag = state.caps.site_tag.clone();
-    tile.band = state.band.clone();
+    tile.band = normalize_band(&state.band);
     (tile, summary.noise_floor_dbfs)
 }
 
@@ -286,13 +311,10 @@ impl Stub {
             end_unix_ms: now,
             receiver_id: self.receiver_id.clone(),
             site_tag: state.caps.site_tag.clone(),
-            watch_id: state
-                .allocation
-                .as_ref()
-                .and_then(|a| a.taps.first())
-                .map(|t| t.watch_id.clone())
+            watch_id: matching_tap(state, script.station)
+                .map(|tap| tap.watch_id.clone())
                 .unwrap_or_default(),
-            band: state.band.clone(),
+            band: normalize_band(&state.band),
             freq_hz: script.station.freq_hz,
             bw_hz: 25_000,
             mode: script.station.mode as i32,
@@ -383,10 +405,22 @@ impl Stub {
                 Err(error) => warn!("stub voice clip failed: {error:#}"),
             },
             StubAction::Hold { hold_id, active } => {
-                uplink.send_event(pb::node_event::Payload::HoldChange(hold_change(
-                    state, &hold_id, active,
-                )));
-                uplink.send_event(pb::node_event::Payload::Status(state.status()));
+                let mut plane = lock(plane);
+                if let Some(rx) = plane.receiver_mut(&self.receiver_id)
+                    && rx.generation == state.generation
+                {
+                    if active && rx.hold_id.is_empty() {
+                        rx.hold_id.clone_from(&hold_id);
+                    } else if !active && rx.hold_id == hold_id {
+                        rx.hold_id.clear();
+                    } else {
+                        return;
+                    }
+                    uplink.send_event(pb::node_event::Payload::HoldChange(hold_change(
+                        rx, &hold_id, active,
+                    )));
+                    uplink.send_event(pb::node_event::Payload::Status(rx.status()));
+                }
             }
         }
     }
@@ -445,6 +479,58 @@ mod tests {
             .filter(|&t| brain.step(t, &adsb).contains(&StubAction::Adsb))
             .count();
         assert_eq!(adsb_ticks, 5);
+    }
+
+    #[tokio::test]
+    async fn stub_uses_matching_watch_and_publishes_consistent_hold_status() {
+        let mut rx = floater();
+        let script = SCRIPTS[0];
+        rx.allocation = Some(pb::AllocationSpec {
+            taps: vec![
+                pb::TapSpec {
+                    watch_id: "other".into(),
+                    freq_hz: script.station.freq_hz + 50_000,
+                    mode: script.station.mode as i32,
+                    ..Default::default()
+                },
+                pb::TapSpec {
+                    watch_id: "target".into(),
+                    freq_hz: script.station.freq_hz,
+                    mode: script.station.mode as i32,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let stub = Stub::new(rx.caps.receiver_id.clone());
+        let clip = SynthClip {
+            script,
+            wav: vec![],
+        };
+        assert_eq!(stub.voice_event(&rx, &clip).watch_id, "target");
+        let plane = Mutex::new(ControlPlane::new("n", "site", vec![rx.clone()]));
+        let up = Uplink::new();
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        up.attach(tx);
+        for active in [true, false] {
+            stub.act(
+                StubAction::Hold {
+                    hold_id: "h".into(),
+                    active,
+                },
+                20,
+                &rx,
+                &plane,
+                &up,
+            )
+            .await;
+            assert!(
+                matches!(events.recv().await.unwrap().payload,Some(pb::node_event::Payload::HoldChange(h)) if h.active==active)
+            );
+            assert!(
+                matches!(events.recv().await.unwrap().payload,Some(pb::node_event::Payload::Status(st)) if st.hold_id == if active {"h"} else {""})
+            );
+        }
     }
 
     #[test]

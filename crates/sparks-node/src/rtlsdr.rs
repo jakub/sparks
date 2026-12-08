@@ -212,13 +212,16 @@ impl RtlSdr {
         Ok(())
     }
 
-    pub fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<()> {
-        let nearest = self
-            .gains
+    pub fn nearest_gain(&self, gain_tenth_db: i32) -> i32 {
+        self.gains
             .iter()
             .copied()
             .min_by_key(|g| (g - gain_tenth_db).abs())
-            .unwrap_or(gain_tenth_db);
+            .unwrap_or(gain_tenth_db)
+    }
+
+    pub fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32> {
+        let nearest = self.nearest_gain(gain_tenth_db);
         let rc = unsafe { rtlsdr_set_tuner_gain_mode(self.dev, 1) };
         if rc != 0 {
             bail!("rtlsdr_set_tuner_gain_mode(1) failed with code {rc}");
@@ -227,7 +230,7 @@ impl RtlSdr {
         if rc != 0 {
             bail!("rtlsdr_set_tuner_gain({nearest}) failed with code {rc}");
         }
-        Ok(())
+        Ok(nearest)
     }
 
     pub fn reset_buffer(&mut self) -> anyhow::Result<()> {

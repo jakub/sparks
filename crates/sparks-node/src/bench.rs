@@ -64,15 +64,34 @@ fn drain(sdr: &mut RtlSdr, quiet_for: Duration) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_for(sdr: &mut RtlSdr, secs: f64) -> anyhow::Result<Vec<u8>> {
+fn read_for(
+    mut read: impl FnMut(&mut [u8]) -> anyhow::Result<usize>,
+    secs: f64,
+) -> anyhow::Result<(Vec<u8>, u64, u64)> {
+    let (mut errors, mut short_reads) = (0, 0);
     let start = Instant::now();
     let mut out = Vec::with_capacity((secs * f64::from(SAMPLE_RATE_HZ) * 2.0) as usize);
     let mut buf = vec![0u8; READ_BLOCK_BYTES];
     while start.elapsed().as_secs_f64() < secs {
-        let n = sdr.read_sync(&mut buf)?;
-        out.extend_from_slice(&buf[..n]);
+        match read(&mut buf) {
+            Ok(n) => {
+                short_reads += u64::from(n != buf.len());
+                out.extend_from_slice(&buf[..n & !1]);
+            }
+            Err(error) => {
+                errors += 1;
+                if errors == 1 {
+                    tracing::warn!(%error,"benchmark capture read failed");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
-    Ok(out)
+    anyhow::ensure!(
+        !out.is_empty(),
+        "capture received no samples ({errors} errors, {short_reads} short reads)"
+    );
+    Ok((out, errors, short_reads))
 }
 
 pub fn run(options: &BenchOptions) -> anyhow::Result<()> {
@@ -104,7 +123,7 @@ pub fn run(options: &BenchOptions) -> anyhow::Result<()> {
 
     sdr.set_sample_rate(SAMPLE_RATE_HZ)?;
     sdr.set_center_freq(NOAA_CENTER_HZ)?;
-    sdr.set_gain_manual((options.gain_db * 10.0).round() as i32)?;
+    let gain_db = sdr.set_gain_manual((options.gain_db * 10.0).round() as i32)? as f32 / 10.0;
     sdr.reset_buffer()?;
 
     let start = Instant::now();
@@ -148,16 +167,10 @@ pub fn run(options: &BenchOptions) -> anyhow::Result<()> {
     }
 
     drain(&mut sdr, FLUSH_DISCARD)?;
-    let cu8 = read_for(&mut sdr, CAPTURE_SECS)?;
-    let dropped = 0u64;
+    let (cu8, read_errors, short_reads) = read_for(|buf| sdr.read_sync(buf), CAPTURE_SECS)?;
     drop(sdr);
 
-    let summary = compute_psd_tile(
-        &cu8,
-        SAMPLE_RATE_HZ,
-        u64::from(NOAA_CENTER_HZ),
-        options.gain_db,
-    );
+    let summary = compute_psd_tile(&cu8, SAMPLE_RATE_HZ, u64::from(NOAA_CENTER_HZ), gain_db);
     let peaks = detect_energy_peaks(
         &summary.spectrum_dbfs,
         SAMPLE_RATE_HZ,
@@ -167,7 +180,7 @@ pub fn run(options: &BenchOptions) -> anyhow::Result<()> {
         12_500.0,
     );
     println!(
-        "capture     {:.2}s @ {NOAA_CENTER_HZ} Hz, {} samples, dropped chunks {dropped}",
+        "capture     {:.2}s @ {NOAA_CENTER_HZ} Hz, {} samples, read errors {read_errors}, short reads {short_reads}",
         cu8.len() as f64 / 2.0 / f64::from(SAMPLE_RATE_HZ),
         cu8.len() / 2
     );
@@ -241,6 +254,26 @@ mod tests {
         let levels: Vec<(Duration, f64)> = (0..10).map(|i| (ms(i * 10), -45.0)).collect();
         assert_eq!(settled_at(&levels).unwrap().0, ms(0));
         assert!(settled_at(&[]).is_none());
+    }
+
+    #[test]
+    fn capture_counts_short_reads_and_errors() {
+        let mut attempts = 0;
+        let (iq, errors, short) = read_for(
+            |_| {
+                attempts += 1;
+                match attempts {
+                    1 => Ok(3),
+                    2 => Ok(READ_BLOCK_BYTES),
+                    _ => anyhow::bail!("read failed"),
+                }
+            },
+            0.02,
+        )
+        .unwrap();
+        assert_eq!((iq.len(), short), (READ_BLOCK_BYTES + 2, 1));
+        assert_eq!(errors, attempts - 2);
+        assert!(errors > 0);
     }
 
     #[test]

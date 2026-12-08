@@ -31,7 +31,7 @@ pub struct CaptureBundle {
     pub artifacts: Vec<Artifact>,
 }
 
-pub fn build_bundle(req: &pb::CaptureRequest, iq: &CapturedIq) -> anyhow::Result<CaptureBundle> {
+pub fn build_bundle(req: &pb::CaptureRequest, iq: CapturedIq) -> anyhow::Result<CaptureBundle> {
     ensure!(
         !iq.samples_cu8.is_empty(),
         "capture window holds no IQ samples"
@@ -78,7 +78,7 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: &CapturedIq) -> anyhow::Result
         artifacts.push(Artifact {
             name: "iq.cu8".into(),
             content_type: "application/octet-stream",
-            data: iq.samples_cu8.clone(),
+            data: iq.samples_cu8,
         });
     }
     Ok(CaptureBundle {
@@ -91,30 +91,29 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: &CapturedIq) -> anyhow::Result
 pub fn chunk_artifact(
     req: &pb::CaptureRequest,
     site_tag: &str,
-    artifact: &Artifact,
+    artifact: std::sync::Arc<Artifact>,
     metadata_json: &str,
-) -> Vec<pb::ArtifactChunk> {
-    let pieces: Vec<&[u8]> = if artifact.data.is_empty() {
-        vec![&[]]
-    } else {
-        artifact.data.chunks(ARTIFACT_CHUNK_BYTES).collect()
-    };
-    let last = pieces.len() - 1;
-    pieces
-        .into_iter()
-        .enumerate()
-        .map(|(index, data)| pb::ArtifactChunk {
-            capture_id: req.capture_id.clone(),
-            receiver_id: req.receiver_id.clone(),
-            site_tag: site_tag.to_string(),
+) -> impl ExactSizeIterator<Item = pb::ArtifactChunk> + use<> {
+    let capture_id = req.capture_id.clone();
+    let receiver_id = req.receiver_id.clone();
+    let site_tag = site_tag.to_string();
+    let metadata_json = metadata_json.to_string();
+    let count = artifact.data.len().div_ceil(ARTIFACT_CHUNK_BYTES).max(1);
+    (0..count).map(move |index| {
+        let start = index * ARTIFACT_CHUNK_BYTES;
+        let end = (start + ARTIFACT_CHUNK_BYTES).min(artifact.data.len());
+        pb::ArtifactChunk {
+            capture_id: capture_id.clone(),
+            receiver_id: receiver_id.clone(),
+            site_tag: site_tag.clone(),
             artifact_name: artifact.name.clone(),
             content_type: artifact.content_type.to_string(),
             chunk_index: index as u32,
-            is_last: index == last,
-            data: data.to_vec(),
-            metadata_json: metadata_json.to_string(),
-        })
-        .collect()
+            is_last: index + 1 == count,
+            data: artifact.data[start..end].to_vec(),
+            metadata_json: metadata_json.clone(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -157,7 +156,7 @@ mod tests {
 
     #[test]
     fn default_capture_is_a_png_with_feature_metadata() {
-        let bundle = build_bundle(&request(false, false), &iq()).unwrap();
+        let bundle = build_bundle(&request(false, false), iq()).unwrap();
         assert_eq!(bundle.artifacts.len(), 1);
         assert_eq!(&bundle.artifacts[0].data[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(bundle.features.modulation_hint, ModulationHint::Fm);
@@ -187,7 +186,7 @@ mod tests {
             bw_hz: 25_000,
             ..request(false, false)
         };
-        let features = build_bundle(&req, &wideband).unwrap().features;
+        let features = build_bundle(&req, wideband.clone()).unwrap().features;
         assert_eq!(features.modulation_hint, ModulationHint::Am, "{features:?}");
         assert!(features.center_freq_hz.abs_diff(119_200_000) < 200);
         assert!(features.occupied_bw_99_hz >= 2_500.0, "{features:?}");
@@ -197,18 +196,18 @@ mod tests {
             bw_hz: 0,
             ..req
         };
-        let strongest = build_bundle(&untargeted, &wideband).unwrap().features;
+        let strongest = build_bundle(&untargeted, wideband).unwrap().features;
         assert_eq!(strongest.modulation_hint, ModulationHint::CwCarrier);
         assert!(strongest.center_freq_hz.abs_diff(119_400_000) < 100);
     }
 
     #[test]
     fn iq_flag_adds_raw_artifact_and_spectrogram_flag_keeps_png() {
-        let only_iq = build_bundle(&request(true, false), &iq()).unwrap();
+        let only_iq = build_bundle(&request(true, false), iq()).unwrap();
         let names: Vec<_> = only_iq.artifacts.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["iq.cu8"]);
 
-        let both = build_bundle(&request(true, true), &iq()).unwrap();
+        let both = build_bundle(&request(true, true), iq()).unwrap();
         let names: Vec<_> = both.artifacts.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["spectrogram.png", "iq.cu8"]);
     }
@@ -217,7 +216,7 @@ mod tests {
     fn empty_window_is_an_error() {
         let mut empty = iq();
         empty.samples_cu8.clear();
-        assert!(build_bundle(&request(false, false), &empty).is_err());
+        assert!(build_bundle(&request(false, false), empty).is_err());
     }
 
     #[test]
@@ -229,7 +228,13 @@ mod tests {
                 .map(|i| i as u8)
                 .collect(),
         };
-        let chunks = chunk_artifact(&request(true, false), "PHX", &artifact, "{}");
+        let chunks: Vec<_> = chunk_artifact(
+            &request(true, false),
+            "PHX",
+            std::sync::Arc::new(artifact.clone()),
+            "{}",
+        )
+        .collect();
         assert_eq!(chunks.len(), 3);
         assert_eq!(
             chunks.iter().map(|c| c.chunk_index).collect::<Vec<_>>(),

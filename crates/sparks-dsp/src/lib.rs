@@ -14,14 +14,14 @@ pub use channelizer::{ChannelSpec, OverlapSaveChannelizer};
 
 pub use demod::{
     AUDIO_RATE_HZ, BASEBAND_RATE_HZ, ChannelizerConfig, ClipSegment, ModulationHint,
-    NcoFirChannelizer, RfFeatures, SquelchConfig, SquelchGate, am_demod, encode_wav_16k,
-    extract_channel_rf_features, extract_rf_features, nfm_demod,
+    NcoFirChannelizer, NfmDemodulator, RfFeatures, SquelchConfig, SquelchGate, am_demod,
+    encode_wav_16k, extract_channel_rf_features, extract_rf_features, nfm_demod,
 };
 pub use psd::{
     EnergyPeak, PSD_FFT_LEN, PSD_TILE_BINS, PsdSummary, PsdTileBuilder, compute_psd_tile,
     detect_energy_peaks, noise_floor_dbfs, welch_psd_dbfs,
 };
-pub use ring::{PreRoll, RewindResult, RingError, TuneEpochHeader, TuneEpochRing};
+pub use ring::{DrainWindow, PreRoll, RewindResult, RingError, TuneEpochHeader, TuneEpochRing};
 pub use rustfft::num_complex::Complex32;
 pub use spectrogram::render_spectrogram_png;
 pub use virtual_iq::{AudioSource, VirtualIq};

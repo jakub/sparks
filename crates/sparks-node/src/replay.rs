@@ -94,7 +94,7 @@ fn voice_mode(band: &str) -> Option<pb::DemodMode> {
 
 /// Channels worth listening to in a recording: the strongest energy peaks clear of the edges.
 fn voice_channels(
-    summary: &PsdSummary,
+    summaries: &[PsdSummary],
     band: &str,
     mode: pb::DemodMode,
     center_freq_hz: u64,
@@ -104,20 +104,25 @@ fn voice_channels(
     } else {
         12_500
     };
-    let half = f64::from(summary.sample_rate_hz) / 2.0 - EDGE_MARGIN_HZ;
-    let mut peaks = detect_energy_peaks(
-        &summary.spectrum_dbfs,
-        summary.sample_rate_hz,
-        center_freq_hz,
-        summary.noise_floor_dbfs,
-        PEAK_THRESHOLD_DB,
-        f64::from(bw),
-    );
-    peaks.retain(|p| {
-        let offset = (p.freq_hz as f64 - center_freq_hz as f64).abs();
-        offset <= half && offset > 5_000.0
-    });
+    let mut peaks = Vec::new();
+    for summary in summaries {
+        let half = f64::from(summary.sample_rate_hz) / 2.0 - EDGE_MARGIN_HZ;
+        let found = detect_energy_peaks(
+            &summary.spectrum_dbfs,
+            summary.sample_rate_hz,
+            center_freq_hz,
+            summary.noise_floor_dbfs,
+            PEAK_THRESHOLD_DB,
+            f64::from(bw),
+        );
+        peaks.extend(found.into_iter().filter(|p| {
+            let offset = (p.freq_hz as f64 - center_freq_hz as f64).abs();
+            offset <= half
+        }));
+    }
     peaks.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
+    let mut frequencies = std::collections::HashSet::new();
+    peaks.retain(|p| frequencies.insert((p.freq_hz + 1250) / 2500));
     peaks.truncate(MAX_REPLAY_CHANNELS);
     peaks
         .iter()
@@ -303,7 +308,7 @@ pub fn replay_capture(
             );
         }
     } else if let (Some(mode), Some(first)) = (voice_mode(&band), summaries.first()) {
-        let taps = voice_channels(first, &band, mode, center);
+        let taps = voice_channels(&summaries, &band, mode, center);
         if band == "noaa" {
             if let Some(tap) = taps.first() {
                 let n = chunks.len().min(PERIODIC_CLIP_SECS);
@@ -373,6 +378,23 @@ fn kind(item: &pb::telemetry_item::Item) -> &'static str {
     }
 }
 
+fn settle_replay(pending: &mut Vec<pb::TelemetryItem>, ack: &pb::TelemetryAck) -> (usize, usize) {
+    let mut result = (0, 0);
+    pending.retain(|item| {
+        let id = crate::spool::item_event_id(item);
+        if ack.committed_event_ids.iter().any(|s| s == id) {
+            result.0 += 1;
+            false
+        } else if ack.rejected_event_ids.iter().any(|s| s == id) {
+            result.1 += 1;
+            false
+        } else {
+            true
+        }
+    });
+    result
+}
+
 async fn stream_items(
     client: &mut NodeControlClient<tonic::transport::Channel>,
     node_token: Option<&str>,
@@ -389,47 +411,48 @@ async fn stream_items(
         .await
         .context("open telemetry stream")?
         .into_inner();
-    let mut batches = Vec::new();
-    let mut items = items.into_iter().peekable();
+    let mut committed = 0;
+    let mut rejected = 0;
+    let mut items = items
+        .into_iter()
+        .map(|item| pb::TelemetryItem { item: Some(item) })
+        .peekable();
     while items.peek().is_some() {
-        let chunk: Vec<_> = items
-            .by_ref()
-            .take(BATCH_ITEMS)
-            .map(|item| pb::TelemetryItem { item: Some(item) })
-            .collect();
-        batches.push(pb::TelemetryBatch {
-            node_id: node_id.to_string(),
-            batch_seq: *next_seq,
-            items: chunk,
-        });
-        *next_seq += 1;
-    }
-    let expected = batches.len();
-    let sender = tokio::spawn(async move {
-        for batch in batches {
-            if tx.send(batch).await.is_err() {
+        let mut pending: Vec<_> = items.by_ref().take(BATCH_ITEMS).collect();
+        for attempt in 0..3 {
+            let seq = *next_seq;
+            *next_seq += 1;
+            tx.send(pb::TelemetryBatch {
+                node_id: node_id.to_owned(),
+                batch_seq: seq,
+                items: pending.clone(),
+            })
+            .await
+            .context("send replay batch")?;
+            let ack = tokio::time::timeout(std::time::Duration::from_secs(30), acks.message())
+                .await
+                .context("replay acknowledgement timed out")??
+                .context("replay stream closed")?;
+            anyhow::ensure!(
+                ack.batch_seq == seq,
+                "unexpected replay ack {} for {seq}",
+                ack.batch_seq
+            );
+            let settled = settle_replay(&mut pending, &ack);
+            committed += settled.0;
+            rejected += settled.1;
+            if pending.is_empty() {
                 break;
             }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(250 << attempt)).await;
+            }
         }
-    });
-    let (mut committed, mut rejected, mut seen) = (0, 0, 0);
-    while seen < expected {
-        let Some(ack) = acks.message().await.context("telemetry ack stream")? else {
-            break;
-        };
-        seen += 1;
-        committed += ack.committed_event_ids.len();
-        rejected += ack.rejected_event_ids.len();
-        if !ack.error.is_empty() {
-            warn!(
-                batch_seq = ack.batch_seq,
-                "core rejected events: {}", ack.error
-            );
-        }
-    }
-    sender.abort();
-    if seen < expected {
-        bail!("core acked {seen} of {expected} batches");
+        anyhow::ensure!(
+            pending.is_empty(),
+            "{} replay events remain unsettled",
+            pending.len()
+        );
     }
     Ok((committed, rejected))
 }
@@ -511,6 +534,40 @@ mod tests {
     use sparks_dsp::{AudioSource, VirtualIq, encode_modes_cu8, parse_modes_hex};
 
     use super::*;
+
+    #[test]
+    fn omitted_ack_ids_remain_pending() {
+        let mut items: Vec<_> = ["one", "two", "three"]
+            .into_iter()
+            .map(|id| pb::TelemetryItem {
+                item: Some(pb::telemetry_item::Item::Gap(pb::GapEvent {
+                    event_id: id.to_owned(),
+                    ..Default::default()
+                })),
+            })
+            .collect();
+        let ack = pb::TelemetryAck {
+            committed_event_ids: vec!["one".into()],
+            rejected_event_ids: vec!["two".into()],
+            ..Default::default()
+        };
+        assert_eq!(settle_replay(&mut items, &ack), (1, 1));
+        assert_eq!(items.len(), 1);
+        assert_eq!(crate::spool::item_event_id(&items[0]), "three");
+    }
+
+    #[test]
+    fn later_and_centered_peaks_are_candidates() {
+        let mut first = sparks_dsp::compute_psd_tile(&[128; 8192], 960_000, 146_000_000, 0.0);
+        first.spectrum_dbfs.fill(-80.0);
+        first.noise_floor_dbfs = -80.0;
+        let mut later = first.clone();
+        let center = later.spectrum_dbfs.len() / 2;
+        later.spectrum_dbfs[center] = -30.0;
+        let taps = voice_channels(&[first, later], "2m", pb::DemodMode::Nfm, 146_000_000);
+        assert_eq!(taps.len(), 1);
+        assert_eq!(taps[0].freq_hz, 146_000_000);
+    }
 
     fn ctx() -> ReplayContext {
         ReplayContext {

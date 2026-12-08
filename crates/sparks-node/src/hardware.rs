@@ -37,7 +37,7 @@ const PSD_WINDOW_MS: i64 = 5_000;
 const PERIODIC_FIRST_DELAY_MS: i64 = 4_000;
 const PERIODIC_EVERY_MS: i64 = 60_000;
 const PERIODIC_CLIP_MS: i64 = 8_000;
-const STREAM_MIN_WINDOW_MS: i64 = 250;
+const SQUELCH_MAX_HOLD_MS: i64 = 15_000;
 const REOPEN_EVERY: Duration = Duration::from_secs(10);
 const DEFAULT_TAP_ID: &str = "default-noaa";
 
@@ -79,17 +79,21 @@ enum ReaderCommand {
 }
 
 trait SdrIo {
+    fn nearest_gain(&self, tenths: i32) -> i32;
     fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()>;
-    fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<()>;
+    fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32>;
     fn reset_buffer(&mut self) -> anyhow::Result<()>;
 }
 
 impl SdrIo for RtlSdr {
+    fn nearest_gain(&self, tenths: i32) -> i32 {
+        RtlSdr::nearest_gain(self, tenths)
+    }
     fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
         RtlSdr::set_center_freq(self, freq_hz)
     }
 
-    fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<()> {
+    fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32> {
         RtlSdr::set_gain_manual(self, gain_tenth_db)
     }
 
@@ -187,7 +191,11 @@ struct PeriodicTap {
 #[derive(Default)]
 struct TapSupervisor {
     key: Option<(u64, u64)>,
-    cursor_ms: i64,
+    cursor_seq: Option<u64>,
+    sample_end_ms: i64,
+    state: Option<ReceiverState>,
+    hold: Option<pb::HoldStateChange>,
+    hold_timed_out: bool,
     periodic: Vec<PeriodicTap>,
     voice: Option<VoiceTaps>,
     adsb: Option<AdsbPipeline>,
@@ -202,14 +210,11 @@ impl TapSupervisor {
             || self.ism.is_some()
             || !self.rds.is_empty()
     }
-
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
 }
 
 enum Emission {
     Telemetry(Box<pb::telemetry_item::Item>),
+    HoldChange(pb::HoldStateChange),
     Noise { floor_dbfs: f32, clip_pct: f32 },
     Status(pb::ReceiverStatus),
 }
@@ -241,6 +246,7 @@ struct Dongle {
     live: Arc<Live>,
     commands: Mutex<Sender<ReaderCommand>>,
     taps: Mutex<TapSupervisor>,
+    rds_history: Mutex<std::collections::HashMap<u64, crate::decoders::RdsAssembler>>,
 }
 
 pub struct HardwareNode {
@@ -249,17 +255,27 @@ pub struct HardwareNode {
     stubs: Vec<Arc<Stub>>,
 }
 
-fn configure(sdr: &mut RtlSdr, tuning: &Tuning) -> anyhow::Result<()> {
+fn configure(sdr: &mut RtlSdr, tuning: &mut Tuning) -> anyhow::Result<()> {
     sdr.set_sample_rate(tuning.sample_rate_hz)?;
     sdr.set_center_freq(tuning.center_freq_hz as u32)?;
-    sdr.set_gain_manual(gain_tenth_db(tuning.gain_db))?;
+    tuning.gain_db = sdr.set_gain_manual(gain_tenth_db(tuning.gain_db))? as f32 / 10.0;
     sdr.reset_buffer()
 }
 
-fn open_configured(id: DeviceId<'_>, tuning: &Tuning) -> anyhow::Result<RtlSdr> {
+fn open_configured(id: DeviceId<'_>, tuning: &mut Tuning) -> anyhow::Result<RtlSdr> {
     let mut sdr = RtlSdr::open(id)?;
     configure(&mut sdr, tuning)?;
     Ok(sdr)
+}
+
+fn unique_id(ids: &mut std::collections::HashSet<String>, base: String) -> String {
+    if ids.insert(base.clone()) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| ids.insert(id.clone()))
+        .unwrap()
 }
 
 impl HardwareNode {
@@ -301,18 +317,7 @@ impl HardwareNode {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or(default_id, str::to_string);
-            let receiver_id = if used_ids.insert(base_id.clone()) {
-                base_id
-            } else {
-                let mut n = 2usize;
-                loop {
-                    let cand = format!("{base_id}-{n}");
-                    if used_ids.insert(cand.clone()) {
-                        break cand;
-                    }
-                    n += 1;
-                }
-            };
+            let receiver_id = unique_id(&mut used_ids, base_id);
             let shared_serial = devices
                 .iter()
                 .filter(|d| d.serial == descriptor.serial)
@@ -323,7 +328,8 @@ impl HardwareNode {
             } else {
                 Reopen::Serial(descriptor.serial.clone())
             };
-            let sdr = match open_configured(DeviceId::Index(descriptor.index), &initial) {
+            let mut initial = initial;
+            let sdr = match open_configured(DeviceId::Index(descriptor.index), &mut initial) {
                 Ok(sdr) => Some(sdr),
                 Err(error) => {
                     error!(receiver_id, "open failed; will retry: {error:#}");
@@ -381,6 +387,10 @@ impl HardwareNode {
             options.lat,
             options.lon,
         );
+        let mut used_ids: std::collections::HashSet<_> = receivers
+            .iter()
+            .map(|r| r.caps.receiver_id.clone())
+            .collect();
         for st in &mut stub_states {
             let default_id = st.caps.receiver_id.clone();
             let overrides = options
@@ -390,6 +400,7 @@ impl HardwareNode {
                 st.caps.receiver_id = id.to_string();
             }
             overrides.apply(&mut st.caps);
+            st.caps.receiver_id = unique_id(&mut used_ids, st.caps.receiver_id.clone());
             if st.caps.supported_bands.len() == 1 && st.caps.supported_bands[0] == "adsb" {
                 st.default_band = "adsb".into();
                 st.band = "adsb".into();
@@ -469,6 +480,7 @@ impl Dongle {
             live,
             commands: Mutex::new(commands),
             taps: Mutex::new(TapSupervisor::default()),
+            rds_history: Default::default(),
         }))
     }
 
@@ -487,24 +499,41 @@ impl Dongle {
 
     /// One producer pass: syncs reader state into the plane, then derives telemetry from the ring.
     fn tick(&self, plane: &Mutex<ControlPlane>, tick: u64) -> Vec<Emission> {
-        let (state, status_event) = {
+        let epoch = lock(&self.ring).current_epoch().cloned();
+        let (state, status_event, epoch_mismatch) = {
             let mut plane = lock(plane);
             let Some(rx) = plane.receiver_mut(&self.receiver_id) else {
                 return Vec::new();
             };
             let transitioned = self.sync_live(rx);
+            let mut epoch_mismatch = false;
+            if rx.settled
+                && let Some(epoch) = epoch
+            {
+                epoch_mismatch = epoch.epoch_id != rx.tune_epoch_id
+                    || epoch.center_freq_hz != rx.tuning.center_freq_hz;
+                if !epoch_mismatch {
+                    rx.tuning.gain_db = epoch.gain_db;
+                }
+            }
             let status_event = transitioned.then(|| rx.status());
-            (rx.clone(), status_event)
+            (rx.clone(), status_event, epoch_mismatch)
         };
         let mut out = Vec::new();
         if let Some(status) = status_event {
             out.push(Emission::Status(status));
         }
+        if epoch_mismatch {
+            return out;
+        }
         if state.hardware_failed {
-            lock(&self.taps).clear();
+            let mut taps = lock(&self.taps);
+            self.finish_taps(&mut taps, now_unix_ms(), &mut out);
+            *taps = TapSupervisor::default();
             return out;
         }
         if !state.settled {
+            Self::release_hold(&mut lock(&self.taps), now_unix_ms(), &mut out);
             return out;
         }
         let now = now_unix_ms();
@@ -520,7 +549,7 @@ impl Dongle {
                         &window.samples_cu8,
                         window.sample_rate_hz,
                         center,
-                        state.tuning.gain_db,
+                        window.gain_db,
                     );
                     let mut tile = summary.tile.clone();
                     tile.event_id = event_id();
@@ -549,65 +578,35 @@ impl Dongle {
     fn run_taps(&self, state: &ReceiverState, now: i64, psd: Option<&PsdSummary>) -> Vec<Emission> {
         let key = (state.generation, state.tune_epoch_id);
         let mut taps = lock(&self.taps);
+        let mut out = Vec::new();
+        let center = state.tuning.center_freq_hz;
         if taps.key != Some(key) {
+            self.finish_taps(&mut taps, now, &mut out);
+            let cursor = taps.key.filter(|k| k.1 == key.1).and(taps.cursor_seq);
             *taps = self.plan(state, now);
             taps.key = Some(key);
-            taps.cursor_ms = now;
-        }
-
-        let center = state.tuning.center_freq_hz;
-        let mut out = Vec::new();
-
-        if let (Some(voice), Some(psd)) = (taps.voice.as_mut(), psd)
-            && voice.wants_spectrum()
-            && voice.observe_spectrum(&psd.spectrum_dbfs, psd.noise_floor_dbfs, now)
-        {
-            debug!(
-                receiver_id = self.receiver_id,
-                dynamic = voice.dynamic_specs().count(),
-                "dynamic energy taps changed"
-            );
-        }
-
-        if taps.streams() && now - taps.cursor_ms >= STREAM_MIN_WINDOW_MS {
-            let window = lock(&self.ring).rewind(taps.cursor_ms, now, center);
-            taps.cursor_ms = now;
-            if let Ok(window) = window
-                && !window.samples_cu8.is_empty()
+            taps.state = Some(state.clone());
+            taps.cursor_seq = cursor;
+            if psd.is_none()
+                && let Some(voice) = &mut taps.voice
             {
-                let cu8 = &window.samples_cu8;
-                let wall_start = window.start_unix_ms.map_or(now, |t| t as i64);
-                if let Some(voice) = taps.voice.as_mut() {
-                    for finished in voice.feed(cu8, now) {
-                        let (start, end) = finished.wall_span_ms(now);
-                        match sparks_dsp::encode_wav_16k(&finished.clip.audio) {
-                            Ok(wav) => out.push(self.clip_emission(
-                                state,
-                                &finished.spec,
-                                start,
-                                end,
-                                finished.clip.peak_snr_db,
-                                wav,
-                            )),
-                            Err(error) => warn!("clip encode failed: {error:#}"),
-                        }
-                    }
-                }
-                if let Some(adsb) = taps.adsb.as_mut() {
-                    for frame in adsb.feed(cu8, window.sample_rate_hz, wall_start) {
-                        out.push(Emission::Telemetry(Box::new(
-                            pb::telemetry_item::Item::AdsbFrame(frame),
-                        )));
-                    }
-                }
-                if let Some(ism) = taps.ism.as_mut() {
-                    ism.feed(cu8);
-                }
-                for rds in &mut taps.rds {
-                    rds.feed(cu8);
-                }
+                voice.seed_floor(state.noise_floor_dbfs);
             }
         }
+
+        if let (Some(voice), Some(psd)) = (taps.voice.as_mut(), psd) {
+            if voice.wants_spectrum()
+                && voice.observe_spectrum(&psd.spectrum_dbfs, psd.noise_floor_dbfs, now)
+            {
+                debug!(
+                    dynamic = voice.dynamic_specs().count(),
+                    "dynamic energy taps changed"
+                );
+            }
+            voice.seed_floor(psd.noise_floor_dbfs);
+        }
+        self.drain_samples(&mut taps, state, &mut out);
+        self.update_hold(&mut taps, state, now, &mut out);
         let packets = taps
             .ism
             .as_mut()
@@ -635,13 +634,14 @@ impl Dongle {
             };
             let offset_hz = tap.spec.freq_hz as f64 - center as f64;
             let (cu8, rate, mode) = (&window.samples_cu8, window.sample_rate_hz, tap.spec.mode());
+            let start_ms = window.start_unix_ms.expect("nonempty rewind").round() as i64;
             let snr = periodic_snr_db(cu8, rate, offset_hz);
             match channel_wav(cu8, rate, offset_hz, mode) {
                 Ok(wav) => out.push(self.clip_emission(
                     state,
                     &tap.spec,
-                    now - PERIODIC_CLIP_MS,
-                    now,
+                    start_ms,
+                    start_ms + ((cu8.len() / 2) as i64 * 1000 / i64::from(rate)),
                     snr,
                     wav,
                 )),
@@ -649,6 +649,150 @@ impl Dongle {
             }
         }
         out
+    }
+
+    fn drain_samples(
+        &self,
+        taps: &mut TapSupervisor,
+        state: &ReceiverState,
+        out: &mut Vec<Emission>,
+    ) {
+        let Some((_, epoch)) = taps.key else {
+            return;
+        };
+        if !taps.streams() {
+            if let Some(h) = lock(&self.ring).epochs().find(|h| h.epoch_id == epoch) {
+                taps.cursor_seq = Some(h.end_seq);
+            }
+            return;
+        }
+        let window =
+            lock(&self.ring).drain_from(epoch, taps.cursor_seq, state.tuning.center_freq_hz);
+        if let Ok(window) = window {
+            taps.cursor_seq = Some(window.next_seq);
+            if window.samples_cu8.is_empty() {
+                return;
+            }
+            let cu8 = &window.samples_cu8;
+            let wall_start = window.start_unix_ms.round() as i64;
+            taps.sample_end_ms = window.end_unix_ms.round() as i64;
+            if let Some(voice) = &mut taps.voice {
+                self.emit_clips(
+                    voice.feed(cu8, taps.sample_end_ms),
+                    state,
+                    taps.sample_end_ms,
+                    out,
+                );
+            }
+            if let Some(adsb) = taps.adsb.as_mut() {
+                for frame in adsb.feed(cu8, window.sample_rate_hz, wall_start) {
+                    out.push(Emission::Telemetry(Box::new(
+                        pb::telemetry_item::Item::AdsbFrame(frame),
+                    )));
+                }
+            }
+            if let Some(ism) = taps.ism.as_mut() {
+                ism.feed(cu8);
+            }
+            for rds in &mut taps.rds {
+                rds.feed(cu8);
+            }
+        }
+    }
+
+    fn emit_clips(
+        &self,
+        clips: Vec<crate::tap::FinishedClip>,
+        state: &ReceiverState,
+        newest: i64,
+        out: &mut Vec<Emission>,
+    ) {
+        for finished in clips {
+            let (start, end) = finished.wall_span_ms(newest);
+            match sparks_dsp::encode_wav_16k(&finished.clip.audio) {
+                Ok(wav) => out.push(self.clip_emission(
+                    state,
+                    &finished.spec,
+                    start,
+                    end,
+                    finished.clip.peak_snr_db,
+                    wav,
+                )),
+                Err(error) => warn!("clip encode failed: {error:#}"),
+            }
+        }
+    }
+
+    fn finish_taps(&self, taps: &mut TapSupervisor, now: i64, out: &mut Vec<Emission>) {
+        if let Some(state) = taps.state.take() {
+            self.drain_samples(taps, &state, out);
+            if let Some(voice) = &mut taps.voice {
+                self.emit_clips(voice.flush(), &state, taps.sample_end_ms, out);
+            }
+        }
+        Self::release_hold(taps, now, out);
+        let timeout = Duration::from_millis(200);
+        let mut packets = taps
+            .ism
+            .take()
+            .map(|ism| ism.finish(timeout, now))
+            .unwrap_or_default();
+        for pipe in taps.rds.drain(..) {
+            let (freq, history, final_packets) = pipe.finish_live(timeout, now);
+            lock(&self.rds_history).insert(freq, history);
+            packets.extend(final_packets);
+        }
+        out.extend(
+            packets
+                .into_iter()
+                .map(|p| Emission::Telemetry(Box::new(pb::telemetry_item::Item::DecodedPacket(p)))),
+        );
+    }
+
+    fn release_hold(taps: &mut TapSupervisor, now: i64, out: &mut Vec<Emission>) {
+        if let Some(mut change) = taps.hold.take() {
+            change.active = false;
+            change.timestamp_unix_ms = now;
+            out.push(Emission::HoldChange(change));
+        }
+    }
+
+    fn update_hold(
+        &self,
+        taps: &mut TapSupervisor,
+        state: &ReceiverState,
+        now: i64,
+        out: &mut Vec<Emission>,
+    ) {
+        let open = taps.voice.as_ref().and_then(VoiceTaps::open_spec);
+        if open.is_none() {
+            taps.hold_timed_out = false;
+            Self::release_hold(taps, now, out);
+        } else if taps
+            .hold
+            .as_ref()
+            .is_some_and(|h| now - h.timestamp_unix_ms >= SQUELCH_MAX_HOLD_MS)
+        {
+            taps.hold_timed_out = true;
+            Self::release_hold(taps, now, out);
+        } else if let Some(spec) = open
+            && !taps.hold_timed_out
+            && taps.hold.is_none()
+            && state.allocation.is_some()
+            && state.hold_id.is_empty()
+        {
+            let change = pb::HoldStateChange {
+                receiver_id: self.receiver_id.clone(),
+                receiver_generation: state.generation,
+                center_freq_hz: state.tuning.center_freq_hz,
+                watch_id: spec.watch_id.clone(),
+                timestamp_unix_ms: now,
+                active: true,
+                hold_id: format!("squelch-{}", self.receiver_id),
+            };
+            taps.hold = Some(change.clone());
+            out.push(Emission::HoldChange(change));
+        }
     }
 
     fn plan(&self, state: &ReceiverState, now: i64) -> TapSupervisor {
@@ -713,12 +857,15 @@ impl Dongle {
                     );
                 }
                 pb::DemodMode::WfmMpx => {
-                    if let Some(pipe) = RdsPipe::spawn(
+                    if let Some(mut pipe) = RdsPipe::spawn(
                         &decoder_program(REDSEA_BIN_ENV, "redsea"),
                         rate,
                         tap.freq_hz as f64 - center as f64,
                         ctx(tap),
                     ) {
+                        if let Some(history) = lock(&self.rds_history).remove(&tap.freq_hz) {
+                            pipe.restore(history);
+                        }
                         plan.rds.push(pipe);
                     }
                 }
@@ -797,6 +944,23 @@ impl Dongle {
             for emission in emissions {
                 match emission {
                     Emission::Telemetry(item) => uplink.emit(*item),
+                    Emission::HoldChange(change) => {
+                        let mut p = lock(&plane);
+                        if let Some(rx) = p.receiver_mut(&self.receiver_id)
+                            && rx.generation == change.receiver_generation
+                        {
+                            if change.active && rx.hold_id.is_empty() {
+                                rx.hold_id.clone_from(&change.hold_id);
+                            } else if !change.active && rx.hold_id == change.hold_id {
+                                rx.hold_id.clear();
+                            } else {
+                                continue;
+                            }
+                        } else if change.active {
+                            continue;
+                        }
+                        uplink.send_event(pb::node_event::Payload::HoldChange(change));
+                    }
                     Emission::Status(status) => {
                         uplink.send_event(pb::node_event::Payload::Status(status));
                     }
@@ -948,13 +1112,23 @@ impl<S: SdrIo> Reader<S> {
     fn apply_tuning_io(
         &mut self,
         prev: Tuning,
-        next: Tuning,
+        next: &mut Tuning,
         freq_changed: &mut bool,
         gain_changed: &mut bool,
     ) -> anyhow::Result<()> {
         let Some(sdr) = self.sdr.as_mut() else {
             bail!("IQ stream is down");
         };
+        next.gain_db = sdr.nearest_gain(gain_tenth_db(next.gain_db)) as f32 / 10.0;
+        if next.center_freq_hz == prev.center_freq_hz
+            && gain_tenth_db(next.gain_db) == gain_tenth_db(prev.gain_db)
+        {
+            next.gain_db = prev.gain_db;
+            return Ok(());
+        }
+        lock(&self.ring).end_epoch();
+        self.discard_bytes = settle_bytes(next.sample_rate_hz);
+        self.live.settled.store(false, Ordering::Release);
         // Reset RTL2832U USB FIFO before I2C writes to avoid EP0 stall (-9) after bulk reads on Blog V4.
         let _ = sdr.reset_buffer();
         if next.center_freq_hz != prev.center_freq_hz {
@@ -963,8 +1137,10 @@ impl<S: SdrIo> Reader<S> {
             *freq_changed = true;
         }
         if gain_tenth_db(next.gain_db) != gain_tenth_db(prev.gain_db) {
-            sdr.set_gain_manual(gain_tenth_db(next.gain_db))
-                .map_err(|e| anyhow!("gain change failed: {e}"))?;
+            next.gain_db = sdr
+                .set_gain_manual(gain_tenth_db(next.gain_db))
+                .map_err(|e| anyhow!("gain change failed: {e}"))? as f32
+                / 10.0;
             *gain_changed = true;
         }
         sdr.reset_buffer()
@@ -984,6 +1160,7 @@ impl<S: SdrIo> Reader<S> {
         if !freq_changed && !gain_changed {
             return;
         }
+        lock(&self.ring).end_epoch();
         let rolled_back = self.sdr.as_mut().is_some_and(|sdr| {
             let _ = sdr.reset_buffer();
             if freq_changed && sdr.set_center_freq(prev.center_freq_hz as u32).is_err() {
@@ -1008,9 +1185,12 @@ impl<S: SdrIo> Reader<S> {
 
     /// Returns `false` on shutdown.
     fn handle(&mut self, command: ReaderCommand) -> bool {
-        let (next, ack, state) = match command {
+        let (mut next, ack, state) = match command {
             ReaderCommand::Retune { tuning, ack, state } => (tuning, ack, state),
-            ReaderCommand::ApplyOrStage { tuning: next, ack } => {
+            ReaderCommand::ApplyOrStage {
+                tuning: mut next,
+                ack,
+            } => {
                 if self.sdr.is_none() {
                     self.tuning = next;
                     self.live.settled.store(false, Ordering::Release);
@@ -1020,11 +1200,12 @@ impl<S: SdrIo> Reader<S> {
                 let prev = self.tuning;
                 let mut freq_changed = false;
                 let mut gain_changed = false;
-                match self.apply_tuning_io(prev, next, &mut freq_changed, &mut gain_changed) {
+                match self.apply_tuning_io(prev, &mut next, &mut freq_changed, &mut gain_changed) {
                     Ok(()) => {
-                        self.discard_bytes = settle_bytes(next.sample_rate_hz);
                         self.tuning = next;
-                        self.live.settled.store(false, Ordering::Release);
+                        self.live
+                            .settled
+                            .store(self.discard_bytes == 0, Ordering::Release);
                         let _ = ack.send(Ok(()));
                     }
                     Err(err) => {
@@ -1051,7 +1232,7 @@ impl<S: SdrIo> Reader<S> {
         let prev = self.tuning;
         let mut freq_changed = false;
         let mut gain_changed = false;
-        let result = self.apply_tuning_io(prev, next, &mut freq_changed, &mut gain_changed);
+        let result = self.apply_tuning_io(prev, &mut next, &mut freq_changed, &mut gain_changed);
         match result {
             Ok(()) => {
                 if state
@@ -1070,9 +1251,10 @@ impl<S: SdrIo> Reader<S> {
                     self.rollback_or_reset(prev, freq_changed, gain_changed);
                     return true;
                 }
-                self.discard_bytes = settle_bytes(next.sample_rate_hz);
                 self.tuning = next;
-                self.live.settled.store(false, Ordering::Release);
+                self.live
+                    .settled
+                    .store(self.discard_bytes == 0, Ordering::Release);
                 let _ = ack.send(Ok(()));
             }
             Err(err) => {
@@ -1089,7 +1271,7 @@ impl<S: SdrIo> Reader<S> {
 
 impl Reader<RtlSdr> {
     fn try_reopen(&mut self) {
-        match open_configured(self.reopen.id(), &self.tuning) {
+        match open_configured(self.reopen.id(), &mut self.tuning) {
             Ok(sdr) => {
                 info!(receiver_id = self.receiver_id, "RTL-SDR reopened");
                 self.sdr = Some(sdr);
@@ -1547,6 +1729,9 @@ mod tests {
     }
 
     impl SdrIo for MockSdr {
+        fn nearest_gain(&self, tenths: i32) -> i32 {
+            if tenths == 300 { 297 } else { tenths }
+        }
         fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
             if let Some(res) = self.freq_outcomes.pop_front() {
                 res?;
@@ -1555,15 +1740,15 @@ mod tests {
             Ok(())
         }
 
-        fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<()> {
+        fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32> {
             if let Some(cb) = self.on_gain_set.as_mut() {
                 cb();
             }
             if let Some(res) = self.gain_outcomes.pop_front() {
                 res?;
             }
-            self.gain_tenth_db = gain_tenth_db;
-            Ok(())
+            self.gain_tenth_db = self.nearest_gain(gain_tenth_db);
+            Ok(self.gain_tenth_db)
         }
 
         fn reset_buffer(&mut self) -> anyhow::Result<()> {
@@ -1591,6 +1776,198 @@ mod tests {
             discard_bytes: 0,
             disconnected_at_ms: None,
         }
+    }
+
+    #[test]
+    fn identical_tuning_keeps_fifo_and_gain_change_records_actual_epoch() {
+        let prev = Tuning {
+            gain_db: 19.7,
+            ..crate::control::tests::state().tuning
+        };
+        let mut reader = mock_reader(Some(MockSdr::new(prev)), prev);
+        reader.ingest(&[128; 10]);
+        let epoch = lock(&reader.ring).current_epoch().unwrap().epoch_id;
+        for gain in [prev.gain_db, 30.0] {
+            let (ack, rx) = std::sync::mpsc::sync_channel(1);
+            reader.handle(ReaderCommand::ApplyOrStage {
+                tuning: Tuning {
+                    gain_db: gain,
+                    ..prev
+                },
+                ack,
+            });
+            rx.recv().unwrap().unwrap();
+            if gain == prev.gain_db {
+                assert_eq!(reader.discard_bytes, 0);
+                assert_eq!(lock(&reader.ring).current_epoch().unwrap().epoch_id, epoch);
+            } else {
+                assert_eq!(reader.discard_bytes, settle_bytes(prev.sample_rate_hz));
+                assert!(lock(&reader.ring).current_epoch().is_none());
+                assert_eq!(reader.tuning.gain_db, 29.7);
+            }
+        }
+    }
+
+    fn test_dongle(state: &ReceiverState) -> Dongle {
+        let (tx, _) = channel();
+        Dongle {
+            receiver_id: state.caps.receiver_id.clone(),
+            site_tag: "test".into(),
+            lat: 0.0,
+            lon: 0.0,
+            info: info(BoardVariant::Generic),
+            ring: Arc::new(Mutex::new(TuneEpochRing::new(
+                BandPolicy::default_rx_only(),
+                4_000_000,
+            ))),
+            live: Default::default(),
+            commands: Mutex::new(tx),
+            taps: Default::default(),
+            rds_history: Default::default(),
+        }
+    }
+
+    #[test]
+    fn recovery_status_survives_epoch_mismatch() {
+        let mut rx = crate::control::tests::state();
+        rx.hardware_failed = true;
+        let d = test_dongle(&rx);
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rx.tuning.sample_rate_hz,
+                    gain_db: rx.tuning.gain_db,
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        d.live.settled.store(true, Ordering::Release);
+        d.live.epoch_id.store(epoch.epoch_id + 1, Ordering::Release);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        assert!(matches!(d.tick(&plane, 1).as_slice(),
+            [Emission::Status(s)] if !s.hardware_failed && s.tune_epoch_id == epoch.epoch_id + 1));
+        assert!(d.tick(&plane, 2).is_empty());
+    }
+
+    #[test]
+    fn unsettled_receiver_releases_physical_hold_once() {
+        let rx = crate::control::tests::state();
+        let d = test_dongle(&rx);
+        lock(&d.taps).hold = Some(pb::HoldStateChange {
+            active: true,
+            hold_id: "squelch".into(),
+            ..Default::default()
+        });
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        assert!(matches!(d.tick(&plane, 1).as_slice(),
+            [Emission::HoldChange(h)] if !h.active && h.hold_id == "squelch"));
+        assert!(d.tick(&plane, 2).is_empty());
+    }
+
+    #[test]
+    fn physical_voice_drains_late_block_flushes_and_bounds_hold() {
+        let mut rx = crate::control::tests::state();
+        let rate = 240_000;
+        let center = 146_500_000;
+        rx.tuning = Tuning {
+            center_freq_hz: center,
+            sample_rate_hz: rate,
+            gain_db: 29.7,
+        };
+        rx.band = "2m".into();
+        rx.allocation = Some(pb::AllocationSpec {
+            center_freq_hz: center,
+            band: rx.band.clone(),
+            taps: vec![pb::TapSpec {
+                tap_id: "one".into(),
+                watch_id: "old".into(),
+                freq_hz: center + 25_000,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let d = test_dongle(&rx);
+        let tune = TuneParams {
+            center_freq_hz: center,
+            sample_rate_hz: rate,
+            gain_db: 29.7,
+        };
+        lock(&d.ring).begin_epoch(tune, 1000, 0).unwrap();
+        let chunk = VirtualIq::new(rate, 7)
+            .tone(25_000.0, -25.0)
+            .next_cu8(rate as usize / 2);
+        lock(&d.ring).push_samples(&chunk, 1000).unwrap();
+        let first = d.run_taps(&rx, 1600, None);
+        assert!(
+            first
+                .iter()
+                .any(|e| matches!(e,Emission::HoldChange(h) if h.active && h.watch_id=="old"))
+        );
+        lock(&d.ring).push_samples(&chunk, 1500).unwrap();
+        let timeout = d.run_taps(&rx, 16600, None);
+        assert!(
+            timeout
+                .iter()
+                .any(|e| matches!(e,Emission::HoldChange(h) if !h.active))
+        );
+        assert!(d.run_taps(&rx, 17000, None).is_empty());
+        rx.generation += 1;
+        rx.allocation.as_mut().unwrap().taps[0].watch_id = "new".into();
+        let hop = d.run_taps(&rx, 18000, None);
+        let clips: Vec<_> = hop
+            .iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::VoiceClip(clip) => Some(clip),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(
+            (
+                clips[0].watch_id.as_str(),
+                clips[0].start_unix_ms,
+                clips[0].end_unix_ms
+            ),
+            ("old", 1000, 2000)
+        );
+        assert_eq!(lock(&d.taps).cursor_seq, Some(rate.into()));
+    }
+
+    #[test]
+    fn partial_noaa_clip_stamps_retained_samples() {
+        let mut rx = crate::control::tests::state();
+        rx.tuning.sample_rate_hz = 240_000;
+        let d = test_dongle(&rx);
+        lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: DEFAULT_CENTER_HZ,
+                    sample_rate_hz: 240_000,
+                    gain_db: 29.7,
+                },
+                3500,
+                0,
+            )
+            .unwrap();
+        lock(&d.ring)
+            .push_samples(&vec![128; 240_000], 3500)
+            .unwrap();
+        d.run_taps(&rx, 0, None);
+        assert!(d.run_taps(&rx,5000,None).iter().any(|e| matches!(e,Emission::Telemetry(item) if matches!(item.as_ref(),pb::telemetry_item::Item::VoiceClip(v) if (v.start_unix_ms,v.end_unix_ms)==(3500,4000)))));
+    }
+
+    #[test]
+    fn stub_override_cannot_shadow_physical_receiver() {
+        let mut rx = crate::control::tests::state();
+        rx.caps.receiver_id = "phx-sim-01".into();
+        let node = HardwareNode::assemble(&options(1), vec![rx], vec![]);
+        assert_eq!(node.stubs[0].receiver_id(), "phx-sim-01-2");
     }
 
     #[test]

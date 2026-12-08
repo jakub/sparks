@@ -78,6 +78,18 @@ pub struct RewindResult {
     pub overrun: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrainWindow {
+    pub samples_cu8: Vec<u8>,
+    pub start_unix_ms: f64,
+    pub end_unix_ms: f64,
+    pub next_seq: u64,
+    pub epoch_id: u64,
+    pub sample_rate_hz: u32,
+    pub partial_coverage: bool,
+    pub epoch_gap: bool,
+}
+
 #[derive(Debug)]
 struct Chunk {
     start_seq: u64,
@@ -310,6 +322,46 @@ impl TuneEpochRing {
         }
     }
 
+    pub fn drain_from(
+        &self,
+        epoch_id: u64,
+        cursor_seq: Option<u64>,
+        center_freq_hz: u64,
+    ) -> Result<DrainWindow, RingError> {
+        let epoch = self
+            .epochs
+            .iter()
+            .find(|e| e.header.epoch_id == epoch_id && e.header.center_freq_hz == center_freq_hz)
+            .ok_or(RingError::NoMatchingEpoch(center_freq_hz))?;
+        let cursor = cursor_seq.unwrap_or(epoch.header.start_seq);
+        if cursor > epoch.header.end_seq || cursor < epoch.header.start_seq {
+            return Err(RingError::SeqNotRetained(cursor));
+        }
+        let start = cursor.max(epoch.retained_start_seq());
+        let end = epoch.header.end_seq;
+        let mut samples = Vec::with_capacity(((end - start) * 2) as usize);
+        epoch.copy_seq_range(start, end, &mut samples);
+        let start_unix_ms = epoch
+            .chunks
+            .iter()
+            .find(|c| c.end_seq() > start)
+            .map_or_else(
+                || epoch.end_unix_ms(),
+                |c| c.start_unix_ms + epoch.samples_to_ms(start.saturating_sub(c.start_seq)),
+            );
+        let gap = samples.len() as u64 / 2 != end - cursor;
+        Ok(DrainWindow {
+            samples_cu8: samples,
+            start_unix_ms,
+            end_unix_ms: epoch.end_unix_ms(),
+            next_seq: end,
+            epoch_id,
+            sample_rate_hz: epoch.header.sample_rate_hz,
+            partial_coverage: gap,
+            epoch_gap: gap,
+        })
+    }
+
     /// Returns up to `pre_roll_ms` of samples ending at `current_seq`, never earlier than the start
     /// of the epoch containing `current_seq`.
     pub fn extract_pre_roll(
@@ -326,6 +378,9 @@ impl TuneEpochRing {
             .find(|e| e.header.start_seq <= current_seq && current_seq <= e.header.end_seq)
             .ok_or(RingError::SeqNotRetained(current_seq))?;
         let header = &epoch.header;
+        if current_seq < epoch.retained_start_seq() {
+            return Err(RingError::SeqNotRetained(current_seq));
+        }
         let wanted = u64::from(pre_roll_ms) * u64::from(header.sample_rate_hz) / 1000;
         let ideal_start = current_seq.saturating_sub(wanted);
         let start = ideal_start
@@ -402,11 +457,19 @@ impl TuneEpochRing {
         let header = &epoch.header;
         let rate = f64::from(header.sample_rate_hz);
 
+        const WALL_JITTER_MS: f64 = 20.0;
         let mut samples_cu8 = Vec::new();
         let mut start_unix_ms = None;
+        let mut wall_end: Option<f64> = None;
+        let mut internal_gap = false;
         let mut copied_through_seq = 0u64;
         for chunk in &epoch.chunks {
             let n = chunk.len_samples();
+            internal_gap |= wall_end.is_some_and(|end| {
+                chunk.start_unix_ms - end > WALL_JITTER_MS && end < t1 && chunk.start_unix_ms > t0
+            });
+            let end = chunk.start_unix_ms + epoch.samples_to_ms(n);
+            wall_end = Some(wall_end.map_or(end, |previous| previous.max(end)));
             let index_at = |t: f64| {
                 let i = ((t - chunk.start_unix_ms) * rate / 1000.0).ceil().max(0.0) as u64;
                 i.min(n)
@@ -417,14 +480,22 @@ impl TuneEpochRing {
             if lo >= hi {
                 continue;
             }
-            start_unix_ms.get_or_insert(chunk.start_unix_ms + lo as f64 * 1000.0 / rate);
+            internal_gap |= start_unix_ms.is_some() && chunk.start_seq + lo != copied_through_seq;
+            let start_ms = chunk.start_unix_ms + epoch.samples_to_ms(lo);
+            start_unix_ms.get_or_insert(start_ms);
             samples_cu8.extend_from_slice(&chunk.data[(lo * 2) as usize..(hi * 2) as usize]);
             copied_through_seq = chunk.start_seq + hi;
         }
 
         let expected_samples = ((t1 - t0) * rate / 1000.0).floor() as u64;
         let got_samples = samples_cu8.len() as u64 / 2;
-        let tolerance = (header.sample_rate_hz / 1000).max(2) as u64;
+        let tolerance =
+            if got_samples > 0 && t0 >= epoch.retained_start_unix_ms() && t1 <= epoch.end_unix_ms()
+            {
+                (rate * WALL_JITTER_MS / 1000.0) as u64
+            } else {
+                (header.sample_rate_hz / 1000).max(2) as u64
+            };
         let evicted_head = epoch.retained_start_seq() > header.start_seq;
         let later_epoch_exists = index + 1 < self.epochs.len();
 
@@ -434,8 +505,9 @@ impl TuneEpochRing {
             gain_db: header.gain_db,
             epoch_id: header.epoch_id,
             start_unix_ms,
-            partial_coverage: got_samples + tolerance < expected_samples,
-            epoch_gap: t0 < header.start_unix_ms as f64
+            partial_coverage: internal_gap || got_samples + tolerance < expected_samples,
+            epoch_gap: internal_gap
+                || t0 < header.start_unix_ms as f64
                 || (later_epoch_exists && t1 > epoch.end_unix_ms()),
             overrun: evicted_head && t0 < epoch.retained_start_unix_ms(),
             samples_cu8,
@@ -499,6 +571,84 @@ mod tests {
             ring.rewind(0, 100, 433_920_000),
             Err(RingError::NoMatchingEpoch(433_920_000))
         );
+    }
+
+    #[test]
+    fn drain_uses_sequence_even_when_next_block_arrives_late() {
+        let mut ring = TuneEpochRing::new(BandPolicy::default_rx_only(), 8);
+        let epoch = ring.begin_epoch(tune(VHF_WX), 0, 0).unwrap().epoch_id;
+        ring.push_samples(&[1; 4], 0).unwrap();
+        let a = ring.drain_from(epoch, None, VHF_WX).unwrap();
+        ring.push_samples(&[2; 8], 0).unwrap();
+        let b = ring.drain_from(epoch, Some(a.next_seq), VHF_WX).unwrap();
+        assert_eq!(b.samples_cu8, [2; 8]);
+        assert!(!b.partial_coverage);
+        assert!(
+            ring.drain_from(epoch, Some(b.next_seq), VHF_WX)
+                .unwrap()
+                .samples_cu8
+                .is_empty()
+        );
+        assert!(ring.drain_from(epoch, Some(0), VHF_WX).unwrap().epoch_gap);
+        assert_eq!(
+            ring.extract_pre_roll(1, 10),
+            Err(RingError::SeqNotRetained(1))
+        );
+    }
+
+    #[test]
+    fn rewind_marks_internal_sequence_holes_even_when_sample_count_matches() {
+        let mut ring = TuneEpochRing::new(BandPolicy::default_rx_only(), 1_000_000);
+        ring.begin_epoch(tune(VHF_WX), 0, 0).unwrap();
+        for t in [0, 1000, 100] {
+            push_ms(&mut ring, 1, t, 100);
+        }
+        for w in [
+            ring.rewind(0, 200, VHF_WX),
+            ring.rewind_covering(0, 200, VHF_WX + 100),
+        ] {
+            let w = w.unwrap();
+            assert!(w.partial_coverage && w.epoch_gap);
+        }
+    }
+
+    #[test]
+    fn rewind_tolerates_usb_jitter_at_chunk_and_window_boundaries() {
+        let mut ring = TuneEpochRing::new(BandPolicy::default_rx_only(), 1_000_000);
+        ring.begin_epoch(tune(VHF_WX), 0, 0).unwrap();
+        for start in [0, 17, 25, 45, 53, 70] {
+            ring.push_samples(&vec![128; (RATE as usize * 14 / 1000) * 2], start)
+                .unwrap();
+        }
+        for (start, end) in [(0, 84), (7, 50)] {
+            let result = ring.rewind(start, end, VHF_WX).unwrap();
+            assert!(!result.partial_coverage && !result.epoch_gap);
+        }
+    }
+
+    #[test]
+    fn rewind_marks_a_sixty_ms_internal_gap() {
+        let mut ring = TuneEpochRing::new(BandPolicy::default_rx_only(), 1_000_000);
+        ring.begin_epoch(tune(VHF_WX), 0, 0).unwrap();
+        for start in [0, 160] {
+            push_ms(&mut ring, 1, start, 100);
+        }
+        for (start, end) in [(0, 260), (90, 110), (115, 130), (150, 165)] {
+            let result = ring.rewind(start, end, VHF_WX).unwrap();
+            assert!(result.partial_coverage && result.epoch_gap);
+        }
+    }
+
+    #[test]
+    fn timestamp_overlap_cannot_hide_later_hole() {
+        let mut ring = TuneEpochRing::new(BandPolicy::default_rx_only(), 1_000_000);
+        ring.begin_epoch(tune(VHF_WX), 0, 0).unwrap();
+        for start in [0, 50, 200] {
+            push_ms(&mut ring, 1, start, 100);
+        }
+        let w = ring.rewind(0, 300, VHF_WX).unwrap();
+        assert_eq!(w.samples_cu8.len(), RATE as usize * 6 / 10);
+        assert!(w.epoch_gap && w.partial_coverage);
     }
 
     #[test]

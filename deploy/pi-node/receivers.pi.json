@@ -1,7 +1,5 @@
 {
   "default": {
-    "lat": 33.4484,
-    "lon": -112.0740,
     "antenna_desc": "Roof antenna (Raspberry Pi node)",
     "supported_bands": ["airband", "2m", "noaa", "fm", "70cm", "ism433", "ism915", "adsb"],
     "antenna_band_gain_db": {
@@ -19,6 +17,8 @@
       "2m": 32.8,
       "noaa": 29.7,
       "ism433": 32.8,
+      "70cm": 36.4,
+      "ism915": 32.8,
       "fm": 19.7
     }
   },

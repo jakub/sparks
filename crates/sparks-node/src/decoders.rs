@@ -12,7 +12,7 @@ use sparks_dsp::{
     pilot_19khz_snr_db,
 };
 use sparks_proto::pb;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::util::event_id;
 
@@ -117,6 +117,9 @@ fn warn_missing_once(name: &str, program: &str) {
 struct SupervisedChild {
     name: &'static str,
     child: Child,
+    program: String,
+    args: Vec<String>,
+    next_restart: Instant,
     input: Option<SyncSender<Vec<u8>>>,
     lines: Receiver<String>,
     writer: Option<JoinHandle<()>>,
@@ -149,6 +152,11 @@ impl SupervisedChild {
         let (input, input_rx) = sync_channel::<Vec<u8>>(INPUT_QUEUE_CHUNKS);
         let (line_tx, lines) = sync_channel::<String>(OUTPUT_QUEUE_LINES);
 
+        let mut reap_on_error = |error: &std::io::Error| {
+            warn!(decoder=name, %error, "decoder thread failed");
+            let _ = child.kill();
+            let _ = child.wait();
+        };
         let writer = std::thread::Builder::new()
             .name(format!("sparks-{name}-in"))
             .spawn(move || {
@@ -158,26 +166,38 @@ impl SupervisedChild {
                     }
                 }
             })
+            .inspect_err(&mut reap_on_error)
             .ok()?;
         let reader = std::thread::Builder::new()
             .name(format!("sparks-{name}-out"))
             .spawn(move || {
+                let mut dropped = 0u64;
                 for line in BufReader::new(stdout).lines() {
                     let Ok(line) = line else { break };
                     if line.len() > MAX_LINE_BYTES {
                         continue;
                     }
                     match line_tx.try_send(line) {
-                        Ok(()) | Err(TrySendError::Full(_)) => {}
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            dropped += 1;
+                            if dropped.is_power_of_two() {
+                                warn!(decoder = name, dropped, "decoder output queue full");
+                            }
+                        }
                         Err(TrySendError::Disconnected(_)) => break,
                     }
                 }
             })
+            .inspect_err(reap_on_error)
             .ok()?;
         info!(decoder = name, program, pid = child.id(), "decoder started");
         Some(Self {
             name,
             child,
+            program: program.to_owned(),
+            args: args.to_vec(),
+            next_restart: Instant::now() + Duration::from_secs(5),
             input: Some(input),
             lines,
             writer: Some(writer),
@@ -200,7 +220,7 @@ impl SupervisedChild {
             Err(TrySendError::Full(_)) => {
                 self.dropped_chunks += 1;
                 if self.dropped_chunks.is_power_of_two() {
-                    debug!(
+                    warn!(
                         decoder = self.name,
                         dropped = self.dropped_chunks,
                         "decoder queue full; dropping input"
@@ -211,8 +231,21 @@ impl SupervisedChild {
         }
     }
 
-    fn take_lines(&self) -> Vec<String> {
-        self.lines.try_iter().collect()
+    fn take_lines(&mut self) -> Vec<String> {
+        let mut lines: Vec<_> = self.lines.try_iter().collect();
+        if !self.lossless
+            && (matches!(self.child.try_wait(), Ok(Some(_))) || self.input.is_none())
+            && Instant::now() >= self.next_restart
+        {
+            self.reap();
+            lines.extend(self.lines.try_iter());
+            self.next_restart = Instant::now() + Duration::from_secs(5);
+            warn!(decoder = self.name, "restarting stopped decoder");
+            if let Some(child) = Self::spawn(self.name, &self.program, &self.args) {
+                *self = child;
+            }
+        }
+        lines
     }
 
     /// Closes stdin and collects output until the child exits or `timeout` passes.
@@ -405,14 +438,22 @@ impl Rtl433Pipe {
 
 #[derive(Debug, Default, Clone)]
 struct RdsStation {
-    ps: String,
+    confirmed: RdsFields,
     pending_ps: Option<String>,
-    radiotext: String,
-    prog_type: String,
     last_obj: Option<Map<String, Value>>,
-    last_fingerprint: Option<(String, String, String)>,
+    last_fingerprint: Option<RdsFields>,
     last_emit_ms: i64,
     has_emitted: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+struct RdsFields {
+    callsign: String,
+    stereo: Option<bool>,
+    is_music: Option<bool>,
+    ps: String,
+    radiotext: String,
+    prog_type: String,
 }
 
 fn clean_rds_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
@@ -438,9 +479,10 @@ fn build_rds_event(
     pilot_snr_db: f32,
 ) -> pb::DecodedPacketEvent {
     for (key, value) in [
-        ("ps", &station.ps),
-        ("radiotext", &station.radiotext),
-        ("prog_type", &station.prog_type),
+        ("callsign", &station.confirmed.callsign),
+        ("ps", &station.confirmed.ps),
+        ("radiotext", &station.confirmed.radiotext),
+        ("prog_type", &station.confirmed.prog_type),
     ] {
         if value.is_empty() {
             obj.remove(key);
@@ -448,12 +490,29 @@ fn build_rds_event(
             obj.insert(key.into(), Value::String(value.clone()));
         }
     }
-    let text = [station.ps.trim(), station.radiotext.trim()]
-        .iter()
-        .filter(|s| !s.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" ");
+    if let Some(stereo) = station.confirmed.stereo {
+        if let Some(di) = obj
+            .entry("di")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+        {
+            di.insert("stereo".into(), stereo.into());
+        }
+        obj.insert("stereo".into(), stereo.into());
+    }
+    if let Some(music) = station.confirmed.is_music {
+        obj.insert("is_music".into(), music.into());
+    }
+    let text = [
+        station.confirmed.callsign.trim(),
+        station.confirmed.ps.trim(),
+        station.confirmed.radiotext.trim(),
+    ]
+    .iter()
+    .filter(|s| !s.is_empty())
+    .copied()
+    .collect::<Vec<_>>()
+    .join(" ");
     pb::DecodedPacketEvent {
         event_id: event_id(),
         ts_unix_ms: now_ms,
@@ -505,44 +564,60 @@ impl RdsAssembler {
             clean_rds_field(&obj, "radiotext"),
             clean_rds_field(&obj, "prog_type"),
         );
-        if ps.is_none() && rt.is_none() && pty.is_none() {
+        let callsign = clean_rds_field(&obj, "callsign");
+        let stereo = obj
+            .get("di")
+            .and_then(|di| di.get("stereo"))
+            .and_then(Value::as_bool);
+        let music = obj.get("is_music").and_then(Value::as_bool);
+        if ps.is_none()
+            && rt.is_none()
+            && pty.is_none()
+            && callsign.is_none()
+            && stereo.is_none()
+            && music.is_none()
+        {
             return None;
         }
         let station = self.stations.entry(pi.clone()).or_default();
+        if let Some(call) = callsign {
+            station.confirmed.callsign = call;
+        }
+        station.confirmed.stereo = stereo.or(station.confirmed.stereo);
+        station.confirmed.is_music = music.or(station.confirmed.is_music);
         if let Some(ps) = ps {
-            if ps == station.ps {
+            if ps == station.confirmed.ps {
                 station.pending_ps = None;
             } else if station.pending_ps.as_deref() == Some(ps.as_str()) {
-                station.ps = ps;
+                station.confirmed.ps = ps;
                 station.pending_ps = None;
             } else {
                 station.pending_ps = Some(ps);
             }
         }
         if let Some(rt) = rt {
-            station.radiotext = rt;
+            station.confirmed.radiotext = rt;
         }
         if let Some(pty) = pty {
-            station.prog_type = pty;
+            station.confirmed.prog_type = pty;
         }
         station.last_obj = Some(obj.clone());
-        if station.ps.is_empty() && station.radiotext.is_empty() {
+        if station.confirmed.callsign.is_empty()
+            && station.confirmed.ps.is_empty()
+            && station.confirmed.radiotext.is_empty()
+        {
             return None;
         }
-        let fingerprint = (
-            station.ps.clone(),
-            station.radiotext.clone(),
-            station.prog_type.clone(),
-        );
+        let fingerprint = station.confirmed.clone();
         let elapsed_ms = now_ms.saturating_sub(station.last_emit_ms);
         let repeat = station.last_fingerprint.as_ref() == Some(&fingerprint);
         // Allow an immediate one-time upgrade when radiotext first locks onto a station
         // that previously emitted PS-only state.
-        let first_radiotext_upgrade = !station.radiotext.is_empty()
+        let first_radiotext_upgrade = !station.confirmed.radiotext.is_empty()
             && station
                 .last_fingerprint
                 .as_ref()
-                .is_some_and(|(_, prev_rt, _)| prev_rt.is_empty());
+                .is_some_and(|fields| fields.radiotext.is_empty());
         if station.has_emitted && !first_radiotext_upgrade {
             let min_gap = if repeat {
                 RDS_REPEAT_MS
@@ -569,14 +644,13 @@ impl RdsAssembler {
     ) -> Vec<pb::DecodedPacketEvent> {
         let mut out = Vec::new();
         for (pi, station) in &mut self.stations {
-            if station.ps.is_empty() && station.radiotext.is_empty() {
+            if station.confirmed.callsign.is_empty()
+                && station.confirmed.ps.is_empty()
+                && station.confirmed.radiotext.is_empty()
+            {
                 continue;
             }
-            let fingerprint = (
-                station.ps.clone(),
-                station.radiotext.clone(),
-                station.prog_type.clone(),
-            );
+            let fingerprint = station.confirmed.clone();
             if station.last_fingerprint.as_ref() == Some(&fingerprint) {
                 continue;
             }
@@ -665,6 +739,30 @@ impl RdsPipe {
                     .accept(l, &self.ctx, now_ms, self.pilot_snr_db)
             })
             .collect()
+    }
+
+    pub fn restore(&mut self, assembler: RdsAssembler) {
+        self.assembler = assembler;
+    }
+
+    pub fn finish_live(
+        self,
+        timeout: Duration,
+        now_ms: i64,
+    ) -> (u64, RdsAssembler, Vec<pb::DecodedPacketEvent>) {
+        let Self {
+            child,
+            ctx,
+            mut assembler,
+            pilot_snr_db,
+            ..
+        } = self;
+        let packets = child
+            .finish(timeout)
+            .iter()
+            .filter_map(|l| assembler.accept(l, &ctx, now_ms, pilot_snr_db))
+            .collect();
+        (ctx.freq_hz, assembler, packets)
     }
 
     pub fn finish(self, timeout: Duration, now_ms: i64) -> Vec<pb::DecodedPacketEvent> {
@@ -1050,6 +1148,53 @@ cat > /dev/null"#,
     }
 
     #[test]
+    fn decoder_line_queue_drops_excess_without_blocking_child_exit() {
+        let mut child = SupervisedChild::spawn(
+            "test",
+            "/usr/bin/seq",
+            &[(OUTPUT_QUEUE_LINES + 256).to_string()],
+        )
+        .unwrap();
+        child.child.wait().unwrap();
+        child.reader.take().unwrap().join().unwrap();
+        assert_eq!(child.take_lines().len(), OUTPUT_QUEUE_LINES);
+    }
+
+    #[test]
+    fn exited_decoder_restarts_after_backoff_and_retains_final_lines() {
+        let mut child = SupervisedChild::spawn("test", "/bin/echo", &["last".into()]).unwrap();
+        let pid = child.child.id();
+        child.child.wait().unwrap();
+        child.next_restart = Instant::now() + Duration::from_secs(5);
+        let mut lines = child.take_lines();
+        assert_eq!(child.child.id(), pid);
+        child.next_restart = Instant::now();
+        lines.extend(child.take_lines());
+        assert_eq!(lines, ["last"]);
+        assert_ne!(child.child.id(), pid);
+    }
+
+    #[test]
+    fn rbds_fields_and_debounce_survive_reopening_frequency() {
+        let c = ctx("fm", 99_900_000);
+        let make = || RdsPipe::spawn("/bin/cat", 2_400_000, 0.0, c.clone()).unwrap();
+        let mut pipe = make();
+        let line = r#"{"pi":"1234","callsign":"KUPD","di":{"stereo":true},"is_music":false,"prog_type":"Rock","radiotext":"Track 1"}"#.to_owned();
+        let events = pipe.accept_lines(std::slice::from_ref(&line), 1000);
+        assert_eq!(events[0].untrusted_text, "KUPD Track 1");
+        let obj: Value = serde_json::from_str(&events[0].payload_json).unwrap();
+        assert_eq!(
+            (obj["stereo"].as_bool(), obj["is_music"].as_bool()),
+            (Some(true), Some(false))
+        );
+        let (freq, history, _) = pipe.finish_live(Duration::from_secs(1), 1010);
+        assert_eq!(freq, c.freq_hz);
+        let mut next = make();
+        next.restore(history);
+        assert!(next.accept_lines(&[line], 59_000).is_empty());
+    }
+
+    #[test]
     fn dropping_a_pipe_kills_and_reaps_the_child() {
         let script = fake_decoder("sleeper", "exec sleep 30");
         let mut pipe = Rtl433Pipe::spawn(
@@ -1063,6 +1208,7 @@ cat > /dev/null"#,
         for _ in 0..(INPUT_QUEUE_CHUNKS * 4) {
             pipe.feed(&[0u8; 1 << 20]);
         }
+        assert!(pipe.child.dropped_chunks > 0);
         let started = Instant::now();
         drop(pipe);
         assert!(started.elapsed() < Duration::from_secs(5));

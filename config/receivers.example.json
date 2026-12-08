@@ -1,8 +1,4 @@
 {
-  "default": {
-    "lat": 33.4484,
-    "lon": -112.0740
-  },
   "00000001": {
     "receiver_id": "phx-v4-01",
     "antenna_desc": "Indoor vertical dipole (HAM/VHF length)",

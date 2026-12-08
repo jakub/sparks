@@ -27,13 +27,13 @@ pub struct ReceiverState {
     pub generation: u64,
     pub tune_epoch_id: u64,
     pub allocation: Option<pb::AllocationSpec>,
+    offline_lease_ms: i64,
     pub hold_id: String,
     pub settled: bool,
     pub hardware_failed: bool,
     pub noise_floor_dbfs: f32,
     pub adc_clip_pct: f32,
     pub dropped_samples: u64,
-    pub offline_lease_ms: Option<i64>,
 }
 
 impl ReceiverState {
@@ -52,13 +52,13 @@ impl ReceiverState {
             generation: 1,
             tune_epoch_id: 0,
             allocation: None,
+            offline_lease_ms: 0,
             hold_id: String::new(),
             settled: false,
             hardware_failed: false,
             noise_floor_dbfs: f32::NEG_INFINITY,
             adc_clip_pct: 0.0,
             dropped_samples: 0,
-            offline_lease_ms: None,
         }
     }
 
@@ -92,7 +92,7 @@ impl ReceiverState {
         self.tuning = self.default_tuning;
         self.band = self.default_band.clone();
         self.allocation = None;
-        self.offline_lease_ms = None;
+        self.offline_lease_ms = 0;
         self.generation += 1;
         self.settled = false;
     }
@@ -383,6 +383,7 @@ pub struct ControlPlane {
     site_tag: String,
     policy: BandPolicy,
     receivers: Vec<ReceiverState>,
+    online: bool,
     offline_since_ms: Option<i64>,
 }
 
@@ -397,34 +398,27 @@ impl ControlPlane {
             site_tag: site_tag.into(),
             policy: BandPolicy::default_rx_only(),
             receivers,
-            offline_since_ms: Some(now_unix_ms()),
+            online: false,
+            offline_since_ms: None,
         }
     }
 
     pub fn set_online(&mut self, online: bool, now_ms: i64) {
-        if online {
-            self.offline_since_ms = None;
-        } else if self.offline_since_ms.is_none() {
-            self.offline_since_ms = Some(now_ms);
+        if self.online != online {
+            self.offline_since_ms = (!online).then_some(now_ms);
+            self.online = online;
         }
     }
 
     /// Expires allocations whose offline lease has elapsed while disconnected from Core.
     /// Returns `(receiver_id, default_tuning)` pairs that the caller should realize on hardware.
     pub fn expire_offline_allocations(&mut self, now_ms: i64) -> Vec<(String, Tuning)> {
-        let Some(offline_since) = self.offline_since_ms else {
+        let Some(since) = self.offline_since_ms else {
             return Vec::new();
         };
         let mut expired = Vec::new();
         for rx in &mut self.receivers {
-            let Some(lease_ms) = rx.offline_lease_ms else {
-                continue;
-            };
-            if rx.allocation.is_none() {
-                rx.offline_lease_ms = None;
-                continue;
-            }
-            if now_ms >= offline_since.saturating_add(lease_ms) {
+            if rx.allocation.is_some() && now_ms >= since.saturating_add(rx.offline_lease_ms) {
                 rx.hold_id.clear();
                 rx.revert_to_default();
                 expired.push((rx.caps.receiver_id.clone(), rx.tuning));
@@ -493,12 +487,11 @@ impl ControlPlane {
             gain_db: spec.fixed_gain_db,
         };
         rx.band = infer_allocation_band(spec, &rx.default_band);
+        rx.offline_lease_ms = spec
+            .offline_deadline_unix_ms
+            .saturating_sub(now_unix_ms())
+            .max(0);
         rx.allocation = Some(spec.clone());
-        rx.offline_lease_ms = (spec.offline_deadline_unix_ms > 0).then(|| {
-            spec.offline_deadline_unix_ms
-                .saturating_sub(now_unix_ms())
-                .max(0)
-        });
         rx.hold_id = spec.hold_id.clone();
         rx.generation += 1;
         rx.settled = false;
@@ -649,24 +642,36 @@ pub fn execute<D: Driver>(driver: &D, command: &pb::ControlCommand) -> Executed 
             let generation = generation_now(&plane);
             reject(error, generation)
         }
-        Ok(applied) => match driver.realize(&applied.receiver_id, &applied.tuning) {
-            Ok(()) => Executed {
-                result: pb::CommandResult {
-                    command_id: command.command_id.clone(),
-                    accepted: true,
-                    error: String::new(),
-                    receiver_generation: applied.generation,
-                },
-                hold_changes: applied.hold_changes,
-            },
-            Err(error) => {
-                if let (Some(backup), Some(slot)) = (backup, plane.receiver_mut(&receiver_id)) {
-                    *slot = backup;
+        Ok(applied) => {
+            drop(plane);
+            let realized = match payload {
+                Payload::ApplyAllocation(_) => {
+                    driver.realize(&applied.receiver_id, &applied.tuning)
                 }
-                let generation = generation_now(&plane);
-                reject(format!("receiver refused tuning: {error:#}"), generation)
+                _ => driver.realize_default(&applied.receiver_id, &applied.tuning),
+            };
+            match realized {
+                Ok(()) => Executed {
+                    result: pb::CommandResult {
+                        command_id: command.command_id.clone(),
+                        accepted: true,
+                        error: String::new(),
+                        receiver_generation: applied.generation,
+                    },
+                    hold_changes: applied.hold_changes,
+                },
+                Err(error) => {
+                    let mut plane = lock(driver.plane());
+                    if let (Some(backup), Some(slot)) = (backup, plane.receiver_mut(&receiver_id))
+                        && slot.generation == applied.generation
+                    {
+                        *slot = backup;
+                    }
+                    let generation = generation_now(&plane);
+                    reject(format!("receiver refused tuning: {error:#}"), generation)
+                }
             }
-        },
+        }
     }
 }
 
@@ -732,6 +737,7 @@ pub mod tests {
         plane: Mutex<ControlPlane>,
         pub realized: AtomicUsize,
         pub refuse: AtomicBool,
+        supersede: AtomicBool,
     }
 
     impl TestDriver {
@@ -740,6 +746,7 @@ pub mod tests {
                 plane: Mutex::new(ControlPlane::new("node-test", "PHX", vec![state()])),
                 realized: AtomicUsize::new(0),
                 refuse: AtomicBool::new(false),
+                supersede: AtomicBool::new(false),
             }
         }
     }
@@ -750,10 +757,30 @@ pub mod tests {
         }
 
         fn realize(&self, _: &str, _: &Tuning) -> anyhow::Result<()> {
+            let mut plane = self
+                .plane
+                .try_lock()
+                .expect("plane locked during realization");
+            if self.supersede.load(Ordering::SeqCst) {
+                plane.receiver_mut(RX).unwrap().generation += 1;
+            }
             self.realized.fetch_add(1, Ordering::SeqCst);
             if self.refuse.load(Ordering::SeqCst) {
                 anyhow::bail!("usb stall");
             }
+            Ok(())
+        }
+
+        fn realize_default(&self, _: &str, tuning: &Tuning) -> anyhow::Result<()> {
+            assert_eq!(
+                self.plane
+                    .try_lock()
+                    .unwrap()
+                    .receiver(RX)
+                    .unwrap()
+                    .default_tuning,
+                *tuning
+            );
             Ok(())
         }
 
@@ -947,6 +974,49 @@ pub mod tests {
     }
 
     #[test]
+    fn disconnected_release_and_revoke_stage_defaults() {
+        use pb::control_command::Payload;
+        for revoke in [false, true] {
+            let d = TestDriver::new();
+            let mut alloc = spec(119_500_000);
+            alloc.hold_id = "hold".into();
+            let accepted = execute(&d, &command(Payload::ApplyAllocation(apply(alloc, 1))));
+            assert!(accepted.result.accepted);
+            d.refuse.store(true, Ordering::SeqCst);
+            let cmd = if revoke {
+                Payload::RevokeHoldCover(pb::RevokeHoldCover {
+                    receiver_id: RX.into(),
+                    hold_id: "hold".into(),
+                })
+            } else {
+                Payload::ReleaseAllocation(pb::ReleaseAllocation {
+                    receiver_id: RX.into(),
+                    allocation_id: "alloc-1".into(),
+                    expected_generation: 2,
+                })
+            };
+            assert!(execute(&d, &command(cmd)).result.accepted);
+            assert!(lock(d.plane()).receiver(RX).unwrap().allocation.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_realization_preserves_newer_generation() {
+        let d = TestDriver::new();
+        d.refuse.store(true, Ordering::SeqCst);
+        d.supersede.store(true, Ordering::SeqCst);
+        let result = execute(
+            &d,
+            &command(pb::control_command::Payload::ApplyAllocation(apply(
+                spec(119_500_000),
+                1,
+            ))),
+        );
+        assert!(!result.result.accepted);
+        assert_eq!(result.result.receiver_generation, 3);
+    }
+
+    #[test]
     fn execute_rolls_back_when_backend_refuses() {
         let driver = TestDriver::new();
         driver.refuse.store(true, Ordering::SeqCst);
@@ -1073,7 +1143,6 @@ pub mod tests {
     fn offline_lease_expires_only_when_disconnected() {
         let mut p = ControlPlane::new("node-test", "PHX", vec![state()]);
         let now = now_unix_ms();
-        p.set_online(true, now);
         let mut s = spec(119_200_000);
         s.band = "airband".into();
         s.offline_deadline_unix_ms = now + 15_000;
@@ -1083,18 +1152,30 @@ pub mod tests {
         })
         .unwrap();
 
-        // While connected, allocations never expire even well past the nominal lease duration.
-        assert!(p.expire_offline_allocations(now + 600_000).is_empty());
+        let lease = p.receiver(RX).unwrap().offline_lease_ms;
+        assert!(lease > 3_000 && lease <= 15_000);
+        let disconnect_at = now + 20 * 60_000;
+        p.set_online(false, now);
+        assert!(p.expire_offline_allocations(disconnect_at).is_empty());
+        p.set_online(true, now);
+        assert!(p.expire_offline_allocations(disconnect_at).is_empty());
         assert!(p.receiver(RX).unwrap().allocation.is_some());
 
-        // After disconnect, allocation persists until disconnect + lease_ms, then reverts to default.
-        let disconnect_at = now + 600_000;
         p.set_online(false, disconnect_at);
         assert!(
-            p.expire_offline_allocations(disconnect_at + 5_000)
+            p.expire_offline_allocations(disconnect_at + 3_000)
                 .is_empty()
         );
-        let expired = p.expire_offline_allocations(disconnect_at + 20_000);
+        p.set_online(true, disconnect_at + 3_000);
+        let next_disconnect = disconnect_at + 60_000;
+        assert!(p.expire_offline_allocations(next_disconnect).is_empty());
+        p.set_online(false, next_disconnect);
+        p.set_online(false, next_disconnect + 3_000);
+        assert!(
+            p.expire_offline_allocations(next_disconnect + lease - 1)
+                .is_empty()
+        );
+        let expired = p.expire_offline_allocations(next_disconnect + lease);
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].0, RX);
         let rx = p.receiver(RX).unwrap();

@@ -217,13 +217,17 @@ impl NcoFirChannelizer {
 }
 
 fn decimate_audio(baseband_rate_audio: &[f32]) -> Vec<f32> {
-    let mut lpf = FirDecimator::new(
-        windowed_sinc_lowpass(AUDIO_TAPS, AUDIO_CUTOFF_HZ, f64::from(BASEBAND_RATE_HZ)),
-        AUDIO_DECIM,
-    );
+    let mut lpf = audio_filter();
     let mut out = Vec::with_capacity(baseband_rate_audio.len() / AUDIO_DECIM + 1);
     lpf.process(baseband_rate_audio, &mut out);
     out
+}
+
+fn audio_filter() -> FirDecimator<f32> {
+    FirDecimator::new(
+        windowed_sinc_lowpass(AUDIO_TAPS, AUDIO_CUTOFF_HZ, f64::from(BASEBAND_RATE_HZ)),
+        AUDIO_DECIM,
+    )
 }
 
 /// Envelope detector for baseband at [`BASEBAND_RATE_HZ`]; returns DC-blocked audio at
@@ -248,18 +252,60 @@ pub fn am_demod(baseband: &[Complex32]) -> Vec<f32> {
 }
 
 /// Quadrature discriminator for baseband at [`BASEBAND_RATE_HZ`]. `prev` carries the last sample
-/// across calls. Output is scaled so ±[`NFM_DEVIATION_HZ`] maps to ±1, at [`AUDIO_RATE_HZ`].
+/// across calls. Use [`NfmDemodulator`] to preserve the audio filter state between blocks.
 pub fn nfm_demod(baseband: &[Complex32], prev: &mut Complex32) -> Vec<f32> {
-    let gain = (f64::from(BASEBAND_RATE_HZ) / (TAU * NFM_DEVIATION_HZ)) as f32;
-    let discriminated: Vec<f32> = baseband
-        .iter()
-        .map(|&s| {
-            let d = (s * prev.conj()).arg() * gain;
-            *prev = s;
-            d
-        })
-        .collect();
-    decimate_audio(&discriminated)
+    let mut demod = NfmDemodulator {
+        prev: *prev,
+        ..Default::default()
+    };
+    let audio = demod.process(baseband);
+    *prev = demod.prev;
+    audio
+}
+
+/// Streaming quadrature discriminator with anti-alias filtering, 750 µs de-emphasis and a 275 Hz audio high-pass.
+#[derive(Debug, Clone)]
+pub struct NfmDemodulator {
+    prev: Complex32,
+    filter: FirDecimator<f32>,
+    deemphasis: f32,
+    dc_estimate: f32,
+}
+
+impl Default for NfmDemodulator {
+    fn default() -> Self {
+        Self {
+            prev: Complex32::default(),
+            filter: audio_filter(),
+            deemphasis: 0.0,
+            dc_estimate: 0.0,
+        }
+    }
+}
+
+impl NfmDemodulator {
+    pub fn process(&mut self, baseband: &[Complex32]) -> Vec<f32> {
+        let gain = (f64::from(BASEBAND_RATE_HZ) / (TAU * NFM_DEVIATION_HZ)) as f32;
+        let discriminated: Vec<f32> = baseband
+            .iter()
+            .map(|&s| {
+                let d = (s * self.prev.conj()).arg() * gain;
+                self.prev = s;
+                d
+            })
+            .collect();
+        let mut audio = Vec::with_capacity(discriminated.len().div_ceil(AUDIO_DECIM));
+        self.filter.process(&discriminated, &mut audio);
+        let alpha = 1.0 - (-1.0 / (AUDIO_RATE_HZ as f32 * 0.000750)).exp();
+        let dc_alpha = 1.0 - (-std::f32::consts::TAU * 275.0 / AUDIO_RATE_HZ as f32).exp();
+        for x in &mut audio {
+            self.deemphasis += alpha * (*x - self.deemphasis);
+            let high = self.deemphasis - self.dc_estimate;
+            self.dc_estimate += dc_alpha * high;
+            *x = (1.0 - 0.5 * dc_alpha) * high;
+        }
+        audio
+    }
 }
 
 /// Peak-normalized 16-bit mono WAV at [`AUDIO_RATE_HZ`].
@@ -346,9 +392,11 @@ pub struct SquelchGate {
     max_clip: u64,
     noise_rise_per_frame: f32,
     frame_energy: f64,
+    initial_power_sq: f64,
     frame_fill: u64,
     position: u64,
     noise_db: Option<f32>,
+    initial_floor_cap_db: Option<f32>,
     open: Option<OpenClip>,
 }
 
@@ -363,11 +411,23 @@ impl SquelchGate {
             noise_rise_per_frame: NOISE_RISE_DB_PER_SEC * SQUELCH_FRAME_MS as f32 / 1000.0,
             cfg,
             frame_energy: 0.0,
+            initial_power_sq: 0.0,
             frame_fill: 0,
             position: 0,
             noise_db: None,
+            initial_floor_cap_db: None,
             open: None,
         }
+    }
+
+    pub fn seed_noise_floor(&mut self, db: f32) {
+        if db.is_finite() && self.noise_db.is_none() {
+            self.noise_db = Some(db);
+        }
+    }
+
+    pub fn cap_initial_noise_floor(&mut self, db: f32) {
+        self.initial_floor_cap_db = db.is_finite().then_some(db);
     }
 
     pub fn is_open(&self) -> bool {
@@ -381,12 +441,26 @@ impl SquelchGate {
     pub fn process(&mut self, baseband: &[Complex32]) -> Vec<ClipSegment> {
         let mut clips = Vec::new();
         for s in baseband {
-            self.frame_energy += f64::from(s.norm_sqr());
+            let power = f64::from(s.norm_sqr());
+            self.frame_energy += power;
+            if self.noise_db.is_none() && self.initial_floor_cap_db.is_some() {
+                self.initial_power_sq += power * power;
+            }
             self.frame_fill += 1;
             self.position += 1;
             if self.frame_fill == self.frame_len {
                 let power_db =
                     (10.0 * (self.frame_energy / self.frame_len as f64 + 1e-20).log10()) as f32;
+                if self.noise_db.is_none()
+                    && let Some(cap) = self.initial_floor_cap_db
+                {
+                    // Complex Gaussian noise has E[P²]/E[P]² = 2, a constant-envelope carrier has 1.
+                    let carrier_like = self.initial_power_sq * (self.frame_len as f64)
+                        < 1.4 * self.frame_energy.powi(2);
+                    if carrier_like {
+                        self.noise_db = Some(power_db.min(cap));
+                    }
+                }
                 self.frame_energy = 0.0;
                 self.frame_fill = 0;
                 self.on_frame(power_db, &mut clips);
@@ -814,6 +888,32 @@ fn feature_fft_len(sample_rate_hz: u32, num_samples: usize) -> usize {
     wanted.min(affordable).max(64)
 }
 
+fn active_feature_window(cu8: &[u8]) -> &[u8] {
+    let width = FEATURE_MAX_SAMPLES * 2;
+    if cu8.len() <= width {
+        return cu8;
+    }
+    let mut best = (0, 0u64);
+    for start in (0..cu8.len() - width)
+        .step_by(width / 2)
+        .chain(std::iter::once((cu8.len() - width) & !1))
+    {
+        let energy = cu8[start..start + width]
+            .chunks_exact(2)
+            .step_by(64)
+            .map(|iq| {
+                let i = 2 * i32::from(iq[0]) - 255;
+                let q = 2 * i32::from(iq[1]) - 255;
+                (i * i + q * q) as u64
+            })
+            .sum();
+        if energy > best.1 {
+            best = (start, energy);
+        }
+    }
+    &cu8[best.0..best.0 + width]
+}
+
 pub fn extract_rf_features(cu8: &[u8], sample_rate_hz: u32, center_freq_hz: u64) -> RfFeatures {
     extract_channel_rf_features(cu8, sample_rate_hz, center_freq_hz, None, None)
 }
@@ -840,7 +940,7 @@ pub fn extract_channel_rf_features(
         inst_freq_std_hz: 0.0,
         modulation_hint: ModulationHint::WidebandNoise,
     };
-    let analysed = &cu8[..cu8.len().min(2 * FEATURE_MAX_SAMPLES)];
+    let analysed = active_feature_window(cu8);
     let samples = cu8_to_complex(analysed);
     if samples.len() < FEATURE_MIN_SAMPLES || sample_rate_hz == 0 {
         return quiet(target_freq_hz.unwrap_or(center_freq_hz));
@@ -1005,7 +1105,10 @@ mod tests {
         assert!(purity > 0.9, "1 kHz purity {purity}");
 
         let rms = (window.iter().map(|x| x * x).sum::<f32>() / window.len() as f32).sqrt();
-        let expected_rms = 3_000.0 / NFM_DEVIATION_HZ as f32 / 2f32.sqrt();
+        let gain_1khz = (1.0 + (std::f32::consts::TAU * 1_000.0 * 0.000750).powi(2))
+            .sqrt()
+            .recip();
+        let expected_rms = gain_1khz * 3_000.0 / NFM_DEVIATION_HZ as f32 / 2f32.sqrt();
         assert!(
             (rms / expected_rms - 1.0).abs() < 0.1,
             "rms {rms} vs {expected_rms}"
@@ -1059,6 +1162,105 @@ mod tests {
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
         assert_eq!(peak, (WAV_HEADROOM * f32::from(i16::MAX)).round() as u16);
         assert!(encode_wav_16k(&[0.0; 10]).is_ok());
+    }
+
+    #[test]
+    fn late_burst_selected_and_flat_capture_starts_at_zero() {
+        let mut iq = vec![128; 6 * FEATURE_MAX_SAMPLES];
+        assert_eq!(active_feature_window(&iq).as_ptr(), iq.as_ptr());
+        let tone = VirtualIq::new(2_400_000, 53)
+            .tone(100_000.0, -22.0)
+            .next_cu8(FEATURE_MAX_SAMPLES);
+        iq[3 * FEATURE_MAX_SAMPLES..5 * FEATURE_MAX_SAMPLES].copy_from_slice(&tone);
+        assert_eq!(active_feature_window(&iq), tone);
+        let features = extract_channel_rf_features(
+            &iq,
+            2_400_000,
+            146_000_000,
+            Some(146_100_000),
+            Some(25_000),
+        );
+        assert_eq!(features.modulation_hint, ModulationHint::CwCarrier);
+        assert!(features.center_freq_hz.abs_diff(146_100_000) < 200);
+    }
+
+    #[test]
+    fn streaming_nfm_matches_whole_clip_with_deemphasis() {
+        let samples: Vec<_> = (0..2000)
+            .map(|i| Complex32::from_polar(1.0, 0.2 * i as f32))
+            .collect();
+        let whole = nfm_demod(&samples, &mut Complex32::default());
+        let mut demod = NfmDemodulator::default();
+        let split: Vec<_> = samples.chunks(7).flat_map(|b| demod.process(b)).collect();
+        assert_eq!(whole, split);
+        assert!(whole.iter().any(|x| x.abs() > 0.01));
+        assert!(whole[200..].iter().all(|x| x.abs() < 0.0001));
+    }
+
+    #[test]
+    fn nfm_high_pass_attenuates_subaudible_tones() {
+        for hz in [100.0, 275.0] {
+            let baseband = VirtualIq::new(BASEBAND_RATE_HZ, 7)
+                .noise_floor_dbfs(-100.0)
+                .nfm(
+                    0.0,
+                    -10.0,
+                    NFM_DEVIATION_HZ,
+                    AudioSource::Tone { freq_hz: hz },
+                )
+                .next_complex(BASEBAND_RATE_HZ as usize / 2);
+            let audio = NfmDemodulator::default().process(&baseband);
+            let window = steady_window(&audio);
+            let rms = (window.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
+                / window.len() as f64)
+                .sqrt();
+            let deemphasis_gain = (1.0 + (TAU * hz * 0.000750).powi(2)).sqrt().recip();
+            let high_pass_gain = rms * 2.0_f64.sqrt() / deemphasis_gain;
+            let expected = hz / hz.hypot(275.0);
+            assert!(
+                (high_pass_gain - expected).abs() < 0.025,
+                "{hz} Hz gain {high_pass_gain}"
+            );
+        }
+    }
+
+    #[test]
+    fn later_psd_seeds_preserve_the_adapted_channel_floor() {
+        let mut gate = SquelchGate::new(Default::default(), BASEBAND_RATE_HZ);
+        gate.seed_noise_floor(-35.0);
+        let channel = vec![Complex32::new(0.025, 0.0); BASEBAND_RATE_HZ as usize * 2];
+        gate.process(&channel);
+        let floor = gate.noise_floor_db().unwrap();
+        assert!(floor > -33.0);
+        gate.seed_noise_floor(-70.0);
+        assert_eq!(gate.noise_floor_db(), Some(floor));
+        assert!(gate.process(&channel).is_empty());
+        assert!(!gate.is_open());
+    }
+
+    #[test]
+    fn initial_nfm_cap_does_not_open_on_loud_noise() {
+        let mut gate = SquelchGate::new(Default::default(), BASEBAND_RATE_HZ);
+        gate.cap_initial_noise_floor(-55.0);
+        let noise = VirtualIq::new(BASEBAND_RATE_HZ, 37)
+            .noise_floor_dbfs(-24.0)
+            .next_cu8(4800);
+        gate.process(&cu8_to_complex(&noise));
+        assert!(!gate.is_open());
+    }
+
+    #[test]
+    fn seed_or_initial_cap_opens_on_first_keyed_frame() {
+        for seeded in [true, false] {
+            let mut gate = SquelchGate::new(Default::default(), BASEBAND_RATE_HZ);
+            if seeded {
+                gate.seed_noise_floor(-65.0);
+            } else {
+                gate.cap_initial_noise_floor(-55.0);
+            }
+            gate.process(&vec![Complex32::new(0.05, 0.0); 240]);
+            assert!(gate.is_open());
+        }
     }
 
     #[test]
