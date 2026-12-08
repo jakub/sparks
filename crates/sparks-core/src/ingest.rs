@@ -193,7 +193,10 @@ impl Ingestor {
         snr_db: Option<f32>,
         site_tag: Option<&str>,
     ) {
-        if freq_hz <= 0 || is_corpus_replay_receiver(receiver_id) {
+        if freq_hz <= 0
+            || is_corpus_replay_receiver(receiver_id)
+            || receiver_id.is_some_and(|id| self.state.fleet.is_virtual_receiver(id))
+        {
             return;
         }
         if let Err(err) = self

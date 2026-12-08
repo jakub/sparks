@@ -1,4 +1,5 @@
 use chrono::{DateTime, TimeZone, Utc};
+pub use prost;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

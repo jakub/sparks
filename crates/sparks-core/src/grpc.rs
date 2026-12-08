@@ -159,6 +159,9 @@ impl NodeControl for NodeControlService {
                 };
                 let dispatched = !outbound.is_empty();
                 dispatch(outbound).await;
+                if dispatched {
+                    svc.persist_plans().await;
+                }
                 if let Some(r) = reason
                     && (dispatched || r != "status")
                 {

@@ -97,6 +97,7 @@ message ReceiverStatus {
   bool settled = 10;
   string hold_id = 11;
   uint64 dropped_samples = 12;
+  bool hardware_failed = 13;
 }
 
 message ReceiverSnapshot {

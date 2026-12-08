@@ -160,7 +160,7 @@ struct TapSupervisor {
     voice: Option<VoiceTaps>,
     adsb: Option<AdsbPipeline>,
     ism: Option<Rtl433Pipe>,
-    rds: Option<RdsPipe>,
+    rds: Vec<RdsPipe>,
 }
 
 impl TapSupervisor {
@@ -168,7 +168,7 @@ impl TapSupervisor {
         self.voice.as_ref().is_some_and(|v| !v.is_empty())
             || self.adsb.is_some()
             || self.ism.is_some()
-            || self.rds.is_some()
+            || !self.rds.is_empty()
     }
 
     fn clear(&mut self) {
@@ -179,6 +179,7 @@ impl TapSupervisor {
 enum Emission {
     Telemetry(Box<pb::telemetry_item::Item>),
     Noise { floor_dbfs: f32, clip_pct: f32 },
+    Status(pb::ReceiverStatus),
 }
 
 /// Where the reader thread finds its dongle again after a USB drop.
@@ -320,7 +321,9 @@ impl HardwareNode {
             );
             overrides.apply(&mut caps);
             let (lat, lon) = (caps.lat, caps.lon);
-            receivers.push(ReceiverState::new(caps, initial, "noaa"));
+            let mut rx_state = ReceiverState::new(caps, initial, "noaa");
+            rx_state.hardware_failed = sdr.is_none();
+            receivers.push(rx_state);
             dongles.push(Dongle::spawn(
                 sdr,
                 reopen,
@@ -437,36 +440,43 @@ impl Dongle {
         }))
     }
 
-    fn sync_live(&self, state: &mut ReceiverState) {
+    fn sync_live(&self, state: &mut ReceiverState) -> bool {
         let failed = self.live.failed.load(Ordering::Acquire);
+        let transitioned = state.hardware_failed != failed;
+        state.hardware_failed = failed;
         state.settled = !failed && self.live.settled.load(Ordering::Acquire);
         state.tune_epoch_id = self.live.epoch_id.load(Ordering::Acquire);
         state.dropped_samples = self.live.dropped_samples.load(Ordering::Acquire);
         if failed {
             state.noise_floor_dbfs = f32::NEG_INFINITY;
         }
+        transitioned
     }
 
     /// One producer pass: syncs reader state into the plane, then derives telemetry from the ring.
     fn tick(&self, plane: &Mutex<ControlPlane>, tick: u64) -> Vec<Emission> {
-        let state = {
+        let (state, status_event) = {
             let mut plane = lock(plane);
             let Some(rx) = plane.receiver_mut(&self.receiver_id) else {
                 return Vec::new();
             };
-            self.sync_live(rx);
-            rx.clone()
+            let transitioned = self.sync_live(rx);
+            let status_event = transitioned.then(|| rx.status());
+            (rx.clone(), status_event)
         };
-        if self.live.failed.load(Ordering::Acquire) {
+        let mut out = Vec::new();
+        if let Some(status) = status_event {
+            out.push(Emission::Status(status));
+        }
+        if state.hardware_failed {
             lock(&self.taps).clear();
-            return Vec::new();
+            return out;
         }
         if !state.settled {
-            return Vec::new();
+            return out;
         }
         let now = now_unix_ms();
         let center = state.tuning.center_freq_hz;
-        let mut out = Vec::new();
         let mut psd = None;
 
         if tick.is_multiple_of(PSD_PERIOD_TICKS) {
@@ -561,7 +571,7 @@ impl Dongle {
                 if let Some(ism) = taps.ism.as_mut() {
                     ism.feed(cu8);
                 }
-                if let Some(rds) = taps.rds.as_mut() {
+                for rds in &mut taps.rds {
                     rds.feed(cu8);
                 }
             }
@@ -571,7 +581,7 @@ impl Dongle {
             .as_mut()
             .map(|p| p.drain(now))
             .into_iter()
-            .chain(taps.rds.as_mut().map(|p| p.drain(now)))
+            .chain(taps.rds.iter_mut().map(|p| p.drain(now)))
             .flatten();
         out.extend(
             packets
@@ -670,13 +680,15 @@ impl Dongle {
                         ctx(tap),
                     );
                 }
-                pb::DemodMode::WfmMpx if plan.rds.is_none() => {
-                    plan.rds = RdsPipe::spawn(
+                pb::DemodMode::WfmMpx => {
+                    if let Some(pipe) = RdsPipe::spawn(
                         &decoder_program(REDSEA_BIN_ENV, "redsea"),
                         rate,
                         tap.freq_hz as f64 - center as f64,
                         ctx(tap),
-                    );
+                    ) {
+                        plan.rds.push(pipe);
+                    }
                 }
                 _ => {}
             }
@@ -753,6 +765,9 @@ impl Dongle {
             for emission in emissions {
                 match emission {
                     Emission::Telemetry(item) => uplink.emit(*item),
+                    Emission::Status(status) => {
+                        uplink.send_event(pb::node_event::Payload::Status(status));
+                    }
                     Emission::Noise {
                         floor_dbfs,
                         clip_pct,

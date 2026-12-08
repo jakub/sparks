@@ -1,9 +1,14 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use sparks_proto::pb;
+use sparks_proto::{pb, prost::Message};
 
 pub const DEFAULT_SPOOL_CAPACITY: usize = 4096;
+pub const DEFAULT_SPOOL_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_INFLIGHT_BATCHES: usize = 8;
+
+fn item_bytes(item: &pb::TelemetryItem) -> usize {
+    item.encoded_len().max(1)
+}
 
 pub fn item_event_id(item: &pb::TelemetryItem) -> &str {
     use pb::telemetry_item::Item;
@@ -28,18 +33,28 @@ pub struct AckSummary {
 #[derive(Debug)]
 pub struct Spool {
     capacity: usize,
+    max_bytes: usize,
     queue: VecDeque<pb::TelemetryItem>,
+    queued_bytes: usize,
     inflight: BTreeMap<u64, Vec<pb::TelemetryItem>>,
+    inflight_bytes: usize,
     next_seq: u64,
     evictions: u64,
 }
 
 impl Spool {
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, DEFAULT_SPOOL_MAX_BYTES)
+    }
+
+    pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_bytes: max_bytes.max(1),
             queue: VecDeque::new(),
+            queued_bytes: 0,
             inflight: BTreeMap::new(),
+            inflight_bytes: 0,
             next_seq: 1,
             evictions: 0,
         }
@@ -55,6 +70,11 @@ impl Spool {
     }
 
     #[cfg(test)]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    #[cfg(test)]
     pub fn inflight_batches(&self) -> usize {
         self.inflight.len()
     }
@@ -63,10 +83,20 @@ impl Spool {
         self.queue.len() + self.inflight.values().map(Vec::len).sum::<usize>()
     }
 
+    fn retained_bytes(&self) -> usize {
+        self.queued_bytes + self.inflight_bytes
+    }
+
     pub fn push(&mut self, item: pb::TelemetryItem) {
-        while self.retained() >= self.capacity && self.queue.pop_front().is_some() {
+        let bytes = item_bytes(&item);
+        while (self.retained() >= self.capacity
+            || self.retained_bytes().saturating_add(bytes) > self.max_bytes)
+            && let Some(old) = self.queue.pop_front()
+        {
+            self.queued_bytes = self.queued_bytes.saturating_sub(item_bytes(&old));
             self.evictions += 1;
         }
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
         self.queue.push_back(item);
     }
 
@@ -76,6 +106,9 @@ impl Spool {
         }
         let take = max_items.max(1).min(self.queue.len());
         let items: Vec<_> = self.queue.drain(..take).collect();
+        let batch_bytes: usize = items.iter().map(item_bytes).sum();
+        self.queued_bytes = self.queued_bytes.saturating_sub(batch_bytes);
+        self.inflight_bytes = self.inflight_bytes.saturating_add(batch_bytes);
         let batch_seq = self.next_seq;
         self.next_seq += 1;
         self.inflight.insert(batch_seq, items.clone());
@@ -91,6 +124,8 @@ impl Spool {
         let Some(batch) = self.inflight.remove(&ack.batch_seq) else {
             return AckSummary::default();
         };
+        let batch_bytes: usize = batch.iter().map(item_bytes).sum();
+        self.inflight_bytes = self.inflight_bytes.saturating_sub(batch_bytes);
         let settled: HashSet<&str> = ack
             .committed_event_ids
             .iter()
@@ -111,14 +146,17 @@ impl Spool {
             .collect();
         summary.requeued = retry.len();
         for item in retry.into_iter().rev() {
+            self.queued_bytes = self.queued_bytes.saturating_add(item_bytes(&item));
             self.queue.push_front(item);
         }
         summary
     }
 
     pub fn requeue_inflight(&mut self) {
+        self.inflight_bytes = 0;
         for (_, batch) in std::mem::take(&mut self.inflight).into_iter().rev() {
             for item in batch.into_iter().rev() {
+                self.queued_bytes = self.queued_bytes.saturating_add(item_bytes(&item));
                 self.queue.push_front(item);
             }
         }
@@ -215,5 +253,29 @@ mod tests {
             sent += 1;
         }
         assert_eq!(sent, MAX_INFLIGHT_BATCHES);
+    }
+
+    #[test]
+    fn byte_limit_evicts_large_items_and_tracks_bytes() {
+        let mut spool = Spool::with_limits(1024, 1_500);
+        let clip = |id: &str, bytes: usize| pb::TelemetryItem {
+            item: Some(pb::telemetry_item::Item::VoiceClip(pb::VoiceClipEvent {
+                event_id: id.into(),
+                audio_bytes: vec![0x55; bytes],
+                ..Default::default()
+            })),
+        };
+        spool.push(clip("a", 600));
+        spool.push(clip("b", 600));
+        assert_eq!(spool.queued(), 2);
+        assert_eq!(spool.evictions(), 0);
+        // Pushing a third 600-byte clip exceeds the 1500-byte budget and evicts "a".
+        spool.push(clip("c", 600));
+        assert_eq!(spool.evictions(), 1);
+        assert_eq!(spool.queued(), 2);
+        assert!(spool.queued_bytes() <= 1_500);
+        let batch = spool.next_batch("n", 10).unwrap();
+        assert_eq!(ids(&batch), ["b", "c"]);
+        assert_eq!(spool.queued_bytes(), 0);
     }
 }

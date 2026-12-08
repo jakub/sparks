@@ -1365,6 +1365,7 @@ struct ReceiverEntry {
     caps: pb::ReceiverCapabilities,
     node_id: String,
     connected: bool,
+    hardware_failed: bool,
     status: Option<pb::ReceiverStatus>,
     assignment: Option<Assignment>,
     cover: Option<CoverAssignment>,
@@ -1377,6 +1378,10 @@ struct ReceiverEntry {
 impl ReceiverEntry {
     fn generation(&self) -> u64 {
         self.status.as_ref().map_or(0, |s| s.receiver_generation)
+    }
+
+    fn is_available(&self) -> bool {
+        self.connected && !self.hardware_failed
     }
 }
 
@@ -1490,6 +1495,7 @@ pub struct StatusView {
     pub settled: bool,
     pub hold_id: String,
     pub dropped_samples: u64,
+    pub hardware_failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1564,6 +1570,7 @@ fn status_view(s: &pb::ReceiverStatus) -> StatusView {
         settled: s.settled,
         hold_id: s.hold_id.clone(),
         dropped_samples: s.dropped_samples,
+        hardware_failed: s.hardware_failed,
     }
 }
 
@@ -1672,7 +1679,21 @@ impl FleetState {
                 ws.plan.status = PlanStatus::Degraded;
             }
         }
+        let mut ignored: HashSet<String> = HashSet::new();
         for caps in &snapshot.receivers {
+            if let Some(existing) = inner.receivers.get(&caps.receiver_id)
+                && existing.connected
+                && existing.node_id != snapshot.node_id
+            {
+                tracing::error!(
+                    receiver_id = %caps.receiver_id,
+                    active_node = %existing.node_id,
+                    colliding_node = %snapshot.node_id,
+                    "ignoring duplicate receiver_id advertised by a second connected node"
+                );
+                ignored.insert(caps.receiver_id.clone());
+                continue;
+            }
             let mut caps = caps.clone();
             caps.node_id = snapshot.node_id.clone();
             if caps.site_tag.is_empty() {
@@ -1685,6 +1706,7 @@ impl FleetState {
                     caps: caps.clone(),
                     node_id: snapshot.node_id.clone(),
                     connected: true,
+                    hardware_failed: false,
                     status: None,
                     assignment: None,
                     cover: None,
@@ -1700,8 +1722,17 @@ impl FleetState {
                 entry.last_reconcile = None;
             }
         }
+        let mut faulted_holds: Vec<String> = Vec::new();
+        let mut faulted_watches: HashSet<Uuid> = HashSet::new();
+        let mut faulted_ids: HashSet<String> = HashSet::new();
         for status in &snapshot.statuses {
-            if let Some(r) = inner.receivers.get_mut(&status.receiver_id) {
+            if ignored.contains(&status.receiver_id) {
+                continue;
+            }
+            if let Some(r) = inner.receivers.get_mut(&status.receiver_id)
+                && r.node_id == snapshot.node_id
+            {
+                r.hardware_failed = status.hardware_failed;
                 r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
                 let matches_expected = match &r.assignment {
                     Some(a) => a.allocation_id == status.active_allocation_id,
@@ -1710,12 +1741,37 @@ impl FleetState {
                 if matches_expected {
                     r.last_error = None;
                 }
+                if r.hardware_failed {
+                    r.cover = None;
+                    if let Some(a) = r.assignment.take() {
+                        faulted_watches.insert(a.watch_id);
+                    }
+                    if let Some(hold) = r.hold_id.take() {
+                        faulted_holds.push(hold);
+                    }
+                    faulted_ids.insert(status.receiver_id.clone());
+                }
                 r.status = Some(status.clone());
+            }
+        }
+        if !faulted_ids.is_empty() {
+            for floats in inner.covers.values_mut() {
+                floats.retain(|f| !faulted_ids.contains(f));
+            }
+            inner.covers.retain(|_, floats| !floats.is_empty());
+        }
+        for hold in faulted_holds {
+            out.extend(self.revoke_cover(inner, &hold));
+        }
+        for wid in faulted_watches {
+            if let Some(ws) = inner.watches.get_mut(&wid) {
+                ws.plan.status = PlanStatus::Degraded;
             }
         }
         let ids: Vec<String> = snapshot
             .receivers
             .iter()
+            .filter(|r| !ignored.contains(&r.receiver_id))
             .map(|r| r.receiver_id.clone())
             .collect();
         for id in ids {
@@ -1965,7 +2021,7 @@ impl FleetState {
         let Some(r) = inner.receivers.get(receiver_id) else {
             return Vec::new();
         };
-        if !r.connected || r.cover.is_some() || r.hold_id.is_some() {
+        if !r.is_available() || r.cover.is_some() || r.hold_id.is_some() {
             return Vec::new();
         }
         if !force
@@ -2009,36 +2065,82 @@ impl FleetState {
         conn_id: Option<Uuid>,
         status: pb::ReceiverStatus,
     ) -> Vec<Outbound> {
-        let mut inner = self.write();
-        if !Self::conn_is_current(&inner, node_id, conn_id) {
-            return Vec::new();
-        }
-        if let Some(node) = inner.nodes.get_mut(node_id) {
-            node.last_seen = Utc::now();
-        }
-        let id = status.receiver_id.clone();
-        let Some(r) = inner.receivers.get_mut(&id) else {
-            return Vec::new();
+        let mut out = Vec::new();
+        let needs_rebalance = {
+            let mut inner = self.write();
+            if !Self::conn_is_current(&inner, node_id, conn_id) {
+                return Vec::new();
+            }
+            if let Some(node) = inner.nodes.get_mut(node_id) {
+                node.last_seen = Utc::now();
+            }
+            let id = status.receiver_id.clone();
+            let Some(r) = inner.receivers.get_mut(&id) else {
+                return Vec::new();
+            };
+            if r.node_id != node_id {
+                return Vec::new();
+            }
+            if r.status
+                .as_ref()
+                .is_some_and(|s| s.receiver_generation > status.receiver_generation)
+            {
+                return Vec::new();
+            }
+            let prev_failed = r.hardware_failed;
+            let failed = status.hardware_failed;
+            r.hardware_failed = failed;
+            r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
+            let matches_expected = match &r.assignment {
+                Some(a) => a.allocation_id == status.active_allocation_id,
+                None => status.active_allocation_id.is_empty(),
+            };
+            if matches_expected {
+                r.last_error = None;
+            }
+            let mut orphaned_hold = None;
+            let mut dropped_watch = None;
+            if failed {
+                r.cover = None;
+                if let Some(a) = r.assignment.take() {
+                    dropped_watch = Some(a.watch_id);
+                }
+                if let Some(hold) = r.hold_id.take() {
+                    orphaned_hold = Some(hold);
+                }
+            }
+            r.status = Some(status);
+            if failed {
+                for floats in inner.covers.values_mut() {
+                    floats.retain(|f| f != &id);
+                }
+                inner.covers.retain(|_, floats| !floats.is_empty());
+            }
+            if let Some(wid) = dropped_watch
+                && let Some(ws) = inner.watches.get_mut(&wid)
+            {
+                ws.plan.status = PlanStatus::Degraded;
+            }
+            if let Some(hold) = orphaned_hold {
+                out.extend(self.revoke_cover(&mut inner, &hold));
+            }
+            if prev_failed != failed {
+                tracing::warn!(
+                    %node_id,
+                    receiver_id = %id,
+                    hardware_failed = failed,
+                    "receiver hardware availability changed; triggering rebalance"
+                );
+                true
+            } else {
+                out.extend(self.reconcile_receiver(&mut inner, &id, false));
+                false
+            }
         };
-        if r.node_id != node_id {
-            return Vec::new();
+        if needs_rebalance {
+            out.extend(self.rebalance());
         }
-        if r.status
-            .as_ref()
-            .is_some_and(|s| s.receiver_generation > status.receiver_generation)
-        {
-            return Vec::new();
-        }
-        r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
-        let matches_expected = match &r.assignment {
-            Some(a) => a.allocation_id == status.active_allocation_id,
-            None => status.active_allocation_id.is_empty(),
-        };
-        if matches_expected {
-            r.last_error = None;
-        }
-        r.status = Some(status);
-        self.reconcile_receiver(&mut inner, &id, false)
+        out
     }
 
     pub fn apply_command_result(&self, node_id: &str, result: &pb::CommandResult) {
@@ -2095,7 +2197,7 @@ impl FleetState {
             .values()
             .map(|r| ReceiverView {
                 caps: r.caps.clone(),
-                connected: r.connected,
+                connected: r.is_available(),
                 generation: r.generation(),
                 busy: r
                     .cover
@@ -2403,7 +2505,7 @@ impl FleetState {
                 .receivers
                 .iter()
                 .filter(|(_, r)| {
-                    r.connected && r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
+                    r.is_available() && r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
                 })
                 .map(|(rid, _)| rid.clone())
                 .collect();
@@ -2498,7 +2600,7 @@ impl FleetState {
             .receivers
             .iter()
             .filter(|(_, r)| {
-                r.connected
+                r.is_available()
                     && r.cover.is_none()
                     && r.hold_id.is_none()
                     && r.assignment.as_ref().is_some_and(|a| {
@@ -2597,7 +2699,7 @@ impl FleetState {
                 .values()
                 .filter(|f| {
                     f.caps.receiver_id != hc.receiver_id
-                        && f.connected
+                        && f.is_available()
                         && f.cover.is_none()
                         && f.hold_id.is_none()
                         && !used.contains(&f.caps.receiver_id)
@@ -2753,6 +2855,8 @@ impl FleetState {
                 });
                 let state = if !r.connected {
                     "offline"
+                } else if r.hardware_failed {
+                    "faulted"
                 } else if r.cover.is_some() {
                     "cover"
                 } else if r.hold_id.is_some() {
@@ -2850,7 +2954,7 @@ impl FleetState {
             inner
                 .receivers
                 .values()
-                .filter(|r| r.connected)
+                .filter(|r| r.is_available())
                 .filter(|r| {
                     r.status.as_ref().is_some_and(|s| {
                         let half = u64::from(s.sample_rate_hz / 2);
@@ -2868,7 +2972,10 @@ impl FleetState {
         } else {
             req.receiver_id.clone()
         };
-        let r = inner.receivers.get(&receiver_id).filter(|r| r.connected)?;
+        let r = inner
+            .receivers
+            .get(&receiver_id)
+            .filter(|r| r.is_available())?;
         let tx = Self::node_tx(&inner, &r.node_id)?;
         let node_id = r.node_id.clone();
         req.receiver_id = receiver_id.clone();
@@ -2914,7 +3021,7 @@ impl FleetState {
         inner
             .receivers
             .values()
-            .filter(|r| r.connected)
+            .filter(|r| r.is_available())
             .filter_map(|r| {
                 let s = r.status.as_ref()?;
                 let matches = if s.center_freq_hz > 0
@@ -4214,6 +4321,125 @@ mod tests {
                 .unwrap()
                 .priority,
             Priority::P1
+        );
+    }
+
+    #[test]
+    fn hardware_failure_triggers_failover_and_duplicate_receiver_id_is_ignored() {
+        let fleet = FleetState::with_timing(
+            BandPolicy::default_rx_only(),
+            FleetTiming {
+                hop_dwell: Duration::from_secs(10),
+                preempt_cooldown: Duration::ZERO,
+            },
+        );
+        let mut rx_hw = caps("rx-hw", &["airband"], 500_000, 1_766_000_000, 10_000);
+        rx_hw.antenna_band_gain_db.insert("airband".into(), 6.0);
+        let rx_backup = caps("rx-backup", &["airband"], 500_000, 1_766_000_000, 10_000);
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (conn1, _) = fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-a".into(),
+                site_tag: "PHX".into(),
+                receivers: vec![rx_hw.clone(), rx_backup],
+                statuses: vec![
+                    pb::ReceiverStatus {
+                        receiver_id: "rx-hw".into(),
+                        receiver_generation: 1,
+                        ..Default::default()
+                    },
+                    pb::ReceiverStatus {
+                        receiver_id: "rx-backup".into(),
+                        receiver_generation: 1,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            tx1,
+        );
+
+        // Second node advertising colliding receiver_id "rx-hw" must NOT hijack it from node-a.
+        let (tx2, _rx2) = mpsc::channel(16);
+        fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-b".into(),
+                site_tag: "PHX".into(),
+                receivers: vec![rx_hw],
+                ..Default::default()
+            },
+            tx2,
+        );
+        let (_, rxs) = fleet.snapshot();
+        assert_eq!(
+            rxs.iter()
+                .find(|r| r.receiver_id == "rx-hw")
+                .unwrap()
+                .node_id,
+            "node-a"
+        );
+
+        // Watch lands on higher-merit rx-hw.
+        let w = Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "air-failover".into(),
+            priority: Priority::P2,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::Pinned,
+                band: Some("airband".into()),
+                profile: None,
+                site_tag: Some("PHX".into()),
+                targets: vec![chan("Tower", 118.7)],
+                on_contention: ContentionPolicy::Fail,
+            },
+            created_at: Utc::now(),
+        };
+        let plan = fleet.plan_watch(&w);
+        assert_eq!(plan.windows[0].receiver_id, "rx-hw");
+        fleet.activate_watch(w, plan);
+
+        // Unplugging rx-hw (hardware_failed=true) immediately fails the watch over to rx-backup.
+        let out = fleet.apply_status_for_conn(
+            "node-a",
+            Some(conn1),
+            pb::ReceiverStatus {
+                receiver_id: "rx-hw".into(),
+                receiver_generation: 2,
+                hardware_failed: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !out.is_empty(),
+            "hardware failure should emit failover apply"
+        );
+        let (_, rxs) = fleet.snapshot();
+        let hw = rxs.iter().find(|r| r.receiver_id == "rx-hw").unwrap();
+        let backup = rxs.iter().find(|r| r.receiver_id == "rx-backup").unwrap();
+        assert_eq!(hw.state, "faulted");
+        assert!(hw.assignment.is_none());
+        assert!(backup.assignment.is_some());
+
+        // Replugging rx-hw (hardware_failed=false) reclaims the higher-merit dongle on rebalance.
+        let out2 = fleet.apply_status_for_conn(
+            "node-a",
+            Some(conn1),
+            pb::ReceiverStatus {
+                receiver_id: "rx-hw".into(),
+                receiver_generation: 3,
+                hardware_failed: false,
+                ..Default::default()
+            },
+        );
+        assert!(!out2.is_empty(), "hardware recovery should reclaim watch");
+        let (_, rxs) = fleet.snapshot();
+        assert!(
+            rxs.iter()
+                .find(|r| r.receiver_id == "rx-hw")
+                .unwrap()
+                .assignment
+                .is_some()
         );
     }
 }

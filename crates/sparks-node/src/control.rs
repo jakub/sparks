@@ -29,9 +29,11 @@ pub struct ReceiverState {
     pub allocation: Option<pb::AllocationSpec>,
     pub hold_id: String,
     pub settled: bool,
+    pub hardware_failed: bool,
     pub noise_floor_dbfs: f32,
     pub adc_clip_pct: f32,
     pub dropped_samples: u64,
+    pub offline_lease_ms: Option<i64>,
 }
 
 impl ReceiverState {
@@ -52,9 +54,11 @@ impl ReceiverState {
             allocation: None,
             hold_id: String::new(),
             settled: false,
+            hardware_failed: false,
             noise_floor_dbfs: f32::NEG_INFINITY,
             adc_clip_pct: 0.0,
             dropped_samples: 0,
+            offline_lease_ms: None,
         }
     }
 
@@ -80,6 +84,7 @@ impl ReceiverState {
             settled: self.settled,
             hold_id: self.hold_id.clone(),
             dropped_samples: self.dropped_samples,
+            hardware_failed: self.hardware_failed,
         }
     }
 
@@ -87,6 +92,7 @@ impl ReceiverState {
         self.tuning = self.default_tuning;
         self.band = self.default_band.clone();
         self.allocation = None;
+        self.offline_lease_ms = None;
         self.generation += 1;
         self.settled = false;
     }
@@ -377,6 +383,7 @@ pub struct ControlPlane {
     site_tag: String,
     policy: BandPolicy,
     receivers: Vec<ReceiverState>,
+    offline_since_ms: Option<i64>,
 }
 
 impl ControlPlane {
@@ -390,7 +397,40 @@ impl ControlPlane {
             site_tag: site_tag.into(),
             policy: BandPolicy::default_rx_only(),
             receivers,
+            offline_since_ms: Some(now_unix_ms()),
         }
+    }
+
+    pub fn set_online(&mut self, online: bool, now_ms: i64) {
+        if online {
+            self.offline_since_ms = None;
+        } else if self.offline_since_ms.is_none() {
+            self.offline_since_ms = Some(now_ms);
+        }
+    }
+
+    /// Expires allocations whose offline lease has elapsed while disconnected from Core.
+    /// Returns `(receiver_id, default_tuning)` pairs that the caller should realize on hardware.
+    pub fn expire_offline_allocations(&mut self, now_ms: i64) -> Vec<(String, Tuning)> {
+        let Some(offline_since) = self.offline_since_ms else {
+            return Vec::new();
+        };
+        let mut expired = Vec::new();
+        for rx in &mut self.receivers {
+            let Some(lease_ms) = rx.offline_lease_ms else {
+                continue;
+            };
+            if rx.allocation.is_none() {
+                rx.offline_lease_ms = None;
+                continue;
+            }
+            if now_ms >= offline_since.saturating_add(lease_ms) {
+                rx.hold_id.clear();
+                rx.revert_to_default();
+                expired.push((rx.caps.receiver_id.clone(), rx.tuning));
+            }
+        }
+        expired
     }
 
     pub fn node_id(&self) -> &str {
@@ -454,6 +494,11 @@ impl ControlPlane {
         };
         rx.band = infer_allocation_band(spec, &rx.default_band);
         rx.allocation = Some(spec.clone());
+        rx.offline_lease_ms = (spec.offline_deadline_unix_ms > 0).then(|| {
+            spec.offline_deadline_unix_ms
+                .saturating_sub(now_unix_ms())
+                .max(0)
+        });
         rx.hold_id = spec.hold_id.clone();
         rx.generation += 1;
         rx.settled = false;
@@ -1016,5 +1061,39 @@ pub mod tests {
         assert_eq!(infer_allocation_band(&ism, ""), "70cm");
         ism.band = "ism433".into();
         assert_eq!(infer_allocation_band(&ism, ""), "ism433");
+    }
+
+    #[test]
+    fn offline_lease_expires_only_when_disconnected() {
+        let mut p = ControlPlane::new("node-test", "PHX", vec![state()]);
+        let now = now_unix_ms();
+        p.set_online(true, now);
+        let mut s = spec(119_200_000);
+        s.band = "airband".into();
+        s.offline_deadline_unix_ms = now + 15_000;
+        p.apply(&pb::ApplyAllocation {
+            allocation: Some(s),
+            expected_generation: 1,
+        })
+        .unwrap();
+
+        // While connected, allocations never expire even well past the nominal lease duration.
+        assert!(p.expire_offline_allocations(now + 600_000).is_empty());
+        assert!(p.receiver(RX).unwrap().allocation.is_some());
+
+        // After disconnect, allocation persists until disconnect + lease_ms, then reverts to default.
+        let disconnect_at = now + 600_000;
+        p.set_online(false, disconnect_at);
+        assert!(
+            p.expire_offline_allocations(disconnect_at + 5_000)
+                .is_empty()
+        );
+        let expired = p.expire_offline_allocations(disconnect_at + 20_000);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].0, RX);
+        let rx = p.receiver(RX).unwrap();
+        assert!(rx.allocation.is_none());
+        assert_eq!(rx.tuning, rx.default_tuning);
+        assert_eq!(rx.generation, 3);
     }
 }

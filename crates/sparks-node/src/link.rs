@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use crate::capture::{build_bundle, chunk_artifact};
 use crate::control::{Driver, execute, receiver_generation};
 use crate::uplink::Uplink;
-use crate::util::lock;
+use crate::util::{lock, now_unix_ms};
 
 const EVENT_QUEUE: usize = 128;
 const BATCH_QUEUE: usize = 8;
@@ -89,9 +89,34 @@ pub async fn run<D: Driver>(driver: Arc<D>, uplink: Uplink, config: LinkConfig) 
             Err(error) => warn!("core session ended: {error:#}"),
         }
         uplink.detach();
+        lock(driver.plane()).set_online(false, now_unix_ms());
         let delay = backoff.next_delay();
         info!("reconnecting to {} in {delay:?}", config.core_url);
-        sleep(delay).await;
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            expire_offline(driver.as_ref());
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            sleep((deadline - now).min(Duration::from_secs(1))).await;
+        }
+    }
+}
+
+fn expire_offline<D: Driver>(driver: &D) {
+    let expired = lock(driver.plane()).expire_offline_allocations(now_unix_ms());
+    for (receiver_id, tuning) in expired {
+        info!(
+            receiver_id,
+            "offline allocation lease expired; reverting to default tuning"
+        );
+        if let Err(err) = driver.realize(&receiver_id, &tuning) {
+            warn!(
+                receiver_id,
+                "failed to realize default tuning after lease expiry: {err:#}"
+            );
+        }
     }
 }
 
@@ -149,6 +174,7 @@ async fn session<D: Driver>(
 
     backoff.reset();
     info!("connected to {}", config.core_url);
+    lock(driver.plane()).set_online(true, now_unix_ms());
     uplink.attach(event_tx.clone());
     driver.session_opened();
 

@@ -453,13 +453,14 @@ pub async fn run(options: ReplayOptions) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("connect {}", options.core_url))?;
     let mut next_seq = 1u64;
-    let (mut total_committed, mut total_rejected) = (0, 0);
+    let (mut total_committed, mut total_rejected, mut skipped_files) = (0, 0, 0usize);
     for entry in manifest.captures {
         let path = base.join(&entry.file);
         let cu8 = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
                 warn!(file = %path.display(), "skipping capture: {error}");
+                skipped_files += 1;
                 continue;
             }
         };
@@ -494,8 +495,14 @@ pub async fn run(options: ReplayOptions) -> anyhow::Result<()> {
     info!(
         committed = total_committed,
         rejected = total_rejected,
+        skipped_files,
         "corpus replay complete"
     );
+    if skipped_files > 0 || total_rejected > 0 || total_committed == 0 {
+        bail!(
+            "corpus replay failed (committed={total_committed}, rejected={total_rejected}, skipped_files={skipped_files})"
+        );
+    }
     Ok(())
 }
 
