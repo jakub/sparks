@@ -72,6 +72,9 @@ enum Command {
         /// Virtual stub receivers added to the hardware pool (`{site}-sim-NN`).
         #[arg(long, default_value_t = 0, env = "SPARKS_VIRTUAL_STUBS")]
         virtual_stubs: usize,
+        /// Skip probing physical USB RTL-SDRs (useful for stub-only remote simulation nodes).
+        #[arg(long, default_value_t = false, env = "SPARKS_NO_HARDWARE")]
+        no_hardware: bool,
         /// Per-dongle metadata overrides: a JSON file path or inline JSON.
         #[arg(long, env = "SPARKS_RECEIVER_CONFIG")]
         receiver_config: Option<String>,
@@ -141,6 +144,7 @@ fn main() -> anyhow::Result<()> {
             gain_db,
             serial,
             virtual_stubs,
+            no_hardware,
             receiver_config,
             site,
         } => {
@@ -163,6 +167,7 @@ fn main() -> anyhow::Result<()> {
                         serial,
                         gain_db,
                         virtual_stubs,
+                        no_hardware,
                         receiver_config: ReceiverConfig::load(receiver_config.as_deref())?,
                         lat: site.lat,
                         lon: site.lon,
@@ -197,14 +202,32 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = term => {},
+    }
+}
+
 async fn serve<D: Driver>(node: Arc<D>, config: LinkConfig) -> anyhow::Result<()> {
     let uplink = Uplink::new();
     node.start(uplink.clone());
     tokio::select! {
         () = link::run(node.clone(), uplink, config) => Ok(()),
-        signal = tokio::signal::ctrl_c() => {
-            signal?;
-            tracing::info!("interrupt received, shutting down");
+        () = shutdown_signal() => {
+            tracing::info!("shutdown signal received, stopping edge node");
             Ok(())
         }
     }

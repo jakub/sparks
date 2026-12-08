@@ -1622,7 +1622,7 @@
             `<span class="leg-item"><i class="leg-line hold"></i>Hold / Cover</span>` +
             `<span class="leg-item"><i class="leg-line standby"></i>Standby capable</span>` +
           `</div>` +
-          `<span class="mono" style="color:var(--canvas-dim)">${onlineNodes} nodes · ${onlineCount} receivers · ${activeMissionCount} missions · gen ${gen}</span>` +
+          `<span class="mono" style="color:var(--canvas-dim)">${onlineNodes} ${onlineNodes === 1 ? 'node' : 'nodes'} · ${onlineCount} receivers · ${activeMissionCount} missions · gen ${gen}</span>` +
         `</div>` +
         `<div class="topo-inspector">${inspectorHtml(receivers, watches, routes)}</div>` +
       `</div>`;

@@ -61,6 +61,7 @@ services:
     command:
       - run
       - --mode=hardware
+      - --no-hardware
       - --node-id=node-phx-roof-sim
       - --site-tag=PHX
       - --core-url=http://sparks-core:50051

@@ -48,6 +48,7 @@ pub struct HardwareOptions {
     pub serial: Option<String>,
     pub gain_db: f32,
     pub virtual_stubs: usize,
+    pub no_hardware: bool,
     pub receiver_config: ReceiverConfig,
     pub lat: f64,
     pub lon: f64,
@@ -230,7 +231,11 @@ fn open_configured(id: DeviceId<'_>, tuning: &Tuning) -> anyhow::Result<RtlSdr> 
 
 impl HardwareNode {
     pub fn open(options: &HardwareOptions) -> anyhow::Result<Arc<Self>> {
-        let mut devices = list_devices();
+        let mut devices = if options.no_hardware {
+            Vec::new()
+        } else {
+            list_devices()
+        };
         if let Some(serial) = options.serial.as_deref() {
             devices.retain(|d| d.serial == serial);
             if devices.is_empty() {
@@ -240,7 +245,7 @@ impl HardwareNode {
         if devices.is_empty() && options.virtual_stubs == 0 {
             bail!("no RTL-SDR devices found");
         }
-        if devices.is_empty() {
+        if devices.is_empty() && !options.no_hardware {
             warn!("no RTL-SDR devices found; running virtual stubs only");
         }
         let ids = receiver_ids(&options.site_tag, &devices);
@@ -1030,6 +1035,7 @@ mod tests {
             serial: None,
             gain_db: 29.7,
             virtual_stubs: stubs,
+            no_hardware: false,
             receiver_config: ReceiverConfig::default(),
             lat: 33.4484,
             lon: -112.074,
