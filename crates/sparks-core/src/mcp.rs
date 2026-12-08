@@ -1617,6 +1617,7 @@ pub(crate) mod tests {
             CoreConfig {
                 public_url: "http://sparks.test:8080".into(),
                 mcp_token: token.map(String::from),
+                node_token: None,
                 web_dir: std::env::temp_dir(),
             },
         )

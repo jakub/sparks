@@ -46,6 +46,38 @@ impl NodeControlService {
             self.state.persist_watch_plan(ws.watch.id).await;
         }
     }
+
+    fn authorize_node(&self, metadata: &tonic::metadata::MetadataMap) -> Result<(), Status> {
+        check_node_token(self.state.config.node_token.as_deref(), metadata)
+    }
+}
+
+fn check_node_token(
+    expected: Option<&str>,
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<(), Status> {
+    let Some(expected) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let header = metadata
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| Status::unauthenticated("missing node bearer token"))?;
+    let provided = header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .ok_or_else(|| Status::unauthenticated("expected Bearer node token"))?;
+    let a = expected.as_bytes();
+    let b = provided.as_bytes();
+    let mut diff = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    if diff == 0 {
+        Ok(())
+    } else {
+        Err(Status::unauthenticated("invalid node bearer token"))
+    }
 }
 
 fn status_from_storage(err: crate::storage::StorageError) -> Status {
@@ -66,6 +98,7 @@ impl NodeControl for NodeControlService {
         &self,
         request: Request<Streaming<pb::NodeEvent>>,
     ) -> Result<Response<Self::ControlStreamStream>, Status> {
+        self.authorize_node(request.metadata())?;
         let mut inbound = request.into_inner();
         let first = inbound.message().await?.ok_or_else(|| {
             Status::invalid_argument("control stream closed before ReceiverSnapshot")
@@ -143,6 +176,7 @@ impl NodeControl for NodeControlService {
         &self,
         request: Request<Streaming<pb::TelemetryBatch>>,
     ) -> Result<Response<Self::TelemetryStreamStream>, Status> {
+        self.authorize_node(request.metadata())?;
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel::<Result<pb::TelemetryAck, Status>>(64);
         let ingestor = self.ingestor.clone();
@@ -169,6 +203,7 @@ impl NodeControl for NodeControlService {
         &self,
         request: Request<Streaming<pb::ArtifactChunk>>,
     ) -> Result<Response<pb::ArtifactReceipt>, Status> {
+        self.authorize_node(request.metadata())?;
         let mut inbound = request.into_inner();
         let first = inbound
             .message()
@@ -307,5 +342,30 @@ impl NodeControl for NodeControlService {
             partial_coverage: partial,
             error: String::new(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::metadata::{MetadataMap, MetadataValue};
+
+    #[test]
+    fn node_token_auth_allows_unset_and_enforces_bearer_when_set() {
+        let empty = MetadataMap::new();
+        assert!(check_node_token(None, &empty).is_ok());
+        assert!(check_node_token(Some(""), &empty).is_ok());
+        assert!(check_node_token(Some("roof-pi-secret"), &empty).is_err());
+
+        let mut wrong = MetadataMap::new();
+        wrong.insert("authorization", MetadataValue::from_static("Bearer wrong"));
+        assert!(check_node_token(Some("roof-pi-secret"), &wrong).is_err());
+
+        let mut good = MetadataMap::new();
+        good.insert(
+            "authorization",
+            MetadataValue::from_static("Bearer roof-pi-secret"),
+        );
+        assert!(check_node_token(Some("roof-pi-secret"), &good).is_ok());
     }
 }

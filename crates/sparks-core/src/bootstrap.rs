@@ -81,13 +81,22 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
             name: "fm:phx".into(),
             site_tag: Some("PHX".into()),
             description: "Phoenix broadcast FM stations monitored for RDS telemetry".into(),
-            channels: vec![DirectoryChannelInput {
-                freq_hz: 98_700_000,
-                bw_hz: 200_000,
-                mode: "wfm_mpx".into(),
-                label: "KMVP 98.7 FM RDS".into(),
-                source_uri: Some("fcc:phx-fm".into()),
-            }],
+            channels: vec![
+                DirectoryChannelInput {
+                    freq_hz: 97_900_000,
+                    bw_hz: 200_000,
+                    mode: "wfm_mpx".into(),
+                    label: "KUPD 97.9 FM RDS".into(),
+                    source_uri: Some("fcc:phx-fm".into()),
+                },
+                DirectoryChannelInput {
+                    freq_hz: 98_700_000,
+                    bw_hz: 200_000,
+                    mode: "wfm_mpx".into(),
+                    label: "KMVP 98.7 FM".into(),
+                    source_uri: Some("fcc:phx-fm".into()),
+                },
+            ],
         },
         DirectoryProfileInput {
             name: "ism:433".into(),
@@ -196,8 +205,8 @@ fn phoenix_default_watches() -> Vec<Watch> {
                         dynamic_energy: false,
                     },
                     Target {
-                        label: "KMVP 98.7 FM RDS".into(),
-                        freq_hz: 98_700_000,
+                        label: "KUPD 97.9 FM RDS".into(),
+                        freq_hz: 97_900_000,
                         bw_hz: 200_000,
                         mode: TapMode::WfmMpx,
                         dynamic_energy: false,

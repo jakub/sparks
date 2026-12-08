@@ -41,6 +41,8 @@ struct Args {
     public_url: String,
     #[arg(long, env = "SPARKS_MCP_TOKEN", hide_env_values = true)]
     mcp_token: Option<String>,
+    #[arg(long, env = "SPARKS_NODE_TOKEN", hide_env_values = true)]
+    node_token: Option<String>,
     #[arg(long, env = "SPARKS_ASR_URL")]
     asr_url: Option<String>,
     #[arg(long, env = "SPARKS_WEBHOOK_TARGETS", hide_env_values = true)]
@@ -128,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         CoreConfig {
             public_url: args.public_url.clone(),
             mcp_token: args.mcp_token.clone(),
+            node_token: args.node_token.clone(),
             web_dir: args.web_dir.clone(),
         },
     );
@@ -142,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
         webhook_targets = ?state.webhooks.target_ids(),
         asr = state.asr.enabled(),
         mcp_auth = state.config.mcp_token.is_some(),
+        node_auth = state.config.node_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
         "sparks-core state ready"
     );
 

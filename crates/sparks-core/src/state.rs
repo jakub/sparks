@@ -23,6 +23,7 @@ const SIGHTING_NOTIFY_COALESCE: Duration = Duration::from_millis(1_500);
 pub struct CoreConfig {
     pub public_url: String,
     pub mcp_token: Option<String>,
+    pub node_token: Option<String>,
     pub web_dir: PathBuf,
 }
 

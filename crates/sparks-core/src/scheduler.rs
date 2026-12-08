@@ -693,7 +693,9 @@ impl<'a> Planner<'a> {
             .map(|r| {
                 let usable = r.connected
                     && band_compatible(&r.caps, req.band)
-                    && req.site_tag.is_none_or(|s| r.caps.site_tag == s);
+                    && req
+                        .site_tag
+                        .is_none_or(|s| r.caps.site_tag.eq_ignore_ascii_case(s));
                 if usable {
                     Geometry::from_caps(&r.caps)
                 } else {
@@ -1519,9 +1521,19 @@ impl FleetState {
                 .iter()
                 .map(|r| r.receiver_id.as_str())
                 .collect();
+            let mut dropped_watches: HashSet<Uuid> = HashSet::new();
             for r in inner.receivers.values_mut() {
                 if r.node_id == snapshot.node_id && !present.contains(r.caps.receiver_id.as_str()) {
                     r.connected = false;
+                    r.cover = None;
+                    if let Some(a) = r.assignment.take() {
+                        dropped_watches.insert(a.watch_id);
+                    }
+                }
+            }
+            for wid in dropped_watches {
+                if let Some(ws) = inner.watches.get_mut(&wid) {
+                    ws.plan.status = PlanStatus::Degraded;
                 }
             }
             for caps in &snapshot.receivers {
@@ -1586,14 +1598,23 @@ impl FleetState {
             }
             let mut gone: HashSet<String> = HashSet::new();
             let mut orphaned_holds: Vec<String> = Vec::new();
+            let mut dropped_watches: HashSet<Uuid> = HashSet::new();
             for r in inner.receivers.values_mut() {
                 if r.node_id == node_id {
                     r.connected = false;
                     r.cover = None;
+                    if let Some(a) = r.assignment.take() {
+                        dropped_watches.insert(a.watch_id);
+                    }
                     gone.insert(r.caps.receiver_id.clone());
                     if let Some(hold) = r.hold_id.take() {
                         orphaned_holds.push(hold);
                     }
+                }
+            }
+            for wid in dropped_watches {
+                if let Some(ws) = inner.watches.get_mut(&wid) {
+                    ws.plan.status = PlanStatus::Degraded;
                 }
             }
             for floats in inner.covers.values_mut() {
@@ -2076,13 +2097,50 @@ impl FleetState {
         (plan, out)
     }
 
+    fn plan_merit_and_virtual(
+        inner: &FleetInner,
+        watch: &Watch,
+        plan: &CoveragePlan,
+    ) -> (f32, bool) {
+        if plan.windows.is_empty() {
+            return (f32::NEG_INFINITY, true);
+        }
+        let mut req_bands: Vec<&str> = Vec::new();
+        if let Some(b) = watch.spec.band.as_deref().filter(|s| !s.trim().is_empty()) {
+            req_bands.push(b);
+        } else {
+            for t in &watch.spec.targets {
+                if let Some(nb) = band_for_freq(t.freq_hz)
+                    && !req_bands.contains(&nb.tag)
+                {
+                    req_bands.push(nb.tag);
+                }
+            }
+        }
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        let mut any_virtual = false;
+        for w in &plan.windows {
+            if let Some(r) = inner.receivers.get(&w.receiver_id) {
+                sum += antenna_merit_db(&r.caps, &req_bands);
+                count += 1;
+                any_virtual |= r.caps.is_virtual;
+            }
+        }
+        if count == 0 {
+            (f32::NEG_INFINITY, true)
+        } else {
+            (sum / count as f32, any_virtual)
+        }
+    }
+
     pub fn rebalance(&self) -> Vec<Outbound> {
         let mut out = Vec::new();
         let mut inner = self.write();
         let mut ids: Vec<(Priority, DateTime<Utc>, Uuid)> = inner
             .watches
             .values()
-            .filter(|w| w.watch.status == WatchStatus::Active && w.plan.status != PlanStatus::Ok)
+            .filter(|w| w.watch.status == WatchStatus::Active)
             .map(|w| (w.watch.priority, w.watch.created_at, w.watch.id))
             .collect();
         ids.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -2107,6 +2165,33 @@ impl FleetState {
                 .windows
                 .iter()
                 .any(|w| !live.contains(&w.receiver_id));
+            if current.status == PlanStatus::Ok && !lost {
+                // Only migrate an already-satisfied watch onto a newly connected free receiver
+                // when it provides strictly higher antenna merit or upgrades virtual -> hardware.
+                let candidate =
+                    Self::plan_with(&inner, &watch, ContentionPolicy::Fail, &self.policy);
+                if candidate.status == PlanStatus::Ok
+                    && candidate.report.continuous_pct >= current.report.continuous_pct - 1e-9
+                    && candidate
+                        .windows
+                        .iter()
+                        .all(|w| w.preempts_watch_id.is_none())
+                {
+                    let (cur_merit, cur_virt) =
+                        Self::plan_merit_and_virtual(&inner, &watch, &current);
+                    let (cand_merit, cand_virt) =
+                        Self::plan_merit_and_virtual(&inner, &watch, &candidate);
+                    let merit_upgrade = cand_merit > cur_merit + 0.5;
+                    let hw_upgrade = cur_virt && !cand_virt && cand_merit >= cur_merit - 0.5;
+                    if merit_upgrade || hw_upgrade {
+                        out.extend(self.install_plan(&mut inner, id, &candidate));
+                        if let Some(ws) = inner.watches.get_mut(&id) {
+                            ws.plan = candidate;
+                        }
+                    }
+                }
+                continue;
+            }
             let policy = match watch.spec.on_contention {
                 ContentionPolicy::PreemptLower => ContentionPolicy::PreemptLower,
                 _ => ContentionPolicy::Hop,
@@ -3174,5 +3259,138 @@ mod tests {
             .count();
         assert_eq!(high_count, 2);
         assert_eq!(low_count, 1);
+    }
+
+    #[test]
+    fn multinode_disconnect_fails_over_and_roof_pi_reconnect_reclaims_by_merit() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx_local, _rx_local) = mpsc::channel(16);
+        let (tx_pi, _rx_pi) = mpsc::channel(16);
+
+        let mut local_v4 = caps(
+            "phx-v4-01",
+            &["airband", "2m", "noaa", "adsb"],
+            500_000,
+            1_766_000_000,
+            10_000,
+        );
+        local_v4.antenna_desc = "Indoor vertical dipole (VHF/2m)".into();
+        local_v4.antenna_band_gain_db = HashMap::from([("2m".into(), 3.0), ("adsb".into(), -2.0)]);
+
+        let mut roof_pi = caps("phx-roof-01", &["adsb"], 24_000_000, 1_766_000_000, 10_000);
+        roof_pi.antenna_desc = "Roof 1090 MHz Collinear + SAW".into();
+        roof_pi.antenna_band_gain_db = HashMap::from([("adsb".into(), 8.0)]);
+
+        let snap_local = pb::ReceiverSnapshot {
+            node_id: "node-phx-local".into(),
+            site_tag: "PHX".into(),
+            receivers: vec![local_v4],
+            ..Default::default()
+        };
+        let snap_pi = pb::ReceiverSnapshot {
+            node_id: "node-phx-roof-pi".into(),
+            site_tag: "PHX".into(),
+            receivers: vec![roof_pi],
+            ..Default::default()
+        };
+
+        // 1. Start with ONLY the local node connected; ads-b watch lands on local indoor dongle.
+        let (_c_local, _) = fleet.connect_node(&snap_local, tx_local);
+        let adsb_watch = Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "adsb:phx".into(),
+            priority: Priority::P3,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::Pinned,
+                band: Some("adsb".into()),
+                profile: None,
+                site_tag: Some("PHX".into()),
+                targets: vec![Target {
+                    label: "1090 MHz ADS-B".into(),
+                    freq_hz: 1_090_000_000,
+                    bw_hz: 2_000_000,
+                    mode: TapMode::RawAdsb,
+                    dynamic_energy: false,
+                }],
+                on_contention: ContentionPolicy::Hop,
+            },
+            created_at: Utc::now(),
+        };
+        let plan0 = fleet.plan_watch(&adsb_watch);
+        assert_eq!(plan0.status, PlanStatus::Ok);
+        assert_eq!(plan0.windows[0].receiver_id, "phx-v4-01");
+        let out_act = fleet.activate_watch(adsb_watch.clone(), plan0);
+        assert!(out_act.iter().all(|o| o.node_id == "node-phx-local"));
+
+        // 2. Remote roof Raspberry Pi connects -> ads-b migrates to +8 dB roof collinear & frees local!
+        let (c_pi, out_pi) = fleet.connect_node(&snap_pi, tx_pi.clone());
+        assert!(
+            out_pi.iter().any(|o| o.node_id == "node-phx-roof-pi"
+                && matches!(
+                    o.command.payload,
+                    Some(pb::control_command::Payload::ApplyAllocation(_))
+                )),
+            "roof Pi must receive ApplyAllocation for adsb:phx"
+        );
+        assert!(
+            out_pi.iter().any(|o| o.node_id == "node-phx-local"
+                && matches!(
+                    o.command.payload,
+                    Some(pb::control_command::Payload::ReleaseAllocation(_))
+                )),
+            "local node must receive ReleaseAllocation after handoff"
+        );
+        let ws_after_pi = fleet.watches();
+        assert_eq!(ws_after_pi[0].plan.status, PlanStatus::Ok);
+        assert_eq!(ws_after_pi[0].plan.windows[0].receiver_id, "phx-roof-01");
+
+        // 3. Remote roof Pi drops offline -> ads-b automatically fails over back to local node!
+        let out_drop = fleet.disconnect_node("node-phx-roof-pi", c_pi);
+        assert!(
+            out_drop.iter().any(|o| o.node_id == "node-phx-local"
+                && matches!(
+                    o.command.payload,
+                    Some(pb::control_command::Payload::ApplyAllocation(_))
+                )),
+            "local node must take over adsb:phx when roof Pi disconnects"
+        );
+        let ws_after_drop = fleet.watches();
+        assert_eq!(ws_after_drop[0].plan.status, PlanStatus::Ok);
+        assert_eq!(ws_after_drop[0].plan.windows[0].receiver_id, "phx-v4-01");
+        let (nodes, receivers) = fleet.snapshot();
+        assert_eq!(nodes.len(), 2);
+        assert!(
+            nodes
+                .iter()
+                .find(|n| n.node_id == "node-phx-local")
+                .unwrap()
+                .connected
+        );
+        assert!(
+            !nodes
+                .iter()
+                .find(|n| n.node_id == "node-phx-roof-pi")
+                .unwrap()
+                .connected
+        );
+        let pi_info = receivers
+            .iter()
+            .find(|r| r.receiver_id == "phx-roof-01")
+            .unwrap();
+        assert!(!pi_info.connected);
+        assert!(pi_info.assignment.is_none());
+
+        // 4. Remote roof Pi comes back online -> smoothly reclaims adsb:phx again!
+        let (_c_pi2, out_back) = fleet.connect_node(&snap_pi, tx_pi);
+        assert!(out_back.iter().any(|o| o.node_id == "node-phx-roof-pi"
+            && matches!(
+                o.command.payload,
+                Some(pb::control_command::Payload::ApplyAllocation(_))
+            )));
+        assert_eq!(
+            fleet.watches()[0].plan.windows[0].receiver_id,
+            "phx-roof-01"
+        );
     }
 }
