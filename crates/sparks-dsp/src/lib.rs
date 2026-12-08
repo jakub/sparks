@@ -1,10 +1,16 @@
+pub mod adsb;
+pub mod channelizer;
 pub mod demod;
 pub mod psd;
 pub mod ring;
 pub mod spectrogram;
 pub mod virtual_iq;
+pub mod wfm;
 
 use serde::{Deserialize, Serialize};
+
+pub use adsb::{AdsbDecoder, DecodedAdsbFrame, encode_modes_cu8, parse_modes_hex};
+pub use channelizer::{ChannelSpec, OverlapSaveChannelizer};
 
 pub use demod::{
     AUDIO_RATE_HZ, BASEBAND_RATE_HZ, ChannelizerConfig, ClipSegment, ModulationHint,
@@ -19,6 +25,9 @@ pub use ring::{PreRoll, RewindResult, RingError, TuneEpochHeader, TuneEpochRing}
 pub use rustfft::num_complex::Complex32;
 pub use spectrogram::render_spectrogram_png;
 pub use virtual_iq::{AudioSource, VirtualIq};
+pub use wfm::{
+    WFM_MPX_RATE_HZ, WFM_MPX_SCALE, WfmMpxDemodulator, mpx_to_s16le, pilot_19khz_snr_db,
+};
 
 /// Hardware tuning state; any change to it starts a new tune epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
