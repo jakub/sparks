@@ -80,17 +80,15 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&args.blob_dir)
         .await
         .context("creating blob dir")?;
-    let storage = Storage::new(pool, BlobStore::new(&args.blob_dir));
+    let retention = RetentionPolicy {
+        spectrum_days: args.retain_spectrum_days,
+        observation_days: args.retain_observation_days,
+        adsb_days: args.retain_adsb_days,
+    };
+    let storage = Storage::new(pool, BlobStore::new(&args.blob_dir)).with_retention(retention);
     storage.migrate().await.context("running migrations")?;
 
-    let maintainer = PartitionMaintainer::new(
-        &storage,
-        RetentionPolicy {
-            spectrum_days: args.retain_spectrum_days,
-            observation_days: args.retain_observation_days,
-            adsb_days: args.retain_adsb_days,
-        },
-    );
+    let maintainer = PartitionMaintainer::new(&storage, retention);
     let report = maintainer
         .run_once(Utc::now())
         .await

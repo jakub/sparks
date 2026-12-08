@@ -1583,9 +1583,10 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
     assert_eq!(second.triggers_seeded, 0);
     assert_eq!(second.profiles_seeded, 0);
 
-    // 4. On-demand partition creation handles valid historical timestamps outside the 2d lookback,
-    //    and evidence_hold prevents detach_expired from dropping held observation partitions.
-    let hist_ts = now - chrono::Duration::days(10);
+    // 4. On-demand partition creation respects Storage's RetentionPolicy (spectrum 30d, adsb 14d,
+    //    observations 365d by default), and evidence_hold prevents detach_expired from dropping
+    //    held observation partitions while pruning non-held rows AND their blobs on disk.
+    let hist_ts = now - chrono::Duration::days(20);
     let inserted = storage
         .insert_spectrum_tile(&sparks_core::storage::SpectrumTile {
             ts: hist_ts,
@@ -1603,7 +1604,47 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         })
         .await
         .unwrap();
-    assert!(inserted);
+    assert!(inserted, "20d spectrum tile should fit 30d retention");
+
+    let old_adsb = storage
+        .insert_adsb_point(&adsb_point(hist_ts, 33.45, 1_500))
+        .await;
+    assert!(
+        matches!(
+            old_adsb,
+            Err(sparks_core::storage::StorageError::Invalid(_))
+        ),
+        "20d ADS-B point must be rejected outside 14d retention: {old_adsb:?}"
+    );
+
+    let tight_storage = storage.clone().with_retention(RetentionPolicy {
+        spectrum_days: 7,
+        observation_days: 30,
+        adsb_days: 5,
+    });
+    let rejected_tight = tight_storage
+        .insert_spectrum_tile(&sparks_core::storage::SpectrumTile {
+            ts: now - chrono::Duration::days(10),
+            receiver_id: "rx-tight".into(),
+            site_tag: "phx".into(),
+            band: "2m".into(),
+            center_freq_hz: 146_520_000,
+            bin_width_hz: 2343,
+            observed_secs: 5,
+            gain_db: 28.0,
+            p50_db_x10: vec![-900; 8],
+            p95_db_x10: vec![-880; 8],
+            max_db_x10: vec![-850; 8],
+            occ_pct: vec![0; 8],
+        })
+        .await;
+    assert!(
+        matches!(
+            rejected_tight,
+            Err(sparks_core::storage::StorageError::Invalid(_))
+        ),
+        "10d spectrum tile must be rejected under custom 7d retention: {rejected_tight:?}"
+    );
 
     let old_obs_ts = now - chrono::Duration::days(120);
     let hold_maintainer = PartitionMaintainer::new(
@@ -1620,6 +1661,14 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         sparks_core::storage::NewObservation::new(sparks_proto::new_uuid_v7(), old_obs_ts, "voice");
     held.band = "airband".into();
     held.policy_class = "evidence_hold".into();
+    let held_key = BlobStore::observation_key(held.id, held.ts, "audio.wav").unwrap();
+    storage
+        .blobs()
+        .put(&held_key, b"held-audio-bytes")
+        .await
+        .unwrap();
+    held.evidence_keys
+        .insert("audio.wav".into(), held_key.clone());
     let held_bundle = Uuid::now_v7();
     held.reflex_bundle_id = Some(held_bundle);
     storage.insert_observation(&held).await.unwrap();
@@ -1627,10 +1676,29 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         .add_bundle_members(held_bundle, &[(held.ts, held.id, "trigger")])
         .await
         .unwrap();
-    // Ordinary expired row in the same week should still be pruned in-place.
+    // Ordinary expired row in the same week should still be pruned in-place, along with its blobs.
     let mut non_held =
         sparks_core::storage::NewObservation::new(sparks_proto::new_uuid_v7(), old_obs_ts, "voice");
     non_held.band = "airband".into();
+    let non_held_audio = BlobStore::observation_key(non_held.id, non_held.ts, "audio.wav").unwrap();
+    let non_held_png =
+        BlobStore::observation_key(non_held.id, non_held.ts, "spectrogram.png").unwrap();
+    storage
+        .blobs()
+        .put(&non_held_audio, b"expired-audio-bytes")
+        .await
+        .unwrap();
+    storage
+        .blobs()
+        .put(&non_held_png, b"expired-png-bytes")
+        .await
+        .unwrap();
+    non_held
+        .evidence_keys
+        .insert("audio.wav".into(), non_held_audio.clone());
+    non_held
+        .evidence_keys
+        .insert("spectrogram.png".into(), non_held_png.clone());
     storage.insert_observation(&non_held).await.unwrap();
     let held_part = sparks_core::storage::partition_name(
         "observations",
@@ -1649,6 +1717,11 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         storage.locate_observation(held.id).await.unwrap().is_some(),
         "held observation must remain queryable after detach_expired"
     );
+    assert_eq!(
+        storage.blobs().read(&held_key).await.unwrap(),
+        b"held-audio-bytes",
+        "held observation blob must survive detach_expired"
+    );
     assert!(
         storage
             .locate_observation(non_held.id)
@@ -1656,6 +1729,20 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
             .unwrap()
             .is_none(),
         "non-held expired observation in a preserved week must still be pruned"
+    );
+    assert!(
+        matches!(
+            storage.blobs().read(&non_held_audio).await,
+            Err(sparks_core::storage::StorageError::NotFound(_))
+        ),
+        "pruned non-held observation audio blob must be deleted from disk"
+    );
+    assert!(
+        matches!(
+            storage.blobs().read(&non_held_png).await,
+            Err(sparks_core::storage::StorageError::NotFound(_))
+        ),
+        "pruned non-held observation spectrogram blob must be deleted from disk"
     );
     let (bundle_links,): (i64,) =
         sqlx::query_as("SELECT count(*) FROM reflex_bundle_members WHERE bundle_id = $1")

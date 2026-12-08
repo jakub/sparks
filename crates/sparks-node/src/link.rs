@@ -21,6 +21,7 @@ const MAX_BATCH_ITEMS: usize = 32;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const RETRY_BACKOFF_START: Duration = Duration::from_millis(250);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
+const UPLOAD_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -222,15 +223,10 @@ async fn serve<D: Driver>(
             let mut retry_delay = Duration::ZERO;
             while let Some(ack) = acks.message().await.context("telemetry ack stream")? {
                 let summary = uplink.ack(&ack);
-                if summary.requeued > 0 {
-                    retry_delay = if retry_delay.is_zero() {
-                        RETRY_BACKOFF_START
-                    } else {
-                        (retry_delay * 2).min(RETRY_BACKOFF_MAX)
-                    };
-                    let _ = retry_tx.send(retry_delay);
-                } else if !retry_delay.is_zero() {
-                    retry_delay = Duration::ZERO;
+                let next_delay =
+                    next_retry_delay(retry_delay, summary.requeued, !ack.error.is_empty());
+                if next_delay != retry_delay {
+                    retry_delay = next_delay;
                     let _ = retry_tx.send(retry_delay);
                 }
                 if !ack.error.is_empty() {
@@ -406,6 +402,76 @@ async fn dispatch<D: Driver>(
     Ok(())
 }
 
+fn next_retry_delay(current: Duration, requeued: usize, has_error: bool) -> Duration {
+    if requeued > 0 {
+        if current.is_zero() {
+            RETRY_BACKOFF_START
+        } else {
+            (current * 2).min(RETRY_BACKOFF_MAX)
+        }
+    } else if !has_error && !current.is_zero() {
+        let halved = current / 2;
+        if halved < RETRY_BACKOFF_START {
+            Duration::ZERO
+        } else {
+            halved
+        }
+    } else {
+        current
+    }
+}
+
+fn is_retryable_upload_error(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Aborted
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+    )
+}
+
+async fn upload_artifact_with_retry(
+    client: &mut NodeControlClient<Channel>,
+    node_token: Option<&str>,
+    request: &pb::CaptureRequest,
+    site_tag: &str,
+    artifact: &crate::capture::Artifact,
+    metadata_json: &str,
+) -> anyhow::Result<pb::ArtifactReceipt> {
+    let mut delays = UPLOAD_RETRY_DELAYS.iter().copied();
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let chunks = chunk_artifact(request, site_tag, artifact, metadata_json);
+        match client
+            .upload_artifact(attach_auth(tokio_stream::iter(chunks), node_token)?)
+            .await
+        {
+            Ok(resp) => return Ok(resp.into_inner()),
+            Err(status) if is_retryable_upload_error(&status) => {
+                let Some(delay) = delays.next() else {
+                    return Err(status).with_context(|| format!("upload {}", artifact.name));
+                };
+                warn!(
+                    capture_id = %request.capture_id,
+                    artifact = %artifact.name,
+                    attempt,
+                    code = ?status.code(),
+                    ?delay,
+                    "transient artifact upload error; retrying: {}",
+                    status.message()
+                );
+                sleep(delay).await;
+            }
+            Err(status) => {
+                return Err(status).with_context(|| format!("upload {}", artifact.name));
+            }
+        }
+    }
+}
+
 async fn run_capture<D: Driver>(
     driver: &D,
     client: &mut NodeControlClient<Channel>,
@@ -426,12 +492,15 @@ async fn run_capture<D: Driver>(
         "features extracted"
     );
     for artifact in &bundle.artifacts {
-        let chunks = chunk_artifact(request, site_tag, artifact, &bundle.metadata_json);
-        let receipt = client
-            .upload_artifact(attach_auth(tokio_stream::iter(chunks), node_token)?)
-            .await
-            .with_context(|| format!("upload {}", artifact.name))?
-            .into_inner();
+        let receipt = upload_artifact_with_retry(
+            client,
+            node_token,
+            request,
+            site_tag,
+            artifact,
+            &bundle.metadata_json,
+        )
+        .await?;
         if !receipt.error.is_empty() {
             bail!("core rejected {}: {}", artifact.name, receipt.error);
         }
@@ -457,6 +526,42 @@ mod tests {
         assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
         backoff.reset();
         assert_eq!(backoff.next_delay(), BACKOFF_START);
+    }
+
+    #[test]
+    fn retry_delay_ramps_and_decays_smoothly() {
+        let mut delay = Duration::ZERO;
+        delay = next_retry_delay(delay, 3, true);
+        assert_eq!(delay, Duration::from_millis(250));
+        delay = next_retry_delay(delay, 1, true);
+        assert_eq!(delay, Duration::from_millis(500));
+        delay = next_retry_delay(delay, 1, true);
+        assert_eq!(delay, Duration::from_secs(1));
+        delay = next_retry_delay(delay, 1, true);
+        assert_eq!(delay, Duration::from_secs(2));
+        delay = next_retry_delay(delay, 1, true);
+        assert_eq!(delay, Duration::from_secs(4));
+        delay = next_retry_delay(delay, 1, true);
+        assert_eq!(delay, RETRY_BACKOFF_MAX);
+
+        // One interleaved clean ack halves instead of wiping backoff to zero.
+        delay = next_retry_delay(delay, 0, false);
+        assert_eq!(delay, Duration::from_millis(2_500));
+        // An error ack with no requeues does not decay backoff.
+        delay = next_retry_delay(delay, 0, true);
+        assert_eq!(delay, Duration::from_millis(2_500));
+        // Sustained clean acks drain cleanly to zero.
+        delay = next_retry_delay(delay, 0, false);
+        assert_eq!(delay, Duration::from_millis(1_250));
+        delay = next_retry_delay(delay, 0, false);
+        assert_eq!(delay, Duration::from_millis(625));
+        delay = next_retry_delay(delay, 0, false);
+        assert_eq!(
+            delay,
+            Duration::from_millis(312) + Duration::from_micros(500)
+        );
+        delay = next_retry_delay(delay, 0, false);
+        assert_eq!(delay, Duration::ZERO);
     }
 }
 
@@ -730,5 +835,122 @@ mod session_tests {
         }
         assert!(last_seen);
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    struct FlakyUploadCore {
+        responses: Mutex<std::collections::VecDeque<Result<pb::ArtifactReceipt, Status>>>,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[tonic::async_trait]
+    impl NodeControl for FlakyUploadCore {
+        type ControlStreamStream = ReceiverStream<Result<pb::ControlCommand, Status>>;
+        type TelemetryStreamStream = ReceiverStream<Result<pb::TelemetryAck, Status>>;
+
+        async fn control_stream(
+            &self,
+            _request: Request<Streaming<pb::NodeEvent>>,
+        ) -> Result<Response<Self::ControlStreamStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn telemetry_stream(
+            &self,
+            _request: Request<Streaming<pb::TelemetryBatch>>,
+        ) -> Result<Response<Self::TelemetryStreamStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn upload_artifact(
+            &self,
+            request: Request<Streaming<pb::ArtifactChunk>>,
+        ) -> Result<Response<pb::ArtifactReceipt>, Status> {
+            let mut inbound = request.into_inner();
+            while inbound.message().await?.is_some() {}
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            match lock(&self.responses).pop_front() {
+                Some(Ok(r)) => Ok(Response::new(r)),
+                Some(Err(status)) => Err(status),
+                None => Err(Status::internal("unexpected attempt")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_artifact_retries_transient_errors_and_stops_on_permanent() {
+        use std::sync::atomic::Ordering;
+
+        let flaky = Arc::new(FlakyUploadCore {
+            responses: Mutex::new(std::collections::VecDeque::from([
+                Err(Status::unavailable("db pool busy")),
+                Err(Status::internal("transient pg hiccup")),
+                Ok(pb::ArtifactReceipt {
+                    capture_id: "cap-retry".into(),
+                    observation_id: "obs-retry".into(),
+                    ..Default::default()
+                }),
+                Err(Status::permission_denied("no grant")),
+            ])),
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        struct Shared(Arc<FlakyUploadCore>);
+        #[tonic::async_trait]
+        impl NodeControl for Shared {
+            type ControlStreamStream = ReceiverStream<Result<pb::ControlCommand, Status>>;
+            type TelemetryStreamStream = ReceiverStream<Result<pb::TelemetryAck, Status>>;
+            async fn control_stream(
+                &self,
+                req: Request<Streaming<pb::NodeEvent>>,
+            ) -> Result<Response<Self::ControlStreamStream>, Status> {
+                self.0.control_stream(req).await
+            }
+            async fn telemetry_stream(
+                &self,
+                req: Request<Streaming<pb::TelemetryBatch>>,
+            ) -> Result<Response<Self::TelemetryStreamStream>, Status> {
+                self.0.telemetry_stream(req).await
+            }
+            async fn upload_artifact(
+                &self,
+                req: Request<Streaming<pb::ArtifactChunk>>,
+            ) -> Result<Response<pb::ArtifactReceipt>, Status> {
+                self.0.upload_artifact(req).await
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(NodeControlServer::new(Shared(flaky.clone())))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let mut client = NodeControlClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let req = pb::CaptureRequest {
+            capture_id: "cap-retry".into(),
+            receiver_id: "rx-1".into(),
+            ..Default::default()
+        };
+        let artifact = crate::capture::Artifact {
+            name: "spectrogram.png".into(),
+            content_type: "image/png",
+            data: b"png-bytes".to_vec(),
+        };
+
+        let receipt = upload_artifact_with_retry(&mut client, None, &req, "PHX", &artifact, "{}")
+            .await
+            .expect("should recover on 3rd attempt");
+        assert_eq!(receipt.observation_id, "obs-retry");
+        assert_eq!(flaky.attempts.load(Ordering::Acquire), 3);
+
+        // Permanent PermissionDenied must not retry.
+        let err = upload_artifact_with_retry(&mut client, None, &req, "PHX", &artifact, "{}")
+            .await
+            .expect_err("permission denied must fail immediately");
+        assert!(format!("{err:#}").contains("no grant"), "{err:#}");
+        assert_eq!(flaky.attempts.load(Ordering::Acquire), 4);
     }
 }

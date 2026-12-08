@@ -772,11 +772,25 @@ fn like_pattern(raw: &str) -> String {
 pub struct Storage {
     pool: PgPool,
     blobs: BlobStore,
+    retention: RetentionPolicy,
 }
 
 impl Storage {
     pub fn new(pool: PgPool, blobs: BlobStore) -> Self {
-        Self { pool, blobs }
+        Self {
+            pool,
+            blobs,
+            retention: RetentionPolicy::default(),
+        }
+    }
+
+    pub fn with_retention(mut self, retention: RetentionPolicy) -> Self {
+        self.retention = retention;
+        self
+    }
+
+    pub fn retention(&self) -> RetentionPolicy {
+        self.retention
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -798,9 +812,15 @@ impl Storage {
 
     async fn ensure_partition_for(&self, table: &str, ts: DateTime<Utc>) -> Result<()> {
         let (cadence, lookback_days) = match table {
-            "spectrum_bins" => (PartitionCadence::Daily, 14i64),
-            "adsb_tracks" => (PartitionCadence::Daily, 30i64),
-            "observations" => (PartitionCadence::Weekly, 90i64),
+            "spectrum_bins" => (
+                PartitionCadence::Daily,
+                i64::from(self.retention.spectrum_days),
+            ),
+            "adsb_tracks" => (PartitionCadence::Daily, i64::from(self.retention.adsb_days)),
+            "observations" => (
+                PartitionCadence::Weekly,
+                i64::from(self.retention.observation_days),
+            ),
             _ => {
                 return Err(StorageError::Invalid(format!(
                     "unknown partitioned table '{table}'"
@@ -2693,17 +2713,28 @@ impl PartitionMaintainer {
                     .fetch_one(&self.pool)
                     .await?;
                     if has_held {
-                        let pruned: Vec<(Uuid,)> = sqlx::query_as(&format!(
+                        let pruned: Vec<(Uuid, Value)> = sqlx::query_as(&format!(
                             "DELETE FROM {name} \
                              WHERE policy_class <> 'evidence_hold' \
                                AND (retain_until IS NULL OR retain_until <= $1) \
-                             RETURNING id"
+                             RETURNING id, evidence_keys"
                         ))
                         .bind(now)
                         .fetch_all(&self.pool)
                         .await?;
                         if !pruned.is_empty() {
-                            let ids: Vec<Uuid> = pruned.into_iter().map(|(id,)| id).collect();
+                            let mut ids = Vec::with_capacity(pruned.len());
+                            let mut blob_keys = Vec::new();
+                            for (id, evidence_keys) in pruned {
+                                ids.push(id);
+                                if let Some(map) = evidence_keys.as_object() {
+                                    for val in map.values() {
+                                        if let Some(key) = val.as_str() {
+                                            blob_keys.push(key.to_string());
+                                        }
+                                    }
+                                }
+                            }
                             sqlx::query(
                                 "DELETE FROM reflex_bundle_members WHERE observation_id = ANY($1)",
                             )
@@ -2716,6 +2747,22 @@ impl PartitionMaintainer {
                             .bind(&ids)
                             .execute(&self.pool)
                             .await?;
+                            let obs_root = self.blobs.root().join("obs");
+                            for key in &blob_keys {
+                                if let Err(err) = self.blobs.remove_key(key).await {
+                                    tracing::warn!(
+                                        partition = %name,
+                                        blob_key = %key,
+                                        "failed to remove pruned observation blob: {err}"
+                                    );
+                                } else if let Ok(path) = self.blobs.resolve(key)
+                                    && let Some(parent) = path.parent()
+                                    && parent != self.blobs.root()
+                                    && parent != obs_root
+                                {
+                                    let _ = tokio::fs::remove_dir(parent).await;
+                                }
+                            }
                         }
                         tracing::info!(
                             partition = %name,
