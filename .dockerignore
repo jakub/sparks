@@ -1,5 +1,6 @@
 target/
 .git/
+data/
 *.iq
 *.cu8
 *.cf32

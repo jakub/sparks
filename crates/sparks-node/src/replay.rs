@@ -1,0 +1,600 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde::Deserialize;
+use sparks_dsp::{PsdSummary, PsdTileBuilder, detect_energy_peaks};
+use sparks_proto::pb::{self, node_control_client::NodeControlClient};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tracing::{info, warn};
+
+use crate::control::{band_for_freq, is_ism_band, normalize_band};
+use crate::decoders::{
+    AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
+    decoder_program,
+};
+use crate::tap::{VoiceTaps, channel_wav};
+use crate::util::event_id;
+
+const PSD_TILE_SECS: usize = 5;
+const MAX_REPLAY_CHANNELS: usize = 8;
+const PEAK_THRESHOLD_DB: f32 = 10.0;
+const EDGE_MARGIN_HZ: f64 = 150_000.0;
+const PERIODIC_CLIP_SECS: usize = 8;
+const CHILD_FINISH: Duration = Duration::from_secs(20);
+const BATCH_ITEMS: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct ReplayOptions {
+    pub manifest: PathBuf,
+    pub core_url: String,
+    pub node_token: Option<String>,
+    pub node_id: String,
+    pub site_tag: String,
+    pub receiver_id: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Manifest {
+    captures: Vec<CaptureEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaptureEntry {
+    pub file: String,
+    pub center_freq_hz: u64,
+    pub sample_rate_hz: u32,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub captured_unix_ms: i64,
+    #[serde(default)]
+    pub band: Option<String>,
+    #[serde(default)]
+    pub approx_lat: Option<f64>,
+    #[serde(default)]
+    pub approx_lon: Option<f64>,
+    #[serde(default)]
+    pub target_freq_hz: Option<u64>,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl CaptureEntry {
+    pub fn band(&self) -> String {
+        self.band.as_deref().map_or_else(
+            || {
+                band_for_freq(self.center_freq_hz)
+                    .unwrap_or_default()
+                    .to_string()
+            },
+            normalize_band,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayContext {
+    pub receiver_id: String,
+    pub site_tag: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+fn voice_mode(band: &str) -> Option<pb::DemodMode> {
+    match band {
+        "airband" => Some(pb::DemodMode::Am),
+        "2m" | "70cm" | "marine" | "noaa" => Some(pb::DemodMode::Nfm),
+        _ => None,
+    }
+}
+
+/// Channels worth listening to in a recording: the strongest energy peaks clear of the edges.
+fn voice_channels(
+    summary: &PsdSummary,
+    band: &str,
+    mode: pb::DemodMode,
+    center_freq_hz: u64,
+) -> Vec<pb::TapSpec> {
+    let bw = if mode == pb::DemodMode::Am {
+        25_000
+    } else {
+        12_500
+    };
+    let half = f64::from(summary.sample_rate_hz) / 2.0 - EDGE_MARGIN_HZ;
+    let mut peaks = detect_energy_peaks(
+        &summary.spectrum_dbfs,
+        summary.sample_rate_hz,
+        center_freq_hz,
+        summary.noise_floor_dbfs,
+        PEAK_THRESHOLD_DB,
+        f64::from(bw),
+    );
+    peaks.retain(|p| {
+        let offset = (p.freq_hz as f64 - center_freq_hz as f64).abs();
+        offset <= half && offset > 5_000.0
+    });
+    peaks.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
+    peaks.truncate(MAX_REPLAY_CHANNELS);
+    peaks
+        .iter()
+        .map(|p| {
+            let freq = (p.freq_hz + 1_250) / 2_500 * 2_500;
+            pb::TapSpec {
+                tap_id: format!("replay:{band}:{freq}"),
+                freq_hz: freq,
+                bw_hz: bw,
+                mode: mode as i32,
+                label: format!("{band} {:.4} MHz (corpus)", freq as f64 / 1e6),
+                squelch_snr_db: 7.0,
+                pre_roll_ms: 500,
+                hang_time_ms: 1_200,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn voice_event(
+    entry: &CaptureEntry,
+    ctx: &ReplayContext,
+    band: &str,
+    tap: &pb::TapSpec,
+    (start, end): (i64, i64),
+    snr_db: f32,
+    wav: Vec<u8>,
+) -> pb::telemetry_item::Item {
+    pb::telemetry_item::Item::VoiceClip(pb::VoiceClipEvent {
+        event_id: event_id(),
+        start_unix_ms: start,
+        end_unix_ms: end,
+        receiver_id: ctx.receiver_id.clone(),
+        site_tag: ctx.site_tag.clone(),
+        watch_id: String::new(),
+        band: band.to_string(),
+        freq_hz: tap.freq_hz,
+        bw_hz: tap.bw_hz,
+        mode: tap.mode,
+        snr_db,
+        gain_db: entry.gain_db,
+        adc_clip_pct: 0.0,
+        audio_format: "wav".into(),
+        audio_bytes: wav,
+        label: tap.label.clone(),
+        precomputed_transcript: String::new(),
+        reflex_bundle_id: String::new(),
+    })
+}
+
+fn psd_item(
+    summary: PsdSummary,
+    entry: &CaptureEntry,
+    ctx: &ReplayContext,
+    band: &str,
+    ts_unix_ms: i64,
+) -> pb::telemetry_item::Item {
+    let mut tile = summary.tile;
+    tile.event_id = event_id();
+    tile.ts_unix_ms = ts_unix_ms;
+    tile.receiver_id = ctx.receiver_id.clone();
+    tile.site_tag = ctx.site_tag.clone();
+    tile.band = band.to_string();
+    tile.gain_db = entry.gain_db;
+    pb::telemetry_item::Item::PsdTile(tile)
+}
+
+/// Runs one recording through the same DSP and decoder pipeline a live receiver uses.
+pub fn replay_capture(
+    entry: &CaptureEntry,
+    cu8: &[u8],
+    ctx: &ReplayContext,
+) -> Vec<pb::telemetry_item::Item> {
+    let rate = entry.sample_rate_hz;
+    let center = entry.center_freq_hz;
+    let band = entry.band();
+    let t0 = if entry.captured_unix_ms > 0 {
+        entry.captured_unix_ms
+    } else {
+        crate::util::now_unix_ms()
+    };
+    let lat = entry.approx_lat.unwrap_or(ctx.lat);
+    let lon = entry.approx_lon.unwrap_or(ctx.lon);
+    let second = rate as usize * 2;
+    let chunks: Vec<&[u8]> = cu8[..cu8.len() & !1].chunks(second).collect();
+    let wall = |k: usize| t0 + (k as i64) * 1_000;
+    let mut out = Vec::new();
+
+    let mut summaries = Vec::new();
+    for (tile_idx, group) in chunks.chunks(PSD_TILE_SECS).enumerate() {
+        let mut builder = PsdTileBuilder::new(rate, center, entry.gain_db);
+        for chunk in group {
+            builder.push_cu8(chunk);
+        }
+        let summary = builder.finish();
+        let end_k = tile_idx * PSD_TILE_SECS + group.len();
+        summaries.push(summary.clone());
+        out.push(psd_item(summary, entry, ctx, &band, wall(end_k)));
+    }
+
+    let decoder_ctx = DecoderContext {
+        receiver_id: ctx.receiver_id.clone(),
+        site_tag: ctx.site_tag.clone(),
+        watch_id: String::new(),
+        band: band.clone(),
+        freq_hz: center,
+        gain_db: entry.gain_db,
+    };
+
+    if band == "adsb" {
+        let mut adsb = AdsbPipeline::new(lat, lon, &ctx.receiver_id, &ctx.site_tag);
+        for (k, chunk) in chunks.iter().enumerate() {
+            out.extend(
+                adsb.feed(chunk, rate, wall(k))
+                    .into_iter()
+                    .map(pb::telemetry_item::Item::AdsbFrame),
+            );
+        }
+    } else if band == "fm" {
+        let target_freq = entry.target_freq_hz.unwrap_or(center);
+        let offset_hz = target_freq as f64 - center as f64;
+        let mut fm_ctx = decoder_ctx;
+        fm_ctx.freq_hz = target_freq;
+        if let Some(mut rds) = RdsPipe::spawn(
+            &decoder_program(REDSEA_BIN_ENV, "redsea"),
+            rate,
+            offset_hz,
+            fm_ctx,
+        )
+        .map(RdsPipe::lossless)
+        {
+            for (k, chunk) in chunks.iter().enumerate() {
+                rds.feed(chunk);
+                out.extend(
+                    rds.drain(wall(k))
+                        .into_iter()
+                        .map(pb::telemetry_item::Item::DecodedPacket),
+                );
+            }
+            out.extend(
+                rds.finish(CHILD_FINISH, wall(chunks.len()))
+                    .into_iter()
+                    .map(pb::telemetry_item::Item::DecodedPacket),
+            );
+        }
+    } else if is_ism_band(&band) {
+        if let Some(mut ism) = Rtl433Pipe::spawn(
+            &decoder_program(RTL433_BIN_ENV, "rtl_433"),
+            rate,
+            center,
+            decoder_ctx,
+        )
+        .map(Rtl433Pipe::lossless)
+        {
+            for (k, chunk) in chunks.iter().enumerate() {
+                ism.feed(chunk);
+                out.extend(
+                    ism.drain(wall(k))
+                        .into_iter()
+                        .map(pb::telemetry_item::Item::DecodedPacket),
+                );
+            }
+            out.extend(
+                ism.finish(CHILD_FINISH, wall(chunks.len()))
+                    .into_iter()
+                    .map(pb::telemetry_item::Item::DecodedPacket),
+            );
+        }
+    } else if let (Some(mode), Some(first)) = (voice_mode(&band), summaries.first()) {
+        let taps = voice_channels(first, &band, mode, center);
+        if band == "noaa" {
+            if let Some(tap) = taps.first() {
+                let n = chunks.len().min(PERIODIC_CLIP_SECS);
+                let window: Vec<u8> = chunks[..n].concat();
+                let offset = tap.freq_hz as f64 - center as f64;
+                let snr = first
+                    .spectrum_dbfs
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    - first.noise_floor_dbfs;
+                match channel_wav(&window, rate, offset, mode) {
+                    Ok(wav) => out.push(voice_event(
+                        entry,
+                        ctx,
+                        &band,
+                        tap,
+                        (wall(0), wall(n)),
+                        snr.max(0.0),
+                        wav,
+                    )),
+                    Err(error) => warn!("noaa clip failed: {error:#}"),
+                }
+            }
+        } else {
+            let mut voice = VoiceTaps::new(&taps, center, rate);
+            let mut finished = Vec::new();
+            for (k, chunk) in chunks.iter().enumerate() {
+                let newest = wall(k + 1);
+                finished.extend(voice.feed(chunk, newest).into_iter().map(|c| (newest, c)));
+            }
+            let end = wall(chunks.len());
+            finished.extend(voice.flush().into_iter().map(|c| (end, c)));
+            for (newest, clip) in finished {
+                match sparks_dsp::encode_wav_16k(&clip.clip.audio) {
+                    Ok(wav) => out.push(voice_event(
+                        entry,
+                        ctx,
+                        &band,
+                        &clip.spec,
+                        clip.wall_span_ms(newest),
+                        clip.clip.peak_snr_db,
+                        wav,
+                    )),
+                    Err(error) => warn!("clip encode failed: {error:#}"),
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_manifest(path: &Path) -> anyhow::Result<Manifest> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read manifest {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parse manifest {}", path.display()))
+}
+
+fn kind(item: &pb::telemetry_item::Item) -> &'static str {
+    use pb::telemetry_item::Item;
+    match item {
+        Item::PsdTile(_) => "psd",
+        Item::VoiceClip(_) => "voice",
+        Item::AdsbFrame(_) => "adsb",
+        Item::DecodedPacket(_) => "packet",
+        Item::Gap(_) => "gap",
+    }
+}
+
+async fn stream_items(
+    client: &mut NodeControlClient<tonic::transport::Channel>,
+    node_token: Option<&str>,
+    node_id: &str,
+    items: Vec<pb::telemetry_item::Item>,
+    next_seq: &mut u64,
+) -> anyhow::Result<(usize, usize)> {
+    let (tx, rx) = mpsc::channel(8);
+    let mut acks = client
+        .telemetry_stream(crate::link::attach_auth(
+            ReceiverStream::new(rx),
+            node_token,
+        )?)
+        .await
+        .context("open telemetry stream")?
+        .into_inner();
+    let mut batches = Vec::new();
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        let chunk: Vec<_> = items
+            .by_ref()
+            .take(BATCH_ITEMS)
+            .map(|item| pb::TelemetryItem { item: Some(item) })
+            .collect();
+        batches.push(pb::TelemetryBatch {
+            node_id: node_id.to_string(),
+            batch_seq: *next_seq,
+            items: chunk,
+        });
+        *next_seq += 1;
+    }
+    let expected = batches.len();
+    let sender = tokio::spawn(async move {
+        for batch in batches {
+            if tx.send(batch).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (mut committed, mut rejected, mut seen) = (0, 0, 0);
+    while seen < expected {
+        let Some(ack) = acks.message().await.context("telemetry ack stream")? else {
+            break;
+        };
+        seen += 1;
+        committed += ack.committed_event_ids.len();
+        rejected += ack.rejected_event_ids.len();
+        if !ack.error.is_empty() {
+            warn!(
+                batch_seq = ack.batch_seq,
+                "core rejected events: {}", ack.error
+            );
+        }
+    }
+    sender.abort();
+    if seen < expected {
+        bail!("core acked {seen} of {expected} batches");
+    }
+    Ok((committed, rejected))
+}
+
+pub async fn run(options: ReplayOptions) -> anyhow::Result<()> {
+    let manifest = load_manifest(&options.manifest)?;
+    let base = options
+        .manifest
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let ctx = ReplayContext {
+        receiver_id: options
+            .receiver_id
+            .clone()
+            .unwrap_or_else(|| format!("{}-corpus-01", options.site_tag.to_lowercase())),
+        site_tag: options.site_tag.clone(),
+        lat: options.lat,
+        lon: options.lon,
+    };
+    let mut client = NodeControlClient::connect(options.core_url.clone())
+        .await
+        .with_context(|| format!("connect {}", options.core_url))?;
+    let mut next_seq = 1u64;
+    let (mut total_committed, mut total_rejected) = (0, 0);
+    for entry in manifest.captures {
+        let path = base.join(&entry.file);
+        let cu8 = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(file = %path.display(), "skipping capture: {error}");
+                continue;
+            }
+        };
+        let (job_entry, job_ctx) = (entry.clone(), ctx.clone());
+        let items = tokio::task::spawn_blocking(move || replay_capture(&job_entry, &cu8, &job_ctx))
+            .await
+            .context("replay worker panicked")?;
+        let mut counts = std::collections::BTreeMap::new();
+        for item in &items {
+            *counts.entry(kind(item)).or_insert(0usize) += 1;
+        }
+        let (committed, rejected) = stream_items(
+            &mut client,
+            options.node_token.as_deref(),
+            &options.node_id,
+            items,
+            &mut next_seq,
+        )
+        .await?;
+        total_committed += committed;
+        total_rejected += rejected;
+        info!(
+            file = entry.file,
+            band = entry.band(),
+            description = entry.description,
+            ?counts,
+            committed,
+            rejected,
+            "replayed capture"
+        );
+    }
+    info!(
+        committed = total_committed,
+        rejected = total_rejected,
+        "corpus replay complete"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sparks_dsp::{AudioSource, VirtualIq, encode_modes_cu8, parse_modes_hex};
+
+    use super::*;
+
+    fn ctx() -> ReplayContext {
+        ReplayContext {
+            receiver_id: "phx-corpus-01".into(),
+            site_tag: "PHX".into(),
+            lat: 52.258,
+            lon: 3.918,
+        }
+    }
+
+    fn entry(center: u64, file: &str) -> CaptureEntry {
+        CaptureEntry {
+            file: file.into(),
+            center_freq_hz: center,
+            sample_rate_hz: 2_400_000,
+            gain_db: 29.7,
+            captured_unix_ms: 1_796_706_230_345,
+            band: None,
+            approx_lat: None,
+            approx_lon: None,
+            target_freq_hz: None,
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn manifest_entries_parse_and_infer_bands() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"captures":[
+                {"file":"a.cu8","center_freq_hz":162475000,"sample_rate_hz":2400000,"gain_db":32.8,
+                 "duration_secs":6,"captured_unix_ms":1,"approx_lat":33.4,"approx_lon":-112.0,
+                 "antenna":"x","description":"NOAA"},
+                {"file":"b.cu8","center_freq_hz":433920000,"sample_rate_hz":2400000},
+                {"file":"c.cu8","center_freq_hz":146520000,"sample_rate_hz":2400000,"band":"ham_2m"}
+            ]}"#,
+        )
+        .unwrap();
+        let bands: Vec<_> = m.captures.iter().map(CaptureEntry::band).collect();
+        assert_eq!(bands, ["noaa", "ism433", "2m"]);
+    }
+
+    #[test]
+    fn airband_recording_yields_psd_and_channelized_voice() {
+        let rate = 2_400_000u32;
+        let center = 119_800_000u64;
+        let quiet = |seed| {
+            VirtualIq::new(rate, seed)
+                .noise_floor_dbfs(-55.0)
+                .next_cu8(rate as usize)
+        };
+        let talk = |seed| {
+            VirtualIq::new(rate, seed)
+                .noise_floor_dbfs(-55.0)
+                .am(-600_000.0, -25.0, 0.8, AudioSource::VoiceLike)
+                .am(400_000.0, -28.0, 0.8, AudioSource::VoiceLike)
+                .next_cu8(rate as usize)
+        };
+        let mut cu8 = quiet(1);
+        cu8.extend(talk(2));
+        cu8.extend(talk(3));
+        cu8.extend(quiet(4));
+        cu8.extend(quiet(5));
+        let items = replay_capture(&entry(center, "air.cu8"), &cu8, &ctx());
+        let psd = items
+            .iter()
+            .filter(|i| matches!(i, pb::telemetry_item::Item::PsdTile(_)))
+            .count();
+        assert_eq!(psd, 1);
+        let clips: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                pb::telemetry_item::Item::VoiceClip(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        let mut freqs: Vec<u64> = clips.iter().map(|c| c.freq_hz).collect();
+        freqs.sort_unstable();
+        freqs.dedup();
+        assert_eq!(freqs, [119_200_000, 120_200_000], "{clips:?}");
+        assert!(clips.iter().all(|c| c.receiver_id == "phx-corpus-01"
+            && c.band == "airband"
+            && c.mode == pb::DemodMode::Am as i32
+            && c.start_unix_ms >= 1_796_706_230_345 - 1_000
+            && c.end_unix_ms > c.start_unix_ms));
+    }
+
+    #[test]
+    fn adsb_recording_yields_positioned_frames() {
+        let frames: Vec<[u8; 14]> = [
+            "8D40621D58C386435CC412692AD6",
+            "8D40621D58C382D690C8AC2863A7",
+        ]
+        .iter()
+        .map(|h| parse_modes_hex(h).unwrap())
+        .collect();
+        let refs: Vec<&[u8; 14]> = frames.iter().collect();
+        let cu8 = encode_modes_cu8(&refs, 2_400_000, 22.0);
+        let items = replay_capture(&entry(1_090_000_000, "adsb.cu8"), &cu8, &ctx());
+        let adsb: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                pb::telemetry_item::Item::AdsbFrame(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert!(!adsb.is_empty());
+        assert!(adsb.iter().all(|a| a.icao_hex == "40621D" && a.lat != 0.0));
+    }
+}

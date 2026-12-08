@@ -26,6 +26,17 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
     pub core_url: String,
+    pub node_token: Option<String>,
+}
+
+pub fn attach_auth<T>(body: T, token: Option<&str>) -> anyhow::Result<tonic::Request<T>> {
+    let mut req = tonic::Request::new(body);
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        let value = tonic::metadata::MetadataValue::try_from(format!("Bearer {tok}"))
+            .context("invalid SPARKS_NODE_TOKEN for gRPC authorization metadata")?;
+        req.metadata_mut().insert("authorization", value);
+    }
+    Ok(req)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,14 +110,20 @@ async fn session<D: Driver>(
         .await
         .context("queue initial snapshot")?;
     let inbound = client
-        .control_stream(ReceiverStream::new(event_rx))
+        .control_stream(attach_auth(
+            ReceiverStream::new(event_rx),
+            config.node_token.as_deref(),
+        )?)
         .await
         .context("open control stream")?
         .into_inner();
 
     let (batch_tx, batch_rx) = mpsc::channel(BATCH_QUEUE);
     let acks = client
-        .telemetry_stream(ReceiverStream::new(batch_rx))
+        .telemetry_stream(attach_auth(
+            ReceiverStream::new(batch_rx),
+            config.node_token.as_deref(),
+        )?)
         .await
         .context("open telemetry stream")?
         .into_inner();
@@ -116,13 +133,25 @@ async fn session<D: Driver>(
     uplink.attach(event_tx.clone());
     driver.session_opened();
 
-    serve(driver, uplink, client, inbound, acks, event_tx, batch_tx).await
+    serve(
+        driver,
+        uplink,
+        client,
+        config.node_token.clone(),
+        inbound,
+        acks,
+        event_tx,
+        batch_tx,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve<D: Driver>(
     driver: &Arc<D>,
     uplink: &Uplink,
     client: NodeControlClient<Channel>,
+    node_token: Option<String>,
     mut inbound: tonic::Streaming<pb::ControlCommand>,
     mut acks: tonic::Streaming<pb::TelemetryAck>,
     event_tx: mpsc::Sender<pb::NodeEvent>,
@@ -177,7 +206,17 @@ async fn serve<D: Driver>(
                 let Some(command) = message.context("control stream")? else {
                     return Ok(());
                 };
-                dispatch(driver, uplink, &client, &event_tx, &site_tag, &mut captures, command).await?;
+                dispatch(
+                    driver,
+                    uplink,
+                    &client,
+                    node_token.as_deref(),
+                    &event_tx,
+                    &site_tag,
+                    &mut captures,
+                    command,
+                )
+                .await?;
             }
             _ = status_tick.tick() => {
                 let statuses = lock(driver.plane()).statuses();
@@ -219,10 +258,12 @@ async fn pump_batches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch<D: Driver>(
     driver: &Arc<D>,
     uplink: &Uplink,
     client: &NodeControlClient<Channel>,
+    node_token: Option<&str>,
     event_tx: &mpsc::Sender<pb::NodeEvent>,
     site_tag: &str,
     captures: &mut JoinSet<()>,
@@ -233,12 +274,20 @@ async fn dispatch<D: Driver>(
     if let Some(Payload::CaptureRequest(request)) = &command.payload {
         let driver = driver.clone();
         let mut client = client.clone();
+        let node_token = node_token.map(str::to_string);
         let event_tx = event_tx.clone();
         let command_id = command.command_id.clone();
         let request = request.clone();
         let site_tag = site_tag.to_string();
         captures.spawn(async move {
-            let outcome = run_capture(driver.as_ref(), &mut client, &site_tag, &request).await;
+            let outcome = run_capture(
+                driver.as_ref(),
+                &mut client,
+                node_token.as_deref(),
+                &site_tag,
+                &request,
+            )
+            .await;
             if let Err(error) = &outcome {
                 warn!(capture_id = %request.capture_id, "capture failed: {error:#}");
             }
@@ -284,6 +333,7 @@ async fn dispatch<D: Driver>(
 async fn run_capture<D: Driver>(
     driver: &D,
     client: &mut NodeControlClient<Channel>,
+    node_token: Option<&str>,
     site_tag: &str,
     request: &pb::CaptureRequest,
 ) -> anyhow::Result<()> {
@@ -302,7 +352,7 @@ async fn run_capture<D: Driver>(
     for artifact in &bundle.artifacts {
         let chunks = chunk_artifact(request, site_tag, artifact, &bundle.metadata_json);
         let receipt = client
-            .upload_artifact(tokio_stream::iter(chunks))
+            .upload_artifact(attach_auth(tokio_stream::iter(chunks), node_token)?)
             .await
             .with_context(|| format!("upload {}", artifact.name))?
             .into_inner();
@@ -477,6 +527,7 @@ mod session_tests {
         node.start(uplink.clone());
         let config = LinkConfig {
             core_url: format!("http://{addr}"),
+            node_token: None,
         };
         tokio::spawn(run(node, uplink, config));
 

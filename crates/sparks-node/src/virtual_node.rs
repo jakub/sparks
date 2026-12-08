@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use crate::capture::CapturedIq;
 use crate::control::{
-    ControlPlane, Driver, PROFILE_BLOG_V4, ReceiverIdentity, ReceiverProfile, ReceiverState,
+    ControlPlane, Driver, ReceiverIdentity, ReceiverProfile, ReceiverState,
     SUPPORTED_SAMPLE_RATE_HZ, Tuning,
 };
 use crate::tap::channel_wav;
@@ -31,9 +31,9 @@ const SLOW_TICK_EVERY: u64 = 4;
 const NOAA_TICK_EVERY: u64 = 8;
 const ISM_TICK_EVERY: u64 = 16;
 const PSD_IQ_SECS: f64 = 0.5;
-const NOISE_FLOOR_DBFS: f32 = -52.0;
+pub(crate) const NOISE_FLOOR_DBFS: f32 = -52.0;
 const CLIP_RATE_HZ: u32 = 240_000;
-const CLIP_SECS: f64 = 4.0;
+pub(crate) const CLIP_SECS: f64 = 4.0;
 const CLIP_OFFSET_HZ: f64 = 25_000.0;
 const CAPTURE_DEFAULT_MS: i64 = 2_000;
 const CAPTURE_MAX_MS: i64 = 4_000;
@@ -43,10 +43,10 @@ pub const NOO1: &str = "phx-noo-01";
 pub const NOO2: &str = "phx-noo-02";
 
 #[derive(Debug, Clone, Copy)]
-struct Station {
-    freq_hz: u64,
-    mode: DemodMode,
-    level_dbfs: f32,
+pub(crate) struct Station {
+    pub freq_hz: u64,
+    pub mode: DemodMode,
+    pub level_dbfs: f32,
 }
 
 const AIRBAND_CENTER_HZ: u64 = 119_800_000;
@@ -69,14 +69,14 @@ const fn nfm(freq_hz: u64, level_dbfs: f32) -> Station {
     }
 }
 
-const AIRBAND: [Station; 4] = [
+pub(crate) const AIRBAND: [Station; 4] = [
     am(118_700_000, -34.0),
     am(119_200_000, -36.0),
     am(120_700_000, -40.0),
     am(120_900_000, -38.0),
 ];
-const HAM_2M: [Station; 2] = [nfm(146_940_000, -30.0), nfm(146_520_000, -44.0)];
-const NOAA: [Station; 1] = [nfm(162_550_000, -28.0)];
+pub(crate) const HAM_2M: [Station; 2] = [nfm(146_940_000, -30.0), nfm(146_520_000, -44.0)];
+pub(crate) const NOAA: [Station; 1] = [nfm(162_550_000, -28.0)];
 
 #[derive(Debug, Clone, Copy)]
 struct Scene {
@@ -112,18 +112,18 @@ const SCENES: [Scene; 3] = [
 ];
 
 #[derive(Debug, Clone, Copy)]
-struct Script {
-    label: &'static str,
+pub(crate) struct Script {
+    pub label: &'static str,
     receiver_id: &'static str,
-    band: &'static str,
-    station: Station,
-    gain_db: f32,
-    snr_db: f32,
-    transcript: &'static str,
+    pub band: &'static str,
+    pub station: Station,
+    pub gain_db: f32,
+    pub snr_db: f32,
+    pub transcript: &'static str,
     opens_hold: bool,
 }
 
-const SCRIPTS: [Script; 6] = [
+pub(crate) const SCRIPTS: [Script; 6] = [
     Script {
         label: "KPHX Tower",
         receiver_id: V4,
@@ -187,14 +187,25 @@ const SCRIPTS: [Script; 6] = [
 ];
 
 #[derive(Debug, Clone)]
-struct SynthClip {
-    script: Script,
-    wav: Vec<u8>,
+pub(crate) struct SynthClip {
+    pub script: Script,
+    pub wav: Vec<u8>,
 }
 
 const PROFILE_DISCONE: ReceiverProfile = ReceiverProfile {
+    tuner_model: "r828d_v4",
+    freq_range_hz: (500_000, 1_766_000_000),
     antenna_desc: "Wideband Discone",
-    ..PROFILE_BLOG_V4
+    bands: &["airband", "ham_2m", "noaa", "hf"],
+    filters: &["am_notch", "fm_notch", "dab_notch"],
+    bias_t_allowed: true,
+    gains_db: &[
+        ("airband", 29.7),
+        ("ham_2m", 32.8),
+        ("noaa", 29.7),
+        ("hf", 29.7),
+    ],
+    band_merits: &[],
 };
 
 const PROFILE_WHIP_2M_70CM: ReceiverProfile = ReceiverProfile {
@@ -205,6 +216,7 @@ const PROFILE_WHIP_2M_70CM: ReceiverProfile = ReceiverProfile {
     filters: &[],
     bias_t_allowed: false,
     gains_db: &[("airband", 29.7), ("ham_2m", 32.8), ("ism_433", 32.8)],
+    band_merits: &[],
 };
 
 const PROFILE_ADSB_WHIP: ReceiverProfile = ReceiverProfile {
@@ -215,6 +227,7 @@ const PROFILE_ADSB_WHIP: ReceiverProfile = ReceiverProfile {
     filters: &[],
     bias_t_allowed: false,
     gains_db: &[("adsb", 42.1)],
+    band_merits: &[],
 };
 
 fn receivers(node_id: &str, site_tag: &str) -> Vec<ReceiverState> {
@@ -251,7 +264,7 @@ fn receivers(node_id: &str, site_tag: &str) -> Vec<ReceiverState> {
     ]
 }
 
-fn synthesize_clip(index: usize, script: Script) -> anyhow::Result<SynthClip> {
+pub(crate) fn synthesize_clip(index: usize, script: Script) -> anyhow::Result<SynthClip> {
     let samples = (f64::from(CLIP_RATE_HZ) * CLIP_SECS) as usize;
     let iq = VirtualIq::new(CLIP_RATE_HZ, 0x5eed + index as u64).noise_floor_dbfs(-55.0);
     let mut iq = match script.station.mode {
@@ -296,7 +309,7 @@ pub struct Aircraft {
 }
 
 /// Deterministic uniform value in `[0, 1)` for a seed; drives the hover jitter.
-fn unit_hash(seed: u64) -> f64 {
+pub(crate) fn unit_hash(seed: u64) -> f64 {
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -627,7 +640,7 @@ impl VirtualNode {
     }
 }
 
-fn capture_scene(req: &pb::CaptureRequest) -> anyhow::Result<CapturedIq> {
+pub(crate) fn capture_scene(req: &pb::CaptureRequest) -> anyhow::Result<CapturedIq> {
     let rate = if req.bw_hz > 200_000 {
         SUPPORTED_SAMPLE_RATE_HZ
     } else {

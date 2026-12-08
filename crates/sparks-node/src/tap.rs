@@ -1,6 +1,7 @@
 use anyhow::{Context, bail};
 use sparks_dsp::{
-    ChannelizerConfig, Complex32, NcoFirChannelizer, SquelchConfig, SquelchGate, am_demod,
+    ChannelSpec, ChannelizerConfig, Complex32, EnergyPeak, NcoFirChannelizer,
+    OverlapSaveChannelizer, SquelchConfig, SquelchGate, am_demod, detect_energy_peaks,
     encode_wav_16k, nfm_demod,
 };
 use sparks_proto::pb;
@@ -10,6 +11,15 @@ const CHANNELIZE_BLOCK_BYTES: usize = 1 << 20;
 const DEFAULT_PRE_ROLL_MS: u32 = 250;
 const MAX_CLIP_MS: u32 = 10_000;
 const RETAINED_BASEBAND_SECS: u64 = 15;
+/// Two-sided channel width matching the NCO path's 9 kHz one-sided cutoff.
+const DEFAULT_CHANNEL_BW_HZ: f64 = 18_000.0;
+const MAX_CHANNEL_BW_HZ: f64 = 30_000.0;
+pub const MAX_DYNAMIC_TAPS: usize = 4;
+pub const DYNAMIC_IDLE_PRUNE_MS: i64 = 60_000;
+const DYNAMIC_THRESHOLD_DB: f32 = 12.0;
+const DYNAMIC_RASTER_HZ: u64 = 2_500;
+const DYNAMIC_DEFAULT_SPACING_HZ: u64 = 12_500;
+const EDGE_MARGIN_HZ: u64 = 100_000;
 
 pub fn demodulate(baseband: &[Complex32], mode: pb::DemodMode) -> anyhow::Result<Vec<f32>> {
     match mode {
@@ -17,6 +27,10 @@ pub fn demodulate(baseband: &[Complex32], mode: pb::DemodMode) -> anyhow::Result
         pb::DemodMode::Nfm => Ok(nfm_demod(baseband, &mut Complex32::default())),
         other => bail!("demod mode {} has no voice path", other.as_str_name()),
     }
+}
+
+pub fn is_voice(mode: pb::DemodMode) -> bool {
+    matches!(mode, pb::DemodMode::Am | pb::DemodMode::Nfm)
 }
 
 fn channelize(cu8: &[u8], channelizer: &mut NcoFirChannelizer, out: &mut Vec<Complex32>) {
@@ -48,35 +62,45 @@ pub struct TapClip {
     pub audio: Vec<f32>,
 }
 
-/// Continuous per-tap pipeline: NCO channelizer, SNR squelch, and clip demodulation. Baseband is
-/// retained long enough to cut a finished clip out of it, including pre-roll.
-pub struct SquelchTap {
+/// A clip cut by a voice tap, plus how far (in baseband samples) its end lies behind the newest
+/// baseband sample the tap has seen, for wall-clock stamping.
+#[derive(Debug, Clone)]
+pub struct FinishedClip {
+    pub spec: pb::TapSpec,
+    pub clip: TapClip,
+    pub lag_samples: u64,
+}
+
+impl FinishedClip {
+    /// `(start_ms, end_ms)` given the wall time of the newest fed sample.
+    pub fn wall_span_ms(&self, newest_ms: i64) -> (i64, i64) {
+        let ms = |s: u64| (s * 1000 / u64::from(BASEBAND_RATE_HZ)) as i64;
+        let end = newest_ms - ms(self.lag_samples);
+        (end - ms(self.clip.end_sample - self.clip.start_sample), end)
+    }
+}
+
+/// Squelch gate plus retained baseband for one channel; cuts finished clips (with pre-roll) out
+/// of whatever baseband the owning channelizer hands it.
+struct ClipCutter {
     spec: pb::TapSpec,
     mode: pb::DemodMode,
-    channelizer: NcoFirChannelizer,
     gate: SquelchGate,
     pre_roll_samples: u64,
     baseband: Vec<Complex32>,
     origin: u64,
 }
 
-impl SquelchTap {
-    pub fn new(
-        spec: pb::TapSpec,
-        center_freq_hz: u64,
-        sample_rate_hz: u32,
-    ) -> anyhow::Result<Self> {
+impl ClipCutter {
+    fn new(spec: pb::TapSpec) -> anyhow::Result<Self> {
         let mode = spec.mode();
-        if !matches!(mode, pb::DemodMode::Am | pb::DemodMode::Nfm) {
+        if !is_voice(mode) {
             bail!(
                 "tap '{}' mode {} has no voice path",
                 spec.tap_id,
                 mode.as_str_name()
             );
         }
-        let offset_hz = spec.freq_hz as f64 - center_freq_hz as f64;
-        let channelizer = NcoFirChannelizer::new(ChannelizerConfig::new(sample_rate_hz, offset_hz))
-            .context("build channelizer")?;
         let defaults = SquelchConfig::default();
         let config = SquelchConfig {
             open_snr_db: if spec.squelch_snr_db > 0.0 {
@@ -102,55 +126,38 @@ impl SquelchTap {
             gate: SquelchGate::new(config, BASEBAND_RATE_HZ),
             spec,
             mode,
-            channelizer,
             baseband: Vec::new(),
             origin: 0,
         })
     }
 
-    pub fn spec(&self) -> &pb::TapSpec {
-        &self.spec
-    }
-
-    #[cfg(test)]
-    pub fn is_open(&self) -> bool {
-        self.gate.is_open()
-    }
-
-    pub fn baseband_position(&self) -> u64 {
+    fn position(&self) -> u64 {
         self.origin + self.baseband.len() as u64
     }
 
-    pub fn feed(&mut self, cu8: &[u8]) -> Vec<TapClip> {
-        let mut fresh = Vec::new();
-        channelize(cu8, &mut self.channelizer, &mut fresh);
-        let segments = self.gate.process(&fresh);
-        self.baseband.extend_from_slice(&fresh);
+    fn cut(&self, segment: &sparks_dsp::ClipSegment) -> Option<TapClip> {
+        let start = segment
+            .start_sample
+            .saturating_sub(self.pre_roll_samples)
+            .max(self.origin);
+        let end = segment.end_sample.min(self.position());
+        if end <= start {
+            return None;
+        }
+        let slice = &self.baseband[(start - self.origin) as usize..(end - self.origin) as usize];
+        let audio = demodulate(slice, self.mode).ok()?;
+        Some(TapClip {
+            start_sample: start,
+            end_sample: end,
+            peak_snr_db: segment.peak_snr_db,
+            audio,
+        })
+    }
 
-        let end_of_data = self.baseband_position();
-        let clips = segments
-            .into_iter()
-            .filter_map(|segment| {
-                let start = segment
-                    .start_sample
-                    .saturating_sub(self.pre_roll_samples)
-                    .max(self.origin);
-                let end = segment.end_sample.min(end_of_data);
-                if end <= start {
-                    return None;
-                }
-                let slice =
-                    &self.baseband[(start - self.origin) as usize..(end - self.origin) as usize];
-                let audio = demodulate(slice, self.mode).ok()?;
-                Some(TapClip {
-                    start_sample: start,
-                    end_sample: end,
-                    peak_snr_db: segment.peak_snr_db,
-                    audio,
-                })
-            })
-            .collect();
-
+    fn push(&mut self, fresh: &[Complex32]) -> Vec<TapClip> {
+        let segments = self.gate.process(fresh);
+        self.baseband.extend_from_slice(fresh);
+        let clips = segments.iter().filter_map(|s| self.cut(s)).collect();
         let keep = (RETAINED_BASEBAND_SECS * u64::from(BASEBAND_RATE_HZ)) as usize;
         if self.baseband.len() > keep {
             let excess = self.baseband.len() - keep;
@@ -158,6 +165,391 @@ impl SquelchTap {
             self.origin += excess as u64;
         }
         clips
+    }
+
+    fn flush(&mut self) -> Option<TapClip> {
+        let segment = self.gate.flush()?;
+        self.cut(&segment)
+    }
+
+    fn finished(&self, clip: TapClip) -> FinishedClip {
+        FinishedClip {
+            spec: self.spec.clone(),
+            lag_samples: self.position().saturating_sub(clip.end_sample),
+            clip,
+        }
+    }
+}
+
+/// Single-channel squelch tap on its own NCO + FIR channelizer.
+pub struct SquelchTap {
+    cutter: ClipCutter,
+    channelizer: NcoFirChannelizer,
+}
+
+impl SquelchTap {
+    pub fn new(
+        spec: pb::TapSpec,
+        center_freq_hz: u64,
+        sample_rate_hz: u32,
+    ) -> anyhow::Result<Self> {
+        let offset_hz = spec.freq_hz as f64 - center_freq_hz as f64;
+        let cutter = ClipCutter::new(spec)?;
+        let channelizer = NcoFirChannelizer::new(ChannelizerConfig::new(sample_rate_hz, offset_hz))
+            .context("build channelizer")?;
+        Ok(Self {
+            cutter,
+            channelizer,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn is_open(&self) -> bool {
+        self.cutter.gate.is_open()
+    }
+
+    pub fn feed(&mut self, cu8: &[u8]) -> Vec<TapClip> {
+        let mut fresh = Vec::new();
+        channelize(cu8, &mut self.channelizer, &mut fresh);
+        self.cutter.push(&fresh)
+    }
+
+    fn feed_finished(&mut self, cu8: &[u8]) -> Vec<FinishedClip> {
+        let clips = self.feed(cu8);
+        clips.into_iter().map(|c| self.cutter.finished(c)).collect()
+    }
+
+    fn flush(&mut self) -> Vec<FinishedClip> {
+        let clip = self.cutter.flush();
+        clip.into_iter().map(|c| self.cutter.finished(c)).collect()
+    }
+}
+
+fn channel_spec(spec: &pb::TapSpec, center_freq_hz: u64) -> ChannelSpec {
+    let bw = if spec.bw_hz > 0 {
+        f64::from(spec.bw_hz).clamp(6_000.0, MAX_CHANNEL_BW_HZ)
+    } else {
+        DEFAULT_CHANNEL_BW_HZ
+    };
+    ChannelSpec::new(
+        spec.tap_id.clone(),
+        spec.freq_hz as f64 - center_freq_hz as f64,
+        bw,
+    )
+}
+
+/// Many squelch taps sharing one overlap-save channelizer: a single forward FFT per block feeds
+/// every channel's fold, demodulator and squelch gate.
+pub struct SquelchBank {
+    center_freq_hz: u64,
+    sample_rate_hz: u32,
+    channelizer: OverlapSaveChannelizer,
+    cutters: Vec<ClipCutter>,
+}
+
+impl SquelchBank {
+    pub fn new(
+        specs: Vec<pb::TapSpec>,
+        center_freq_hz: u64,
+        sample_rate_hz: u32,
+    ) -> anyhow::Result<Self> {
+        let cutters = specs
+            .into_iter()
+            .map(ClipCutter::new)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let channelizer = Self::build(&cutters, center_freq_hz, sample_rate_hz)?;
+        Ok(Self {
+            center_freq_hz,
+            sample_rate_hz,
+            channelizer,
+            cutters,
+        })
+    }
+
+    fn build(
+        cutters: &[ClipCutter],
+        center_freq_hz: u64,
+        sample_rate_hz: u32,
+    ) -> anyhow::Result<OverlapSaveChannelizer> {
+        let channels = cutters
+            .iter()
+            .map(|c| channel_spec(&c.spec, center_freq_hz))
+            .collect();
+        OverlapSaveChannelizer::new(sample_rate_hz, channels).context("build channel bank")
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.cutters.len()
+    }
+
+    /// Replaces the channel set, keeping squelch state and retained baseband of taps whose
+    /// `tap_id` survives.
+    pub fn set_channels(&mut self, specs: Vec<pb::TapSpec>) -> anyhow::Result<()> {
+        let mut old: Vec<Option<ClipCutter>> = std::mem::take(&mut self.cutters)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut next = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let kept = old
+                .iter_mut()
+                .find(|c| c.as_ref().is_some_and(|c| c.spec.tap_id == spec.tap_id))
+                .and_then(Option::take);
+            next.push(match kept {
+                Some(cutter) => cutter,
+                None => ClipCutter::new(spec)?,
+            });
+        }
+        self.channelizer = Self::build(&next, self.center_freq_hz, self.sample_rate_hz)?;
+        self.cutters = next;
+        Ok(())
+    }
+
+    pub fn feed(&mut self, cu8: &[u8]) -> Vec<FinishedClip> {
+        let mut out = Vec::new();
+        for block in cu8.chunks(CHANNELIZE_BLOCK_BYTES) {
+            let per_channel = self.channelizer.process_cu8(block);
+            for (cutter, fresh) in self.cutters.iter_mut().zip(per_channel) {
+                let clips = cutter.push(&fresh);
+                out.extend(clips.into_iter().map(|c| cutter.finished(c)));
+            }
+        }
+        out
+    }
+
+    pub fn flush(&mut self) -> Vec<FinishedClip> {
+        let mut out = Vec::new();
+        for cutter in &mut self.cutters {
+            if let Some(clip) = cutter.flush() {
+                out.push(cutter.finished(clip));
+            }
+        }
+        out
+    }
+
+    fn is_open(&self, tap_id: &str) -> bool {
+        self.cutters
+            .iter()
+            .any(|c| c.spec.tap_id == tap_id && c.gate.is_open())
+    }
+}
+
+enum VoicePath {
+    Single(Box<SquelchTap>),
+    Bank(Box<SquelchBank>),
+}
+
+struct DynamicTap {
+    spec: pb::TapSpec,
+    last_active_ms: i64,
+}
+
+/// All voice taps of one allocation: static squelch taps plus temporary taps spawned on energy
+/// peaks inside `dynamic_energy` sub-bands. One tap runs on its own NCO channelizer; two or more
+/// share an overlap-save bank.
+pub struct VoiceTaps {
+    center_freq_hz: u64,
+    sample_rate_hz: u32,
+    statics: Vec<pb::TapSpec>,
+    templates: Vec<pb::TapSpec>,
+    dynamic: Vec<DynamicTap>,
+    path: Option<VoicePath>,
+}
+
+impl VoiceTaps {
+    pub fn new(taps: &[pb::TapSpec], center_freq_hz: u64, sample_rate_hz: u32) -> Self {
+        let (templates, statics): (Vec<_>, Vec<_>) = taps
+            .iter()
+            .filter(|t| is_voice(t.mode()))
+            .cloned()
+            .partition(|t| t.dynamic_energy);
+        let mut out = Self {
+            center_freq_hz,
+            sample_rate_hz,
+            statics,
+            templates,
+            dynamic: Vec::new(),
+            path: None,
+        };
+        out.rebuild();
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.statics.is_empty() && self.templates.is_empty()
+    }
+
+    pub fn wants_spectrum(&self) -> bool {
+        !self.templates.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn uses_bank(&self) -> bool {
+        matches!(self.path, Some(VoicePath::Bank(_)))
+    }
+
+    #[cfg(test)]
+    pub fn channel_count(&self) -> usize {
+        match &self.path {
+            None => 0,
+            Some(VoicePath::Single(_)) => 1,
+            Some(VoicePath::Bank(bank)) => bank.len(),
+        }
+    }
+
+    pub fn dynamic_specs(&self) -> impl Iterator<Item = &pb::TapSpec> {
+        self.dynamic.iter().map(|d| &d.spec)
+    }
+
+    fn active_specs(&self) -> Vec<pb::TapSpec> {
+        let span = u64::from(self.sample_rate_hz / 2).saturating_sub(EDGE_MARGIN_HZ / 2);
+        self.statics
+            .iter()
+            .chain(self.dynamic.iter().map(|d| &d.spec))
+            .filter(|t| t.freq_hz.abs_diff(self.center_freq_hz) <= span)
+            .cloned()
+            .collect()
+    }
+
+    fn rebuild(&mut self) {
+        let specs = self.active_specs();
+        let single = specs.len() == 1 && self.templates.is_empty();
+        if !specs.is_empty()
+            && !single
+            && let Some(VoicePath::Bank(bank)) = &mut self.path
+        {
+            if let Err(error) = bank.set_channels(specs) {
+                tracing::warn!("voice bank rebuild failed: {error:#}");
+                self.path = None;
+            }
+            return;
+        }
+        if specs.is_empty() {
+            self.path = None;
+            return;
+        }
+        let built = match specs.len() {
+            1 if single => {
+                SquelchTap::new(specs[0].clone(), self.center_freq_hz, self.sample_rate_hz)
+                    .map(|tap| VoicePath::Single(Box::new(tap)))
+            }
+            _ => SquelchBank::new(specs, self.center_freq_hz, self.sample_rate_hz)
+                .map(|bank| VoicePath::Bank(Box::new(bank))),
+        };
+        self.path = built
+            .inspect_err(|error| tracing::warn!("voice taps not started: {error:#}"))
+            .ok();
+    }
+
+    pub fn feed(&mut self, cu8: &[u8], now_ms: i64) -> Vec<FinishedClip> {
+        let clips = match &mut self.path {
+            None => Vec::new(),
+            Some(VoicePath::Single(tap)) => tap.feed_finished(cu8),
+            Some(VoicePath::Bank(bank)) => bank.feed(cu8),
+        };
+        if let Some(VoicePath::Bank(bank)) = &self.path {
+            for d in &mut self.dynamic {
+                if bank.is_open(&d.spec.tap_id)
+                    || clips.iter().any(|c| c.spec.tap_id == d.spec.tap_id)
+                {
+                    d.last_active_ms = now_ms;
+                }
+            }
+        }
+        clips
+    }
+
+    pub fn flush(&mut self) -> Vec<FinishedClip> {
+        match &mut self.path {
+            None => Vec::new(),
+            Some(VoicePath::Single(tap)) => tap.flush(),
+            Some(VoicePath::Bank(bank)) => bank.flush(),
+        }
+    }
+
+    /// Spawns temporary taps on energy peaks inside each dynamic template's sub-band and prunes
+    /// taps idle for [`DYNAMIC_IDLE_PRUNE_MS`]. Returns whether the channel set changed.
+    pub fn observe_spectrum(
+        &mut self,
+        spectrum_dbfs: &[f32],
+        noise_floor_dbfs: f32,
+        now_ms: i64,
+    ) -> bool {
+        if self.templates.is_empty() {
+            return false;
+        }
+        let before = self.dynamic.len();
+        self.dynamic
+            .retain(|d| now_ms - d.last_active_ms < DYNAMIC_IDLE_PRUNE_MS);
+        let mut changed = self.dynamic.len() != before;
+
+        let span = u64::from(self.sample_rate_hz / 2).saturating_sub(EDGE_MARGIN_HZ);
+        let (lo_edge, hi_edge) = (
+            self.center_freq_hz.saturating_sub(span),
+            self.center_freq_hz + span,
+        );
+        for template in self.templates.clone() {
+            let spacing = if template.bw_hz > 0 {
+                u64::from(template.bw_hz)
+            } else {
+                DYNAMIC_DEFAULT_SPACING_HZ
+            };
+            let (lo, hi) = if template.subband_end_hz > template.subband_start_hz {
+                (template.subband_start_hz, template.subband_end_hz)
+            } else {
+                (lo_edge, hi_edge)
+            };
+            let peaks: Vec<EnergyPeak> = detect_energy_peaks(
+                spectrum_dbfs,
+                self.sample_rate_hz,
+                self.center_freq_hz,
+                noise_floor_dbfs,
+                DYNAMIC_THRESHOLD_DB,
+                spacing as f64,
+            );
+            let mut ranked: Vec<&EnergyPeak> = peaks
+                .iter()
+                .filter(|p| (lo.max(lo_edge)..=hi.min(hi_edge)).contains(&p.freq_hz))
+                .collect();
+            ranked.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
+            for peak in ranked {
+                let freq =
+                    (peak.freq_hz + DYNAMIC_RASTER_HZ / 2) / DYNAMIC_RASTER_HZ * DYNAMIC_RASTER_HZ;
+                let near = |f: u64| f.abs_diff(freq) < spacing / 2 + DYNAMIC_RASTER_HZ;
+                if self.statics.iter().any(|t| near(t.freq_hz)) {
+                    continue;
+                }
+                if let Some(existing) = self.dynamic.iter_mut().find(|d| near(d.spec.freq_hz)) {
+                    existing.last_active_ms = now_ms;
+                    continue;
+                }
+                if self.dynamic.len() >= MAX_DYNAMIC_TAPS {
+                    break;
+                }
+                self.dynamic.push(DynamicTap {
+                    spec: pb::TapSpec {
+                        tap_id: format!("{}:dyn:{freq}", template.tap_id),
+                        freq_hz: freq,
+                        dynamic_energy: false,
+                        subband_start_hz: 0,
+                        subband_end_hz: 0,
+                        label: if template.label.is_empty() {
+                            format!("{:.4} MHz", freq as f64 / 1e6)
+                        } else {
+                            format!("{} {:.4} MHz", template.label, freq as f64 / 1e6)
+                        },
+                        ..template.clone()
+                    },
+                    last_active_ms: now_ms,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild();
+        }
+        changed
     }
 }
 
@@ -244,5 +636,163 @@ mod tests {
         let samples: Vec<i16> = reader.into_samples().map(Result::unwrap).collect();
         assert!(samples.len() > 7_000);
         assert!(samples.iter().any(|s| s.unsigned_abs() > 10_000));
+    }
+
+    fn two_channel_burst(seed: u64, secs: f64) -> Vec<u8> {
+        VirtualIq::new(RATE, seed)
+            .noise_floor_dbfs(-55.0)
+            .nfm(100_000.0, -25.0, 3_000.0, AudioSource::VoiceLike)
+            .nfm(-200_000.0, -27.0, 3_000.0, AudioSource::VoiceLike)
+            .next_cu8((f64::from(RATE) * secs) as usize)
+    }
+
+    fn tap(id: &str, freq_hz: u64) -> pb::TapSpec {
+        pb::TapSpec {
+            tap_id: id.into(),
+            ..spec(freq_hz, pb::DemodMode::Nfm)
+        }
+    }
+
+    #[test]
+    fn bank_cuts_clips_on_every_channel_from_one_fft() {
+        let taps = [
+            tap("hi", CENTER + 100_000),
+            tap("lo", CENTER - 200_000),
+            tap("idle", CENTER + 300_000),
+        ];
+        let mut voice = VoiceTaps::new(&taps, CENTER, RATE);
+        assert!(voice.uses_bank());
+        assert_eq!(voice.channel_count(), 3);
+
+        let mut clips = voice.feed(&silence(1, 1.0), 1_000);
+        clips.extend(voice.feed(&two_channel_burst(2, 0.8), 1_800));
+        clips.extend(voice.feed(&silence(3, 1.5), 3_300));
+        clips.extend(voice.feed(&silence(4, 0.5), 3_800));
+        let mut ids: Vec<_> = clips.iter().map(|c| c.spec.tap_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["hi", "lo"], "{clips:?}");
+        for c in &clips {
+            assert!(c.clip.peak_snr_db > 15.0, "{}", c.clip.peak_snr_db);
+            assert!(c.clip.audio.iter().any(|s| s.abs() > 0.05));
+            let (start, end) = c.wall_span_ms(3_800);
+            assert!(end <= 3_800 && start < end && start >= 0, "{start}..{end}");
+        }
+
+        let single = VoiceTaps::new(&taps[..1], CENTER, RATE);
+        assert!(!single.uses_bank() && single.channel_count() == 1);
+        let none = VoiceTaps::new(&[spec(CENTER, pb::DemodMode::RawIq)], CENTER, RATE);
+        assert!(none.is_empty() && none.channel_count() == 0);
+    }
+
+    #[test]
+    fn bank_flush_closes_an_open_clip() {
+        let mut bank = SquelchBank::new(
+            vec![tap("a", CENTER + 100_000), tap("b", CENTER - 200_000)],
+            CENTER,
+            RATE,
+        )
+        .unwrap();
+        assert_eq!(bank.len(), 2);
+        assert!(bank.feed(&silence(1, 1.0)).is_empty());
+        assert!(bank.feed(&two_channel_burst(2, 1.0)).is_empty());
+        assert_eq!(bank.flush().len(), 2);
+        assert!(SquelchBank::new(vec![spec(CENTER, pb::DemodMode::Am)], CENTER, 1_000).is_err());
+    }
+
+    fn template() -> pb::TapSpec {
+        pb::TapSpec {
+            tap_id: "watch-2m:0".into(),
+            watch_id: "watch-2m".into(),
+            mode: pb::DemodMode::Nfm as i32,
+            bw_hz: 12_500,
+            label: "2m".into(),
+            dynamic_energy: true,
+            subband_start_hz: CENTER - 100_000,
+            subband_end_hz: CENTER + 350_000,
+            ..Default::default()
+        }
+    }
+
+    fn spectrum(cu8: &[u8]) -> (Vec<f32>, f32) {
+        let s = sparks_dsp::compute_psd_tile(cu8, RATE, CENTER, 30.0);
+        (s.spectrum_dbfs, s.noise_floor_dbfs)
+    }
+
+    #[test]
+    fn dynamic_energy_spawns_taps_inside_the_subband_and_prunes_idle_ones() {
+        let mut voice = VoiceTaps::new(&[template()], CENTER, RATE);
+        assert!(voice.wants_spectrum() && !voice.is_empty());
+        assert_eq!(voice.channel_count(), 0);
+
+        let busy = VirtualIq::new(RATE, 7)
+            .noise_floor_dbfs(-55.0)
+            .nfm(
+                100_000.0,
+                -25.0,
+                3_000.0,
+                AudioSource::Tone { freq_hz: 1_000.0 },
+            )
+            .nfm(
+                -300_000.0,
+                -25.0,
+                3_000.0,
+                AudioSource::Tone { freq_hz: 1_000.0 },
+            )
+            .next_cu8(RATE as usize / 2);
+        let (spec_db, floor) = spectrum(&busy);
+        assert!(voice.observe_spectrum(&spec_db, floor, 0));
+        let dynamic: Vec<_> = voice.dynamic_specs().cloned().collect();
+        assert_eq!(dynamic.len(), 1, "{dynamic:?}");
+        let d = &dynamic[0];
+        assert!(
+            d.freq_hz.abs_diff(CENTER + 100_000) <= 5_000,
+            "{}",
+            d.freq_hz
+        );
+        assert_eq!(d.freq_hz % DYNAMIC_RASTER_HZ, 0);
+        assert!(!d.dynamic_energy && d.watch_id == "watch-2m");
+        assert!(d.tap_id.starts_with("watch-2m:0:dyn:"));
+        assert!(voice.uses_bank());
+
+        assert!(
+            !voice.observe_spectrum(&spec_db, floor, 10_000),
+            "re-detect keeps the tap"
+        );
+        let (quiet_db, quiet_floor) = spectrum(&silence(8, 0.5));
+        assert!(!voice.observe_spectrum(&quiet_db, quiet_floor, 50_000));
+        assert!(voice.observe_spectrum(&quiet_db, quiet_floor, 70_001));
+        assert_eq!(voice.dynamic_specs().count(), 0);
+        assert_eq!(voice.channel_count(), 0);
+    }
+
+    #[test]
+    fn dynamic_taps_are_capped_and_feed_clips() {
+        let mut iq = VirtualIq::new(RATE, 9).noise_floor_dbfs(-55.0);
+        for k in 0..6 {
+            iq = iq.nfm(
+                -50_000.0 + 60_000.0 * f64::from(k),
+                -25.0,
+                3_000.0,
+                AudioSource::VoiceLike,
+            );
+        }
+        let busy = iq.next_cu8(RATE as usize / 2);
+        let (spec_db, floor) = spectrum(&busy);
+        let mut voice = VoiceTaps::new(&[template()], CENTER, RATE);
+        voice.observe_spectrum(&spec_db, floor, 0);
+        assert_eq!(voice.dynamic_specs().count(), MAX_DYNAMIC_TAPS);
+
+        let mut voice = VoiceTaps::new(&[template()], CENTER, RATE);
+        let (one_db, one_floor) = spectrum(&burst(10, 0.5));
+        assert!(voice.observe_spectrum(&one_db, one_floor, 0));
+        let mut clips = voice.feed(&silence(11, 1.0), 1_000);
+        clips.extend(voice.feed(&burst(12, 0.8), 1_800));
+        clips.extend(voice.feed(&silence(13, 2.0), 3_800));
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        assert!(clips[0].spec.tap_id.contains(":dyn:"));
+        let (quiet_db, quiet_floor) = spectrum(&silence(14, 0.5));
+        assert!(!voice.observe_spectrum(&quiet_db, quiet_floor, 55_000));
+        let freqs: Vec<_> = voice.dynamic_specs().map(|d| d.freq_hz).collect();
+        assert_eq!(freqs.len(), 1, "clip activity refreshed the tap: {freqs:?}");
     }
 }

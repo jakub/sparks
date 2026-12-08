@@ -1,21 +1,30 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::rtlsdr::{BoardVariant, DeviceId, READ_BLOCK_BYTES, RtlSdr, TunerType};
 use anyhow::{Context, anyhow, bail};
-use sparks_dsp::{IqChunk, TuneEpochRing, TuneParams, compute_psd_tile};
+use sparks_dsp::{IqChunk, PsdSummary, TuneEpochRing, TuneParams, compute_psd_tile};
 use sparks_proto::{BandPolicy, pb};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
 
 use crate::capture::CapturedIq;
+use crate::config::ReceiverConfig;
 use crate::control::{
     ControlPlane, Driver, PROFILE_BLOG_V4, PROFILE_GENERIC_R820T2, ReceiverIdentity, ReceiverState,
-    SUPPORTED_SAMPLE_RATE_HZ, Tuning,
+    SUPPORTED_SAMPLE_RATE_HZ, Tuning, band_for_freq, infer_allocation_band, is_ism_band,
+    normalize_band,
 };
-use crate::tap::{SquelchTap, channel_wav};
+use crate::decoders::{
+    AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
+    decoder_program,
+};
+use crate::rtlsdr::{
+    BoardVariant, DeviceDescriptor, DeviceId, READ_BLOCK_BYTES, RtlSdr, TunerType, list_devices,
+};
+use crate::stub::{Stub, stub_receivers};
+use crate::tap::{VoiceTaps, channel_wav, is_voice};
 use crate::uplink::Uplink;
 use crate::util::{event_id, lock, now_unix_ms};
 
@@ -26,9 +35,10 @@ const RETUNE_SETTLE_MS: usize = 300;
 const PSD_PERIOD_TICKS: u64 = 5;
 const PSD_WINDOW_MS: i64 = 5_000;
 const PERIODIC_FIRST_DELAY_MS: i64 = 4_000;
-const PERIODIC_EVERY_MS: i64 = 30_000;
-const PERIODIC_CLIP_MS: i64 = 3_000;
-const SQUELCH_MIN_WINDOW_MS: i64 = 250;
+const PERIODIC_EVERY_MS: i64 = 60_000;
+const PERIODIC_CLIP_MS: i64 = 8_000;
+const STREAM_MIN_WINDOW_MS: i64 = 250;
+const REOPEN_EVERY: Duration = Duration::from_secs(10);
 const DEFAULT_TAP_ID: &str = "default-noaa";
 
 #[derive(Debug, Clone)]
@@ -37,6 +47,10 @@ pub struct HardwareOptions {
     pub site_tag: String,
     pub serial: Option<String>,
     pub gain_db: f32,
+    pub virtual_stubs: usize,
+    pub receiver_config: ReceiverConfig,
+    pub lat: f64,
+    pub lon: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -69,11 +83,39 @@ fn settle_bytes(sample_rate_hz: u32) -> usize {
     sample_rate_hz as usize * 2 * RETUNE_SETTLE_MS / 1000
 }
 
+fn flavor(board: BoardVariant) -> &'static str {
+    match board {
+        BoardVariant::RtlSdrBlogV4 => "v4",
+        BoardVariant::Generic => "rtl",
+    }
+}
+
+/// `{site}-{flavor}-{serial}`, with `-{usb index}` appended to every dongle whose serial is
+/// shared (unprogrammed sticks all report `00000001`).
+fn receiver_ids(site_tag: &str, devices: &[DeviceDescriptor]) -> Vec<String> {
+    let site = site_tag.to_lowercase();
+    devices
+        .iter()
+        .map(|d| {
+            let serial = if d.serial.is_empty() { "0" } else { &d.serial };
+            let base = format!("{site}-{}-{serial}", flavor(d.board_variant));
+            let shared = devices.iter().filter(|o| o.serial == d.serial).count() > 1;
+            if shared {
+                format!("{base}-{}", d.index)
+            } else {
+                base
+            }
+        })
+        .collect()
+}
+
 fn capabilities(
     info: &DeviceInfo,
     receiver_id: &str,
     node_id: &str,
     site_tag: &str,
+    lat: f64,
+    lon: f64,
 ) -> pb::ReceiverCapabilities {
     let profile = match info.board {
         BoardVariant::RtlSdrBlogV4 => PROFILE_BLOG_V4,
@@ -84,8 +126,8 @@ fn capabilities(
         node_id: node_id.into(),
         site_tag: site_tag.into(),
         serial: info.serial.clone(),
-        lat: 0.0,
-        lon: 0.0,
+        lat,
+        lon,
         is_virtual: false,
     })
 }
@@ -101,22 +143,36 @@ fn default_tap() -> pb::TapSpec {
     }
 }
 
-enum TapKind {
-    Periodic(PeriodicTap),
-    Squelch(Box<SquelchTap>),
-}
-
 struct PeriodicTap {
     spec: pb::TapSpec,
     armed_at_ms: i64,
     last_clip_ms: Option<i64>,
 }
 
+/// Everything derived from one (generation, tune epoch): voice taps and decoder children. A new
+/// key drops the old set, which kills and reaps any child decoders.
 #[derive(Default)]
 struct TapSupervisor {
     key: Option<(u64, u64)>,
     cursor_ms: i64,
-    taps: Vec<TapKind>,
+    periodic: Vec<PeriodicTap>,
+    voice: Option<VoiceTaps>,
+    adsb: Option<AdsbPipeline>,
+    ism: Option<Rtl433Pipe>,
+    rds: Option<RdsPipe>,
+}
+
+impl TapSupervisor {
+    fn streams(&self) -> bool {
+        self.voice.as_ref().is_some_and(|v| !v.is_empty())
+            || self.adsb.is_some()
+            || self.ism.is_some()
+            || self.rds.is_some()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 enum Emission {
@@ -124,120 +180,270 @@ enum Emission {
     Noise { floor_dbfs: f32, clip_pct: f32 },
 }
 
-pub struct HardwareNode {
-    plane: Arc<Mutex<ControlPlane>>,
-    ring: SharedRing,
-    live: Arc<Live>,
-    commands: Sender<ReaderCommand>,
-    taps: Mutex<TapSupervisor>,
+/// Where the reader thread finds its dongle again after a USB drop.
+#[derive(Debug, Clone)]
+enum Reopen {
+    Serial(String),
+    Index(u32),
+}
+
+impl Reopen {
+    fn id(&self) -> DeviceId<'_> {
+        match self {
+            Self::Serial(s) => DeviceId::Serial(s),
+            Self::Index(i) => DeviceId::Index(*i),
+        }
+    }
+}
+
+/// One physical RTL-SDR: its reader thread, IQ ring and tap/decoder supervisor.
+struct Dongle {
     receiver_id: String,
     site_tag: String,
+    lat: f64,
+    lon: f64,
     info: DeviceInfo,
+    ring: SharedRing,
+    live: Arc<Live>,
+    commands: Mutex<Sender<ReaderCommand>>,
+    taps: Mutex<TapSupervisor>,
+}
+
+pub struct HardwareNode {
+    plane: Arc<Mutex<ControlPlane>>,
+    dongles: Vec<Arc<Dongle>>,
+    stubs: Vec<Arc<Stub>>,
+}
+
+fn configure(sdr: &mut RtlSdr, tuning: &Tuning) -> anyhow::Result<()> {
+    sdr.set_sample_rate(tuning.sample_rate_hz)?;
+    sdr.set_center_freq(tuning.center_freq_hz as u32)?;
+    sdr.set_gain_manual(gain_tenth_db(tuning.gain_db))?;
+    sdr.reset_buffer()
+}
+
+fn open_configured(id: DeviceId<'_>, tuning: &Tuning) -> anyhow::Result<RtlSdr> {
+    let mut sdr = RtlSdr::open(id)?;
+    configure(&mut sdr, tuning)?;
+    Ok(sdr)
 }
 
 impl HardwareNode {
     pub fn open(options: &HardwareOptions) -> anyhow::Result<Arc<Self>> {
-        let id = match options.serial.as_deref() {
-            Some(serial) => DeviceId::Serial(serial),
-            None => DeviceId::Index(0),
-        };
-        let mut sdr = RtlSdr::open(id).context("open RTL-SDR")?;
-        let info = DeviceInfo {
-            serial: sdr.descriptor().serial.clone(),
-            board: sdr.board_variant(),
-            tuner: sdr.tuner_type(),
-        };
-
+        let mut devices = list_devices();
+        if let Some(serial) = options.serial.as_deref() {
+            devices.retain(|d| d.serial == serial);
+            if devices.is_empty() {
+                bail!("no RTL-SDR with serial '{serial}'");
+            }
+        }
+        if devices.is_empty() && options.virtual_stubs == 0 {
+            bail!("no RTL-SDR devices found");
+        }
+        if devices.is_empty() {
+            warn!("no RTL-SDR devices found; running virtual stubs only");
+        }
+        let ids = receiver_ids(&options.site_tag, &devices);
         let initial = Tuning {
             center_freq_hz: DEFAULT_CENTER_HZ,
             sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
             gain_db: options.gain_db,
         };
-        sdr.set_sample_rate(initial.sample_rate_hz)?;
-        sdr.set_center_freq(initial.center_freq_hz as u32)?;
-        sdr.set_gain_manual(gain_tenth_db(initial.gain_db))?;
-        sdr.reset_buffer()?;
 
-        let flavor = if info.board == BoardVariant::RtlSdrBlogV4 {
-            "v4"
-        } else {
-            "rtl"
-        };
-        let receiver_id = format!(
-            "{}-{flavor}-{}",
-            options.site_tag.to_lowercase(),
-            if info.serial.is_empty() {
-                "0"
+        let mut receivers = Vec::new();
+        let mut dongles = Vec::new();
+        for (descriptor, default_id) in devices.iter().zip(ids) {
+            let overrides = options
+                .receiver_config
+                .resolve(&descriptor.serial, &default_id);
+            let receiver_id = overrides.receiver_id.clone().unwrap_or(default_id);
+            let shared_serial = devices
+                .iter()
+                .filter(|d| d.serial == descriptor.serial)
+                .count()
+                > 1;
+            let reopen = if descriptor.serial.is_empty() || shared_serial {
+                Reopen::Index(descriptor.index)
             } else {
-                &info.serial
-            }
-        );
-        info!(
-            receiver_id,
-            board = ?info.board,
-            tuner = ?info.tuner,
-            serial = info.serial,
-            "opened RTL-SDR"
-        );
+                Reopen::Serial(descriptor.serial.clone())
+            };
+            let sdr = match open_configured(DeviceId::Index(descriptor.index), &initial) {
+                Ok(sdr) => Some(sdr),
+                Err(error) => {
+                    error!(receiver_id, "open failed; will retry: {error:#}");
+                    None
+                }
+            };
+            let info = DeviceInfo {
+                serial: descriptor.serial.clone(),
+                board: descriptor.board_variant,
+                tuner: sdr.as_ref().map_or(TunerType::Unknown, RtlSdr::tuner_type),
+            };
+            info!(
+                receiver_id,
+                board = ?info.board,
+                tuner = ?info.tuner,
+                serial = info.serial,
+                index = descriptor.index,
+                "RTL-SDR in pool"
+            );
+            let mut caps = capabilities(
+                &info,
+                &receiver_id,
+                &options.node_id,
+                &options.site_tag,
+                options.lat,
+                options.lon,
+            );
+            overrides.apply(&mut caps);
+            let (lat, lon) = (caps.lat, caps.lon);
+            receivers.push(ReceiverState::new(caps, initial, "noaa"));
+            dongles.push(Dongle::spawn(
+                sdr,
+                reopen,
+                info,
+                receiver_id,
+                &options.site_tag,
+                (lat, lon),
+                initial,
+            )?);
+        }
+        Ok(Self::assemble(options, receivers, dongles))
+    }
 
-        let caps = capabilities(&info, &receiver_id, &options.node_id, &options.site_tag);
-        let plane = Arc::new(Mutex::new(ControlPlane::new(
+    fn assemble(
+        options: &HardwareOptions,
+        mut receivers: Vec<ReceiverState>,
+        dongles: Vec<Arc<Dongle>>,
+    ) -> Arc<Self> {
+        let mut stub_states = stub_receivers(
+            options.virtual_stubs,
             &options.node_id,
             &options.site_tag,
-            vec![ReceiverState::new(caps, initial, "noaa")],
-        )));
+            options.lat,
+            options.lon,
+        );
+        for st in &mut stub_states {
+            let default_id = st.caps.receiver_id.clone();
+            let overrides = options
+                .receiver_config
+                .resolve(&st.caps.serial, &default_id);
+            if let Some(id) = overrides.receiver_id.as_deref().filter(|s| !s.is_empty()) {
+                st.caps.receiver_id = id.to_string();
+            }
+            overrides.apply(&mut st.caps);
+            if st.caps.supported_bands.len() == 1 && st.caps.supported_bands[0] == "adsb" {
+                st.default_band = "adsb".into();
+                st.band = "adsb".into();
+                st.default_tuning.center_freq_hz = 1_090_000_000;
+                st.default_tuning.gain_db = *st.caps.fixed_gain_table.get("adsb").unwrap_or(&42.1);
+                st.tuning = st.default_tuning;
+            }
+        }
+        let stubs = stub_states
+            .iter()
+            .map(|s| Stub::new(s.caps.receiver_id.clone()))
+            .collect();
+        receivers.extend(stub_states);
+        Arc::new(Self {
+            plane: Arc::new(Mutex::new(ControlPlane::new(
+                &options.node_id,
+                &options.site_tag,
+                receivers,
+            ))),
+            dongles,
+            stubs,
+        })
+    }
+
+    fn dongle(&self, receiver_id: &str) -> Option<&Arc<Dongle>> {
+        self.dongles.iter().find(|d| d.receiver_id == receiver_id)
+    }
+
+    fn stub(&self, receiver_id: &str) -> Option<&Arc<Stub>> {
+        self.stubs.iter().find(|s| s.receiver_id() == receiver_id)
+    }
+}
+
+impl Dongle {
+    fn spawn(
+        sdr: Option<RtlSdr>,
+        reopen: Reopen,
+        info: DeviceInfo,
+        receiver_id: String,
+        site_tag: &str,
+        (lat, lon): (f64, f64),
+        initial: Tuning,
+    ) -> anyhow::Result<Arc<Self>> {
         let ring: SharedRing = Arc::new(Mutex::new(TuneEpochRing::new(
             BandPolicy::default_rx_only(),
             RING_SECONDS * SUPPORTED_SAMPLE_RATE_HZ as usize * 2,
         )));
         let live = Arc::new(Live::default());
+        live.failed.store(sdr.is_none(), Ordering::Release);
         let (commands, command_rx) = channel();
-
         std::thread::Builder::new()
-            .name("sparks-iq-reader".into())
+            .name(format!("sparks-iq-{receiver_id}"))
             .spawn({
-                let (ring, live) = (ring.clone(), live.clone());
-                move || reader_loop(sdr, command_rx, ring, live, initial)
+                let (ring, live, id) = (ring.clone(), live.clone(), receiver_id.clone());
+                move || {
+                    Reader {
+                        sdr,
+                        reopen,
+                        receiver_id: id,
+                        ring,
+                        live,
+                        tuning: initial,
+                        discard_bytes: settle_bytes(initial.sample_rate_hz),
+                    }
+                    .run(&command_rx);
+                }
             })
             .context("spawn IQ reader")?;
-
         Ok(Arc::new(Self {
-            plane,
+            receiver_id,
+            site_tag: site_tag.to_string(),
+            lat,
+            lon,
+            info,
             ring,
             live,
-            commands,
+            commands: Mutex::new(commands),
             taps: Mutex::new(TapSupervisor::default()),
-            receiver_id,
-            site_tag: options.site_tag.clone(),
-            info,
         }))
     }
 
     fn sync_live(&self, state: &mut ReceiverState) {
-        state.settled = self.live.settled.load(Ordering::Acquire);
+        let failed = self.live.failed.load(Ordering::Acquire);
+        state.settled = !failed && self.live.settled.load(Ordering::Acquire);
         state.tune_epoch_id = self.live.epoch_id.load(Ordering::Acquire);
         state.dropped_samples = self.live.dropped_samples.load(Ordering::Acquire);
+        if failed {
+            state.noise_floor_dbfs = f32::NEG_INFINITY;
+        }
     }
 
     /// One producer pass: syncs reader state into the plane, then derives telemetry from the ring.
-    fn tick(&self, tick: u64) -> Vec<Emission> {
-        if self.live.failed.load(Ordering::Acquire) {
-            return Vec::new();
-        }
+    fn tick(&self, plane: &Mutex<ControlPlane>, tick: u64) -> Vec<Emission> {
         let state = {
-            let mut plane = lock(&self.plane);
+            let mut plane = lock(plane);
             let Some(rx) = plane.receiver_mut(&self.receiver_id) else {
                 return Vec::new();
             };
             self.sync_live(rx);
             rx.clone()
         };
+        if self.live.failed.load(Ordering::Acquire) {
+            lock(&self.taps).clear();
+            return Vec::new();
+        }
         if !state.settled {
             return Vec::new();
         }
         let now = now_unix_ms();
         let center = state.tuning.center_freq_hz;
         let mut out = Vec::new();
+        let mut psd = None;
 
         if tick.is_multiple_of(PSD_PERIOD_TICKS) {
             match lock(&self.ring).rewind(now - PSD_WINDOW_MS, now, center) {
@@ -248,7 +454,7 @@ impl HardwareNode {
                         center,
                         state.tuning.gain_db,
                     );
-                    let mut tile = summary.tile;
+                    let mut tile = summary.tile.clone();
                     tile.event_id = event_id();
                     tile.ts_unix_ms = now;
                     tile.receiver_id = self.receiver_id.clone();
@@ -261,65 +467,92 @@ impl HardwareNode {
                     out.push(Emission::Telemetry(Box::new(
                         pb::telemetry_item::Item::PsdTile(tile),
                     )));
+                    psd = Some(summary);
                 }
                 Ok(_) => {}
                 Err(error) => debug!("psd window unavailable: {error}"),
             }
         }
 
-        out.extend(self.run_taps(&state, now));
+        out.extend(self.run_taps(&state, now, psd.as_ref()));
         out
     }
 
-    fn run_taps(&self, state: &ReceiverState, now: i64) -> Vec<Emission> {
-        let epoch_id = state.tune_epoch_id;
-        let key = (state.generation, epoch_id);
+    fn run_taps(&self, state: &ReceiverState, now: i64, psd: Option<&PsdSummary>) -> Vec<Emission> {
+        let key = (state.generation, state.tune_epoch_id);
         let mut taps = lock(&self.taps);
         if taps.key != Some(key) {
+            *taps = self.plan(state, now);
             taps.key = Some(key);
             taps.cursor_ms = now;
-            taps.taps = self.plan_taps(state, now);
         }
 
         let center = state.tuning.center_freq_hz;
         let mut out = Vec::new();
 
-        let wants_squelch_window = taps.taps.iter().any(|t| matches!(t, TapKind::Squelch(_)));
-        if wants_squelch_window && now - taps.cursor_ms >= SQUELCH_MIN_WINDOW_MS {
+        if let (Some(voice), Some(psd)) = (taps.voice.as_mut(), psd)
+            && voice.wants_spectrum()
+            && voice.observe_spectrum(&psd.spectrum_dbfs, psd.noise_floor_dbfs, now)
+        {
+            debug!(
+                receiver_id = self.receiver_id,
+                dynamic = voice.dynamic_specs().count(),
+                "dynamic energy taps changed"
+            );
+        }
+
+        if taps.streams() && now - taps.cursor_ms >= STREAM_MIN_WINDOW_MS {
             let window = lock(&self.ring).rewind(taps.cursor_ms, now, center);
             taps.cursor_ms = now;
-            if let Ok(window) = window {
-                for tap in &mut taps.taps {
-                    let TapKind::Squelch(tap) = tap else { continue };
-                    for clip in tap.feed(&window.samples_cu8) {
-                        match encode(&clip.audio) {
-                            Ok(wav) => {
-                                let ms = |s: u64| {
-                                    (s * 1000 / u64::from(sparks_dsp::BASEBAND_RATE_HZ)) as i64
-                                };
-                                let end = now
-                                    - ms(tap.baseband_position().saturating_sub(clip.end_sample));
-                                let start = end - ms(clip.end_sample - clip.start_sample);
-                                out.push(self.clip_emission(
-                                    state,
-                                    tap.spec(),
-                                    start,
-                                    end,
-                                    clip.peak_snr_db,
-                                    wav,
-                                ));
-                            }
+            if let Ok(window) = window
+                && !window.samples_cu8.is_empty()
+            {
+                let cu8 = &window.samples_cu8;
+                let wall_start = window.start_unix_ms.map_or(now, |t| t as i64);
+                if let Some(voice) = taps.voice.as_mut() {
+                    for finished in voice.feed(cu8, now) {
+                        let (start, end) = finished.wall_span_ms(now);
+                        match sparks_dsp::encode_wav_16k(&finished.clip.audio) {
+                            Ok(wav) => out.push(self.clip_emission(
+                                state,
+                                &finished.spec,
+                                start,
+                                end,
+                                finished.clip.peak_snr_db,
+                                wav,
+                            )),
                             Err(error) => warn!("clip encode failed: {error:#}"),
                         }
                     }
                 }
+                if let Some(adsb) = taps.adsb.as_mut() {
+                    for frame in adsb.feed(cu8, window.sample_rate_hz, wall_start) {
+                        out.push(Emission::Telemetry(Box::new(
+                            pb::telemetry_item::Item::AdsbFrame(frame),
+                        )));
+                    }
+                }
+                if let Some(ism) = taps.ism.as_mut() {
+                    ism.feed(cu8);
+                }
+                if let Some(rds) = taps.rds.as_mut() {
+                    rds.feed(cu8);
+                }
             }
         }
+        let packets = taps
+            .ism
+            .as_mut()
+            .map(|p| p.drain(now))
+            .into_iter()
+            .chain(taps.rds.as_mut().map(|p| p.drain(now)))
+            .flatten();
+        out.extend(
+            packets
+                .map(|p| Emission::Telemetry(Box::new(pb::telemetry_item::Item::DecodedPacket(p)))),
+        );
 
-        for tap in &mut taps.taps {
-            let TapKind::Periodic(tap) = tap else {
-                continue;
-            };
+        for tap in &mut taps.periodic {
             let due = now - tap.armed_at_ms >= PERIODIC_FIRST_DELAY_MS
                 && tap
                     .last_clip_ms
@@ -350,38 +583,87 @@ impl HardwareNode {
         out
     }
 
-    fn plan_taps(&self, state: &ReceiverState, now: i64) -> Vec<TapKind> {
+    fn plan(&self, state: &ReceiverState, now: i64) -> TapSupervisor {
         let center = state.tuning.center_freq_hz;
         let rate = state.tuning.sample_rate_hz;
-        match &state.allocation {
-            None if center == DEFAULT_CENTER_HZ => vec![TapKind::Periodic(PeriodicTap {
-                spec: default_tap(),
-                armed_at_ms: now,
-                last_clip_ms: None,
-            })],
-            None => Vec::new(),
-            Some(allocation) => allocation
+        let periodic = |spec: pb::TapSpec| PeriodicTap {
+            spec,
+            armed_at_ms: now,
+            last_clip_ms: None,
+        };
+        let Some(allocation) = &state.allocation else {
+            return TapSupervisor {
+                periodic: if center == DEFAULT_CENTER_HZ {
+                    vec![periodic(default_tap())]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+        };
+        let band = normalize_band(&infer_allocation_band(allocation, ""));
+        let mut plan = TapSupervisor::default();
+        if band == "noaa" {
+            plan.periodic = allocation
                 .taps
                 .iter()
-                .filter(|tap| matches!(tap.mode(), pb::DemodMode::Am | pb::DemodMode::Nfm))
-                .filter_map(|tap| {
-                    if allocation.band == "noaa" {
-                        return Some(TapKind::Periodic(PeriodicTap {
-                            spec: tap.clone(),
-                            armed_at_ms: now,
-                            last_clip_ms: None,
-                        }));
-                    }
-                    match SquelchTap::new(tap.clone(), center, rate) {
-                        Ok(t) => Some(TapKind::Squelch(Box::new(t))),
-                        Err(error) => {
-                            warn!(tap = tap.tap_id, "tap not started: {error:#}");
-                            None
-                        }
-                    }
-                })
-                .collect(),
+                .filter(|t| is_voice(t.mode()))
+                .cloned()
+                .map(periodic)
+                .collect();
+        } else {
+            plan.voice = Some(VoiceTaps::new(&allocation.taps, center, rate));
         }
+        let ctx = |tap: &pb::TapSpec| DecoderContext {
+            receiver_id: self.receiver_id.clone(),
+            site_tag: self.site_tag.clone(),
+            watch_id: tap.watch_id.clone(),
+            band: state.band.clone(),
+            freq_hz: tap.freq_hz,
+            gain_db: state.tuning.gain_db,
+        };
+        for tap in &allocation.taps {
+            match tap.mode() {
+                pb::DemodMode::RawAdsb if plan.adsb.is_none() => {
+                    plan.adsb = Some(AdsbPipeline::new(
+                        self.lat,
+                        self.lon,
+                        &self.receiver_id,
+                        &self.site_tag,
+                    ));
+                }
+                pb::DemodMode::RawIq
+                    if plan.ism.is_none()
+                        && (is_ism_band(&band)
+                            || band_for_freq(tap.freq_hz).is_some_and(is_ism_band)) =>
+                {
+                    plan.ism = Rtl433Pipe::spawn(
+                        &decoder_program(RTL433_BIN_ENV, "rtl_433"),
+                        rate,
+                        center,
+                        ctx(tap),
+                    );
+                }
+                pb::DemodMode::WfmMpx if plan.rds.is_none() => {
+                    plan.rds = RdsPipe::spawn(
+                        &decoder_program(REDSEA_BIN_ENV, "redsea"),
+                        rate,
+                        tap.freq_hz as f64 - center as f64,
+                        ctx(tap),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if band == "adsb" && plan.adsb.is_none() {
+            plan.adsb = Some(AdsbPipeline::new(
+                self.lat,
+                self.lon,
+                &self.receiver_id,
+                &self.site_tag,
+            ));
+        }
+        plan
     }
 
     fn clip_emission(
@@ -417,21 +699,31 @@ impl HardwareNode {
         )))
     }
 
-    async fn produce(self: Arc<Self>, uplink: Uplink) {
+    async fn produce(self: Arc<Self>, plane: Arc<Mutex<ControlPlane>>, uplink: Uplink) {
+        info!(
+            receiver_id = self.receiver_id,
+            board = ?self.info.board,
+            tuner = ?self.info.tuner,
+            "hardware producer started"
+        );
         let mut ticker = interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut tick = 0u64;
         loop {
             ticker.tick().await;
             tick += 1;
-            let worker = self.clone();
-            let emissions = match tokio::task::spawn_blocking(move || worker.tick(tick)).await {
-                Ok(emissions) => emissions,
-                Err(error) => {
-                    error!("hardware producer panicked: {error}");
-                    continue;
-                }
-            };
+            let (worker, worker_plane) = (self.clone(), plane.clone());
+            let emissions =
+                match tokio::task::spawn_blocking(move || worker.tick(&worker_plane, tick)).await {
+                    Ok(emissions) => emissions,
+                    Err(error) => {
+                        error!(
+                            receiver_id = self.receiver_id,
+                            "hardware producer panicked: {error}"
+                        );
+                        continue;
+                    }
+                };
             for emission in emissions {
                 match emission {
                     Emission::Telemetry(item) => uplink.emit(*item),
@@ -439,7 +731,7 @@ impl HardwareNode {
                         floor_dbfs,
                         clip_pct,
                     } => {
-                        if let Some(rx) = lock(&self.plane).receiver_mut(&self.receiver_id) {
+                        if let Some(rx) = lock(&plane).receiver_mut(&self.receiver_id) {
                             rx.noise_floor_dbfs = floor_dbfs;
                             rx.adc_clip_pct = clip_pct;
                         }
@@ -448,10 +740,58 @@ impl HardwareNode {
             }
         }
     }
+
+    fn realize(&self, tuning: &Tuning) -> anyhow::Result<()> {
+        if self.live.failed.load(Ordering::Acquire) {
+            bail!("IQ stream is down");
+        }
+        self.live.settled.store(false, Ordering::Release);
+        lock(&self.commands)
+            .send(ReaderCommand::Retune(*tuning))
+            .map_err(|_| anyhow!("IQ reader has exited"))
+    }
+
+    fn capture(
+        &self,
+        plane: &Mutex<ControlPlane>,
+        request: &pb::CaptureRequest,
+    ) -> anyhow::Result<CapturedIq> {
+        let tuning = lock(plane)
+            .receiver(&self.receiver_id)
+            .map(|r| r.tuning)
+            .context("receiver state missing")?;
+        let t1 = if request.t1_unix_ms > 0 {
+            request.t1_unix_ms
+        } else {
+            now_unix_ms()
+        };
+        let t0 = if request.t0_unix_ms > 0 {
+            request.t0_unix_ms
+        } else {
+            t1 - 2_000
+        };
+        let t0 = t0.max(t1 - 10_000);
+        let window = lock(&self.ring)
+            .rewind(t0, t1, tuning.center_freq_hz)
+            .context("rewind IQ ring")?;
+        if window.samples_cu8.is_empty() {
+            bail!("ring holds no IQ for the requested window");
+        }
+        Ok(CapturedIq {
+            sample_rate_hz: window.sample_rate_hz,
+            center_freq_hz: window.center_freq_hz,
+            gain_db: window.gain_db,
+            start_unix_ms: window.start_unix_ms.map_or(t0, |t| t as i64),
+            partial_coverage: window.partial_coverage || window.epoch_gap || window.overrun,
+            samples_cu8: window.samples_cu8,
+        })
+    }
 }
 
-fn encode(audio: &[f32]) -> anyhow::Result<Vec<u8>> {
-    sparks_dsp::encode_wav_16k(audio)
+impl Drop for Dongle {
+    fn drop(&mut self) {
+        let _ = lock(&self.commands).send(ReaderCommand::Shutdown);
+    }
 }
 
 /// Peak-to-floor of the channel's own spectrum slice; the periodic clip has no squelch SNR.
@@ -469,67 +809,115 @@ fn periodic_snr_db(cu8: &[u8], sample_rate_hz: u32, offset_hz: f64) -> f32 {
     (peak - floor).max(0.0)
 }
 
-fn reader_loop(
-    mut sdr: RtlSdr,
-    commands: Receiver<ReaderCommand>,
+/// Reader thread state for one dongle. A USB failure drops the handle, marks the dongle failed
+/// and retries the open every [`REOPEN_EVERY`] without touching any other receiver.
+struct Reader {
+    sdr: Option<RtlSdr>,
+    reopen: Reopen,
+    receiver_id: String,
     ring: SharedRing,
     live: Arc<Live>,
-    initial: Tuning,
-) {
-    let mut tuning = initial;
-    let mut discard_bytes = settle_bytes(tuning.sample_rate_hz);
-    let mut buf = vec![0u8; READ_BLOCK_BYTES];
+    tuning: Tuning,
+    discard_bytes: usize,
+}
 
-    loop {
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                ReaderCommand::Shutdown => return,
-                ReaderCommand::Retune(next) => {
-                    // Reset RTL2832U USB FIFO before I2C writes to avoid EP0 stall (-9) after bulk reads on Blog V4.
-                    let _ = sdr.reset_buffer();
-                    if next.center_freq_hz != tuning.center_freq_hz
-                        && let Err(error) = sdr.set_center_freq(next.center_freq_hz as u32)
-                    {
-                        error!("retune failed: {error}");
-                    }
-                    if gain_tenth_db(next.gain_db) != gain_tenth_db(tuning.gain_db)
-                        && let Err(error) = sdr.set_gain_manual(gain_tenth_db(next.gain_db))
-                    {
-                        error!("gain change failed: {error}");
-                    }
-                    if let Err(error) = sdr.reset_buffer() {
-                        error!("reset buffer failed: {error}");
-                    }
-                    discard_bytes = settle_bytes(next.sample_rate_hz);
-                    tuning = next;
-                    live.settled.store(false, Ordering::Release);
+impl Reader {
+    /// Returns `false` on shutdown.
+    fn handle(&mut self, command: ReaderCommand) -> bool {
+        let ReaderCommand::Retune(next) = command else {
+            return false;
+        };
+        if let Some(sdr) = self.sdr.as_mut() {
+            // Reset RTL2832U USB FIFO before I2C writes to avoid EP0 stall (-9) after bulk reads on Blog V4.
+            let _ = sdr.reset_buffer();
+            if next.center_freq_hz != self.tuning.center_freq_hz
+                && let Err(error) = sdr.set_center_freq(next.center_freq_hz as u32)
+            {
+                error!("retune failed: {error}");
+            }
+            if gain_tenth_db(next.gain_db) != gain_tenth_db(self.tuning.gain_db)
+                && let Err(error) = sdr.set_gain_manual(gain_tenth_db(next.gain_db))
+            {
+                error!("gain change failed: {error}");
+            }
+            if let Err(error) = sdr.reset_buffer() {
+                error!("reset buffer failed: {error}");
+            }
+        }
+        self.discard_bytes = settle_bytes(next.sample_rate_hz);
+        self.tuning = next;
+        self.live.settled.store(false, Ordering::Release);
+        true
+    }
+
+    fn try_reopen(&mut self) {
+        match open_configured(self.reopen.id(), &self.tuning) {
+            Ok(sdr) => {
+                info!(receiver_id = self.receiver_id, "RTL-SDR reopened");
+                self.sdr = Some(sdr);
+                self.discard_bytes = settle_bytes(self.tuning.sample_rate_hz);
+                self.live.failed.store(false, Ordering::Release);
+            }
+            Err(error) => debug!(receiver_id = self.receiver_id, "reopen failed: {error:#}"),
+        }
+    }
+
+    fn run(mut self, commands: &Receiver<ReaderCommand>) {
+        let mut buf = vec![0u8; READ_BLOCK_BYTES];
+        let mut next_reopen = Instant::now() + REOPEN_EVERY;
+        loop {
+            while let Ok(command) = commands.try_recv() {
+                if !self.handle(command) {
+                    return;
                 }
             }
+            let Some(sdr) = self.sdr.as_mut() else {
+                let wait = next_reopen.saturating_duration_since(Instant::now());
+                match commands.recv_timeout(wait) {
+                    Ok(command) => {
+                        if !self.handle(command) {
+                            return;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        next_reopen = Instant::now() + REOPEN_EVERY;
+                        self.try_reopen();
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            };
+
+            let n = match sdr.read_sync(&mut buf) {
+                Ok(n) if n > 0 => n,
+                Ok(_) => continue,
+                Err(error) => {
+                    error!(
+                        receiver_id = self.receiver_id,
+                        "IQ stream failed; retrying every {}s: {error}",
+                        REOPEN_EVERY.as_secs()
+                    );
+                    self.sdr = None;
+                    self.live.failed.store(true, Ordering::Release);
+                    self.live.settled.store(false, Ordering::Release);
+                    next_reopen = Instant::now() + REOPEN_EVERY;
+                    continue;
+                }
+            };
+            self.ingest(&buf[..n]);
         }
+    }
 
-        let n = match sdr.read_sync(&mut buf) {
-            Ok(n) if n > 0 => n,
-            Ok(_) => continue,
-            Err(error) => {
-                error!("IQ stream failed: {error}");
-                live.failed.store(true, Ordering::Release);
-                live.settled.store(false, Ordering::Release);
-                return;
-            }
-        };
-
-        let mut samples = &buf[..n];
-        if discard_bytes > 0 {
-            let skip = discard_bytes.min(samples.len()) & !1;
-            discard_bytes -= skip;
+    fn ingest(&mut self, mut samples: &[u8]) {
+        if self.discard_bytes > 0 {
+            let skip = self.discard_bytes.min(samples.len()) & !1;
+            self.discard_bytes -= skip;
             samples = &samples[skip..];
             if samples.is_empty() {
-                continue;
+                return;
             }
         }
-
-        let dropped_samples = 0u64;
-
+        let tuning = self.tuning;
         let end_ms = now_unix_ms();
         let span_ms = (samples.len() as u64 / 2 * 1000 / u64::from(tuning.sample_rate_hz)) as i64;
         let iq = IqChunk {
@@ -539,21 +927,19 @@ fn reader_loop(
                 gain_db: tuning.gain_db,
             },
             wall_unix_ms: end_ms - span_ms,
-            dropped_samples,
+            dropped_samples: 0,
             samples_cu8: samples.to_vec(),
         };
-        let mut ring = lock(&ring);
+        let mut ring = lock(&self.ring);
         match ring.ingest(&iq) {
             Ok(_) => {
                 if let Some(epoch) = ring.current_epoch() {
-                    live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+                    self.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
                 }
-                live.dropped_samples
-                    .fetch_add(dropped_samples, Ordering::AcqRel);
-                live.settled.store(true, Ordering::Release);
+                self.live.settled.store(true, Ordering::Release);
             }
             Err(error) => {
-                live.settled.store(false, Ordering::Release);
+                self.live.settled.store(false, Ordering::Release);
                 error!("ring rejected IQ: {error}");
             }
         }
@@ -566,80 +952,47 @@ impl Driver for HardwareNode {
     }
 
     fn realize(&self, receiver_id: &str, tuning: &Tuning) -> anyhow::Result<()> {
-        if receiver_id != self.receiver_id {
-            bail!("unknown receiver '{receiver_id}'");
+        if let Some(dongle) = self.dongle(receiver_id) {
+            return dongle.realize(tuning);
         }
-        if self.live.failed.load(Ordering::Acquire) {
-            bail!("IQ stream is down");
+        if self.stub(receiver_id).is_some() {
+            return Ok(());
         }
-        self.live.settled.store(false, Ordering::Release);
-        self.commands
-            .send(ReaderCommand::Retune(*tuning))
-            .map_err(|_| anyhow!("IQ reader has exited"))
+        bail!("unknown receiver '{receiver_id}'")
     }
 
     fn capture(
         &self,
         request: &pb::CaptureRequest,
     ) -> impl Future<Output = anyhow::Result<CapturedIq>> + Send {
-        let ring = self.ring.clone();
+        let dongle = self.dongle(&request.receiver_id).cloned();
+        let is_stub = self.stub(&request.receiver_id).is_some();
         let plane = self.plane.clone();
-        let own_id = self.receiver_id.clone();
         let request = request.clone();
         async move {
-            if request.receiver_id != own_id {
-                bail!("unknown receiver '{}'", request.receiver_id);
-            }
-            tokio::task::spawn_blocking(move || {
-                let tuning = lock(&plane)
-                    .receiver(&own_id)
-                    .map(|r| r.tuning)
-                    .context("receiver state missing")?;
-                let t1 = if request.t1_unix_ms > 0 {
-                    request.t1_unix_ms
-                } else {
-                    now_unix_ms()
-                };
-                let t0 = if request.t0_unix_ms > 0 {
-                    request.t0_unix_ms
-                } else {
-                    t1 - 2_000
-                };
-                let t0 = t0.max(t1 - 10_000);
-                let window = lock(&ring)
-                    .rewind(t0, t1, tuning.center_freq_hz)
-                    .context("rewind IQ ring")?;
-                if window.samples_cu8.is_empty() {
-                    bail!("ring holds no IQ for the requested window");
-                }
-                Ok(CapturedIq {
-                    sample_rate_hz: window.sample_rate_hz,
-                    center_freq_hz: window.center_freq_hz,
-                    gain_db: window.gain_db,
-                    start_unix_ms: window.start_unix_ms.map_or(t0, |t| t as i64),
-                    partial_coverage: window.partial_coverage || window.epoch_gap || window.overrun,
-                    samples_cu8: window.samples_cu8,
-                })
-            })
-            .await
-            .context("capture worker panicked")?
+            let job: Box<dyn FnOnce() -> anyhow::Result<CapturedIq> + Send> = match dongle {
+                Some(dongle) => Box::new(move || dongle.capture(&plane, &request)),
+                None if is_stub => Box::new(move || crate::virtual_node::capture_scene(&request)),
+                None => bail!("unknown receiver '{}'", request.receiver_id),
+            };
+            tokio::task::spawn_blocking(job)
+                .await
+                .context("capture worker panicked")?
         }
     }
 
     fn start(self: &Arc<Self>, uplink: Uplink) {
+        for dongle in &self.dongles {
+            tokio::spawn(dongle.clone().produce(self.plane.clone(), uplink.clone()));
+        }
+        for stub in &self.stubs {
+            tokio::spawn(stub.clone().produce(self.plane.clone(), uplink.clone()));
+        }
         info!(
-            receiver_id = self.receiver_id,
-            board = ?self.info.board,
-            tuner = ?self.info.tuner,
-            "hardware producer started"
+            dongles = self.dongles.len(),
+            stubs = self.stubs.len(),
+            "hardware pool started"
         );
-        tokio::spawn(self.clone().produce(uplink));
-    }
-}
-
-impl Drop for HardwareNode {
-    fn drop(&mut self) {
-        let _ = self.commands.send(ReaderCommand::Shutdown);
     }
 }
 
@@ -647,6 +1000,7 @@ impl Drop for HardwareNode {
 mod tests {
     use sparks_dsp::{AudioSource, VirtualIq, adc_clip_pct};
 
+    use crate::control::{execute, tests::command};
     use crate::tap::demodulate;
 
     use super::*;
@@ -659,6 +1013,29 @@ mod tests {
         }
     }
 
+    fn descriptor(index: u32, serial: &str, board: BoardVariant) -> DeviceDescriptor {
+        DeviceDescriptor {
+            index,
+            manufacturer: String::new(),
+            product: String::new(),
+            serial: serial.into(),
+            board_variant: board,
+        }
+    }
+
+    fn options(stubs: usize) -> HardwareOptions {
+        HardwareOptions {
+            node_id: "node-phx-01".into(),
+            site_tag: "PHX".into(),
+            serial: None,
+            gain_db: 29.7,
+            virtual_stubs: stubs,
+            receiver_config: ReceiverConfig::default(),
+            lat: 33.4484,
+            lon: -112.074,
+        }
+    }
+
     #[test]
     fn v4_and_generic_boards_advertise_distinct_capabilities() {
         let v4 = capabilities(
@@ -666,18 +1043,62 @@ mod tests {
             "phx-v4-00000001",
             "n",
             "PHX",
+            33.4484,
+            -112.074,
         );
         assert_eq!(v4.tuner_model, "r828d_v4");
         assert_eq!(v4.serial, "00000001");
         assert!(!v4.is_virtual && v4.bias_t_allowed);
-        assert_eq!(v4.supported_bands, ["airband", "ham_2m", "noaa", "hf"]);
+        for band in [
+            "airband", "2m", "ham_2m", "noaa", "fm", "70cm", "ism433", "ism_433", "adsb", "hf",
+        ] {
+            assert!(v4.supported_bands.contains(&band.to_string()), "{band}");
+            assert!(v4.fixed_gain_table.contains_key(band), "{band}");
+        }
         assert_eq!(v4.fixed_gain_table["airband"], 29.7);
+        assert_eq!(v4.antenna_band_gain_db["2m"], 3.0);
+        assert_eq!(v4.antenna_desc, "Indoor vertical dipole (VHF/2m)");
+        assert_eq!((v4.lat, v4.lon), (33.4484, -112.074));
         assert!(v4.freq_min_hz <= 1_000_000);
 
-        let generic = capabilities(&info(BoardVariant::Generic), "phx-rtl-00000001", "n", "PHX");
+        let generic = capabilities(
+            &info(BoardVariant::Generic),
+            "phx-rtl-00000001",
+            "n",
+            "PHX",
+            0.0,
+            0.0,
+        );
         assert_eq!(generic.tuner_model, "r820t2");
         assert!(!generic.bias_t_allowed && generic.freq_min_hz >= 24_000_000);
-        assert!(generic.supported_bands.contains(&"adsb".to_string()));
+        for band in ["airband", "2m", "70cm", "ism433", "adsb"] {
+            assert!(
+                generic.supported_bands.contains(&band.to_string()),
+                "{band}"
+            );
+        }
+    }
+
+    #[test]
+    fn receiver_ids_disambiguate_duplicate_serials() {
+        let ids = receiver_ids(
+            "PHX",
+            &[
+                descriptor(0, "00000001", BoardVariant::Generic),
+                descriptor(1, "BLOGV4A", BoardVariant::RtlSdrBlogV4),
+                descriptor(2, "00000001", BoardVariant::Generic),
+                descriptor(3, "", BoardVariant::Generic),
+            ],
+        );
+        assert_eq!(
+            ids,
+            [
+                "phx-rtl-00000001-0",
+                "phx-v4-BLOGV4A",
+                "phx-rtl-00000001-2",
+                "phx-rtl-0"
+            ]
+        );
     }
 
     #[test]
@@ -698,6 +1119,13 @@ mod tests {
     }
 
     #[test]
+    fn noaa_periodic_clips_are_long_and_sparse() {
+        assert_eq!(PERIODIC_EVERY_MS, 60_000);
+        assert_eq!(PERIODIC_CLIP_MS, 8_000);
+        assert_eq!(PERIODIC_FIRST_DELAY_MS, 4_000);
+    }
+
+    #[test]
     fn periodic_snr_sees_the_channel_above_the_floor() {
         let rate = 2_400_000;
         let cu8 = VirtualIq::new(rate, 4)
@@ -715,5 +1143,129 @@ mod tests {
         assert!(off < 8.0, "off-channel snr {off}");
         assert!(adc_clip_pct(&cu8) < 1.0);
         assert!(demodulate(&[], pb::DemodMode::RawIq).is_err());
+    }
+
+    fn stub_node() -> Arc<HardwareNode> {
+        HardwareNode::assemble(&options(2), Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn stubs_join_the_pool_plane() {
+        let node = stub_node();
+        let snapshot = lock(node.plane()).snapshot(0);
+        let ids: Vec<_> = snapshot
+            .receivers
+            .iter()
+            .map(|c| (c.receiver_id.as_str(), c.is_virtual))
+            .collect();
+        assert_eq!(ids, [("phx-sim-01", true), ("phx-sim-02", true)]);
+        assert!(
+            node.realize(
+                "phx-v4-nope",
+                &Tuning {
+                    center_freq_hz: 1,
+                    sample_rate_hz: 1,
+                    gain_db: 0.0
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stub_accepts_apply_allocation_with_hold_and_release() {
+        let node = stub_node();
+        let spec = pb::AllocationSpec {
+            allocation_id: "alloc-2m".into(),
+            receiver_id: "phx-sim-01".into(),
+            receiver_generation: 1,
+            center_freq_hz: 146_700_000,
+            sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
+            fixed_gain_db: 32.8,
+            band: "ham_2m".into(),
+            hold_id: "hold-7".into(),
+            taps: vec![pb::TapSpec {
+                tap_id: "w:0".into(),
+                watch_id: "watch-2m".into(),
+                freq_hz: 146_940_000,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let applied = execute(
+            node.as_ref(),
+            &command(pb::control_command::Payload::ApplyAllocation(
+                pb::ApplyAllocation {
+                    allocation: Some(spec),
+                    expected_generation: 1,
+                },
+            )),
+        );
+        assert!(applied.result.accepted, "{:?}", applied.result);
+        assert_eq!(applied.hold_changes.len(), 1);
+        let hold = &applied.hold_changes[0];
+        assert!(hold.active && hold.receiver_id == "phx-sim-01" && hold.watch_id == "watch-2m");
+        let rx = lock(node.plane()).receiver("phx-sim-01").unwrap().clone();
+        assert_eq!(rx.tuning.center_freq_hz, 146_700_000);
+        assert_eq!(rx.band, "ham_2m");
+
+        let wrong_band = execute(
+            node.as_ref(),
+            &command(pb::control_command::Payload::ApplyAllocation(
+                pb::ApplyAllocation {
+                    allocation: Some(pb::AllocationSpec {
+                        allocation_id: "a".into(),
+                        receiver_id: "phx-sim-02".into(),
+                        center_freq_hz: 119_800_000,
+                        sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
+                        fixed_gain_db: 29.7,
+                        band: "airband".into(),
+                        ..Default::default()
+                    }),
+                    expected_generation: 1,
+                },
+            )),
+        );
+        assert!(!wrong_band.result.accepted, "adsb stub refuses airband");
+
+        let revoked = execute(
+            node.as_ref(),
+            &command(pb::control_command::Payload::RevokeHoldCover(
+                pb::RevokeHoldCover {
+                    receiver_id: "phx-sim-01".into(),
+                    hold_id: "hold-7".into(),
+                },
+            )),
+        );
+        assert!(revoked.result.accepted);
+        assert!(!revoked.hold_changes[0].active);
+        let rx = lock(node.plane()).receiver("phx-sim-01").unwrap().clone();
+        assert_eq!(rx.tuning.center_freq_hz, 119_800_000);
+    }
+
+    #[tokio::test]
+    async fn stub_serves_capture_requests() {
+        let node = stub_node();
+        let iq = node
+            .capture(&pb::CaptureRequest {
+                capture_id: "c".into(),
+                receiver_id: "phx-sim-01".into(),
+                freq_hz: 118_700_000,
+                bw_hz: 25_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(iq.center_freq_hz, 118_700_000);
+        assert!(!iq.samples_cu8.is_empty());
+
+        let unknown = node
+            .capture(&pb::CaptureRequest {
+                receiver_id: "phx-v4-missing".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(unknown.is_err());
     }
 }

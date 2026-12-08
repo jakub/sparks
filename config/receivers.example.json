@@ -1,0 +1,46 @@
+{
+  "default": {
+    "lat": 33.4484,
+    "lon": -112.0740
+  },
+  "00000001": {
+    "receiver_id": "phx-v4-01",
+    "antenna_desc": "Indoor vertical dipole (HAM/VHF length)",
+    "filters": ["am_notch", "fm_notch", "dab_notch"],
+    "supported_bands": ["airband", "2m", "noaa", "fm", "ism433", "70cm", "adsb", "hf"],
+    "antenna_band_gain_db": {
+      "2m": 3.0,
+      "noaa": 2.5,
+      "airband": 2.0,
+      "fm": 1.5,
+      "ism433": 0.5,
+      "adsb": -2.0
+    }
+  },
+  "PHXNOO01": {
+    "receiver_id": "phx-noo-01",
+    "antenna_desc": "Wideband Discone (25-1300 MHz)",
+    "supported_bands": ["airband", "2m", "noaa", "fm", "70cm", "ism433", "ism915"],
+    "antenna_band_gain_db": {
+      "airband": 2.5,
+      "70cm": 2.0,
+      "ism433": 2.0,
+      "ism915": 1.5,
+      "noaa": 1.5,
+      "2m": 1.0,
+      "fm": 1.0
+    }
+  },
+  "PHXNOO02": {
+    "receiver_id": "phx-noo-02",
+    "antenna_desc": "1090 MHz Collinear + SAW Filter",
+    "filters": ["saw_1090"],
+    "supported_bands": ["adsb"],
+    "antenna_band_gain_db": {
+      "adsb": 8.0
+    },
+    "fixed_gain_table": {
+      "adsb": 42.1
+    }
+  }
+}

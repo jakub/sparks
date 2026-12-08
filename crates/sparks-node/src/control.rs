@@ -118,6 +118,7 @@ pub struct ReceiverProfile {
     pub filters: &'static [&'static str],
     pub bias_t_allowed: bool,
     pub gains_db: &'static [(&'static str, f32)],
+    pub band_merits: &'static [(&'static str, f32)],
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +157,11 @@ impl ReceiverProfile {
                 .map(|(k, v)| ((*k).into(), *v))
                 .collect(),
             is_virtual: id.is_virtual,
-            antenna_band_gain_db: std::collections::HashMap::new(),
+            antenna_band_gain_db: self
+                .band_merits
+                .iter()
+                .map(|(k, v)| ((*k).into(), *v))
+                .collect(),
         }
     }
 }
@@ -164,15 +169,31 @@ impl ReceiverProfile {
 pub const PROFILE_BLOG_V4: ReceiverProfile = ReceiverProfile {
     tuner_model: "r828d_v4",
     freq_range_hz: (500_000, 1_766_000_000),
-    antenna_desc: "Wideband Discone",
-    bands: &["airband", "ham_2m", "noaa", "hf"],
+    antenna_desc: "Indoor vertical dipole (VHF/2m)",
+    bands: &[
+        "airband", "2m", "ham_2m", "noaa", "fm", "70cm", "ism433", "ism_433", "adsb", "hf",
+    ],
     filters: &["am_notch", "fm_notch", "dab_notch"],
     bias_t_allowed: true,
     gains_db: &[
         ("airband", 29.7),
+        ("2m", 32.8),
         ("ham_2m", 32.8),
         ("noaa", 29.7),
+        ("fm", 19.7),
+        ("70cm", 36.4),
+        ("ism433", 32.8),
+        ("ism_433", 32.8),
+        ("adsb", 44.5),
         ("hf", 29.7),
+    ],
+    band_merits: &[
+        ("2m", 3.0),
+        ("noaa", 2.5),
+        ("airband", 2.0),
+        ("fm", 1.5),
+        ("ism433", 0.5),
+        ("adsb", -2.0),
     ],
 };
 
@@ -180,17 +201,92 @@ pub const PROFILE_GENERIC_R820T2: ReceiverProfile = ReceiverProfile {
     tuner_model: "r820t2",
     freq_range_hz: (24_000_000, 1_766_000_000),
     antenna_desc: "Wideband Whip",
-    bands: &["airband", "ham_2m", "noaa", "ism_433", "adsb"],
+    bands: &[
+        "airband", "2m", "ham_2m", "noaa", "marine", "70cm", "ism433", "ism_433", "ism915", "adsb",
+    ],
     filters: &[],
     bias_t_allowed: false,
     gains_db: &[
         ("airband", 29.7),
+        ("2m", 32.8),
         ("ham_2m", 32.8),
         ("noaa", 29.7),
+        ("marine", 29.7),
+        ("70cm", 36.4),
+        ("ism433", 32.8),
         ("ism_433", 32.8),
+        ("ism915", 36.4),
         ("adsb", 42.1),
     ],
+    band_merits: &[],
 };
+
+/// Canonical band tags (matching Core's scheduler `NAMED_BANDS`) with their RF edges; nested
+/// bands come before the band that contains them.
+pub const CANONICAL_BANDS: &[(&str, u64, u64)] = &[
+    ("fm", 87_500_000, 108_000_000),
+    ("airband", 118_000_000, 137_000_000),
+    ("2m", 144_000_000, 148_000_000),
+    ("marine", 156_000_000, 162_025_000),
+    ("noaa", 162_400_000, 162_550_000),
+    ("ism433", 433_050_000, 434_790_000),
+    ("70cm", 420_000_000, 450_000_000),
+    ("ism915", 902_000_000, 928_000_000),
+    ("adsb", 1_089_000_000, 1_091_000_000),
+];
+
+const FM_BROADCAST_HZ: (u64, u64) = (87_500_000, 108_000_000);
+
+/// Folds band aliases (`ham_2m`, `ham:2m`, `ism_433`, `ism:433`, ...) onto canonical tags.
+pub fn normalize_band(band: &str) -> String {
+    let lower = band.trim().to_ascii_lowercase();
+    let squashed: String = lower
+        .chars()
+        .filter(|c| !matches!(c, '_' | ':' | '-' | ' '))
+        .collect();
+    match squashed.as_str() {
+        "ham2m" | "2m" | "vhf2m" => "2m".into(),
+        "ham70cm" | "70cm" | "uhf70cm" => "70cm".into(),
+        "ism433" => "ism433".into(),
+        "ism915" => "ism915".into(),
+        "ads" | "adsb" | "1090" | "modes" => "adsb".into(),
+        "fmbroadcast" | "wfm" | "fm" | "rds" => "fm".into(),
+        "noaa" | "wx" | "noaawx" => "noaa".into(),
+        "air" | "airband" => "airband".into(),
+        _ => lower,
+    }
+}
+
+pub fn infer_allocation_band(spec: &pb::AllocationSpec, fallback: &str) -> String {
+    if !spec.band.trim().is_empty() {
+        return spec.band.clone();
+    }
+    if let Some(band) = spec.taps.iter().find_map(|t| band_for_freq(t.freq_hz)) {
+        return band.to_string();
+    }
+    if let Some(band) = band_for_freq(spec.center_freq_hz) {
+        return band.to_string();
+    }
+    fallback.to_string()
+}
+
+pub fn band_for_freq(freq_hz: u64) -> Option<&'static str> {
+    CANONICAL_BANDS
+        .iter()
+        .find(|(_, lo, hi)| (*lo..=*hi).contains(&freq_hz))
+        .map(|(tag, _, _)| *tag)
+}
+
+pub fn supports_band(supported: &[String], band: &str) -> bool {
+    let want = normalize_band(band);
+    supported
+        .iter()
+        .any(|s| s == "*" || s.eq_ignore_ascii_case("wideband") || normalize_band(s) == want)
+}
+
+pub fn is_ism_band(band: &str) -> bool {
+    matches!(normalize_band(band).as_str(), "ism433" | "ism915")
+}
 
 #[derive(Debug, Clone)]
 pub struct Applied {
@@ -224,7 +320,7 @@ pub fn validate_allocation(
             spec.center_freq_hz, caps.freq_min_hz, caps.freq_max_hz
         ));
     }
-    if !spec.band.is_empty() && !caps.supported_bands.contains(&spec.band) {
+    if !spec.band.is_empty() && !supports_band(&caps.supported_bands, &spec.band) {
         return Err(format!(
             "receiver '{}' does not support band '{}'",
             caps.receiver_id, spec.band
@@ -239,11 +335,20 @@ pub fn validate_allocation(
             ));
         }
         let mode = tap.mode();
-        if matches!(mode, pb::DemodMode::Unspecified | pb::DemodMode::WfmMpx) {
+        let wfm_outside_broadcast = mode == pb::DemodMode::WfmMpx
+            && !(FM_BROADCAST_HZ.0..=FM_BROADCAST_HZ.1).contains(&tap.freq_hz);
+        if mode == pb::DemodMode::Unspecified || wfm_outside_broadcast {
             return Err(format!(
-                "tap '{}' requests unsupported demod mode {}",
+                "tap '{}' requests unsupported demod mode {} at {} Hz",
                 tap.tap_id,
-                mode.as_str_name()
+                mode.as_str_name(),
+                tap.freq_hz
+            ));
+        }
+        if tap.dynamic_energy && tap.subband_end_hz < tap.subband_start_hz {
+            return Err(format!(
+                "tap '{}' has an inverted dynamic sub-band {}..{} Hz",
+                tap.tap_id, tap.subband_start_hz, tap.subband_end_hz
             ));
         }
     }
@@ -330,11 +435,7 @@ impl ControlPlane {
             sample_rate_hz: spec.sample_rate_hz,
             gain_db: spec.fixed_gain_db,
         };
-        rx.band = if spec.band.is_empty() {
-            rx.default_band.clone()
-        } else {
-            spec.band.clone()
-        };
+        rx.band = infer_allocation_band(spec, &rx.default_band);
         rx.allocation = Some(spec.clone());
         rx.hold_id = spec.hold_id.clone();
         rx.generation += 1;
@@ -795,5 +896,92 @@ pub mod tests {
         assert_eq!(rx.generation, 1);
         assert_eq!(rx.tuning.center_freq_hz, 162_475_000);
         assert!(rx.allocation.is_none());
+    }
+
+    #[test]
+    fn band_aliases_normalize_to_canonical_tags() {
+        for (alias, canon) in [
+            ("ham_2m", "2m"),
+            ("ham:2m", "2m"),
+            ("2m", "2m"),
+            ("ism_433", "ism433"),
+            ("ism:433", "ism433"),
+            ("ISM433", "ism433"),
+            ("ham:70cm", "70cm"),
+            ("airband", "airband"),
+            ("weird", "weird"),
+        ] {
+            assert_eq!(normalize_band(alias), canon, "{alias}");
+        }
+        let legacy = vec!["ham_2m".to_string(), "ism_433".to_string()];
+        assert!(supports_band(&legacy, "2m") && supports_band(&legacy, "ism433"));
+        let canonical = vec!["2m".to_string()];
+        assert!(supports_band(&canonical, "ham_2m"));
+        assert!(!supports_band(&canonical, "airband"));
+        assert!(supports_band(&["*".to_string()], "adsb"));
+        assert!(supports_band(&["Wideband".to_string()], "fm"));
+        assert_eq!(band_for_freq(146_520_000), Some("2m"));
+        assert_eq!(band_for_freq(162_475_000), Some("noaa"));
+        assert_eq!(band_for_freq(98_700_000), Some("fm"));
+        assert_eq!(band_for_freq(50_000_000), None);
+        assert_eq!(band_for_freq(433_920_000), Some("ism433"));
+        assert_eq!(band_for_freq(446_000_000), Some("70cm"));
+        assert!(is_ism_band("ism_433") && is_ism_band("ism915") && !is_ism_band("fm"));
+    }
+
+    #[test]
+    fn validation_accepts_aliases_wildcards_and_fm_wfm_taps() {
+        let policy = BandPolicy::default_rx_only();
+        let mut a = spec(146_520_000);
+        a.band = "2m".into();
+        assert!(
+            validate_allocation(&policy, &caps(), &a).is_ok(),
+            "2m vs ham_2m caps"
+        );
+
+        let mut wide = caps();
+        wide.supported_bands = vec!["wideband".into()];
+        let mut fm = spec(98_700_000);
+        fm.band = "fm".into();
+        fm.taps.push(pb::TapSpec {
+            tap_id: "rds".into(),
+            freq_hz: 98_700_000,
+            mode: pb::DemodMode::WfmMpx as i32,
+            ..Default::default()
+        });
+        assert!(validate_allocation(&policy, &wide, &fm).is_ok());
+
+        let mut v4 = PROFILE_BLOG_V4.capabilities(&ReceiverIdentity {
+            receiver_id: RX.into(),
+            node_id: "n".into(),
+            site_tag: "PHX".into(),
+            serial: "1".into(),
+            lat: 0.0,
+            lon: 0.0,
+            is_virtual: false,
+        });
+        assert!(validate_allocation(&policy, &v4, &fm).is_ok());
+        let mut ism = spec(433_920_000);
+        ism.band = "ism_433".into();
+        assert!(validate_allocation(&policy, &v4, &ism).is_ok());
+        v4.supported_bands = vec!["ism433".into()];
+        assert!(validate_allocation(&policy, &v4, &ism).is_ok());
+
+        let mut inverted = spec(146_520_000);
+        inverted.band = "2m".into();
+        inverted.taps.push(pb::TapSpec {
+            tap_id: "dyn".into(),
+            freq_hz: 146_520_000,
+            mode: pb::DemodMode::Nfm as i32,
+            dynamic_energy: true,
+            subband_start_hz: 146_600_000,
+            subband_end_hz: 146_400_000,
+            ..Default::default()
+        });
+        assert!(
+            validate_allocation(&policy, &caps(), &inverted)
+                .unwrap_err()
+                .contains("inverted")
+        );
     }
 }
