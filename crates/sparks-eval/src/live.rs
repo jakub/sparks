@@ -256,6 +256,12 @@ pub async fn run(sc: &mut Scorecard, core_url: &str, token: Option<&str>) {
     )
     .await;
     sc.run(SUITE, "rest.dashboard_api", live.rest()).await;
+    sc.run(
+        SUITE,
+        "rest.audit_and_baseline_diff",
+        live.audit_and_baseline_diff(),
+    )
+    .await;
 }
 
 impl Live {
@@ -1053,6 +1059,9 @@ impl Live {
             "/",
             "/healthz",
             "/api/v1/fleet",
+            "/api/v1/sightings",
+            "/api/v1/audit",
+            "/api/v1/baseline-diff",
             "/api/v1/heatmap",
             "/api/v1/take",
             "/api/v1/adsb/tracks",
@@ -1097,6 +1106,9 @@ impl Live {
                 return Ok(());
             }
             "/api/v1/fleet" => "receivers",
+            "/api/v1/sightings" => "sightings",
+            "/api/v1/audit" => "entries",
+            "/api/v1/baseline-diff" => "anomalies",
             "/api/v1/heatmap" => "tiles",
             "/api/v1/take" => "observations",
             "/api/v1/adsb/tracks" => "aircraft",
@@ -1105,6 +1117,79 @@ impl Live {
         };
         ensure!(json[array_key].is_array(), "missing array {array_key:?}");
         Ok(())
+    }
+
+    async fn audit_and_baseline_diff(&mut self) -> Result<Outcome> {
+        let audit_doc: Value = self
+            .http
+            .get(format!("{}/api/v1/audit?limit=50", self.base))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            audit_doc["untrusted_notice"].is_string(),
+            "/api/v1/audit missing untrusted_notice"
+        );
+        let entries = audit_doc["entries"]
+            .as_array()
+            .context("/api/v1/audit missing entries array")?;
+        ensure!(
+            entries.len() >= 5,
+            "expected >= 5 audited MCP calls, got {}",
+            entries.len()
+        );
+        let blocked_logged = entries
+            .iter()
+            .any(|e| e["tool_name"] == "register_trigger" && e["ok"] == json!(false));
+        ensure!(
+            blocked_logged,
+            "audit log missing blocked register_trigger call"
+        );
+
+        let fleet_doc: Value = self
+            .http
+            .get(format!("{}/api/v1/fleet", self.base))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            fleet_doc["fleet_generation"].is_u64(),
+            "/api/v1/fleet missing fleet_generation"
+        );
+        if let Some(rx0) = fleet_doc["receivers"].as_array().and_then(|a| a.first()) {
+            ensure!(
+                rx0["antenna_band_gain_db"].is_object(),
+                "receiver missing antenna_band_gain_db map"
+            );
+        }
+
+        let diff_reply = self
+            .mcp
+            .tool(
+                "query_take",
+                json!({ "view": "baseline_diff", "recent_minutes": 15, "baseline_hours": 24 }),
+            )
+            .await?;
+        ensure!(
+            !diff_reply.is_error,
+            "query_take(baseline_diff) failed: {}",
+            diff_reply.text
+        );
+        ensure!(
+            diff_reply.structured["view"] == "baseline_diff"
+                && diff_reply.structured["anomalies"].is_array(),
+            "unexpected baseline_diff payload"
+        );
+
+        Ok(Outcome::new(format!(
+            "{} audited MCP calls incl. blocked trigger; baseline_diff & antenna_band_gain_db valid",
+            entries.len()
+        ))
+        .metric("audit_entries", entries.len()))
     }
 }
 

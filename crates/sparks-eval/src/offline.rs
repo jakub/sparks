@@ -2,9 +2,11 @@ use std::f64::consts::TAU;
 
 use anyhow::{Result, bail, ensure};
 use sparks_dsp::{
-    AUDIO_RATE_HZ, AudioSource, BASEBAND_RATE_HZ, ChannelizerConfig, Complex32, IqChunk,
-    ModulationHint, NcoFirChannelizer, RingError, TuneEpochRing, TuneParams, VirtualIq, am_demod,
-    extract_channel_rf_features, extract_rf_features, nfm_demod, render_spectrogram_png,
+    AUDIO_RATE_HZ, AdsbDecoder, AudioSource, BASEBAND_RATE_HZ, ChannelSpec, ChannelizerConfig,
+    Complex32, IqChunk, ModulationHint, NcoFirChannelizer, OverlapSaveChannelizer, RingError,
+    TuneEpochRing, TuneParams, VirtualIq, WFM_MPX_RATE_HZ, WfmMpxDemodulator, am_demod,
+    encode_modes_cu8, extract_channel_rf_features, extract_rf_features, nfm_demod, parse_modes_hex,
+    pilot_19khz_snr_db, render_spectrogram_png,
 };
 use sparks_proto::{BandPolicy, sanitize_adsb_callsign, verbalize_callsign};
 
@@ -26,6 +28,17 @@ pub fn run(sc: &mut Scorecard) {
     sc.run_sync(SUITE, "dsp.nfm_next_to_adjacent", nfm_purity);
     sc.run_sync(SUITE, "dsp.am_next_to_adjacent", am_purity);
     sc.run_sync(SUITE, "dsp.adjacent_rejection", adjacent_rejection);
+    sc.run_sync(
+        SUITE,
+        "dsp.fft_channelizer_equivalence",
+        fft_channelizer_equivalence,
+    );
+    sc.run_sync(SUITE, "dsp.adsb_modes_decode", adsb_modes_decode);
+    sc.run_sync(
+        SUITE,
+        "dsp.wfm_mpx_rds_passthrough",
+        wfm_mpx_rds_passthrough,
+    );
     sc.run_sync(
         SUITE,
         "rf.modulation_classification",
@@ -551,6 +564,150 @@ fn callsigns() -> Result<Outcome> {
     .metric("payloads_rejected", payloads.len()))
 }
 
+fn fft_channelizer_equivalence() -> Result<Outcome> {
+    let rate = 2_400_000u32;
+    let cu8 = VirtualIq::new(rate, 41)
+        .noise_floor_dbfs(-75.0)
+        .am(
+            -125_300.0,
+            -26.0,
+            0.7,
+            AudioSource::Tone { freq_hz: 1_000.0 },
+        )
+        .nfm(
+            187_600.0,
+            -28.0,
+            2_500.0,
+            AudioSource::Tone { freq_hz: 1_200.0 },
+        )
+        .tone(-125_300.0 + 30_000.0, -10.0)
+        .next_cu8(rate as usize / 4);
+
+    let specs = vec![
+        ChannelSpec::new("am_ch", -125_300.0, 12_000.0),
+        ChannelSpec::new("nfm_ch", 187_600.0, 12_000.0),
+    ];
+    let mut fft_ch = OverlapSaveChannelizer::new(rate, specs)?;
+    let outs = fft_ch.process_cu8(&cu8);
+    let mut nco_am = NcoFirChannelizer::new(ChannelizerConfig::new(rate, -125_300.0))?;
+    let mut nco_nfm = NcoFirChannelizer::new(ChannelizerConfig::new(rate, 187_600.0))?;
+    let oracle_am = am_demod(&nco_am.process_cu8(&cu8));
+    let fft_am = am_demod(&outs[0]);
+    let mut p1 = Complex32::new(1.0, 0.0);
+    let mut p2 = Complex32::new(1.0, 0.0);
+    let oracle_nfm = nfm_demod(&nco_nfm.process_cu8(&cu8), &mut p1);
+    let fft_nfm = nfm_demod(&outs[1], &mut p2);
+
+    let am_p = tone_purity_pct(&fft_am[SETTLE_AUDIO..], AUDIO_RATE_HZ, 1_000.0);
+    let nfm_p = tone_purity_pct(&fft_nfm[SETTLE_AUDIO..], AUDIO_RATE_HZ, 1_200.0);
+    let oracle_am_p = tone_purity_pct(&oracle_am[SETTLE_AUDIO..], AUDIO_RATE_HZ, 1_000.0);
+    let oracle_nfm_p = tone_purity_pct(&oracle_nfm[SETTLE_AUDIO..], AUDIO_RATE_HZ, 1_200.0);
+
+    ensure!(am_p >= 98.0, "FFT channelizer AM purity {am_p:.2}% < 98%");
+    ensure!(
+        nfm_p >= 98.0,
+        "FFT channelizer NFM purity {nfm_p:.2}% < 98%"
+    );
+    ensure!(
+        (am_p - oracle_am_p).abs() < 1.5 && (nfm_p - oracle_nfm_p).abs() < 1.5,
+        "FFT channelizer diverged from NCO+FIR oracle (am {am_p:.2}/{oracle_am_p:.2}, nfm {nfm_p:.2}/{oracle_nfm_p:.2})"
+    );
+    Ok(Outcome::new(format!(
+        "2-channel 2.4 MS/s FFT channelizer matches NCO+FIR oracle: AM {am_p:.2}% vs {oracle_am_p:.2}%, NFM {nfm_p:.2}% vs {oracle_nfm_p:.2}%"
+    ))
+    .metric("fft_am_purity_pct", round2(am_p))
+    .metric("fft_nfm_purity_pct", round2(nfm_p)))
+}
+
+fn adsb_modes_decode() -> Result<Outcome> {
+    // Standard verified DF17 vectors (KLM1023 callsign, CPR even+odd pair, TC 19 velocity).
+    let callsign = parse_modes_hex("8D4840D6202CC371C32CE0576098")
+        .ok_or_else(|| anyhow::anyhow!("callsign vector"))?;
+    let even = parse_modes_hex("8D40621D58C382D690C8AC2863A7")
+        .ok_or_else(|| anyhow::anyhow!("even vector"))?;
+    let odd = parse_modes_hex("8D40621D58C386435CC412692AD6")
+        .ok_or_else(|| anyhow::anyhow!("odd vector"))?;
+    let vel = parse_modes_hex("8D485020994409940838175B284F")
+        .ok_or_else(|| anyhow::anyhow!("vel vector"))?;
+
+    let frames: [&[u8; 14]; 4] = [&callsign, &even, &odd, &vel];
+    for rate in [2_000_000u32, 2_400_000u32] {
+        let cu8 = encode_modes_cu8(&frames, rate, 22.0);
+        let mut dec = AdsbDecoder::new(52.0, 4.0);
+        let got = dec.process_cu8(&cu8, rate, 1_796_700_000_000);
+        ensure!(
+            got.len() == 4,
+            "at {rate} Hz decoded {} of 4 Mode-S DF17 frames",
+            got.len()
+        );
+        ensure!(
+            got.iter()
+                .any(|f| f.icao_hex == "4840D6" && f.callsign.as_deref() == Some("KLM1023")),
+            "at {rate} Hz missing KLM1023 callsign"
+        );
+        let pos = got
+            .iter()
+            .find(|f| f.icao_hex == "40621D" && f.lat.is_some() && f.lon.is_some())
+            .ok_or_else(|| anyhow::anyhow!("at {rate} Hz missing global CPR fix"))?;
+        ensure!(
+            (pos.lat.unwrap() - 52.257).abs() < 0.05 && (pos.lon.unwrap() - 3.919).abs() < 0.05,
+            "at {rate} Hz CPR position drifted: ({:?}, {:?})",
+            pos.lat,
+            pos.lon
+        );
+    }
+
+    // Pure noise must produce zero false frames.
+    let noise = VirtualIq::new(2_400_000, 99)
+        .noise_floor_dbfs(-25.0)
+        .next_cu8(240_000);
+    let mut dec = AdsbDecoder::new(33.4484, -112.074);
+    let ghosts = dec.process_cu8(&noise, 2_400_000, 1_796_700_000_000);
+    ensure!(
+        ghosts.is_empty(),
+        "ADS-B decoder emitted {} ghosts on noise",
+        ghosts.len()
+    );
+    Ok(Outcome::new(
+        "4/4 DF17 frames (callsign, global CPR, velocity) decoded at 2.0 & 2.4 MS/s; 0 noise ghosts",
+    )
+    .metric("frames_decoded_2m0", 4)
+    .metric("frames_decoded_2m4", 4)
+    .metric("noise_ghosts", 0))
+}
+
+fn wfm_mpx_rds_passthrough() -> Result<Outcome> {
+    let rate = 2_400_000u32;
+    let offset_hz = 250_000.0;
+    let n = rate as usize / 5;
+    let fs = f64::from(rate);
+    let mut phase = 0.0f64;
+    let iq: Vec<Complex32> = (0..n)
+        .map(|i| {
+            let t = i as f64 / fs;
+            let dev = 40_000.0 * (TAU * 1_000.0 * t).sin()
+                + 7_500.0 * (TAU * 19_000.0 * t).sin()
+                + 3_000.0 * (TAU * 57_000.0 * t).sin();
+            let s = Complex32::from_polar(0.5, phase as f32);
+            phase = (phase + TAU * (offset_hz + dev) / fs).rem_euclid(TAU);
+            s
+        })
+        .collect();
+    let cu8 = sparks_dsp::complex_to_cu8(&iq);
+    let mut demod = WfmMpxDemodulator::new(rate, offset_hz)?;
+    let mpx = demod.process_cu8(&cu8);
+    let pilot_snr = pilot_19khz_snr_db(&mpx[2_400..]);
+    ensure!(
+        pilot_snr >= 20.0,
+        "19 kHz pilot SNR {pilot_snr:.1} dB < 20 dB"
+    );
+    Ok(Outcome::new(format!(
+        "2.4 MS/s -> {} Hz WFM MPX off-center (+250 kHz) pilot SNR {pilot_snr:.1} dB",
+        WFM_MPX_RATE_HZ
+    ))
+    .metric("pilot_19khz_snr_db", round2(f64::from(pilot_snr))))
+}
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -570,7 +727,7 @@ mod tests {
             .map(|c| (&c.name, &c.detail))
             .collect();
         assert!(failed.is_empty(), "{failed:?}");
-        assert_eq!(sc.checks.len(), 10);
+        assert_eq!(sc.checks.len(), 13);
     }
 
     #[test]
