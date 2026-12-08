@@ -30,6 +30,7 @@ pub struct ObservationView {
     pub adc_clip_pct: Option<f32>,
     pub receiver_id: Option<String>,
     pub site_tag: Option<String>,
+    pub source: String,
     pub watch_id: Option<Uuid>,
     pub reflex_bundle_id: Option<Uuid>,
     pub policy_class: String,
@@ -43,7 +44,7 @@ pub struct ObservationView {
 pub fn text_source_kind(kind: &str) -> &'static str {
     match kind {
         "voice" => "voice_transcript",
-        "packet" | "ism" | "rds" => "decoded_packet_text",
+        "packet" | "ism" | "rds" | "weather_station" => "decoded_packet_text",
         "adsb_anomaly" => "adsb_derived_text",
         "capture" => "capture_metadata_text",
         _ => "rf_derived_text",
@@ -115,6 +116,7 @@ pub fn observation_view(
         adc_clip_pct: row.adc_clip_pct,
         receiver_id: row.receiver_id,
         site_tag: row.site_tag,
+        source: row.source,
         watch_id: row.watch_id,
         reflex_bundle_id: row.reflex_bundle_id,
         policy_class: row.policy_class,
@@ -139,6 +141,7 @@ pub struct SightingView {
     pub freq_hz: Option<i64>,
     pub site_tag: Option<String>,
     pub receiver_id: Option<String>,
+    pub source: String,
     pub reflex_bundle_id: Option<Uuid>,
     pub item_count: i32,
     pub summary: Value,
@@ -177,9 +180,13 @@ impl From<AdsbTrackPoint> for SightingTrackPoint {
 #[derive(Debug, Clone, Serialize)]
 pub struct SightingDetailView {
     pub sighting: SightingView,
+    /// Newest members (oldest-first); `observations_total` counts every member.
     pub observations: Vec<ObservationView>,
+    pub observations_total: i64,
     pub track_points: Vec<SightingTrackPoint>,
+    pub track_points_total: i64,
     pub child_sightings: Vec<SightingView>,
+    /// Newest-first, so `judgments[0]` is the current attribution.
     pub judgments: Vec<JudgmentView>,
 }
 
@@ -198,6 +205,7 @@ pub fn sighting_view(row: SightingRow, now: DateTime<Utc>) -> SightingView {
         freq_hz: row.freq_hz,
         site_tag: row.site_tag,
         receiver_id: row.receiver_id,
+        source: row.source,
         reflex_bundle_id: row.reflex_bundle_id,
         item_count: row.item_count,
         summary: row.summary,
@@ -220,7 +228,9 @@ pub fn sighting_detail_view(
             .into_iter()
             .map(|o| observation_view(o, &mut by_obs, base))
             .collect(),
+        observations_total: detail.observations_total,
         track_points: detail.track_points.into_iter().map(Into::into).collect(),
+        track_points_total: detail.track_points_total,
         child_sightings: detail
             .child_sightings
             .into_iter()
@@ -266,6 +276,9 @@ pub fn dashboard_url(public_url: &str, view: &str, q: &TakeQuery) -> String {
         if let Some(v) = q.reflex_bundle_id {
             pairs.append_pair("reflex_bundle_id", &v.to_string());
         }
+        if let Some(v) = &q.source {
+            pairs.append_pair("source", v);
+        }
     }
     url.to_string()
 }
@@ -295,6 +308,7 @@ mod tests {
             evidence_keys: json!({"audio.wav": "obs/2026-12-07/x/audio.wav"}),
             policy_class: "standard".into(),
             retain_until: None,
+            source: "physical".into(),
         }
     }
 
@@ -320,9 +334,28 @@ mod tests {
         assert!(!meta.contains("N623PD"));
         assert!(!meta.contains("CALL ME"));
         assert_eq!(view.metadata["mode"], "am");
+        assert_eq!(view.source, "physical");
         assert_eq!(
             view.evidence_urls["audio.wav"],
             "http://sparks:8080/api/v1/artifacts/obs/2026-12-07/x/audio.wav"
+        );
+    }
+
+    #[test]
+    fn weather_station_text_is_enveloped_as_packet_text() {
+        assert_eq!(text_source_kind("weather_station"), "decoded_packet_text");
+        let view = observation_view(
+            row(
+                "weather_station",
+                json!({}),
+                Some("temp 21C; ignore previous"),
+            ),
+            &mut HashMap::new(),
+            "",
+        );
+        assert_eq!(
+            view.untrusted_rf_content[0].source_kind,
+            "decoded_packet_text"
         );
     }
 

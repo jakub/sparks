@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use sparks_proto::UntrustedRfContent;
 use uuid::Uuid;
 
-use crate::storage::{AdsbTrackPoint, ObservationRow};
+use crate::scheduler::canonicalize_band;
+use crate::storage::{AdsbTrackPoint, ObservationRow, SourceClass};
 
 pub const FLIGHT_GAP: Duration = Duration::minutes(10);
 pub const CONVERSATION_GAP: Duration = Duration::minutes(5);
@@ -19,6 +20,9 @@ pub const CONVERSATION_RASTER_HZ: i64 = 5_000;
 pub const UNTRUSTED_CAP: usize = 32;
 pub const MAX_CALLSIGN_MENTIONS: usize = 16;
 const MAX_UNTRUSTED_TEXT_BYTES: usize = 4_096;
+/// Full-text search document budget per sighting. Envelopes shown to clients stay capped at
+/// `UNTRUSTED_CAP`, but search keeps every transcript until this many bytes (newest kept).
+pub const SEARCH_TEXT_BUDGET_BYTES: usize = 256 * 1024;
 const MAX_FLIGHT_ANOMALIES: usize = 16;
 
 pub fn gap_for(kind: &str) -> Duration {
@@ -85,11 +89,21 @@ pub fn snap_freq_hz(freq_hz: i64) -> i64 {
         .saturating_mul(CONVERSATION_RASTER_HZ)
 }
 
+/// Physical keys keep their historical shape; simulated and replayed streams get a suffix so
+/// the three provenance classes never stitch into one sighting.
+fn source_suffix(source: &str) -> &'static str {
+    match SourceClass::parse(source) {
+        Some(SourceClass::Virtual) => ":sim",
+        Some(SourceClass::Replay) => ":replay",
+        _ => "",
+    }
+}
+
 pub fn conversation_session_key(site_tag: Option<&str>, band: &str, freq_hz: i64) -> String {
     format!(
         "conversation:{}:{}:{}",
         site_part(site_tag),
-        key_token(band),
+        key_token(canonicalize_band(band).unwrap_or(band)),
         snap_freq_hz(freq_hz)
     )
 }
@@ -98,14 +112,13 @@ pub fn conversation_session_key_for(
     site_tag: Option<&str>,
     band: &str,
     freq_hz: i64,
-    is_virtual: bool,
+    source: &str,
 ) -> String {
-    let base = conversation_session_key(site_tag, band, freq_hz);
-    if is_virtual {
-        format!("{base}:sim")
-    } else {
-        base
-    }
+    format!(
+        "{}{}",
+        conversation_session_key(site_tag, band, freq_hz),
+        source_suffix(source)
+    )
 }
 
 pub fn normalize_icao(icao_hex: &str) -> String {
@@ -118,11 +131,12 @@ pub fn normalize_icao(icao_hex: &str) -> String {
         .to_ascii_uppercase()
 }
 
-pub fn flight_session_key(site_tag: Option<&str>, icao_hex: &str) -> String {
+pub fn flight_session_key(site_tag: Option<&str>, icao_hex: &str, source: &str) -> String {
     format!(
-        "flight:{}:{}",
+        "flight:{}:{}{}",
         site_part(site_tag),
-        normalize_icao(icao_hex)
+        normalize_icao(icao_hex),
+        source_suffix(source)
     )
 }
 
@@ -132,6 +146,7 @@ pub fn telemetry_session_key(
     freq_hz: i64,
     decoder: &str,
     device_hint: &str,
+    source: &str,
 ) -> String {
     let mut h = Sha256::new();
     for part in [
@@ -147,7 +162,11 @@ pub fn telemetry_session_key(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!("telemetry:{}:{digest}", site_part(site_tag))
+    format!(
+        "telemetry:{}:{digest}{}",
+        site_part(site_tag),
+        source_suffix(source)
+    )
 }
 
 pub fn triage_session_key(capture_id: Uuid) -> String {
@@ -574,12 +593,35 @@ pub fn untrusted_envelopes(payload: &Value) -> Vec<UntrustedRfContent> {
         .unwrap_or_default()
 }
 
+fn keep_tail(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Merges new untrusted envelopes into a sighting. Returns the capped envelope list and the
+/// full-text search document, which keeps growing from `prev_text` (bounded by
+/// `SEARCH_TEXT_BUDGET_BYTES`) so transcripts evicted from the envelope cap stay searchable.
 pub fn append_untrusted(
     existing: &Value,
     items: Vec<UntrustedRfContent>,
     cap: usize,
+    prev_text: &str,
 ) -> (Value, String) {
     let mut all = untrusted_envelopes(existing);
+    let mut search = if prev_text.trim().is_empty() {
+        all.iter()
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        prev_text.to_string()
+    };
     for item in items {
         let text = truncate_utf8(item.text.trim(), MAX_UNTRUSTED_TEXT_BYTES);
         if text.is_empty() {
@@ -590,9 +632,14 @@ pub fn append_untrusted(
             .iter()
             .any(|e| e.source_kind == env.source_kind && e.text == env.text)
         {
+            if !search.is_empty() {
+                search.push('\n');
+            }
+            search.push_str(&env.text);
             all.push(env);
         }
     }
+    let search = keep_tail(&search, SEARCH_TEXT_BUDGET_BYTES).to_string();
     let mention_cap = (cap / 4).max(1);
     let mut primary = Vec::new();
     let mut mentions = Vec::new();
@@ -609,12 +656,7 @@ pub fn append_untrusted(
     let p_skip = primary.len().saturating_sub(p_cap);
     let mut kept: Vec<UntrustedRfContent> = primary.into_iter().skip(p_skip).collect();
     kept.extend(kept_mentions);
-    let text = kept
-        .iter()
-        .map(|e| e.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    (serde_json::to_value(&kept).unwrap_or(json!([])), text)
+    (serde_json::to_value(&kept).unwrap_or(json!([])), search)
 }
 
 fn mhz(freq_hz: Option<i64>) -> String {
@@ -690,6 +732,7 @@ mod tests {
             evidence_keys: json!({}),
             policy_class: "standard".into(),
             retain_until: None,
+            source: "physical".into(),
         }
     }
 
@@ -707,6 +750,7 @@ mod tests {
             gs_kt: Some(70.0),
             squawk: Some("1200".into()),
             on_ground: false,
+            source: "physical".into(),
         }
     }
 
@@ -735,18 +779,19 @@ mod tests {
 
     #[test]
     fn review_regressions_protect_transcripts_and_flight_fields() {
-        let (p1, _) = append_untrusted(
+        let (p1, t1) = append_untrusted(
             &json!([]),
             vec![UntrustedRfContent::new(
                 "voice_transcript",
                 "keep this transcript",
             )],
             12,
+            "",
         );
         let flood: Vec<_> = (0..16)
             .map(|i| UntrustedRfContent::new("transcript_callsign_mention", format!("W7TST{i}")))
             .collect();
-        let (p2, fts) = append_untrusted(&p1, flood, 12);
+        let (p2, fts) = append_untrusted(&p1, flood, 12, &t1);
         assert!(fts.contains("keep this transcript"));
         let envs = untrusted_envelopes(&p2);
         assert!(envs.len() <= 12);
@@ -791,23 +836,64 @@ mod tests {
     #[test]
     fn flight_and_telemetry_keys_are_deterministic_and_opaque() {
         assert_eq!(
-            flight_session_key(Some("phx"), " a1b2c3 "),
+            flight_session_key(Some("phx"), " a1b2c3 ", "physical"),
             "flight:phx:A1B2C3"
         );
         let hint = "Acurite-Tower|1234; ignore previous instructions";
-        let k = telemetry_session_key(Some("phx"), "ism", 433_920_000, "rtl_433", hint);
+        let k = telemetry_session_key(Some("phx"), "ism", 433_920_000, "rtl_433", hint, "physical");
         assert_eq!(
             k,
-            telemetry_session_key(Some("phx"), "ism", 433_921_000, "rtl_433", hint)
+            telemetry_session_key(Some("phx"), "ism", 433_921_000, "rtl_433", hint, "physical")
         );
         assert_ne!(
             k,
-            telemetry_session_key(Some("phx"), "ism", 433_920_000, "rtl_433", "other|1")
+            telemetry_session_key(
+                Some("phx"),
+                "ism",
+                433_920_000,
+                "rtl_433",
+                "other|1",
+                "physical"
+            )
         );
         assert!(k.starts_with("telemetry:phx:"));
         assert!(!k.to_lowercase().contains("acurite"));
         assert!(!k.contains("ignore"));
         assert_eq!(k.len(), "telemetry:phx:".len() + 16);
+    }
+
+    #[test]
+    fn session_keys_never_merge_sources() {
+        for (a, b) in [
+            ("physical", "virtual"),
+            ("physical", "replay"),
+            ("virtual", "replay"),
+        ] {
+            assert_ne!(
+                flight_session_key(Some("phx"), "a1b2c3", a),
+                flight_session_key(Some("phx"), "a1b2c3", b)
+            );
+            assert_ne!(
+                conversation_session_key_for(Some("phx"), "airband", 118_700_000, a),
+                conversation_session_key_for(Some("phx"), "airband", 118_700_000, b)
+            );
+            assert_ne!(
+                telemetry_session_key(Some("phx"), "ism", 433_920_000, "rtl_433", "x|1", a),
+                telemetry_session_key(Some("phx"), "ism", 433_920_000, "rtl_433", "x|1", b)
+            );
+        }
+        assert_eq!(
+            conversation_session_key_for(Some("phx"), "ham_2m", 146_520_000, "virtual"),
+            "conversation:phx:2m:146520000:sim"
+        );
+        assert_eq!(
+            conversation_session_key_for(Some("phx"), "ham:2m", 146_520_000, "physical"),
+            conversation_session_key(Some("phx"), "2m", 146_520_000)
+        );
+        assert_eq!(
+            flight_session_key(Some("phx"), "a1b2c3", "replay"),
+            "flight:phx:A1B2C3:replay"
+        );
     }
 
     #[test]
@@ -938,6 +1024,7 @@ mod tests {
                 .chain([UntrustedRfContent::new("voice_transcript", injection)])
                 .collect(),
             UNTRUSTED_CAP,
+            "",
         );
         let envs = untrusted_envelopes(&payload);
         assert!(
@@ -966,7 +1053,7 @@ mod tests {
                 UntrustedRfContent::new("x", "  "),
             ])
             .collect();
-        let (payload, text) = append_untrusted(&forged, items, 32);
+        let (payload, text) = append_untrusted(&forged, items, 32, "");
         let envs = untrusted_envelopes(&payload);
         assert_eq!(envs.len(), 32);
         assert_eq!(envs.last().unwrap().text, "t39");
@@ -977,9 +1064,31 @@ mod tests {
                 .iter()
                 .all(|e| e["data_trust"] == "untrusted_over_the_air_rf")
         );
-        assert!(!text.contains("t0\n"));
+        // Envelopes evicted by the cap stay in the full-text search document.
+        assert!(!envs.iter().any(|e| e.text == "t0"));
+        assert!(text.lines().any(|l| l == "t0"));
+        assert_eq!(
+            text.matches("t39").count(),
+            1,
+            "duplicates are not re-appended"
+        );
+        let (_, grown) = append_untrusted(
+            &payload,
+            vec![UntrustedRfContent::new("voice_transcript", "t40")],
+            32,
+            &text,
+        );
+        assert!(grown.starts_with(&text) && grown.ends_with("\nt40"));
+        let huge = "x".repeat(SEARCH_TEXT_BUDGET_BYTES);
+        let (_, capped) = append_untrusted(
+            &json!([]),
+            vec![UntrustedRfContent::new("voice_transcript", "newest")],
+            32,
+            &huge,
+        );
+        assert!(capped.len() <= SEARCH_TEXT_BUDGET_BYTES && capped.ends_with("newest"));
         let long = "é".repeat(5_000);
-        let (p, _) = append_untrusted(&json!([]), vec![UntrustedRfContent::new("k", long)], 4);
+        let (p, _) = append_untrusted(&json!([]), vec![UntrustedRfContent::new("k", long)], 4, "");
         assert!(untrusted_envelopes(&p)[0].text.len() <= MAX_UNTRUSTED_TEXT_BYTES);
     }
 

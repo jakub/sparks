@@ -568,6 +568,32 @@ async fn full_pipeline_against_postgres() {
     assert!(kinds.contains(&"adsb_anomaly"), "{kinds:?}");
     assert!(kinds.contains(&"voice"), "{kinds:?}");
     assert!(kinds.contains(&"capture"), "{kinds:?}");
+    // Physical orbit evidence is held for a bounded 90 days, and the airband context clip that
+    // supports it inherits the same hold instead of expiring under ordinary retention.
+    for o in bundle_take["observations"].as_array().unwrap() {
+        assert_eq!(o["source"], "physical", "{o}");
+        assert_eq!(o["policy_class"], "evidence_hold", "{o}");
+        let until = chrono::DateTime::parse_from_rfc3339(o["retain_until"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(
+            (until - (now + chrono::Duration::days(90)))
+                .num_hours()
+                .abs()
+                <= 1,
+            "{o}"
+        );
+    }
+    let voice_row: Value = bundle_take["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["kind"] == "voice")
+        .unwrap()
+        .clone();
+    assert_eq!(voice_row["metadata"]["mode"], "am");
+    assert_eq!(voice_row["metadata"]["asr_status"], "transcribed");
+    assert_eq!(voice_row["metadata"]["asr_filtered"], true);
 
     let dir: Value = http
         .get(format!("{base}/api/v1/directory"))
@@ -897,9 +923,14 @@ async fn full_pipeline_against_postgres() {
         .map(|o| o["kind"].as_str().unwrap())
         .collect();
     assert!(
-        ep_obs.contains(&"adsb_anomaly") && ep_obs.contains(&"voice"),
-        "{ep_obs:?}"
+        ep_obs.contains(&"adsb_anomaly")
+            && ep_obs.contains(&"voice")
+            && ep_obs.contains(&"capture"),
+        "episode detail carries the uploaded capture for inline spectrograms: {ep_obs:?}"
     );
+    assert_eq!(ep["observations_total"], ep_obs.len());
+    assert_eq!(ep["track_points_total"], ep_points.len());
+    assert_eq!(ep["sighting"]["source"], "physical");
     assert_eq!(ep["judgments"][0]["emitter_name"], "PHX PD Air 1");
     let missing = http
         .get(format!("{base}/api/v1/sightings/{}", Uuid::now_v7()))
@@ -1020,6 +1051,7 @@ fn adsb_point(
         gs_kt: Some(70.0),
         squawk: Some("1200".into()),
         on_ground: false,
+        source: "physical".into(),
     }
 }
 
@@ -1067,29 +1099,29 @@ async fn sightings_lifecycle_against_postgres() {
         rows.push(obs.to_row());
     }
     let s1 = storage
-        .record_voice_sighting(&rows[0], 3_000, "NFM", "2m calling", false)
+        .record_voice_sighting(&rows[0], 3_000, "NFM", "2m calling")
         .await
         .unwrap();
     let s2 = storage
-        .record_voice_sighting(&rows[1], 2_000, "NFM", "2m calling", false)
+        .record_voice_sighting(&rows[1], 2_000, "NFM", "2m calling")
         .await
         .unwrap();
     assert_eq!(s1, s2, "turns within 5 min and 5 kHz raster stitch");
     assert_eq!(
         storage
-            .record_voice_sighting(&rows[1], 2_000, "NFM", "", false)
+            .record_voice_sighting(&rows[1], 2_000, "NFM", "")
             .await
             .unwrap(),
         s1,
         "replayed turn is idempotent"
     );
     let s3 = storage
-        .record_voice_sighting(&rows[2], 1_000, "NFM", "2m calling", false)
+        .record_voice_sighting(&rows[2], 1_000, "NFM", "2m calling")
         .await
         .unwrap();
     assert_ne!(s1, s3, "7 min of silence splits the conversation");
     let s4 = storage
-        .record_voice_sighting(&rows[3], 1_000, "NFM", "", false)
+        .record_voice_sighting(&rows[3], 1_000, "NFM", "")
         .await
         .unwrap();
     assert_ne!(s4, s3);
@@ -1143,9 +1175,10 @@ async fn sightings_lifecycle_against_postgres() {
     // receiver_id filtering isolates sightings & observations cleanly.
     let mut sim_obs = voice_obs(now - min(1), 146_550_000, Some("sim call"), 25.0);
     sim_obs.receiver_id = Some("phx-sim-01".into());
+    sim_obs.source = "virtual".into();
     assert!(storage.insert_observation(&sim_obs).await.unwrap());
     let s_sim = storage
-        .record_voice_sighting(&sim_obs.to_row(), 2_000, "NFM", "sim calling", true)
+        .record_voice_sighting(&sim_obs.to_row(), 2_000, "NFM", "sim calling")
         .await
         .unwrap();
     assert_ne!(s_sim, s4);
@@ -1276,6 +1309,7 @@ async fn sightings_lifecycle_against_postgres() {
             Some("phx"),
             None,
             &coarse,
+            "physical",
         )
         .await
         .unwrap();
@@ -1289,7 +1323,8 @@ async fn sightings_lifecycle_against_postgres() {
         storage
             .record_triage_sighting_iq(&cap.to_row(), &iq)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         tr
     );
     let td = storage.get_sighting_detail(tr).await.unwrap().unwrap();
@@ -1361,6 +1396,7 @@ async fn sightings_lifecycle_against_postgres() {
             None,
             Some(bundle),
             &coarse,
+            "physical",
         )
         .await
         .unwrap();
@@ -1430,13 +1466,18 @@ async fn sightings_lifecycle_against_postgres() {
     late.band = "airband".into();
     late.reflex_bundle_id = Some(bundle);
     storage.insert_observation(&late).await.unwrap();
-    let late_sighting = storage
+    let (late_sighting, late_episode) = storage
         .record_triage_sighting_iq(&late.to_row(), &iq)
         .await
         .unwrap();
+    assert_eq!(late_episode, Some(ep));
     let ed = storage.get_sighting_detail(ep).await.unwrap().unwrap();
     assert!(ed.child_sightings.iter().any(|c| c.id == late_sighting));
     assert_eq!(ed.sighting.summary["linked_captures"], 2);
+    assert!(
+        ed.observations.iter().any(|o| o.id == late_capture),
+        "uploaded capture becomes a member of its parent episode"
+    );
 
     pool.close().await;
     sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
@@ -1499,6 +1540,7 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         occ_pct: (0..96)
             .map(|i| if hot_bin == Some(i) { 70 } else { 0 })
             .collect(),
+        source: "physical".into(),
     };
     storage
         .insert_spectrum_tile(&make_tile(now - chrono::Duration::hours(2), None))
@@ -1512,6 +1554,11 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
     let immature = storage
         .baseline_diff(&sparks_core::storage::BaselineDiffQuery {
             band: Some("airband"),
+            source: Some("physical"),
+            receiver_id: None,
+            site_tag: None,
+            freq_min_hz: None,
+            freq_max_hz: None,
             recent_from: now - chrono::Duration::minutes(15),
             recent_to: now + chrono::Duration::minutes(1),
             baseline_from: now - chrono::Duration::hours(24),
@@ -1531,6 +1578,11 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
     let diff = storage
         .baseline_diff(&sparks_core::storage::BaselineDiffQuery {
             band: Some("airband"),
+            source: Some("physical"),
+            receiver_id: None,
+            site_tag: None,
+            freq_min_hz: None,
+            freq_max_hz: None,
             recent_from: now - chrono::Duration::minutes(15),
             recent_to: now + chrono::Duration::minutes(1),
             baseline_from: now - chrono::Duration::hours(24),
@@ -1601,6 +1653,7 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
             p95_db_x10: vec![-880; 8],
             max_db_x10: vec![-850; 8],
             occ_pct: vec![0; 8],
+            source: "physical".into(),
         })
         .await
         .unwrap();
@@ -1636,6 +1689,7 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
             p95_db_x10: vec![-880; 8],
             max_db_x10: vec![-850; 8],
             occ_pct: vec![0; 8],
+            source: "physical".into(),
         })
         .await;
     assert!(
@@ -1754,6 +1808,3374 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         bundle_links, 1,
         "dropping newer expired weeks must NOT wipe reflex_bundle_members for an older held week"
     );
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+fn connect_fleet(
+    fleet: &FleetState,
+    receivers: Vec<pb::ReceiverCapabilities>,
+) -> mpsc::Receiver<pb::ControlCommand> {
+    let (tx, rx) = mpsc::channel(256);
+    let statuses = receivers
+        .iter()
+        .map(|r| pb::ReceiverStatus {
+            receiver_id: r.receiver_id.clone(),
+            receiver_generation: 1,
+            center_freq_hz: 119_000_000,
+            sample_rate_hz: 2_400_000,
+            settled: true,
+            ..Default::default()
+        })
+        .collect();
+    fleet.connect_node(
+        &pb::ReceiverSnapshot {
+            node_id: "node-src".into(),
+            site_tag: "phx".into(),
+            receivers,
+            statuses,
+            ..Default::default()
+        },
+        tx,
+    );
+    rx
+}
+
+fn rx_caps(id: &str, is_virtual: bool) -> pb::ReceiverCapabilities {
+    pb::ReceiverCapabilities {
+        receiver_id: id.into(),
+        node_id: "node-src".into(),
+        site_tag: "phx".into(),
+        lat: 33.45,
+        lon: -112.07,
+        freq_min_hz: 24_000_000,
+        freq_max_hz: 1_766_000_000,
+        usable_bw_hz: 2_000_000,
+        supported_bands: vec!["airband".into(), "2m".into(), "adsb".into()],
+        is_virtual,
+        ..Default::default()
+    }
+}
+
+fn test_state(storage: &Storage, webhooks: WebhookDispatcher, asr: AsrClient) -> AppState {
+    AppState::new(
+        storage.clone(),
+        Arc::new(FleetState::new(BandPolicy::default_rx_only())),
+        OrbitDetector::new(OrbitConfig::default()),
+        webhooks,
+        asr,
+        CoreConfig {
+            public_url: "http://127.0.0.1:8080".into(),
+            mcp_token: None,
+            node_token: None,
+            web_dir: std::env::temp_dir().join("sparks-no-web"),
+        },
+    )
+}
+
+fn adsb_frame(receiver: &str, ts_ms: i64, callsign: &str) -> pb::TelemetryItem {
+    pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::AdsbFrame(pb::AdsbFrameEvent {
+            event_id: Uuid::now_v7().to_string(),
+            ts_unix_ms: ts_ms,
+            receiver_id: receiver.into(),
+            site_tag: "phx".into(),
+            icao_hex: "C0FFEE".into(),
+            callsign: callsign.into(),
+            lat: 33.45,
+            lon: -112.07,
+            alt_baro_ft: Some(3_000),
+            track_deg: Some(90.0),
+            gs_kt: Some(120.0),
+            squawk: "1200".into(),
+            on_ground: false,
+            snr_db: Some(12.0),
+        })),
+    }
+}
+
+fn voice_item(
+    receiver: &str,
+    band: &str,
+    freq_hz: u64,
+    start_ms: i64,
+    transcript: &str,
+) -> (Uuid, pb::TelemetryItem) {
+    let id = Uuid::now_v7();
+    let pcm: Vec<u8> = (0..8_000i32)
+        .flat_map(|i| (((i % 40) as i16 - 20) * 300).to_le_bytes())
+        .collect();
+    (
+        id,
+        pb::TelemetryItem {
+            item: Some(pb::telemetry_item::Item::VoiceClip(pb::VoiceClipEvent {
+                event_id: id.to_string(),
+                start_unix_ms: start_ms,
+                end_unix_ms: start_ms + 3_000,
+                receiver_id: receiver.into(),
+                site_tag: "phx".into(),
+                band: band.into(),
+                freq_hz,
+                bw_hz: 8_330,
+                mode: pb::DemodMode::Am as i32,
+                snr_db: 15.0,
+                gain_db: 29.7,
+                audio_format: "pcm_s16le_16k".into(),
+                audio_bytes: pcm,
+                label: "test".into(),
+                precomputed_transcript: transcript.into(),
+                ..Default::default()
+            })),
+        },
+    )
+}
+
+async fn obs_by_id(storage: &Storage, id: Uuid) -> sparks_core::storage::ObservationRow {
+    let ts = storage
+        .locate_observation(id)
+        .await
+        .unwrap()
+        .expect("observation exists");
+    storage.get_observation(ts, id).await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_provenance_triggers_and_http_filters_against_postgres() {
+    use sparks_core::ingest::Ingestor;
+    use sparks_core::storage::{SightingQuery, StorageError, TakeQuery};
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let now = Utc::now();
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .run_once(now)
+        .await
+        .unwrap();
+
+    // Migration 0004 is idempotent and backfills legacy rows that predate provenance.
+    let mut legacy = sparks_core::storage::NewObservation::new(Uuid::now_v7(), now, "voice");
+    legacy.receiver_id = Some("phx-sim-01".into());
+    storage.insert_observation(&legacy).await.unwrap();
+    let mut legacy_corpus = sparks_core::storage::NewObservation::new(Uuid::now_v7(), now, "voice");
+    legacy_corpus.receiver_id = Some("phx-corpus-2m".into());
+    storage.insert_observation(&legacy_corpus).await.unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0004_source_provenance.sql"))
+        .execute(&pool)
+        .await
+        .expect("0004 re-applies cleanly");
+    assert_eq!(obs_by_id(&storage, legacy.id).await.source, "virtual");
+    assert_eq!(obs_by_id(&storage, legacy_corpus.id).await.source, "replay");
+    let bad = sqlx::query("UPDATE observations SET source = 'bogus' WHERE id = $1")
+        .bind(legacy.id)
+        .execute(&pool)
+        .await;
+    assert!(
+        bad.is_err(),
+        "source CHECK constraint rejects unknown classes"
+    );
+
+    let (sink_url, mut sink_rx) = webhook_sink().await;
+    let webhooks = WebhookDispatcher::from_json(Some(
+        &json!({ "local-sink": { "url": sink_url, "secret": SINK_SECRET } }).to_string(),
+    ))
+    .unwrap();
+    let state = test_state(&storage, webhooks, AsrClient::new(None));
+    let _cmds = connect_fleet(
+        &state.fleet,
+        vec![rx_caps("v4", false), rx_caps("roof-stub", true)],
+    );
+    let ingest = Ingestor::new(state.clone());
+
+    // Physical-only (default) trigger must ignore simulated orbits; an explicit virtual one fires.
+    let phys_trigger = sparks_core::storage::TriggerRecord {
+        id: Uuid::now_v7(),
+        name: "phys orbit".into(),
+        kind: "adsb_orbit".into(),
+        filter: json!({}),
+        webhook_target: "local-sink".into(),
+        reflex_capture: false,
+        enabled: true,
+        created_at: now,
+        sources: sparks_core::storage::default_trigger_sources(),
+    };
+    storage.insert_trigger(&phys_trigger).await.unwrap();
+    let virt_trigger = sparks_core::storage::TriggerRecord {
+        id: Uuid::now_v7(),
+        name: "sim orbit".into(),
+        sources: vec!["virtual".into()],
+        ..phys_trigger.clone()
+    };
+    storage.insert_trigger(&virt_trigger).await.unwrap();
+    assert!(matches!(
+        storage
+            .insert_trigger(&sparks_core::storage::TriggerRecord {
+                id: Uuid::now_v7(),
+                sources: vec!["bogus".into()],
+                ..phys_trigger.clone()
+            })
+            .await,
+        Err(StorageError::Invalid(_))
+    ));
+
+    let start_ms = now.timestamp_millis() - 290_000;
+    for item in orbit_frames(start_ms, 290) {
+        let mut item = item;
+        if let Some(pb::telemetry_item::Item::AdsbFrame(f)) = &mut item.item {
+            f.receiver_id = "roof-stub".into();
+        }
+        ingest.process_item(item).await.unwrap();
+    }
+    let (_, body) = tokio::time::timeout(Duration::from_secs(10), sink_rx.recv())
+        .await
+        .expect("virtual-sourced trigger delivered")
+        .unwrap();
+    let hook: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(hook["trigger"]["id"], virt_trigger.id.to_string());
+    assert_eq!(hook["source"], "virtual");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1_500), sink_rx.recv())
+            .await
+            .is_err(),
+        "physical-only trigger must not page on a simulated orbit"
+    );
+    let sim_anomaly = storage
+        .query_take(&TakeQuery {
+            kind: Some("adsb_anomaly".into()),
+            source: Some("virtual".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sim_anomaly.len(), 1);
+    assert_eq!(
+        sim_anomaly[0].policy_class, "standard",
+        "no evidence_hold for sims"
+    );
+    assert_eq!(sim_anomaly[0].retain_until, None);
+
+    // Same ICAO heard by physical, virtual and an unknown simulated receiver: never one sighting.
+    let t0 = now.timestamp_millis() - 60_000;
+    ingest
+        .process_item(adsb_frame("v4", t0, "REAL1"))
+        .await
+        .unwrap();
+    ingest
+        .process_item(adsb_frame("v4", t0 + 1_000, "REAL1"))
+        .await
+        .unwrap();
+    ingest
+        .process_item(adsb_frame("roof-stub", t0, "SIM1"))
+        .await
+        .unwrap();
+    ingest
+        .process_item(adsb_frame("phx-sim-77", t0 + 500, "SIM2"))
+        .await
+        .unwrap();
+    let flights = storage
+        .query_sightings(&SightingQuery {
+            kind: Some("flight".into()),
+            q: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let coffee: Vec<_> = flights
+        .iter()
+        .filter(|f| f.summary["icao_hex"] == "C0FFEE")
+        .collect();
+    assert_eq!(
+        coffee.len(),
+        2,
+        "physical and virtual flights stay separate"
+    );
+    let phys_flight = coffee.iter().find(|f| f.source == "physical").unwrap();
+    assert_eq!(phys_flight.summary["point_count"], 2);
+    let detail = storage
+        .get_sighting_detail(phys_flight.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.track_points.len(), 2);
+    assert_eq!(detail.track_points_total, 2);
+    assert!(detail.track_points.iter().all(|p| p.source == "physical"));
+    let virt_only = storage
+        .query_sightings(&SightingQuery {
+            kind: Some("flight".into()),
+            source: Some("virtual".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(virt_only.iter().all(|s| s.source == "virtual"));
+    assert!(
+        storage
+            .query_sightings(&SightingQuery {
+                source: Some("bogus".into()),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    let phys_points = storage
+        .adsb_points(
+            now - chrono::Duration::minutes(5),
+            now,
+            Some("physical"),
+            1_000,
+        )
+        .await
+        .unwrap();
+    assert!(phys_points.iter().all(|p| p.receiver_id == "v4"));
+    assert_eq!(phys_points.len(), 2);
+
+    // Bands canonicalize at ingest and in queries; demod modes are short names.
+    let (voice_id, item) = voice_item(
+        "v4",
+        "ham_2m",
+        146_520_000,
+        now.timestamp_millis() - 30_000,
+        "W7ARA monitoring [INAUDIBLE]",
+    );
+    ingest.process_item(item).await.unwrap();
+    let voice = obs_by_id(&storage, voice_id).await;
+    assert_eq!(voice.band, "2m");
+    assert_eq!(voice.source, "physical");
+    assert_eq!(voice.payload["mode"], "am");
+    assert_eq!(voice.payload["asr_status"], "transcribed");
+    assert_eq!(voice.untrusted_rf_text.as_deref(), Some("W7ARA monitoring"));
+    for band in ["ham:2m", "ham_2m", "2m"] {
+        let hits = storage
+            .query_take(&TakeQuery {
+                band: Some(band.into()),
+                kind: Some("voice".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "band filter {band}");
+    }
+    let conv = storage
+        .query_sightings(&SightingQuery {
+            kind: Some("conversation".into()),
+            band: Some("ham:2m".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(conv.len(), 1);
+    assert_eq!(conv[0].summary["mode"], "am");
+    let (silent_id, item) = voice_item(
+        "v4",
+        "airband",
+        118_700_000,
+        now.timestamp_millis() - 20_000,
+        "",
+    );
+    ingest.process_item(item).await.unwrap();
+    assert_eq!(
+        obs_by_id(&storage, silent_id).await.payload["asr_status"],
+        "disabled"
+    );
+
+    // Directory verification ignores simulated traffic without burning the throttle slot that
+    // the next physical packet needs, and announces fresh verifications over SSE.
+    storage
+        .directory_upsert(
+            &sparks_core::storage::DirectoryProfileInput {
+                name: "ism:433".into(),
+                site_tag: Some("PHX".into()),
+                description: String::new(),
+                channels: vec![sparks_core::storage::DirectoryChannelInput {
+                    freq_hz: 433_920_000,
+                    bw_hz: 250_000,
+                    mode: "raw_iq".into(),
+                    label: "ISM".into(),
+                    source_uri: None,
+                }],
+            },
+            "it",
+        )
+        .await
+        .unwrap();
+    let mut events = state.subscribe();
+    ingest
+        .process_item(pb::TelemetryItem {
+            item: Some(pb::telemetry_item::Item::DecodedPacket(
+                pb::DecodedPacketEvent {
+                    event_id: Uuid::now_v7().to_string(),
+                    ts_unix_ms: now.timestamp_millis() - 11_000,
+                    receiver_id: "roof-stub".into(),
+                    site_tag: "phx".into(),
+                    kind: "ism".into(),
+                    decoder: "rtl_433".into(),
+                    freq_hz: 433_920_000,
+                    snr_db: 30.0,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let ism_verified = |storage: Storage| async move {
+        storage
+            .directory_get("ism:433")
+            .await
+            .unwrap()
+            .unwrap()
+            .channels[0]
+            .verified_at
+    };
+    assert!(
+        ism_verified(storage.clone()).await.is_none(),
+        "virtual packets never verify"
+    );
+
+    // kind=packet spans every decoded packet kind.
+    for kind in ["ism", "weather_station", "rds"] {
+        ingest
+            .process_item(pb::TelemetryItem {
+                item: Some(pb::telemetry_item::Item::DecodedPacket(
+                    pb::DecodedPacketEvent {
+                        event_id: Uuid::now_v7().to_string(),
+                        ts_unix_ms: now.timestamp_millis() - 10_000,
+                        receiver_id: "v4".into(),
+                        site_tag: "phx".into(),
+                        kind: kind.into(),
+                        decoder: "rtl_433".into(),
+                        band: "ism_433".into(),
+                        freq_hz: 433_920_000,
+                        untrusted_text: format!("{kind} payload"),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+    }
+    let packets = storage
+        .query_take(&TakeQuery {
+            kind: Some("packet".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(packets.len(), 4);
+    assert!(packets.iter().all(|p| p.band == "ism433"));
+    assert!(
+        ism_verified(storage.clone()).await.is_some(),
+        "physical packet verified the channel"
+    );
+    let mut saw_verify = false;
+    while let Ok(ev) = events.try_recv() {
+        if let sparks_core::state::StreamEvent::FleetChanged { reason, .. } = ev {
+            saw_verify |= reason == "directory_verified";
+        }
+    }
+    assert!(saw_verify, "directory verification emits fleet_changed");
+
+    // HTTP: ?source= filters, invalid values are 400, and callsigns are enveloped.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = sparks_core::http_api::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::new();
+    let tracks: Value = http
+        .get(format!("http://{addr}/api/v1/adsb/tracks?source=physical"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let aircraft = tracks["aircraft"].as_array().unwrap();
+    assert_eq!(aircraft.len(), 1, "{tracks}");
+    assert_eq!(aircraft[0]["source"], "physical");
+    assert!(aircraft[0].get("callsign").is_none());
+    assert_eq!(aircraft[0]["untrusted_rf_content"][0]["text"], "REAL1");
+    assert!(
+        tracks["untrusted_notice"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted")
+    );
+    let all: Value = http
+        .get(format!("http://{addr}/api/v1/adsb/tracks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        all["aircraft"].as_array().unwrap().len() >= 3,
+        "default HTTP source is all"
+    );
+    for path in [
+        "/api/v1/take?source=bogus",
+        "/api/v1/sightings?source=bogus",
+        "/api/v1/heatmap?source=bogus",
+        "/api/v1/baseline-diff?source=bogus",
+        "/api/v1/adsb/tracks?source=bogus",
+    ] {
+        let resp = http
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path}");
+    }
+    let virt_take: Value = http
+        .get(format!(
+            "http://{addr}/api/v1/take?source=virtual&kind=adsb_anomaly"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let obs = virt_take["observations"].as_array().unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0]["source"], "virtual");
+    let sightings: Value = http
+        .get(format!(
+            "http://{addr}/api/v1/sightings?source=physical&kind=flight"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        sightings["sightings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["source"] == "physical")
+    );
+
+    // Aircraft summaries back MCP v2 query_aircraft.
+    let summary = storage
+        .query_aircraft_summary(&sparks_core::storage::AircraftQuery {
+            icao_hex: Some("c0ffee".into()),
+            source: Some("physical".into()),
+            include_track: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].point_count, 2);
+    assert_eq!(summary[0].track.len(), 2);
+    assert_eq!(summary[0].untrusted_rf_content[0].text, "REAL1");
+    assert!(!summary[0].orbiting);
+    let orbiting = storage
+        .query_aircraft_summary(&sparks_core::storage::AircraftQuery {
+            source: Some("virtual".into()),
+            orbiting: Some(true),
+            from: Some(now - chrono::Duration::minutes(10)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(orbiting.len(), 1);
+    assert_eq!(orbiting[0].icao_hex, "a1b2c3");
+    let by_callsign = storage
+        .query_aircraft_summary(&sparks_core::storage::AircraftQuery {
+            callsign: Some("sim2".into()),
+            near: Some((33.45, -112.07, 5.0)),
+            max_alt_ft: Some(5_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_callsign.len(), 1);
+    assert_eq!(by_callsign[0].source, "virtual");
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+async fn flaky_whisper(transcript: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let app = axum::Router::new().route(
+        "/inference",
+        axum::routing::post(move || {
+            let c = c.clone();
+            async move {
+                use axum::response::IntoResponse;
+                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "loading model")
+                        .into_response();
+                }
+                axum::Json(json!({
+                    "text": transcript,
+                    "segments": [{ "text": transcript, "no_speech_prob": 0.05, "compression_ratio": 1.2 }]
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), calls)
+}
+
+async fn grpc_client(state: &AppState) -> NodeControlClient<tonic::transport::Channel> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let svc = NodeControlService::new(state.clone()).into_server();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap()
+    });
+    NodeControlClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap()
+}
+
+fn artifact(capture_id: &str, name: &str, data: &[u8], metadata: Value) -> pb::ArtifactChunk {
+    pb::ArtifactChunk {
+        capture_id: capture_id.into(),
+        receiver_id: "v4".into(),
+        site_tag: "phx".into(),
+        artifact_name: name.into(),
+        content_type: "application/octet-stream".into(),
+        chunk_index: 0,
+        is_last: true,
+        data: data.to_vec(),
+        metadata_json: metadata.to_string(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_asr_reflex_bundles_and_persisted_captures_against_postgres() {
+    use sparks_core::ingest::{Ingestor, spawn_asr_workers};
+    use std::sync::atomic::Ordering;
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let now = Utc::now();
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .run_once(now)
+        .await
+        .unwrap();
+
+    let (sink_url, mut sink_rx) = webhook_sink().await;
+    let webhooks = WebhookDispatcher::from_json(Some(
+        &json!({ "local-sink": { "url": sink_url, "secret": SINK_SECRET } }).to_string(),
+    ))
+    .unwrap();
+    let (asr_url, asr_calls) = flaky_whisper("Phoenix tower, mayday mayday, engine failure").await;
+    let state = test_state(&storage, webhooks, AsrClient::new(Some(asr_url)));
+    let mut cmds = connect_fleet(&state.fleet, vec![rx_caps("v4", false)]);
+    assert_eq!(spawn_asr_workers(&state, 2).len(), 2);
+    let keyword = sparks_core::storage::TriggerRecord {
+        id: Uuid::now_v7(),
+        name: "mayday".into(),
+        kind: "keyword".into(),
+        filter: json!({ "keywords": ["mayday"], "band": "airband" }),
+        webhook_target: "local-sink".into(),
+        reflex_capture: true,
+        enabled: true,
+        created_at: now,
+        sources: sparks_core::storage::default_trigger_sources(),
+    };
+    storage.insert_trigger(&keyword).await.unwrap();
+
+    // The ack never waits on Whisper: the clip is committed `pending` with its audio.
+    let start_ms = now.timestamp_millis() - 15_000;
+    let (voice_id, item) = voice_item("v4", "airband", 119_200_000, start_ms, "");
+    let ingest = Ingestor::new(state.clone());
+    let began = std::time::Instant::now();
+    let ack = ingest
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-src".into(),
+            batch_seq: 1,
+            items: vec![item],
+        })
+        .await;
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "ingest stalled on ASR"
+    );
+    assert_eq!(ack.committed_event_ids, vec![voice_id.to_string()]);
+    let pending = obs_by_id(&storage, voice_id).await;
+    if pending.payload["asr_status"] != "transcribed" {
+        assert_eq!(pending.payload["asr_status"], "pending");
+        assert!(pending.untrusted_rf_text.is_none());
+    }
+    assert!(pending.evidence_keys["audio.wav"].is_string());
+
+    // Worker retries the 503 (2 s backoff), then writes the transcript everywhere.
+    let mut done = pending;
+    for _ in 0..60 {
+        done = obs_by_id(&storage, voice_id).await;
+        if done.payload["asr_status"] == "transcribed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        done.payload["asr_status"], "transcribed",
+        "{}",
+        done.payload
+    );
+    assert_eq!(asr_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(done.payload["asr_attempts"], 2);
+    assert_eq!(done.payload["asr_filtered"], false);
+    assert_eq!(done.payload["mode"], "am");
+    assert!(
+        done.untrusted_rf_text
+            .as_deref()
+            .unwrap()
+            .contains("mayday")
+    );
+    let conv = storage
+        .query_sightings(&sparks_core::storage::SightingQuery {
+            kind: Some("conversation".into()),
+            q: Some("mayday".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        conv.len(),
+        1,
+        "late transcript reaches the conversation search doc"
+    );
+    assert_eq!(conv[0].summary["has_transcripts"], true);
+
+    // Keyword reflex: bundle minted before the webhook, trigger clip linked, rewind ends after it.
+    let (_, body) = tokio::time::timeout(Duration::from_secs(10), sink_rx.recv())
+        .await
+        .expect("keyword webhook")
+        .unwrap();
+    let hook: Value = serde_json::from_slice(&body).unwrap();
+    let bundle: Uuid = hook["reflex_bundle_id"]
+        .as_str()
+        .expect("bundle in webhook")
+        .parse()
+        .unwrap();
+    let capture = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), cmds.recv())
+            .await
+            .expect("reflex capture command")
+            .unwrap();
+        if let Some(pb::control_command::Payload::CaptureRequest(c)) = cmd.payload {
+            break c;
+        }
+    };
+    assert_eq!(capture.reflex_bundle_id, bundle.to_string());
+    assert_eq!(capture.freq_hz, 119_200_000);
+    assert_eq!(
+        capture.t1_unix_ms,
+        start_ms + 3_000 + 2_000,
+        "rewind covers the trigger clip"
+    );
+    assert!(capture.t0_unix_ms < start_ms);
+    let (members,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM reflex_bundle_members WHERE bundle_id = $1 AND observation_id = $2 AND role = 'trigger'",
+    )
+    .bind(bundle)
+    .bind(voice_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(members, 1);
+    let capture_uuid: Uuid = capture.capture_id.parse().unwrap();
+    let grant = storage
+        .get_capture_request(capture_uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grant.status, "pending");
+    assert_eq!(grant.reflex_bundle_id, Some(bundle));
+    assert_eq!(grant.t0.timestamp_millis(), capture.t0_unix_ms);
+
+    // A Core restart loses the in-memory grant; the upload still lands via capture_requests,
+    // is stamped at the signal time, and marks the request complete.
+    let restarted = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let mut client = grpc_client(&restarted).await;
+    let receipt = client
+        .upload_artifact(tokio_stream::iter(vec![artifact(
+            &capture.capture_id,
+            "spectrogram.png",
+            b"\x89PNGreflex",
+            json!({}),
+        )]))
+        .await
+        .expect("persisted grant accepted after restart")
+        .into_inner();
+    assert!(
+        receipt.blob_key.contains(
+            &chrono::DateTime::from_timestamp_millis(capture.t0_unix_ms)
+                .unwrap()
+                .format("obs/%Y-%m-%d/")
+                .to_string()
+        )
+    );
+    let cap_obs = obs_by_id(&storage, capture_uuid).await;
+    assert_eq!(cap_obs.ts.timestamp_millis(), capture.t0_unix_ms);
+    assert_eq!(cap_obs.source, "physical");
+    assert_eq!(cap_obs.policy_class, "evidence_hold");
+    let hold = cap_obs.retain_until.expect("bounded reflex hold");
+    assert!(hold > now + chrono::Duration::days(89) && hold < now + chrono::Duration::days(91));
+    assert_eq!(
+        storage
+            .get_capture_request(capture_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "complete"
+    );
+    // Bundle hold promotion reaches the triggering clip.
+    let promoted = obs_by_id(&storage, voice_id).await;
+    assert_eq!(promoted.policy_class, "evidence_hold");
+    assert_eq!(promoted.retain_until, cap_obs.retain_until);
+
+    // Multi-artifact captures merge their descriptors instead of keeping only the first.
+    let mcp_capture = tool(
+        &state,
+        "capture",
+        json!({"freq_hz": 119_250_000, "include_iq": true, "seconds_ago": 20, "duration_secs": 10}),
+    )
+    .await;
+    assert_eq!(mcp_capture["status"], "requested");
+    let cid = mcp_capture["capture_id"].as_str().unwrap().to_string();
+    let cid_uuid: Uuid = cid.parse().unwrap();
+    // The stock node puts features under node_metadata; get_capture must surface them, and a
+    // capture with one of two requested artifacts is still in flight.
+    client
+        .upload_artifact(tokio_stream::iter(vec![artifact(
+            &cid,
+            "spectrogram.png",
+            b"\x89PNGiq",
+            json!({"partial_coverage": false, "features": {"modulation_hint": "AM", "peak_snr_db": 21.5, "label": "W7EVIL"}}),
+        )]))
+        .await
+        .unwrap();
+    let half = tool(&state, "get_capture", json!({"capture_id": cid})).await;
+    assert_eq!(half["status"], "pending", "{half}");
+    assert_eq!(half["lifecycle"], "accepted");
+    assert_eq!(half["features"]["modulation_hint"], "AM", "{half}");
+    assert_eq!(half["features"]["peak_snr_db"], 21.5);
+    assert!(!half.to_string().contains("W7EVIL"));
+    assert!(half["evidence_urls"]["spectrogram.png"].is_string());
+    let first_ts = obs_by_id(&storage, cid_uuid).await.ts;
+    client
+        .upload_artifact(tokio_stream::iter(vec![artifact(
+            &cid,
+            "iq.cu8",
+            b"IQIQIQIQ",
+            json!({"partial_coverage": true}),
+        )]))
+        .await
+        .unwrap();
+    let multi = obs_by_id(&storage, cid_uuid).await;
+    assert_eq!(
+        multi.ts, first_ts,
+        "every artifact lands on one observation row"
+    );
+    assert!(
+        multi.payload["artifacts"]["spectrogram.png"]["bytes"].is_number(),
+        "{}",
+        multi.payload
+    );
+    assert_eq!(multi.payload["artifacts"]["iq.cu8"]["bytes"], 8);
+    assert!(
+        multi.evidence_keys["iq.cu8"].is_string()
+            && multi.evidence_keys["spectrogram.png"].is_string()
+    );
+    assert_eq!(multi.policy_class, "standard");
+    assert_eq!(
+        storage
+            .get_capture_request(cid_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "partial",
+        "the last requested artifact completes the capture, flagged partial by its coverage"
+    );
+    // A re-upload with full coverage upgrades partial; nothing downgrades complete afterwards.
+    for partial in [false, true] {
+        client
+            .upload_artifact(tokio_stream::iter(vec![artifact(
+                &cid,
+                "iq.cu8",
+                b"IQIQIQIQ",
+                json!({"partial_coverage": partial}),
+            )]))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_capture_request(cid_uuid)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "complete"
+        );
+    }
+
+    // A node rejection marks the request failed and revokes the persisted grant.
+    let failed = tool(&state, "capture", json!({"freq_hz": 119_300_000})).await;
+    let failed_id: Uuid = failed["capture_id"].as_str().unwrap().parse().unwrap();
+    let cmd_id = loop {
+        let cmd = tokio::time::timeout(Duration::from_secs(5), cmds.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(pb::control_command::Payload::CaptureRequest(c)) = &cmd.payload
+            && c.capture_id == failed_id.to_string()
+        {
+            break cmd.command_id;
+        }
+    };
+    let outcome = state
+        .fleet
+        .apply_command_result(
+            "node-src",
+            &pb::CommandResult {
+                command_id: cmd_id,
+                accepted: false,
+                error: "ring evicted".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.capture_id, failed_id.to_string());
+    assert!(
+        storage
+            .fail_capture_request(failed_id, &outcome.error)
+            .await
+            .unwrap()
+    );
+    let row = storage
+        .get_capture_request(failed_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.status.as_str(), row.error.as_deref()),
+        ("failed", Some("ring evicted"))
+    );
+    let denied = client
+        .upload_artifact(tokio_stream::iter(vec![artifact(
+            &failed_id.to_string(),
+            "spectrogram.png",
+            b"x",
+            json!({}),
+        )]))
+        .await;
+    assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
+    assert!(
+        !storage
+            .fail_capture_request(capture_uuid, "late")
+            .await
+            .unwrap(),
+        "complete stays complete"
+    );
+
+    // Backfill re-enqueues clips that were still pending when Core stopped, hours later, but
+    // only once their conversation membership has committed.
+    let mut orphan = sparks_core::storage::NewObservation::new(
+        Uuid::now_v7(),
+        now - chrono::Duration::hours(3),
+        "voice",
+    );
+    orphan.band = "airband".into();
+    orphan.freq_hz = Some(118_100_000);
+    orphan.payload = json!({ "asr_status": "pending" });
+    storage.insert_observation(&orphan).await.unwrap();
+    let before_member = storage
+        .pending_asr_observations(sparks_core::ingest::ASR_BACKFILL_MAX_AGE, 9, 100)
+        .await
+        .unwrap();
+    assert!(
+        !before_member.iter().any(|(_, id)| *id == orphan.id),
+        "a clip with no conversation yet is not eligible"
+    );
+    storage
+        .record_voice_sighting(&orphan.to_row(), 1_000, "am", "")
+        .await
+        .unwrap();
+    let mut stale_err = sparks_core::storage::NewObservation::new(
+        Uuid::now_v7(),
+        now - chrono::Duration::minutes(3),
+        "voice",
+    );
+    stale_err.payload = json!({ "asr_status": "error", "asr_retryable": true, "asr_attempts": 9 });
+    storage.insert_observation(&stale_err).await.unwrap();
+    let pending = storage
+        .pending_asr_observations(sparks_core::ingest::ASR_BACKFILL_MAX_AGE, 9, 100)
+        .await
+        .unwrap();
+    assert!(pending.iter().any(|(_, id)| *id == orphan.id));
+    assert!(
+        !pending.iter().any(|(_, id)| *id == stale_err.id),
+        "attempt budget spent"
+    );
+    assert!(sparks_core::ingest::backfill_pending_asr(&state).await >= 1);
+    let mut orphan_row = obs_by_id(&storage, orphan.id).await;
+    for _ in 0..40 {
+        orphan_row = obs_by_id(&storage, orphan.id).await;
+        if orphan_row.payload["asr_status"] != "pending" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(orphan_row.payload["asr_status"], "error");
+    assert_eq!(orphan_row.payload["asr_error"], "audio blob missing");
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_holds_storage_reads_and_watch_races_against_postgres() {
+    use sparks_core::storage::{
+        ChannelActivityQuery, EmitterRemoval, EmitterUpdate, NewObservation, SightingQuery,
+        StorageError, TriggerUpdate,
+    };
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let now = Utc::now();
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .run_once(now)
+        .await
+        .unwrap();
+    let min = chrono::Duration::minutes;
+    let days = chrono::Duration::days;
+
+    // Bundle members inherit the bundle's bounded hold; longer holds and virtual rows are untouched.
+    let bundle = Uuid::now_v7();
+    let mut anomaly = NewObservation::new(Uuid::now_v7(), now, "adsb_anomaly");
+    anomaly.policy_class = "evidence_hold".into();
+    anomaly.retain_until = Some(now + days(90));
+    anomaly.reflex_bundle_id = Some(bundle);
+    let context = NewObservation::new(Uuid::now_v7(), now - min(2), "voice");
+    let mut longer = NewObservation::new(Uuid::now_v7(), now - min(3), "voice");
+    longer.policy_class = "evidence_hold".into();
+    longer.retain_until = Some(now + days(200));
+    let mut sim = NewObservation::new(Uuid::now_v7(), now - min(1), "voice");
+    sim.source = "virtual".into();
+    for o in [&anomaly, &context, &longer, &sim] {
+        storage.insert_observation(o).await.unwrap();
+    }
+    storage
+        .add_bundle_members(
+            bundle,
+            &[
+                (anomaly.ts, anomaly.id, "trigger"),
+                (context.ts, context.id, "airband_context"),
+                (longer.ts, longer.id, "airband_context"),
+                (sim.ts, sim.id, "airband_context"),
+            ],
+        )
+        .await
+        .unwrap();
+    let ctx_row = obs_by_id(&storage, context.id).await;
+    assert_eq!(ctx_row.policy_class, "evidence_hold");
+    assert_eq!(
+        ctx_row.retain_until.map(|t| t.timestamp_millis()),
+        anomaly.retain_until.map(|t| t.timestamp_millis())
+    );
+    assert_eq!(
+        obs_by_id(&storage, longer.id)
+            .await
+            .retain_until
+            .map(|t| t.timestamp_millis()),
+        longer.retain_until.map(|t| t.timestamp_millis()),
+        "GREATEST never shortens an existing hold"
+    );
+    assert_eq!(obs_by_id(&storage, sim.id).await.policy_class, "standard");
+
+    // attach_artifact merges per-artifact descriptors on conflict.
+    let cap_id = Uuid::now_v7();
+    for (name, bytes) in [("spectrogram.png", 10), ("iq.cu8", 20)] {
+        let mut cap = NewObservation::new(cap_id, now - min(4), "capture");
+        cap.payload = json!({ "artifacts": { name: { "bytes": bytes } } });
+        cap.evidence_keys
+            .insert(name.into(), format!("obs/x/{cap_id}/{name}"));
+        storage.attach_artifact(&cap).await.unwrap();
+    }
+    let cap = obs_by_id(&storage, cap_id).await;
+    assert_eq!(cap.payload["artifacts"]["spectrogram.png"]["bytes"], 10);
+    assert_eq!(cap.payload["artifacts"]["iq.cu8"]["bytes"], 20);
+    assert_eq!(cap.evidence_keys.as_object().unwrap().len(), 2);
+
+    // Detail returns the newest 200 turns with true totals; judgments newest-first.
+    let base = now - min(30);
+    let mut ids = Vec::new();
+    let mut conversation = None;
+    for i in 0..205 {
+        let mut o = voice_obs(base + chrono::Duration::seconds(i), 146_520_000, None, 9.0);
+        o.payload = json!({ "mode": "nfm" });
+        storage.insert_observation(&o).await.unwrap();
+        conversation = Some(
+            storage
+                .record_voice_sighting(&o.to_row(), 500, "nfm", "busy")
+                .await
+                .unwrap(),
+        );
+        ids.push(o.id);
+    }
+    let conversation = conversation.unwrap();
+    for (rationale, emitter) in [
+        (
+            "first guess",
+            json!({"name": "Club repeater", "kind": "repeater"}),
+        ),
+        (
+            "revised",
+            json!({"name": "W7ARA", "kind": "repeater", "site_tag": "PHX"}),
+        ),
+    ] {
+        let e: sparks_core::storage::EmitterRef = serde_json::from_value(emitter).unwrap();
+        storage
+            .record_judgment(&sparks_core::storage::JudgmentInput {
+                observation_ids: vec![*ids.last().unwrap()],
+                emitter: e,
+                origin: "human".into(),
+                confidence: 0.7,
+                rationale: rationale.into(),
+                supersedes_judgment_id: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let detail = storage
+        .get_sighting_detail(conversation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.observations_total, 205);
+    assert_eq!(detail.observations.len(), 200);
+    assert_eq!(detail.observations.last().unwrap().id, *ids.last().unwrap());
+    assert_eq!(detail.observations.first().unwrap().id, ids[5]);
+    assert_eq!(detail.judgments[0].rationale, "revised");
+    let view = sparks_core::views::sighting_detail_view(detail, Utc::now(), "");
+    assert_eq!(view.observations_total, 205);
+
+    // Emitter and judgment reads/writes for MCP v2.
+    let emitters = storage
+        .list_emitters(Some("w7"), None, Some("phx"), 10)
+        .await
+        .unwrap();
+    assert_eq!(emitters.len(), 1);
+    assert_eq!(emitters[0].judgment_count, 1);
+    let all = storage
+        .list_emitters(None, Some("REPEATER"), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    let (club, w7) = (
+        all.iter().find(|e| e.name == "Club repeater").unwrap().id,
+        emitters[0].id,
+    );
+    let renamed = storage
+        .update_emitter(
+            club,
+            &EmitterUpdate {
+                notes: Some("same machine as W7ARA".into()),
+                site_tag: Some(Some("phx".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.site_tag.as_deref(), Some("phx"));
+    assert!(matches!(
+        storage.delete_or_merge_emitter(club, None).await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(
+        storage
+            .delete_or_merge_emitter(club, Some(w7))
+            .await
+            .unwrap(),
+        EmitterRemoval::Merged {
+            into: w7,
+            judgments_moved: 1
+        }
+    );
+    let js = storage.query_judgments(Some(w7), None, 10).await.unwrap();
+    assert_eq!(js.len(), 2);
+    assert!(js[0].created_at >= js[1].created_at);
+    assert_eq!(
+        storage
+            .query_judgments(None, Some(*ids.last().unwrap()), 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        storage.delete_or_merge_emitter(club, None).await.unwrap(),
+        EmitterRemoval::NotFound
+    );
+
+    // Trigger lifecycle.
+    let trig = sparks_core::storage::TriggerRecord {
+        id: Uuid::now_v7(),
+        name: "t".into(),
+        kind: "keyword".into(),
+        filter: json!({"keywords": ["mayday"]}),
+        webhook_target: "local-sink".into(),
+        reflex_capture: false,
+        enabled: true,
+        created_at: now,
+        sources: sparks_core::storage::default_trigger_sources(),
+    };
+    storage.insert_trigger(&trig).await.unwrap();
+    let updated = storage
+        .update_trigger(
+            trig.id,
+            &TriggerUpdate {
+                name: Some("mayday watch".into()),
+                sources: Some(vec!["physical".into(), "Virtual".into(), "physical".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.sources, vec!["physical", "virtual"]);
+    assert_eq!(updated.filter, trig.filter);
+    assert!(storage.set_trigger_enabled(trig.id, false).await.unwrap());
+    assert!(storage.list_triggers(true).await.unwrap().is_empty());
+    assert!(storage.delete_trigger(trig.id).await.unwrap());
+    assert!(storage.get_trigger(trig.id).await.unwrap().is_none());
+
+    // Channel activity and directory gap hunting over stored PSD tiles.
+    storage
+        .directory_upsert(
+            &sparks_core::storage::DirectoryProfileInput {
+                name: "ham:phx_2m".into(),
+                site_tag: Some("PHX".into()),
+                description: String::new(),
+                channels: vec![sparks_core::storage::DirectoryChannelInput {
+                    freq_hz: 146_940_000,
+                    bw_hz: 25_000,
+                    mode: "nfm".into(),
+                    label: "W7ARA".into(),
+                    source_uri: None,
+                }],
+            },
+            "it",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .directory_search(None, Some("phx"), None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "site_tag matches case-insensitively"
+    );
+    for k in 0..3 {
+        storage
+            .insert_spectrum_tile(&sparks_core::storage::SpectrumTile {
+                ts: now - min(10) + chrono::Duration::seconds(k * 5),
+                receiver_id: "v4".into(),
+                site_tag: "PHX".into(),
+                band: "2m".into(),
+                center_freq_hz: 147_000_000,
+                bin_width_hz: 12_500,
+                observed_secs: 5,
+                gain_db: 32.8,
+                p50_db_x10: vec![-900; 192],
+                p95_db_x10: (0..192)
+                    .map(|i| if i == 129 || i == 90 { -400 } else { -880 })
+                    .collect(),
+                max_db_x10: vec![-350; 192],
+                occ_pct: (0..192)
+                    .map(|i| if i == 129 || i == 90 { 70 } else { 0 })
+                    .collect(),
+                source: "physical".into(),
+            })
+            .await
+            .unwrap();
+    }
+    let activity_q = ChannelActivityQuery {
+        band: Some("ham:2m".into()),
+        source: Some("physical".into()),
+        site_tag: Some("phx".into()),
+        from: Some(now - min(30)),
+        ..Default::default()
+    };
+    let active = storage.query_channel_activity(&activity_q).await.unwrap();
+    let freqs: Vec<i64> = active.iter().map(|a| a.freq_hz).collect();
+    assert_eq!(freqs.len(), 2, "{freqs:?}");
+    assert!(freqs.contains(&147_425_000) && freqs.contains(&146_937_500));
+    assert_eq!(active[0].tiles, 3);
+    assert!((active[0].snr_db - 50.0).abs() < 0.01);
+    let unlisted = storage
+        .directory_unlisted_active(&activity_q, 5_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        unlisted.iter().map(|a| a.freq_hz).collect::<Vec<_>>(),
+        vec![147_425_000]
+    );
+    assert!(
+        storage
+            .query_channel_activity(&ChannelActivityQuery {
+                source: Some("virtual".into()),
+                from: Some(now - min(30)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A racing plan refresh can never resurrect a watch stopped in Postgres.
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let w = sparks_core::scheduler::Watch {
+        id: Uuid::now_v7(),
+        name: "race".into(),
+        priority: sparks_core::scheduler::Priority::P2,
+        status: sparks_core::scheduler::WatchStatus::Active,
+        spec: sparks_core::scheduler::WatchSpec {
+            kind: sparks_core::scheduler::WatchKind::Pinned,
+            band: Some("airband".into()),
+            profile: None,
+            site_tag: None,
+            targets: vec![],
+            on_contention: Default::default(),
+        },
+        created_at: now,
+    };
+    let empty =
+        sparks_core::scheduler::CoveragePlan::empty(sparks_core::scheduler::PlanStatus::Degraded);
+    storage
+        .insert_watch(&sparks_core::state::watch_to_record(&w, &empty))
+        .await
+        .unwrap();
+    state.fleet.restore_watch(w.clone());
+    let mut stopped = sparks_core::state::watch_to_record(&w, &empty);
+    stopped.status = "stopped".into();
+    storage.update_watch(&stopped).await.unwrap();
+    state.persist_watch_plan(w.id).await;
+    assert_eq!(
+        storage.get_watch(w.id).await.unwrap().unwrap().status,
+        "stopped"
+    );
+    assert!(
+        !storage
+            .update_watch_plan_if_active(w.id, &json!({}))
+            .await
+            .unwrap()
+    );
+
+    // Bounded holds expire; unexpired holds keep their partition; stale sightings close and
+    // orphaned old sightings are pruned.
+    let maint = PartitionMaintainer::new(
+        &storage,
+        RetentionPolicy {
+            spectrum_days: 30,
+            observation_days: 90,
+            adsb_days: 14,
+        },
+    );
+    let (old_a, old_b) = (now - days(120), now - days(140));
+    maint.ensure_partitions(old_a).await.unwrap();
+    maint.ensure_partitions(old_b).await.unwrap();
+    let mut expired = voice_obs(old_a, 146_520_000, Some("old"), 9.0);
+    expired.policy_class = "evidence_hold".into();
+    expired.retain_until = Some(now - days(1));
+    storage.insert_observation(&expired).await.unwrap();
+    let old_conv = storage
+        .record_voice_sighting(&expired.to_row(), 500, "nfm", "old")
+        .await
+        .unwrap();
+    let mut kept = voice_obs(old_b, 146_520_000, None, 9.0);
+    kept.policy_class = "evidence_hold".into();
+    kept.retain_until = Some(now + days(30));
+    storage.insert_observation(&kept).await.unwrap();
+    let old_flight = storage
+        .record_flight_sighting(&adsb_point(old_a, 33.4, 1_000))
+        .await
+        .unwrap();
+    let stale = voice_obs(now - min(40), 146_550_000, None, 9.0);
+    storage.insert_observation(&stale).await.unwrap();
+    let stale_conv = storage
+        .record_voice_sighting(&stale.to_row(), 500, "nfm", "stale")
+        .await
+        .unwrap();
+    let report = maint.run_once(now).await.unwrap();
+    let part = |ts: chrono::DateTime<Utc>| {
+        sparks_core::storage::partition_name(
+            "observations",
+            sparks_core::storage::PartitionCadence::Weekly.floor(ts.date_naive()),
+        )
+    };
+    assert!(
+        report.detached.contains(&part(old_a)),
+        "{:?}",
+        report.detached
+    );
+    assert!(!report.detached.contains(&part(old_b)));
+    assert!(
+        storage
+            .locate_observation(expired.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(storage.locate_observation(kept.id).await.unwrap().is_some());
+    assert!(report.sightings.closed >= 1);
+    assert!(report.sightings.pruned >= 2);
+    let (status,): (String,) = sqlx::query_as("SELECT status FROM sightings WHERE id = $1")
+        .bind(stale_conv)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "closed");
+    for gone in [old_conv, old_flight] {
+        assert!(storage.get_sighting_detail(gone).await.unwrap().is_none());
+    }
+    assert!(
+        storage
+            .query_sightings(&SightingQuery {
+                kind: Some("conversation".into()),
+                status: Some("active".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.id != stale_conv)
+    );
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+async fn tool_err(state: &AppState, name: &str, args: Value) -> Value {
+    let resp = handle_rpc(
+        state,
+        rpc("tools/call", json!({ "name": name, "arguments": args })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resp["result"]["isError"], true,
+        "{name} should fail: {resp}"
+    );
+    resp["result"]["structuredContent"].clone()
+}
+
+async fn sighting_count(pool: &PgPool, kind: &str) -> i64 {
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM sightings WHERE kind = $1")
+        .bind(kind)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    n
+}
+
+fn ids_of(rows: &Value) -> Vec<String> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn psd_tile(
+    ts: chrono::DateTime<Utc>,
+    receiver: &str,
+    source: &str,
+    hot_bins: &[usize],
+) -> sparks_core::storage::SpectrumTile {
+    sparks_core::storage::SpectrumTile {
+        ts,
+        receiver_id: receiver.into(),
+        site_tag: "PHX".into(),
+        band: "2m".into(),
+        center_freq_hz: 147_000_000,
+        bin_width_hz: 25_000,
+        observed_secs: 5,
+        gain_db: 29.7,
+        p50_db_x10: vec![-800; 96],
+        p95_db_x10: (0..96)
+            .map(|i| if hot_bins.contains(&i) { -400 } else { -790 })
+            .collect(),
+        max_db_x10: (0..96)
+            .map(|i| if hot_bins.contains(&i) { -380 } else { -780 })
+            .collect(),
+        occ_pct: (0..96)
+            .map(|i| if hot_bins.contains(&i) { 80 } else { 0 })
+            .collect(),
+        source: source.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_v2_agentic_surface_against_postgres() {
+    use sparks_core::storage::{CaptureRequestRecord, NewObservation};
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let now = Utc::now();
+    let min = chrono::Duration::minutes;
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .run_once(now)
+        .await
+        .unwrap();
+    let webhooks = WebhookDispatcher::from_json(Some(
+        &json!({ "local-sink": { "url": "http://127.0.0.1:9/s", "secret": SINK_SECRET } })
+            .to_string(),
+    ))
+    .unwrap();
+    let state = test_state(&storage, webhooks, AsrClient::new(None));
+    let mut cmds = connect_fleet(
+        &state.fleet,
+        vec![rx_caps("phx-v4-01", false), rx_caps("phx-sim-01", true)],
+    );
+
+    // Seven physical clips share one timestamp so keyset paging must break ties on id.
+    let t_same = now - min(5);
+    let mut physical_ids = Vec::new();
+    for i in 0..7i64 {
+        let mut o = NewObservation::new(Uuid::now_v7(), t_same, "voice");
+        o.band = "airband".into();
+        o.freq_hz = Some(119_100_000);
+        o.snr_db = Some(10.0 + i as f32);
+        o.receiver_id = Some("phx-v4-01".into());
+        o.site_tag = Some("PHX".into());
+        o.payload = json!({"mode": "am", "asr_status": if i % 3 == 0 { "error" } else { "transcribed" },
+                           "segments": (0..40).collect::<Vec<_>>()});
+        o.untrusted_rf_text = (i % 2 == 0).then(|| format!("tower clip {i}"));
+        o.source = "physical".into();
+        assert!(storage.insert_observation(&o).await.unwrap());
+        storage
+            .record_voice_sighting(&o.to_row(), 3_000, "am", "TWR")
+            .await
+            .unwrap();
+        physical_ids.push(o.id.to_string());
+    }
+    for i in 0..3 {
+        let mut o = NewObservation::new(Uuid::now_v7(), now - min(2 + i), "voice");
+        o.band = "airband".into();
+        o.freq_hz = Some(119_100_000);
+        o.receiver_id = Some("phx-sim-01".into());
+        o.site_tag = Some("PHX".into());
+        o.untrusted_rf_text = Some("simulated".into());
+        o.source = "virtual".into();
+        assert!(storage.insert_observation(&o).await.unwrap());
+    }
+
+    // P0: source defaults to physical, provenance counts every class, totals are real COUNT(*).
+    let first = tool(
+        &state,
+        "query_take",
+        json!({"band": "air_band", "kind": "voice", "limit": 3}),
+    )
+    .await;
+    assert_eq!(first["count"], 3, "{first}");
+    assert_eq!(first["page"]["returned"], 3);
+    assert_eq!(first["page"]["total"], 7);
+    assert_eq!(first["page"]["truncated"], true);
+    assert_eq!(first["provenance"]["source_filter"], "physical");
+    assert_eq!(first["provenance"]["physical"], 7);
+    assert_eq!(first["provenance"]["virtual"], 3);
+    assert!(
+        first["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["source"] == "physical")
+    );
+    assert!(first.get("filters").is_none(), "filters echo is opt-in");
+    assert_eq!(
+        first["observations"][0]["metadata"]["segments"]["len"], 40,
+        "summary verbosity collapses bulky arrays"
+    );
+    assert!(first["observations"][0].get("judgments").is_some());
+    assert!(first["observations"][0].get("evidence_urls").is_some());
+    assert!(
+        first["untrusted_notice"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted")
+    );
+    assert!(first["untrusted_notice"].as_str().unwrap().len() < 120);
+
+    // Keyset cursors page through same-timestamp rows without drops or repeats.
+    let mut seen = ids_of(&first["observations"]);
+    let mut cursor = first["page"]["next_cursor"].as_str().unwrap().to_string();
+    loop {
+        let next = tool(
+            &state,
+            "query_take",
+            json!({"band": "airband", "kind": "voice", "limit": 3, "cursor": cursor}),
+        )
+        .await;
+        seen.extend(ids_of(&next["observations"]));
+        match next["page"]["next_cursor"].as_str() {
+            Some(c) => cursor = c.to_string(),
+            None => {
+                assert_eq!(next["page"]["truncated"], false);
+                break;
+            }
+        }
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(seen.len(), 7, "{seen:?}");
+    assert_eq!(sorted.len(), 7);
+    let mut want = physical_ids.clone();
+    want.sort();
+    assert_eq!(sorted, want);
+    let wrong_shape = tool_err(
+        &state,
+        "query_take",
+        json!({"obs_order": "oldest", "cursor": first["page"]["next_cursor"]}),
+    )
+    .await;
+    assert_eq!(wrong_shape["field"], "cursor");
+
+    let all = tool(
+        &state,
+        "query_take",
+        json!({"source": "all", "kind": "voice"}),
+    )
+    .await;
+    assert_eq!(all["page"]["total"], 10);
+    assert_eq!(all["provenance"]["source_filter"], "all");
+    let virt = tool(&state, "query_take", json!({"source": "virtual"})).await;
+    assert_eq!(virt["page"]["total"], 3);
+    for (args, total) in [
+        (json!({"has_transcript": true}), 4),
+        (json!({"has_transcript": false}), 3),
+        (json!({"asr_status": "error"}), 3),
+        (json!({"asr_status": ["error", "transcribed"]}), 7),
+        (json!({"min_snr_db": 15}), 2),
+        (json!({"freq_hz": 119_100_500, "freq_tol_hz": 1_000}), 7),
+        (json!({"freq_hz": 121_500_000}), 0),
+        (json!({"site_tag": "phx"}), 7),
+        (json!({"q": "tower"}), 4),
+    ] {
+        let r = tool(&state, "query_take", args.clone()).await;
+        assert_eq!(r["page"]["total"], total, "{args}: {r}");
+    }
+    let oldest = tool(
+        &state,
+        "query_take",
+        json!({"obs_order": "oldest", "source": "all"}),
+    )
+    .await;
+    let newest = tool(&state, "query_take", json!({"source": "all"})).await;
+    assert_eq!(
+        oldest["observations"][0]["ts"].as_str().unwrap()[..19],
+        t_same.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)[..19]
+    );
+    assert_ne!(
+        oldest["observations"][0]["id"],
+        newest["observations"][0]["id"]
+    );
+    let ids_only = tool(&state, "query_take", json!({"verbosity": "ids"})).await;
+    assert!(ids_only["observations"][0].get("metadata").is_none());
+    let tiny = tool(&state, "query_take", json!({"max_bytes": 1024})).await;
+    assert!(tiny["count"].as_u64().unwrap() < 7, "{tiny}");
+    assert_eq!(tiny["page"]["truncated"], true);
+    assert!(tiny["page"]["next_cursor"].is_string());
+    let agg = tool(
+        &state,
+        "query_take",
+        json!({"aggregate": "receiver", "source": "all"}),
+    )
+    .await;
+    assert_eq!(agg["view"], "aggregate");
+    assert_eq!(agg["groups"].as_array().unwrap().len(), 2, "{agg}");
+    assert_eq!(agg["total"], 10);
+    assert!(agg.to_string().len() < 2_048);
+
+    // Wire format: content[0] is exactly the minified JSON (legacy clients parse it); the
+    // summary is a separate trailing text block.
+    let raw = handle_rpc(
+        &state,
+        rpc("tools/call", json!({"name": "query_take", "arguments": {}})),
+    )
+    .await
+    .unwrap();
+    let content = raw["result"]["content"].as_array().unwrap();
+    let json_text = content[0]["text"].as_str().unwrap();
+    assert!(!json_text.contains('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(json_text).unwrap(),
+        raw["result"]["structuredContent"]
+    );
+    let line = content.last().unwrap()["text"].as_str().unwrap();
+    assert!(line.contains("of 7 observations (physical)"), "{line}");
+    // Non-object arguments are a typed error, never silently replaced by defaults.
+    for bad in [json!("band=airband"), json!([1, 2]), json!(7)] {
+        let res = handle_rpc(
+            &state,
+            rpc(
+                "tools/call",
+                json!({"name": "query_take", "arguments": bad}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["result"]["isError"], true, "{res}");
+        assert_eq!(
+            res["result"]["structuredContent"]["error_code"],
+            "invalid_type"
+        );
+        assert_eq!(res["result"]["structuredContent"]["field"], "arguments");
+    }
+
+    // Structured errors.
+    let band = tool_err(&state, "query_take", json!({"band": "70centimeters"})).await;
+    assert_eq!(band["error_code"], "invalid_band");
+    let ty = tool_err(&state, "query_take", json!({"since_minutes": "60"})).await;
+    assert_eq!(ty["error_code"], "invalid_type");
+    assert_eq!(ty["retry_with"]["since_minutes"], 60);
+    let nf = tool_err(
+        &state,
+        "query_take",
+        json!({"sighting_id": Uuid::now_v7().to_string()}),
+    )
+    .await;
+    assert_eq!(nf["error_code"], "not_found");
+
+    // Sighting detail: real member totals, keyset member pages, honest track totals.
+    let convs = tool(
+        &state,
+        "query_take",
+        json!({"view": "sightings", "kind": "conversation"}),
+    )
+    .await;
+    assert_eq!(convs["count"], 1, "{convs}");
+    assert_eq!(convs["page"]["total"], 1);
+    assert_eq!(convs["provenance"]["physical"], 1);
+    let conv_id = convs["sightings"][0]["id"].as_str().unwrap().to_string();
+    let mut members = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = json!({"sighting_id": conv_id, "obs_limit": 3});
+        if let Some(c) = &cursor {
+            args["cursor"] = json!(c);
+        }
+        let d = tool(&state, "query_take", args).await;
+        assert_eq!(d["page"]["total"], 7, "{d}");
+        assert_eq!(d["sighting"]["observations_total"], 7);
+        members.extend(ids_of(&d["sighting"]["observations"]));
+        match d["page"]["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    members.sort();
+    members.dedup();
+    assert_eq!(members, want);
+
+    // ADS-B: one physical aircraft with 120 points, one simulated.
+    for i in 0..120 {
+        let p = sparks_core::storage::AdsbTrackPoint {
+            ts: now - chrono::Duration::seconds(600 - i * 5),
+            icao_hex: "abc123".into(),
+            callsign: Some("N623PD".into()),
+            receiver_id: "phx-v4-01".into(),
+            site_tag: "PHX".into(),
+            lat: 33.45 + i as f64 * 0.001,
+            lon: -112.07,
+            alt_baro_ft: Some(2_000 + i as i32),
+            track_deg: Some(90.0),
+            gs_kt: Some(80.0),
+            squawk: Some("1200".into()),
+            on_ground: false,
+            source: "physical".into(),
+        };
+        storage.insert_adsb_point(&p).await.unwrap();
+        storage.record_flight_sighting(&p).await.unwrap();
+    }
+    for i in 0..20 {
+        let p = sparks_core::storage::AdsbTrackPoint {
+            ts: now - chrono::Duration::seconds(200 - i * 5),
+            icao_hex: "def456".into(),
+            callsign: Some("SIM001".into()),
+            receiver_id: "phx-sim-01".into(),
+            site_tag: "PHX".into(),
+            lat: 33.5,
+            lon: -112.0,
+            alt_baro_ft: Some(30_000),
+            track_deg: Some(10.0),
+            gs_kt: Some(400.0),
+            squawk: Some("1200".into()),
+            on_ground: false,
+            source: "virtual".into(),
+        };
+        storage.insert_adsb_point(&p).await.unwrap();
+    }
+    let ac = tool(
+        &state,
+        "query_aircraft",
+        json!({"include_track": true, "track_max_points": 10}),
+    )
+    .await;
+    assert_eq!(ac["count"], 1, "{ac}");
+    assert_eq!(ac["provenance"]["physical"], 1);
+    assert_eq!(ac["provenance"]["virtual"], 1);
+    let a = &ac["aircraft"][0];
+    assert_eq!(a["icao_hex"], "abc123");
+    assert_eq!(a["point_count"], 120);
+    assert_eq!(a["track"].as_array().unwrap().len(), 10);
+    assert_eq!(a["track_points_fetched"], 120);
+    assert_eq!(a["untrusted_rf_content"][0]["text"], "N623PD");
+    let outside_envelope = {
+        let mut v = a.clone();
+        v.as_object_mut().unwrap().remove("untrusted_rf_content");
+        v.to_string()
+    };
+    assert!(!outside_envelope.contains("N623PD"), "{outside_envelope}");
+    let low = tool(
+        &state,
+        "query_aircraft",
+        json!({"max_alt_ft": 2_010, "source": "all"}),
+    )
+    .await;
+    assert_eq!(low["count"], 1);
+    let near = tool(&state, "query_aircraft", json!({"radius_km": 2.0})).await;
+    assert_eq!(
+        near["count"], 1,
+        "radius around the site's physical receiver"
+    );
+    let now_ac = tool(
+        &state,
+        "query_aircraft",
+        json!({"at": "now", "source": "all"}),
+    )
+    .await;
+    assert_eq!(now_ac["count"], 2);
+    let by_cs = tool(&state, "query_aircraft", json!({"callsign": "n623pd"})).await;
+    assert_eq!(by_cs["count"], 1);
+    let take_cs = tool(&state, "query_take", json!({"callsign": "N623PD"})).await;
+    assert_eq!(take_cs["count"], 0);
+    assert_eq!(take_cs["aircraft"][0]["icao_hex"], "abc123", "{take_cs}");
+    let flights = tool(
+        &state,
+        "query_take",
+        json!({"view": "sightings", "sighting_kind": "flight"}),
+    )
+    .await;
+    assert_eq!(flights["count"], 1);
+    let flight_id = flights["sightings"][0]["id"].as_str().unwrap().to_string();
+    let fd = tool(
+        &state,
+        "query_take",
+        json!({"sighting_id": flight_id, "track_max_points": 10}),
+    )
+    .await;
+    assert_eq!(fd["track"]["total"], 120, "{}", fd["track"]);
+    assert_eq!(fd["track"]["returned"], 10);
+    assert_eq!(fd["track"]["downsampled"], true);
+    assert_eq!(fd["sighting"]["track_points"].as_array().unwrap().len(), 10);
+
+    // Spectrum: physical tiles light 146.6125 (listed) and 147.4375 (unlisted); a virtual tile
+    // lights 146.0625 and must stay out of physical answers.
+    for k in 0..6 {
+        storage
+            .insert_spectrum_tile(&psd_tile(
+                now - min(5 * k + 1),
+                "phx-v4-01",
+                "physical",
+                &[32, 65],
+            ))
+            .await
+            .unwrap();
+    }
+    storage
+        .insert_spectrum_tile(&psd_tile(now - min(3), "phx-sim-01", "virtual", &[10]))
+        .await
+        .unwrap();
+    tool(
+        &state,
+        "manage_directory",
+        json!({"action": "upsert", "profile": {"name": "ham:phx-2m", "site_tag": "PHX",
+            "channels": [{"freq_hz": 146_610_000, "bw_hz": 15_000, "mode": "nfm", "label": "W7ARA"}]}}),
+    )
+    .await;
+    let act = tool(
+        &state,
+        "spectrum_activity",
+        json!({"band": "ham:2m", "site_tag": "phx"}),
+    )
+    .await;
+    let freqs: Vec<i64> = act["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["freq_hz"].as_i64().unwrap())
+        .collect();
+    assert!(
+        freqs.contains(&146_612_500) && freqs.contains(&147_437_500),
+        "{act}"
+    );
+    assert!(
+        !freqs.contains(&146_062_500),
+        "virtual tile leaked: {freqs:?}"
+    );
+    assert_eq!(act["provenance"]["physical"], 6);
+    assert_eq!(act["provenance"]["virtual"], 1);
+    let listed = act["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["freq_hz"] == 146_612_500)
+        .unwrap();
+    assert_eq!(listed["directory"]["label"], "W7ARA");
+    let other_rx = tool(
+        &state,
+        "spectrum_activity",
+        json!({"band": "2m", "receiver_id": "phx-other"}),
+    )
+    .await;
+    assert_eq!(other_rx["count"], 0);
+    let ranged = tool(
+        &state,
+        "spectrum_activity",
+        json!({"band": "2m", "freq_min_hz": 147_000_000, "freq_max_hz": 148_000_000}),
+    )
+    .await;
+    assert_eq!(ranged["count"], 1);
+    let occ = tool(
+        &state,
+        "spectrum_activity",
+        json!({"mode": "occupancy", "band": "2m", "source": "all", "limit": 200}),
+    )
+    .await;
+    let occ_freqs: Vec<i64> = occ["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["freq_hz"].as_i64().unwrap())
+        .collect();
+    assert!(occ_freqs.windows(2).all(|w| w[0] <= w[1]));
+    assert!(occ_freqs.contains(&146_062_500));
+    let diff = tool(
+        &state,
+        "spectrum_activity",
+        json!({"mode": "baseline_diff", "band": "2m", "site_tag": "PHX", "require_mature": false}),
+    )
+    .await;
+    assert_eq!(diff["view"], "baseline_diff");
+    assert_eq!(diff["source"], "physical");
+    assert!(diff["baselines"].get("physical").is_some(), "{diff}");
+    assert!(diff["baselines"].get("virtual").is_none());
+    let elsewhere = tool(
+        &state,
+        "query_take",
+        json!({"view": "baseline_diff", "band": "2m", "site_tag": "nowhere"}),
+    )
+    .await;
+    assert_eq!(
+        elsewhere["recent_tiles"], 0,
+        "site_tag is honored: {elsewhere}"
+    );
+    assert!(elsewhere["note"].is_string());
+
+    let gaps = tool(
+        &state,
+        "search_directory",
+        json!({"heard_not_listed": true, "band": "2m", "site_tag": "phx"}),
+    )
+    .await;
+    let gap_freqs: Vec<i64> = gaps["heard_not_listed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["freq_hz"].as_i64().unwrap())
+        .collect();
+    assert_eq!(gap_freqs, vec![147_437_500], "{gaps}");
+    let near_ch = tool(
+        &state,
+        "search_directory",
+        json!({"freq_hz": 146_600_000, "freq_tol_hz": 20_000, "site_tag": "phx"}),
+    )
+    .await;
+    assert_eq!(near_ch["count"], 1);
+    let far = tool(
+        &state,
+        "search_directory",
+        json!({"freq_hz": 146_600_000, "freq_tol_hz": 1_000}),
+    )
+    .await;
+    assert_eq!(far["count"], 0);
+    let verified = tool(&state, "search_directory", json!({"verified": true})).await;
+    assert_eq!(verified["count"], 0);
+
+    let triage_before = sighting_count(&pool, "triage").await;
+    let spec = handle_rpc(
+        &state,
+        rpc(
+            "tools/call",
+            json!({"name": "render_spectrogram", "arguments": {"freq_hz": 147_437_500, "span_hz": 200_000}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spec["result"]["isError"], false, "{spec}");
+    assert_eq!(spec["result"]["content"][1]["type"], "image");
+    let sc = &spec["result"]["structuredContent"];
+    assert_eq!(sc["rows"], 6);
+    assert!(sc["features"]["tiles_used"].as_u64().unwrap() >= 1);
+    assert_eq!(sc["receivers"], json!(["phx-v4-01"]));
+    assert!(
+        cmds.try_recv().is_err(),
+        "render_spectrogram never touches hardware"
+    );
+    assert_eq!(sighting_count(&pool, "triage").await, triage_before);
+
+    // Captures: ring preflight, lifecycle polling, honest triage persistence.
+    let rewind = tool(
+        &state,
+        "capture",
+        json!({"freq_hz": 119_250_000, "seconds_ago": 300}),
+    )
+    .await;
+    assert_eq!(rewind["status"], "rewind_unavailable");
+    assert_eq!(rewind["max_rewind_secs"], 30);
+    assert!(cmds.try_recv().is_err());
+    let orphan = tool(
+        &state,
+        "capture",
+        json!({"freq_hz": 400_000_000, "triage": true}),
+    )
+    .await;
+    assert_eq!(orphan["status"], "no_live_receiver");
+    assert!(orphan["triage"].get("sighting_id").is_none(), "{orphan}");
+    assert_eq!(sighting_count(&pool, "triage").await, triage_before);
+    let cap = tool(
+        &state,
+        "capture",
+        json!({"freq_hz": 119_250_000, "seconds_ago": 10, "duration_secs": 5}),
+    )
+    .await;
+    assert_eq!(cap["status"], "requested");
+    assert_eq!(cap["receiver_id"], "phx-v4-01");
+    assert_eq!(cap["poll"]["tool"], "get_capture");
+    let cid: Uuid = cap["capture_id"].as_str().unwrap().parse().unwrap();
+    let pending = tool(
+        &state,
+        "get_capture",
+        json!({"capture_id": cid.to_string()}),
+    )
+    .await;
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert!(pending["observation_id"].is_null());
+    let mut done = NewObservation::new(cid, now, "capture");
+    done.band = "airband".into();
+    done.freq_hz = Some(119_250_000);
+    done.receiver_id = Some("phx-v4-01".into());
+    done.site_tag = Some("PHX".into());
+    done.payload = json!({"capture_id": cid, "features": {"modulation_hint": "AM", "peak_snr_db": 22.5, "callsign": "W7OVERRIDE"}});
+    done.evidence_keys.insert(
+        "spectrogram.png".into(),
+        format!("obs/x/{cid}/spectrogram.png"),
+    );
+    storage.insert_observation(&done).await.unwrap();
+    storage
+        .complete_capture_request(cid, now, cid, false)
+        .await
+        .unwrap();
+    let complete = tool(
+        &state,
+        "get_capture",
+        json!({"capture_id": cid.to_string()}),
+    )
+    .await;
+    assert_eq!(complete["status"], "complete");
+    assert_eq!(complete["observation_id"], cid.to_string());
+    assert_eq!(complete["features"]["modulation_hint"], "AM");
+    assert!(!complete.to_string().contains("W7OVERRIDE"));
+    assert!(
+        complete["evidence_urls"]["spectrogram.png"]
+            .as_str()
+            .unwrap()
+            .ends_with("spectrogram.png")
+    );
+    let by_capture = tool(&state, "query_take", json!({"capture_id": cid.to_string()})).await;
+    assert_eq!(by_capture["count"], 1);
+    let stale = Uuid::now_v7();
+    storage
+        .upsert_capture_request(&CaptureRequestRecord {
+            capture_id: stale,
+            receiver_id: "phx-v4-01".into(),
+            site_tag: "PHX".into(),
+            source: "physical".into(),
+            band: "airband".into(),
+            freq_hz: 119_000_000,
+            bw_hz: 25_000,
+            t0: now - min(30),
+            t1: now - min(29),
+            include_spectrogram: true,
+            include_iq: false,
+            reflex_bundle_id: None,
+            status: "accepted".into(),
+            error: None,
+            observation_id: None,
+            created_at: now - min(30),
+            updated_at: now - min(30),
+            expires_at: now - min(10),
+        })
+        .await
+        .unwrap();
+    let timed_out = tool(
+        &state,
+        "get_capture",
+        json!({"capture_id": stale.to_string()}),
+    )
+    .await;
+    assert_eq!(timed_out["status"], "timeout");
+    assert_eq!(timed_out["lifecycle"], "accepted");
+    let missing = tool_err(
+        &state,
+        "get_capture",
+        json!({"capture_id": Uuid::now_v7().to_string()}),
+    )
+    .await;
+    assert_eq!(missing["error_code"], "not_found");
+    let res = handle_rpc(
+        &state,
+        rpc(
+            "resources/read",
+            json!({"uri": format!("sparks://captures/{cid}")}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"complete\"")
+    );
+
+    // Identity: judgments over sighting members, supersession, search and emitter management.
+    let empty_rationale = tool_err(
+        &state,
+        "record_judgment",
+        json!({"observation_ids": [physical_ids[0]], "new_emitter": {"name": "X", "kind": "atc"},
+               "confidence": 0.5, "rationale": "  "}),
+    )
+    .await;
+    assert_eq!(empty_rationale["field"], "rationale");
+    let j1 = tool(
+        &state,
+        "record_judgment",
+        json!({"sighting_ids": [conv_id], "new_emitter": {"name": "PHX TWR", "kind": "atc", "site_tag": "PHX"},
+               "confidence": 0.7, "rationale": "every clip sits on the published PHX tower frequency"}),
+    )
+    .await;
+    assert_eq!(j1["judgments"].as_array().unwrap().len(), 7);
+    let emitter_a = j1["emitter"]["id"].as_str().unwrap().to_string();
+    let first_judgment = j1["judgments"][0]["id"].as_str().unwrap().to_string();
+    let j2 = tool(
+        &state,
+        "record_judgment",
+        json!({"observation_ids": [physical_ids[0]], "new_emitter": {"name": "PHX TWR backup", "kind": "atc"},
+               "confidence": 0.9, "rationale": "revised after hearing the backup transmitter ID",
+               "supersedes_judgment_id": first_judgment}),
+    )
+    .await;
+    assert_eq!(j2["judgments"][0]["supersedes_judgment_id"], first_judgment);
+    let emitter_b = j2["emitter"]["id"].as_str().unwrap().to_string();
+    let bad_super = tool_err(
+        &state,
+        "record_judgment",
+        json!({"observation_ids": [physical_ids[0]], "emitter_id": emitter_b, "confidence": 0.5,
+               "rationale": "x", "supersedes_judgment_id": Uuid::now_v7().to_string()}),
+    )
+    .await;
+    assert_eq!(bad_super["error_code"], "not_found");
+    let found = tool(
+        &state,
+        "search_identity",
+        json!({"query": "phx twr", "site_tag": "phx"}),
+    )
+    .await;
+    assert_eq!(found["count"], 2, "{found}");
+    let by_obs = tool(
+        &state,
+        "search_identity",
+        json!({"observation_id": physical_ids[0]}),
+    )
+    .await;
+    assert_eq!(by_obs["judgments"].as_array().unwrap().len(), 2);
+    assert_eq!(by_obs["emitters"].as_array().unwrap().len(), 2);
+    let by_sighting = tool(&state, "search_identity", json!({"sighting_id": conv_id})).await;
+    assert_eq!(by_sighting["judgments"].as_array().unwrap().len(), 8);
+    let renamed = tool(
+        &state,
+        "manage_emitter",
+        json!({"action": "update", "emitter_id": emitter_a, "notes": "tower primary"}),
+    )
+    .await;
+    assert_eq!(renamed["emitter"]["notes"], "tower primary");
+    let refused = tool_err(
+        &state,
+        "manage_emitter",
+        json!({"action": "delete", "emitter_id": emitter_a}),
+    )
+    .await;
+    assert_eq!(refused["error_code"], "conflict");
+    let merged = tool(
+        &state,
+        "manage_emitter",
+        json!({"action": "merge", "emitter_id": emitter_a, "target_emitter_id": emitter_b}),
+    )
+    .await;
+    assert_eq!(merged["result"]["outcome"], "merged");
+    assert_eq!(merged["result"]["judgments_moved"], 7);
+    let gone = tool_err(&state, "search_identity", json!({"emitter_id": emitter_a})).await;
+    assert_eq!(gone["error_code"], "not_found");
+    let emitter_res = handle_rpc(
+        &state,
+        rpc(
+            "resources/read",
+            json!({"uri": format!("sparks://emitters/{emitter_b}")}),
+        ),
+    )
+    .await
+    .unwrap();
+    let emitter_doc: Value = serde_json::from_str(
+        emitter_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(emitter_doc["judgments"].as_array().unwrap().len(), 8);
+
+    // Triggers.
+    let empty = tool(&state, "list_triggers", json!({})).await;
+    assert_eq!(empty["count"], 0);
+    assert_eq!(empty["webhook_targets"], json!(["local-sink"]));
+    let reg = tool(
+        &state,
+        "manage_trigger",
+        json!({"action": "register", "name": "orbit", "kind": "adsb_orbit", "webhook_target": "local-sink"}),
+    )
+    .await;
+    let tid = reg["trigger"]["id"].as_str().unwrap().to_string();
+    assert_eq!(reg["trigger"]["sources"], json!(["physical"]));
+    let upd = tool(
+        &state,
+        "manage_trigger",
+        json!({"action": "update", "trigger_id": tid, "name": "orbit-low", "filter": {"max_alt_ft": 5_000}}),
+    )
+    .await;
+    assert_eq!(upd["trigger"]["name"], "orbit-low");
+    assert_eq!(upd["trigger"]["filter"]["max_alt_ft"], 5_000);
+    let raw_url = tool_err(
+        &state,
+        "manage_trigger",
+        json!({"action": "update", "trigger_id": tid, "webhook_target": "https://evil.example/x"}),
+    )
+    .await;
+    assert_eq!(raw_url["field"], "webhook_target");
+    let kind_change = tool_err(
+        &state,
+        "manage_trigger",
+        json!({"action": "update", "trigger_id": tid, "kind": "keyword"}),
+    )
+    .await;
+    assert_eq!(kind_change["field"], "kind");
+    tool(
+        &state,
+        "manage_trigger",
+        json!({"action": "disable", "trigger_id": tid}),
+    )
+    .await;
+    let disabled = tool(
+        &state,
+        "list_triggers",
+        json!({"enabled": false, "kind": "adsb_orbit"}),
+    )
+    .await;
+    assert_eq!(disabled["count"], 1);
+    let legacy = tool(
+        &state,
+        "register_trigger",
+        json!({"name": "kw", "kind": "keyword", "webhook_target": "local-sink", "filter": {"keywords": ["mayday"]}}),
+    )
+    .await;
+    assert!(legacy["trigger"]["id"].is_string());
+    tool(
+        &state,
+        "manage_trigger",
+        json!({"action": "delete", "trigger_id": tid}),
+    )
+    .await;
+    let after = tool_err(
+        &state,
+        "manage_trigger",
+        json!({"action": "enable", "trigger_id": tid}),
+    )
+    .await;
+    assert_eq!(after["error_code"], "not_found");
+    assert_eq!(tool(&state, "list_triggers", json!({})).await["count"], 1);
+
+    // Watches: unique names, lookup by name, stopped watches stay listable.
+    let created = tool(
+        &state,
+        "create_watch",
+        json!({"name": "Tower", "kind": "pinned", "targets": [{"freq_hz": 119_100_000}]}),
+    )
+    .await;
+    assert_eq!(created["created"], true, "{created}");
+    let watch_id = created["watch_id"].as_str().unwrap().to_string();
+    let dup = tool_err(
+        &state,
+        "create_watch",
+        json!({"name": "tower", "kind": "pinned", "targets": [{"freq_hz": 119_200_000}]}),
+    )
+    .await;
+    assert_eq!(dup["error_code"], "conflict");
+    assert_eq!(dup["existing_watch_id"], watch_id);
+    let dry = tool(
+        &state,
+        "create_watch",
+        json!({"name": "tower", "kind": "pinned", "dry_run": true, "targets": [{"freq_hz": 119_200_000}]}),
+    )
+    .await;
+    assert_eq!(dry["dry_run"], true);
+    let listed = tool(&state, "list_watches", json!({})).await;
+    assert_eq!(listed["count"], 1);
+    let w = &listed["watches"][0];
+    assert_eq!(w["receivers"][0]["receiver_id"], "phx-v4-01");
+    assert_eq!(w["receivers"][0]["is_virtual"], false);
+    assert_eq!(w["coverage"]["assigned_receivers"][0], "phx-v4-01");
+    assert_eq!(
+        w["coverage"]["assigned_receiver_details"][0]["receiver_id"],
+        "phx-v4-01"
+    );
+    assert_eq!(
+        w["coverage"]["assigned_receiver_details"][0]["is_virtual"],
+        false
+    );
+    let fleet = tool(&state, "list_receivers", json!({})).await;
+    assert_eq!(fleet["receivers"].as_array().unwrap().len(), 1);
+    assert_eq!(fleet["watches"][0]["receivers"][0]["is_virtual"], false);
+    let paused = tool(
+        &state,
+        "manage_watch",
+        json!({"action": "pause", "name": "TOWER"}),
+    )
+    .await;
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["watch_id"], watch_id);
+    assert_eq!(
+        tool(&state, "list_watches", json!({"status": "active"})).await["count"],
+        0
+    );
+    assert_eq!(
+        tool(&state, "list_watches", json!({"status": ["paused"]})).await["count"],
+        1
+    );
+    tool(
+        &state,
+        "manage_watch",
+        json!({"action": "stop", "name": "tower"}),
+    )
+    .await;
+    assert_eq!(tool(&state, "list_watches", json!({})).await["count"], 0);
+    let stopped = tool(
+        &state,
+        "list_watches",
+        json!({"status": "all", "name": "tow"}),
+    )
+    .await;
+    assert_eq!(stopped["count"], 1);
+    assert_eq!(stopped["watches"][0]["status"], "stopped");
+    let inspect = tool(
+        &state,
+        "manage_watch",
+        json!({"action": "inspect", "name": "Tower"}),
+    )
+    .await;
+    assert_eq!(inspect["watch"]["id"], watch_id);
+    let nobody = tool_err(
+        &state,
+        "manage_watch",
+        json!({"action": "inspect", "name": "ghost"}),
+    )
+    .await;
+    assert_eq!(nobody["error_code"], "not_found");
+    let watch_res = handle_rpc(
+        &state,
+        rpc(
+            "resources/read",
+            json!({"uri": format!("sparks://watches/{watch_id}")}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        watch_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Tower")
+    );
+
+    // Resources, templates and prompts over a live database.
+    let templates = handle_rpc(&state, rpc("resources/templates/list", json!({})))
+        .await
+        .unwrap();
+    assert!(
+        templates["result"]["resourceTemplates"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 4
+    );
+    let sighting_res = handle_rpc(
+        &state,
+        rpc(
+            "resources/read",
+            json!({"uri": format!("sparks://sightings/{conv_id}")}),
+        ),
+    )
+    .await
+    .unwrap();
+    let doc: Value = serde_json::from_str(
+        sighting_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(doc["page"]["total"], 7);
+    let prompts = handle_rpc(&state, rpc("prompts/list", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 5);
+    let orbit = handle_rpc(
+        &state,
+        rpc(
+            "prompts/get",
+            json!({"name": "investigate_orbit_episode", "arguments": {"sighting_id": flight_id}}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        orbit["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&flight_id)
+    );
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+fn tile_bins(
+    ts: chrono::DateTime<Utc>,
+    receiver: &str,
+    source: &str,
+    band: &str,
+    center_freq_hz: i64,
+    hot: &[(usize, i16)],
+) -> sparks_core::storage::SpectrumTile {
+    let level = |i: usize| hot.iter().find(|(b, _)| *b == i).map(|(_, occ)| *occ);
+    sparks_core::storage::SpectrumTile {
+        ts,
+        receiver_id: receiver.into(),
+        site_tag: "PHX".into(),
+        band: band.into(),
+        center_freq_hz,
+        bin_width_hz: 25_000,
+        observed_secs: 5,
+        gain_db: 29.7,
+        p50_db_x10: vec![-800; 96],
+        p95_db_x10: (0..96)
+            .map(|i| if level(i).is_some() { -400 } else { -790 })
+            .collect(),
+        max_db_x10: (0..96)
+            .map(|i| if level(i).is_some() { -380 } else { -780 })
+            .collect(),
+        occ_pct: (0..96).map(|i| level(i).unwrap_or(0)).collect(),
+        source: source.into(),
+    }
+}
+
+/// Upgrading a populated 0003 database: legacy virtual sessions get source-suffixed keys and
+/// never absorb physical frames, and members of held bundles inherit the hold before retention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_0004_upgrades_legacy_rows_against_postgres() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    let mut legacy = sqlx::migrate!("./migrations");
+    legacy.migrations = std::borrow::Cow::Owned(
+        legacy
+            .migrations
+            .iter()
+            .filter(|m| m.version <= 3)
+            .cloned()
+            .collect(),
+    );
+    legacy.run(&pool).await.expect("0001-0003 apply");
+    let now = Utc::now();
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .ensure_partitions(now)
+        .await
+        .unwrap();
+    let day_ago = now - chrono::Duration::days(1);
+    let (bundle, trigger, clip, virt_hold) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    sqlx::query(
+        "INSERT INTO observations (ts, id, kind, band, receiver_id, site_tag, reflex_bundle_id, policy_class, retain_until) VALUES \
+         ($1, $2, 'adsb_anomaly', 'adsb', 'phx-v4-01', 'phx', $3, 'evidence_hold', NULL), \
+         ($1, $4, 'voice', 'airband', 'phx-v4-01', 'phx', NULL, 'standard', NULL), \
+         ($1, $5, 'voice', 'airband', 'phx-sim-01', 'phx', NULL, 'evidence_hold', NULL)",
+    )
+    .bind(day_ago)
+    .bind(trigger)
+    .bind(bundle)
+    .bind(clip)
+    .bind(virt_hold)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reflex_bundle_members (bundle_id, observation_ts, observation_id, role) VALUES \
+         ($1, $2, $3, 'trigger'), ($1, $2, $4, 'reflex_audio')",
+    )
+    .bind(bundle)
+    .bind(day_ago)
+    .bind(trigger)
+    .bind(clip)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (virt_flight, sim_tele, replay_conv) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO sightings (id, kind, session_key, status, started_at, last_seen_at, receiver_id, site_tag, item_count, summary) VALUES \
+         ($1, 'flight', 'flight:phx:A1B2C3', 'active', $4 - interval '5 minutes', $4 - interval '1 minute', 'phx-sim-01', 'phx', 3, '{\"icao_hex\":\"A1B2C3\"}'), \
+         ($2, 'telemetry', 'telemetry:phx:abcd:sim', 'active', $4, $4, 'phx-sim-02', 'phx', 1, '{}'), \
+         ($3, 'conversation', 'conversation:phx:airband:118700000', 'active', $4, $4, 'corpus-01', 'phx', 1, '{}')",
+    )
+    .bind(virt_flight)
+    .bind(sim_tele)
+    .bind(replay_conv)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    storage
+        .migrate()
+        .await
+        .expect("0004 and 0005 apply on top of 0003");
+
+    let key_of = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, String, i32)>(
+                "SELECT session_key, source, item_count FROM sightings WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (k, src, _) = key_of(virt_flight).await;
+    assert_eq!(
+        (k.as_str(), src.as_str()),
+        ("flight:phx:A1B2C3:sim", "virtual")
+    );
+    let (k, _, _) = key_of(sim_tele).await;
+    assert_eq!(
+        k, "telemetry:phx:abcd:sim",
+        "already-suffixed keys are untouched"
+    );
+    let (k, src, _) = key_of(replay_conv).await;
+    assert_eq!(
+        (k.as_str(), src.as_str()),
+        ("conversation:phx:airband:118700000:replay", "replay")
+    );
+
+    let trig = obs_by_id(&storage, trigger).await;
+    let hold = trig
+        .retain_until
+        .expect("legacy indefinite hold is bounded");
+    assert_eq!(hold, trig.ts + chrono::Duration::days(90));
+    let ctx = obs_by_id(&storage, clip).await;
+    assert_eq!(
+        ctx.policy_class, "evidence_hold",
+        "context clip inherits the bundle hold"
+    );
+    assert_eq!(ctx.retain_until, Some(hold));
+    let v = obs_by_id(&storage, virt_hold).await;
+    assert_eq!(
+        (v.policy_class.as_str(), v.retain_until),
+        ("standard", None)
+    );
+    let report = PartitionMaintainer::new(
+        &storage,
+        RetentionPolicy {
+            spectrum_days: 14,
+            observation_days: 1,
+            adsb_days: 30,
+        },
+    )
+    .run_once(now)
+    .await
+    .unwrap();
+    assert!(
+        storage.locate_observation(clip).await.unwrap().is_some(),
+        "first retention pass after upgrade keeps held context: {report:?}"
+    );
+
+    // A physical frame for the same aircraft never grows the migrated simulated session, even
+    // for a virtual row that kept a physical-style key.
+    let point = |icao: &str| sparks_core::storage::AdsbTrackPoint {
+        ts: now,
+        icao_hex: icao.into(),
+        callsign: None,
+        receiver_id: "phx-v4-01".into(),
+        site_tag: "phx".into(),
+        lat: 33.45,
+        lon: -112.07,
+        alt_baro_ft: Some(3_000),
+        track_deg: None,
+        gs_kt: None,
+        squawk: None,
+        on_ground: false,
+        source: "physical".into(),
+    };
+    let physical = storage
+        .record_flight_sighting(&point("a1b2c3"))
+        .await
+        .unwrap();
+    assert_ne!(physical, virt_flight);
+    assert_eq!(key_of(virt_flight).await.2, 3);
+    let unsuffixed = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sightings (id, kind, session_key, status, started_at, last_seen_at, site_tag, item_count, source) \
+         VALUES ($1, 'flight', 'flight:phx:BEEF01', 'active', $2, $2, 'phx', 1, 'virtual')",
+    )
+    .bind(unsuffixed)
+    .bind(now - chrono::Duration::seconds(30))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let grown = storage
+        .record_flight_sighting(&point("beef01"))
+        .await
+        .unwrap();
+    assert_ne!(grown, unsuffixed, "stitch lookups match on source");
+    assert_eq!(key_of(unsuffixed).await.2, 1);
+
+    // An explicit sighting_id read honors an explicit source filter.
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let wrong = tool_err(
+        &state,
+        "query_take",
+        json!({"sighting_id": virt_flight.to_string(), "source": "physical"}),
+    )
+    .await;
+    assert_eq!(wrong["error_code"], "not_found");
+    assert_eq!(wrong["retry_with"]["source"], "all");
+    let ok = tool(
+        &state,
+        "query_take",
+        json!({"sighting_id": virt_flight.to_string(), "source": "virtual"}),
+    )
+    .await;
+    assert_eq!(ok["sighting"]["sighting"]["id"], virt_flight.to_string());
+    assert!(ok["track_points_total"].is_number(), "{ok}");
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wave3_review_regressions_against_postgres() {
+    use sparks_core::state::StreamEvent;
+    use sparks_core::storage::{ChannelActivityQuery, NewObservation, StorageError};
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let now = Utc::now();
+    let min = chrono::Duration::minutes;
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .run_once(now)
+        .await
+        .unwrap();
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let mut cmds = connect_fleet(&state.fleet, vec![rx_caps("phx-v4-01", false)]);
+
+    // Whole-partition drops delete exactly the dropped rows' blobs; a live row whose legacy
+    // key sits in the same day directory keeps its audio.
+    let old_ts = now - chrono::Duration::days(120);
+    let retention = PartitionMaintainer::new(
+        &storage,
+        RetentionPolicy {
+            spectrum_days: 14,
+            observation_days: 90,
+            adsb_days: 30,
+        },
+    );
+    retention.ensure_partitions(old_ts).await.unwrap();
+    let mut expired = NewObservation::new(Uuid::now_v7(), old_ts, "voice");
+    let expired_key = BlobStore::observation_key(expired.id, old_ts, "audio.wav").unwrap();
+    storage.blobs().put(&expired_key, b"expired").await.unwrap();
+    expired
+        .evidence_keys
+        .insert("audio.wav".into(), expired_key.clone());
+    storage.insert_observation(&expired).await.unwrap();
+    let mut live = NewObservation::new(Uuid::now_v7(), now - min(30), "voice");
+    let legacy_key = format!("obs/{}/{}/audio.wav", old_ts.format("%Y-%m-%d"), live.id);
+    storage
+        .blobs()
+        .put(&legacy_key, b"live-legacy")
+        .await
+        .unwrap();
+    live.evidence_keys
+        .insert("audio.wav".into(), legacy_key.clone());
+    storage.insert_observation(&live).await.unwrap();
+    let detached = retention.detach_expired(now).await.unwrap();
+    let expired_part = sparks_core::storage::partition_name(
+        "observations",
+        sparks_core::storage::PartitionCadence::Weekly.floor(old_ts.date_naive()),
+    );
+    assert!(detached.contains(&expired_part), "{detached:?}");
+    assert!(matches!(
+        storage.blobs().read(&expired_key).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert_eq!(
+        storage.blobs().read(&legacy_key).await.unwrap(),
+        b"live-legacy",
+        "a live row's legacy-dated blob survives the partition drop"
+    );
+
+    // A judgment on a member outside the newest 200 still reaches sighting detail, newest
+    // first with its supersession link, and judgments stream to SSE subscribers.
+    let mut turns = Vec::new();
+    let mut conv = Uuid::nil();
+    for i in 0..205i64 {
+        let mut o = NewObservation::new(
+            Uuid::now_v7(),
+            now - min(60) + chrono::Duration::seconds(i),
+            "voice",
+        );
+        o.band = "airband".into();
+        o.freq_hz = Some(120_900_000);
+        o.receiver_id = Some("phx-v4-01".into());
+        o.site_tag = Some("phx".into());
+        storage.insert_observation(&o).await.unwrap();
+        conv = storage
+            .record_voice_sighting(&o.to_row(), 1_000, "am", "")
+            .await
+            .unwrap();
+        turns.push(o.id);
+    }
+    let oldest = turns[0];
+    let mut events = state.subscribe();
+    let first = tool(
+        &state,
+        "record_judgment",
+        json!({"observation_ids": [oldest.to_string()], "new_emitter": {"name": "tower", "kind": "atc"},
+               "confidence": 0.6, "rationale": "freq and cadence"}),
+    )
+    .await;
+    let first_id = first["judgments"][0]["id"].as_str().unwrap().to_string();
+    let judged = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(StreamEvent::SightingUpdated {
+                sighting_id, kind, ..
+            }) = events.recv().await
+                && sighting_id == conv
+                && kind == "judgment"
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(judged.is_ok(), "record_judgment emits a sighting update");
+    let second = tool(
+        &state,
+        "record_judgment",
+        json!({"observation_ids": [oldest.to_string()], "emitter_id": first["emitter"]["id"],
+               "confidence": 0.9, "rationale": "confirmed by callsign", "supersedes_judgment_id": first_id}),
+    )
+    .await;
+    let second_id = second["judgments"][0]["id"].as_str().unwrap().to_string();
+    let detail = tool(
+        &state,
+        "query_take",
+        json!({"sighting_id": conv.to_string(), "obs_limit": 5}),
+    )
+    .await;
+    let js = detail["sighting"]["judgments"].as_array().unwrap();
+    assert_eq!(js.len(), 2, "{}", detail["sighting"]["judgments"]);
+    assert_eq!(js[0]["id"], second_id);
+    assert_eq!(js[0]["supersedes_judgment_id"], first_id);
+    let per_obs = storage.judgments_for(&[oldest]).await.unwrap();
+    let per_obs = &per_obs[&oldest];
+    assert_eq!(per_obs[0].id.to_string(), second_id, "newest first");
+    assert_eq!(
+        per_obs[0].supersedes_judgment_id.map(|u| u.to_string()),
+        Some(first_id.clone())
+    );
+
+    // Async ASR completion writes the clip and its conversation in one transaction.
+    let pending = turns[204];
+    let row = obs_by_id(&storage, pending).await;
+    let (done, merged) = storage
+        .complete_asr_observation(
+            row.ts,
+            row.id,
+            Some("cleared to land runway two six"),
+            &json!({"asr_status": "transcribed"}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.payload["asr_status"], "transcribed");
+    assert_eq!(merged, Some(conv));
+    let (conv_text, has): (String, bool) = sqlx::query_as(
+        "SELECT untrusted_rf_text, (summary->>'has_transcripts')::bool FROM sightings WHERE id = $1",
+    )
+    .bind(conv)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(conv_text.contains("cleared to land"), "{conv_text}");
+    assert!(has);
+
+    // has_transcript means a voice transcript; an RDS station name is not one.
+    let mut rds = NewObservation::new(Uuid::now_v7(), now - min(1), "rds");
+    rds.band = "fm".into();
+    rds.receiver_id = Some("phx-v4-01".into());
+    rds.untrusted_rf_text = Some("KJZZ".into());
+    storage.insert_observation(&rds).await.unwrap();
+    let with_text = tool(
+        &state,
+        "query_take",
+        json!({"has_transcript": true, "limit": 100}),
+    )
+    .await;
+    let kinds: Vec<&str> = with_text["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        !kinds.is_empty() && kinds.iter().all(|k| *k == "voice"),
+        "{kinds:?}"
+    );
+
+    // get_capture never dresses a non-capture observation up as a completed capture.
+    let not_cap = tool_err(
+        &state,
+        "get_capture",
+        json!({"capture_id": pending.to_string()}),
+    )
+    .await;
+    assert_eq!(not_cap["error_code"], "not_found");
+
+    // Physical preflight: an explicit future end is rejected, an implicit one is pulled back.
+    let future = tool_err(
+        &state,
+        "capture",
+        json!({"freq_hz": 119_250_000, "t0": (now - chrono::Duration::seconds(10)).to_rfc3339(),
+               "t1": (now + chrono::Duration::seconds(60)).to_rfc3339()}),
+    )
+    .await;
+    assert_eq!(future["field"], "t1", "{future}");
+    let long = tool(
+        &state,
+        "capture",
+        json!({"freq_hz": 119_250_000, "duration_secs": 120}),
+    )
+    .await;
+    assert_eq!(long["status"], "requested");
+    let t1: chrono::DateTime<Utc> = long["t1"].as_str().unwrap().parse().unwrap();
+    assert!(t1 <= Utc::now() + chrono::Duration::seconds(5), "{long}");
+
+    // A grant that cannot be persisted is never dispatched.
+    while cmds.try_recv().is_ok() {}
+    sqlx::raw_sql("ALTER TABLE capture_requests RENAME TO capture_requests_off")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lost = tool_err(&state, "capture", json!({"freq_hz": 119_250_000})).await;
+    assert!(lost["error_code"].is_string(), "{lost}");
+    sqlx::raw_sql("ALTER TABLE capture_requests_off RENAME TO capture_requests")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dispatched = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match cmds.recv().await {
+                Some(c)
+                    if matches!(
+                        c.payload,
+                        Some(pb::control_command::Payload::CaptureRequest(_))
+                    ) =>
+                {
+                    break true;
+                }
+                Some(_) => {}
+                None => break false,
+            }
+        }
+    })
+    .await;
+    assert!(
+        !matches!(dispatched, Ok(true)),
+        "no command without a durable grant"
+    );
+
+    // Virtual-only stacks still get coarse triage from simulated spectrum.
+    let sim_state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let _sim_cmds = connect_fleet(&sim_state.fleet, vec![rx_caps("phx-sim-01", true)]);
+    for k in 0..3 {
+        storage
+            .insert_spectrum_tile(&tile_bins(
+                now - min(k + 1),
+                "phx-sim-01",
+                "virtual",
+                "2m",
+                147_000_000,
+                &[(32, 80)],
+            ))
+            .await
+            .unwrap();
+    }
+    let raw = handle_rpc(
+        &sim_state,
+        rpc(
+            "tools/call",
+            json!({"name": "capture", "arguments": {"freq_hz": 146_612_500, "triage": true}}),
+        ),
+    )
+    .await
+    .unwrap();
+    let body = &raw["result"]["structuredContent"];
+    assert_eq!(body["status"], "no_live_receiver", "{body}");
+    assert_eq!(body["source"], "virtual");
+    assert!(body["triage"]["spectrogram"]["rows"].as_u64().unwrap() >= 3);
+    assert_eq!(raw["result"]["content"][1]["type"], "image");
+
+    // baseline_diff ranks after the frequency filter: a stronger carrier outside the range
+    // never hides the requested one at limit=1.
+    for k in 0..12 {
+        storage
+            .insert_spectrum_tile(&tile_bins(
+                now - min(120 + k),
+                "phx-v4-01",
+                "physical",
+                "bdx",
+                300_000_000,
+                &[],
+            ))
+            .await
+            .unwrap();
+    }
+    for k in 0..3 {
+        storage
+            .insert_spectrum_tile(&tile_bins(
+                now - min(k + 1),
+                "phx-v4-01",
+                "physical",
+                "bdx",
+                300_000_000,
+                &[(10, 95), (70, 40)],
+            ))
+            .await
+            .unwrap();
+    }
+    let ranged = storage
+        .baseline_diff(&sparks_core::storage::BaselineDiffQuery {
+            band: Some("bdx"),
+            source: Some("physical"),
+            receiver_id: None,
+            site_tag: None,
+            freq_min_hz: Some(300_000_000),
+            freq_max_hz: None,
+            recent_from: now - min(15),
+            recent_to: now + min(1),
+            baseline_from: now - chrono::Duration::hours(24),
+            min_delta_occ_pct: 10.0,
+            min_delta_db: 6.0,
+            min_baseline_tiles: 1,
+            require_mature: false,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ranged.anomalies.len(), 1, "{ranged:?}");
+    assert!(ranged.anomalies[0].freq_hz >= 300_000_000);
+    // Explicit windows are honored instead of being re-anchored to now.
+    let (from, to) = (now - min(200), now - min(100));
+    let windowed = tool(
+        &state,
+        "spectrum_activity",
+        json!({"mode": "baseline_diff", "require_mature": false,
+               "from": from.to_rfc3339(), "to": to.to_rfc3339()}),
+    )
+    .await;
+    let got_from: chrono::DateTime<Utc> =
+        serde_json::from_value(windowed["recent_from"].clone()).unwrap();
+    let got_to: chrono::DateTime<Utc> =
+        serde_json::from_value(windowed["recent_to"].clone()).unwrap();
+    assert_eq!(
+        (got_from.timestamp(), got_to.timestamp()),
+        (from.timestamp(), to.timestamp())
+    );
+
+    // HTTP baseline-diff with source=all keeps one baseline per source: a quiet physical
+    // baseline makes the physical carrier a new emitter even though a simulator was busy there.
+    for k in 0..61 {
+        let ts = now - min(16) - chrono::Duration::seconds(55 * k);
+        storage
+            .insert_spectrum_tile(&tile_bins(
+                ts,
+                "phx-v4-01",
+                "physical",
+                "hdx",
+                400_000_000,
+                &[],
+            ))
+            .await
+            .unwrap();
+        storage
+            .insert_spectrum_tile(&tile_bins(
+                ts,
+                "phx-sim-01",
+                "virtual",
+                "hdx",
+                400_000_000,
+                &[(20, 80)],
+            ))
+            .await
+            .unwrap();
+    }
+    for k in 0..3 {
+        storage
+            .insert_spectrum_tile(&tile_bins(
+                now - min(k + 1),
+                "phx-v4-01",
+                "physical",
+                "hdx",
+                400_000_000,
+                &[(20, 80)],
+            ))
+            .await
+            .unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = sparks_core::http_api::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http_diff: Value = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/api/v1/baseline-diff?band=hdx&source=all&recent_minutes=15&baseline_hours=1"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        http_diff["baselines"]["physical"].is_object(),
+        "{http_diff}"
+    );
+    assert!(http_diff["baselines"]["virtual"].is_object());
+    let phys = http_diff["anomalies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["source"] == "physical")
+        .unwrap_or_else(|| panic!("{http_diff}"));
+    assert_eq!(phys["status"], "new_emitter");
+
+    // Unlisted-channel search excludes listed channels before limiting.
+    for k in 0..3 {
+        storage
+            .insert_spectrum_tile(&tile_bins(
+                now - min(k + 1),
+                "phx-v4-01",
+                "physical",
+                "70cm",
+                440_000_000,
+                &[(40, 90), (60, 30)],
+            ))
+            .await
+            .unwrap();
+    }
+    tool(
+        &state,
+        "manage_directory",
+        json!({"action": "upsert", "profile": {"name": "ham:phx-70cm", "site_tag": "PHX",
+            "channels": [{"freq_hz": 439_812_500, "bw_hz": 15_000, "mode": "nfm", "label": "busy-listed"}]}}),
+    )
+    .await;
+    let unlisted = storage
+        .directory_unlisted_active(
+            &ChannelActivityQuery {
+                band: Some("70cm".into()),
+                source: Some("physical".into()),
+                from: Some(now - min(10)),
+                to: Some(now),
+                min_occ_pct: Some(10.0),
+                limit: Some(1),
+                ..Default::default()
+            },
+            5_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlisted.len(), 1);
+    assert_eq!(unlisted[0].freq_hz, 440_312_500, "{unlisted:?}");
+
+    // Aircraft: the orbit flag is scoped by site, tracks honor the summary's altitude filter,
+    // limit+1 reports truncation without a fake total, and the take's callsign side-query
+    // honors receiver_id.
+    let adsb = |icao: &str, site: &str, receiver: &str, ts, alt, cs: Option<&str>| {
+        sparks_core::storage::AdsbTrackPoint {
+            ts,
+            icao_hex: icao.into(),
+            callsign: cs.map(String::from),
+            receiver_id: receiver.into(),
+            site_tag: site.into(),
+            lat: 33.45,
+            lon: -112.07,
+            alt_baro_ft: Some(alt),
+            track_deg: None,
+            gs_kt: None,
+            squawk: None,
+            on_ground: false,
+            source: "physical".into(),
+        }
+    };
+    for (i, site) in ["phx", "tus"].into_iter().enumerate() {
+        for (j, alt) in [3_000, 9_000].into_iter().enumerate() {
+            storage
+                .insert_adsb_point(&adsb(
+                    "abc001",
+                    site,
+                    "phx-v4-01",
+                    now - min(5) + chrono::Duration::seconds((i * 10 + j) as i64),
+                    alt,
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+    }
+    storage
+        .insert_adsb_point(&adsb(
+            "abc002",
+            "phx",
+            "phx-v4-02",
+            now - min(4),
+            2_000,
+            Some("TEST1"),
+        ))
+        .await
+        .unwrap();
+    let mut orbit = NewObservation::new(Uuid::now_v7(), now - min(3), "adsb_anomaly");
+    orbit.site_tag = Some("tus".into());
+    orbit.payload = json!({"anomaly_kind": "orbit", "icao_hex": "ABC001"});
+    storage.insert_observation(&orbit).await.unwrap();
+    let by_icao = tool(
+        &state,
+        "query_aircraft",
+        json!({"icao": "abc001", "since_minutes": 30}),
+    )
+    .await;
+    let rows = by_icao["aircraft"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{by_icao}");
+    for r in rows {
+        assert_eq!(r["orbiting"], r["site_tag"] == "tus", "{r}");
+    }
+    let low = tool(
+        &state,
+        "query_aircraft",
+        json!({"icao": "abc001", "site_tag": "phx", "max_alt_ft": 4000, "include_track": true, "since_minutes": 30}),
+    )
+    .await;
+    let track = low["aircraft"][0]["track"].as_array().unwrap();
+    assert!(!track.is_empty());
+    assert!(
+        track
+            .iter()
+            .all(|p| p["alt_baro_ft"].as_i64().unwrap() <= 4_000),
+        "{low}"
+    );
+    let one = tool(
+        &state,
+        "query_aircraft",
+        json!({"limit": 1, "since_minutes": 30}),
+    )
+    .await;
+    assert_eq!(one["page"]["returned"], 1);
+    assert_eq!(one["page"]["truncated"], true);
+    assert!(one["page"]["total"].is_null());
+    let ids = tool(
+        &state,
+        "query_aircraft",
+        json!({"verbosity": "ids", "since_minutes": 30}),
+    )
+    .await;
+    assert!(ids["aircraft"][0].get("receivers").is_none(), "{ids}");
+    let other_rx = tool(
+        &state,
+        "query_take",
+        json!({"callsign": "TEST1", "receiver_id": "phx-v4-01", "since_minutes": 30}),
+    )
+    .await;
+    assert_eq!(
+        other_rx["aircraft"].as_array().unwrap().len(),
+        0,
+        "{other_rx}"
+    );
+    let right_rx = tool(
+        &state,
+        "query_take",
+        json!({"callsign": "TEST1", "receiver_id": "phx-v4-02", "since_minutes": 30}),
+    )
+    .await;
+    assert_eq!(right_rx["aircraft"].as_array().unwrap().len(), 1);
+
+    // Stopping a watch persists first: if the write fails, the fleet keeps it active and no
+    // release is dispatched, so memory and Postgres never disagree across a restart.
+    let created = tool(
+        &state,
+        "create_watch",
+        json!({"name": "atomic-stop", "kind": "pinned", "targets": [{"freq_hz": 119_200_000}]}),
+    )
+    .await;
+    let wid: Uuid = created["watch_id"].as_str().unwrap().parse().unwrap();
+    sqlx::raw_sql("ALTER TABLE watches RENAME TO watches_off")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tool_err(
+        &state,
+        "manage_watch",
+        json!({"action": "stop", "watch_id": wid.to_string()}),
+    )
+    .await;
+    sqlx::raw_sql("ALTER TABLE watches_off RENAME TO watches")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.fleet.watch(wid).unwrap().watch.status,
+        sparks_core::scheduler::WatchStatus::Active
+    );
+    let stopped = tool(
+        &state,
+        "manage_watch",
+        json!({"action": "stop", "watch_id": wid.to_string()}),
+    )
+    .await;
+    assert_eq!(stopped["status"], "stopped");
+    let (db_status,): (String,) = sqlx::query_as("SELECT status FROM watches WHERE id = $1")
+        .bind(wid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(db_status, "stopped");
 
     pool.close().await;
     sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))

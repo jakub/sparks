@@ -5,7 +5,9 @@ use crate::scheduler::{
     ContentionPolicy, Priority, TapMode, Target, Watch, WatchKind, WatchSpec, WatchStatus,
 };
 use crate::state::{AppState, watch_to_record};
-use crate::storage::{DirectoryChannelInput, DirectoryProfileInput, TriggerRecord};
+use crate::storage::{
+    DirectoryChannelInput, DirectoryProfileInput, TriggerRecord, default_trigger_sources,
+};
 
 #[derive(Debug, Default, Clone)]
 pub struct BootstrapReport {
@@ -63,14 +65,14 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
             channels: vec![
                 DirectoryChannelInput {
                     freq_hz: 146_520_000,
-                    bw_hz: 12_500,
+                    bw_hz: 25_000,
                     mode: "nfm".into(),
                     label: "2m National Calling".into(),
                     source_uri: Some("arrl:2m".into()),
                 },
                 DirectoryChannelInput {
                     freq_hz: 146_940_000,
-                    bw_hz: 12_500,
+                    bw_hz: 25_000,
                     mode: "nfm".into(),
                     label: "W7ARA Repeater".into(),
                     source_uri: Some("repeaterbook:phx".into()),
@@ -221,7 +223,7 @@ fn phoenix_default_watches() -> Vec<Watch> {
                     Target {
                         label: "2m National Calling".into(),
                         freq_hz: 146_520_000,
-                        bw_hz: 12_500,
+                        bw_hz: 25_000,
                         mode: TapMode::Nfm,
                         dynamic_energy: false,
                     },
@@ -292,6 +294,7 @@ pub async fn apply_bootstrap_profile(
                     reflex_capture: true,
                     enabled: true,
                     created_at: now,
+                    sources: default_trigger_sources(),
                 },
                 TriggerRecord {
                     id: sparks_proto::new_uuid_v7(),
@@ -302,6 +305,7 @@ pub async fn apply_bootstrap_profile(
                     reflex_capture: false,
                     enabled: true,
                     created_at: now,
+                    sources: default_trigger_sources(),
                 },
             ];
             for t in triggers {
@@ -346,5 +350,22 @@ mod tests {
         assert!(watches.iter().any(|w| w.name == "phx:live-patrol"));
         assert!(watches.iter().any(|w| w.name == "airband:kphx"));
         assert!(watches.iter().any(|w| w.name == "adsb:phx"));
+        let two_meter: Vec<u32> = watches
+            .iter()
+            .flat_map(|w| &w.spec.targets)
+            .filter(|t| (144_000_000..=148_000_000).contains(&t.freq_hz))
+            .map(|t| t.bw_hz)
+            .collect();
+        assert!(!two_meter.is_empty());
+        assert!(two_meter.iter().all(|&bw| bw == 25_000), "{two_meter:?}");
+        for p in phoenix_directory_profiles() {
+            for c in p
+                .channels
+                .iter()
+                .filter(|c| (144_000_000..=148_000_000).contains(&c.freq_hz))
+            {
+                assert_eq!(c.bw_hz, 25_000, "{}", c.label);
+            }
+        }
     }
 }

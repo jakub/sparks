@@ -12,6 +12,7 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use crate::scheduler::band_aliases;
 use crate::sightings;
 use crate::views::split_untrusted;
 
@@ -34,6 +35,170 @@ pub enum StorageError {
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+/// Where an RF record came from. Persisted on every observation, sighting, track point and tile
+/// so physical, simulated and replayed streams never merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceClass {
+    Physical,
+    Virtual,
+    Replay,
+}
+
+impl SourceClass {
+    pub const ALL: [Self; 3] = [Self::Physical, Self::Virtual, Self::Replay];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::Virtual => "virtual",
+            Self::Replay => "replay",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.as_str().eq_ignore_ascii_case(raw.trim()))
+    }
+}
+
+/// Parses a `source` read filter: `physical | virtual | replay | all`. `None` means all sources.
+pub fn source_filter(raw: Option<&str>) -> Result<Option<SourceClass>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) if s.eq_ignore_ascii_case("all") => Ok(None),
+        Some(s) => SourceClass::parse(s).map(Some).ok_or_else(|| {
+            StorageError::Invalid(format!(
+                "source '{s}' must be one of physical | virtual | replay | all"
+            ))
+        }),
+    }
+}
+
+/// Observation kinds that a `kind=packet` filter expands to.
+pub const PACKET_KINDS: &[&str] = &["packet", "ism", "rds", "weather_station"];
+
+pub const DEFAULT_EVIDENCE_HOLD_DAYS: i64 = 90;
+
+fn push_band_filter(qb: &mut QueryBuilder<'_, Postgres>, column: &str, band: Option<&str>) {
+    if let Some(aliases) = band.and_then(band_aliases) {
+        qb.push(format!(" AND {column} = ANY("))
+            .push_bind(aliases)
+            .push(")");
+    }
+}
+
+fn push_source_filter(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    column: &str,
+    source: Option<&str>,
+) -> Result<()> {
+    if let Some(src) = source_filter(source)? {
+        qb.push(format!(" AND {column} = ")).push_bind(src.as_str());
+    }
+    Ok(())
+}
+
+fn push_take_filters(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    q: &TakeQuery,
+    with_source: bool,
+) -> Result<()> {
+    push_band_filter(qb, "o.band", q.band.as_deref());
+    if with_source {
+        push_source_filter(qb, "o.source", q.source.as_deref())?;
+    }
+    if let Some(site) = q
+        .site_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        qb.push(" AND lower(o.site_tag) = lower(")
+            .push_bind(site.to_string())
+            .push(")");
+    }
+    if let Some(from) = q.from {
+        qb.push(" AND o.ts >= ").push_bind(from);
+    }
+    if let Some(to) = q.to {
+        qb.push(" AND o.ts < ").push_bind(to);
+    }
+    if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        qb.push(" AND o.rf_text_tsv @@ websearch_to_tsquery('english', ")
+            .push_bind(text.to_string())
+            .push(")");
+    }
+    if let Some(kind) = q.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        if kind.eq_ignore_ascii_case("packet") {
+            qb.push(" AND o.kind = ANY(")
+                .push_bind(
+                    PACKET_KINDS
+                        .iter()
+                        .map(|k| k.to_string())
+                        .collect::<Vec<_>>(),
+                )
+                .push(")");
+        } else {
+            qb.push(" AND o.kind = ").push_bind(kind.to_string());
+        }
+    }
+    if let Some(rx) = q.receiver_id.as_deref().filter(|r| !r.is_empty()) {
+        qb.push(" AND o.receiver_id = ").push_bind(rx.to_string());
+    }
+    if let Some(raw) = q.callsign.as_deref().filter(|c| !c.is_empty()) {
+        let callsign = sparks_proto::sanitize_adsb_callsign(raw)
+            .ok_or_else(|| StorageError::Invalid("callsign must match ^[A-Z0-9]{1,8}$".into()))?;
+        qb.push(" AND o.payload @> jsonb_build_object('callsign', ")
+            .push_bind(callsign)
+            .push("::text)");
+    }
+    if let Some(bundle) = q.reflex_bundle_id {
+        qb.push(" AND (o.reflex_bundle_id = ")
+            .push_bind(bundle)
+            .push(
+                " OR o.id IN (SELECT observation_id FROM reflex_bundle_members WHERE bundle_id = ",
+            )
+            .push_bind(bundle)
+            .push("))");
+    }
+    if let Some(watch) = q.watch_id {
+        qb.push(" AND o.watch_id = ").push_bind(watch);
+    }
+    if let Some(lo) = q.freq_min_hz {
+        qb.push(" AND o.freq_hz >= ").push_bind(lo);
+    }
+    if let Some(hi) = q.freq_max_hz {
+        qb.push(" AND o.freq_hz <= ").push_bind(hi);
+    }
+    if let Some(capture) = q.capture_id {
+        qb.push(" AND (o.id = ")
+            .push_bind(capture)
+            .push(" OR o.payload->>'capture_id' = ")
+            .push_bind(capture.to_string())
+            .push(")");
+    }
+    match q.has_transcript {
+        Some(true) => {
+            qb.push(" AND o.kind = 'voice' AND coalesce(o.untrusted_rf_text, '') <> ''");
+        }
+        Some(false) => {
+            qb.push(" AND o.kind = 'voice' AND coalesce(o.untrusted_rf_text, '') = ''");
+        }
+        None => {}
+    }
+    if let Some(statuses) = q.asr_status.as_ref().filter(|s| !s.is_empty()) {
+        qb.push(" AND o.payload->>'asr_status' = ANY(")
+            .push_bind(statuses.clone())
+            .push(")");
+    }
+    if let Some(snr) = q.min_snr_db {
+        qb.push(" AND o.snr_db >= ").push_bind(snr);
+    }
+    Ok(())
+}
 
 const MAX_KEY_LEN: usize = 512;
 const MAX_ARTIFACT_NAME_LEN: usize = 96;
@@ -80,16 +245,15 @@ impl BlobStore {
         &self.root
     }
 
+    /// Blob day directories follow the observation's partition key (`ts`) so partition
+    /// maintenance prunes exactly the blobs whose rows it drops.
     pub fn observation_key(
         observation_id: Uuid,
-        fallback_ts: DateTime<Utc>,
+        obs_ts: DateTime<Utc>,
         artifact: &str,
     ) -> Result<String> {
         let artifact = sanitize_artifact_name(artifact)?;
-        let day = sparks_proto::uuidv7_timestamp(observation_id)
-            .filter(|_| observation_id.get_version_num() == 7)
-            .unwrap_or(fallback_ts)
-            .format("%Y-%m-%d");
+        let day = obs_ts.format("%Y-%m-%d");
         Ok(format!("obs/{day}/{observation_id}/{artifact}"))
     }
 
@@ -155,18 +319,6 @@ impl BlobStore {
             return Err(StorageError::NotFound(key.into()));
         }
         Ok((file, meta.len()))
-    }
-
-    pub async fn remove_observation_day(&self, day: NaiveDate) -> Result<()> {
-        let dir = self
-            .root
-            .join("obs")
-            .join(day.format("%Y-%m-%d").to_string());
-        match tokio::fs::remove_dir_all(&dir).await {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err.into()),
-        }
     }
 
     pub async fn remove_key(&self, key: &str) -> Result<()> {
@@ -307,6 +459,7 @@ pub struct NewObservation {
     pub evidence_keys: BTreeMap<String, String>,
     pub policy_class: String,
     pub retain_until: Option<DateTime<Utc>>,
+    pub source: String,
 }
 
 impl NewObservation {
@@ -330,6 +483,7 @@ impl NewObservation {
             evidence_keys: BTreeMap::new(),
             policy_class: "standard".into(),
             retain_until: None,
+            source: SourceClass::Physical.as_str().into(),
         }
     }
 
@@ -353,6 +507,7 @@ impl NewObservation {
             evidence_keys: serde_json::to_value(&self.evidence_keys).unwrap_or_default(),
             policy_class: self.policy_class.clone(),
             retain_until: self.retain_until,
+            source: self.source.clone(),
         }
     }
 }
@@ -377,11 +532,12 @@ pub struct ObservationRow {
     pub evidence_keys: Value,
     pub policy_class: String,
     pub retain_until: Option<DateTime<Utc>>,
+    pub source: String,
 }
 
 const OBSERVATION_COLUMNS: &str = "ts, id, kind, band, freq_hz, bw_hz, snr_db, gain_db, adc_clip_pct, \
      receiver_id, site_tag, watch_id, reflex_bundle_id, payload, untrusted_rf_text, evidence_keys, \
-     policy_class, retain_until";
+     policy_class, retain_until, source";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TakeQuery {
@@ -397,6 +553,73 @@ pub struct TakeQuery {
     pub freq_min_hz: Option<i64>,
     pub freq_max_hz: Option<i64>,
     pub limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_tag: Option<String>,
+    /// Matches the capture observation itself (`id`) or anything carrying `payload.capture_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_transcript: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_status: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_snr_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oldest_first: bool,
+    /// Keyset position `(ts, id)`: rows strictly after it in the requested order.
+    #[serde(skip)]
+    pub cursor: Option<(DateTime<Utc>, Uuid)>,
+}
+
+/// Grouping for `take_aggregate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeAggregate {
+    Band,
+    Receiver,
+    Freq,
+    Hour,
+}
+
+impl TakeAggregate {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "band" => Some(Self::Band),
+            "receiver" => Some(Self::Receiver),
+            "freq" => Some(Self::Freq),
+            "hour" => Some(Self::Hour),
+            _ => None,
+        }
+    }
+
+    fn key_sql(self) -> &'static str {
+        match self {
+            Self::Band => "o.band",
+            Self::Receiver => "coalesce(o.receiver_id, '')",
+            Self::Freq => "coalesce(o.freq_hz::text, '')",
+            Self::Hour => {
+                "to_char(date_trunc('hour', o.ts AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:00:00\"Z\"')"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct TakeGroup {
+    pub key: String,
+    pub source: String,
+    pub count: i64,
+    pub kinds: Vec<String>,
+    pub first_ts: DateTime<Utc>,
+    pub last_ts: DateTime<Utc>,
+    pub max_snr_db: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct SourceCount {
+    pub source: String,
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -413,7 +636,11 @@ pub struct SpectrumTile {
     pub p95_db_x10: Vec<i16>,
     pub max_db_x10: Vec<i16>,
     pub occ_pct: Vec<i16>,
+    pub source: String,
 }
+
+const TILE_COLUMNS: &str = "ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, observed_secs, \
+     gain_db, p50_db_x10, p95_db_x10, max_db_x10, occ_pct, source";
 
 impl SpectrumTile {
     pub fn from_pb(tile: &pb::PsdTile) -> Self {
@@ -431,6 +658,7 @@ impl SpectrumTile {
             p95_db_x10: pack(&tile.p95_db_x10),
             max_db_x10: pack(&tile.max_db_x10),
             occ_pct: tile.occ_pct.iter().map(|&x| x.min(100) as i16).collect(),
+            source: SourceClass::Physical.as_str().into(),
         }
     }
 
@@ -460,7 +688,16 @@ pub struct AdsbTrackPoint {
     pub gs_kt: Option<f32>,
     pub squawk: Option<String>,
     pub on_ground: bool,
+    #[serde(default = "physical_source")]
+    pub source: String,
 }
+
+fn physical_source() -> String {
+    SourceClass::Physical.as_str().into()
+}
+
+const ADSB_COLUMNS: &str = "ts, icao_hex, callsign, receiver_id, site_tag, lat, lon, alt_baro_ft, track_deg, \
+     gs_kt, squawk, on_ground, source";
 
 impl AdsbTrackPoint {
     pub fn from_pb(frame: &pb::AdsbFrameEvent) -> Option<Self> {
@@ -487,6 +724,7 @@ impl AdsbTrackPoint {
             gs_kt: frame.gs_kt.filter(|v| v.is_finite()),
             squawk,
             on_ground: frame.on_ground,
+            source: physical_source(),
         })
     }
 }
@@ -632,6 +870,7 @@ pub struct IdentityJudgment {
     pub confidence: f32,
     pub rationale: String,
     pub created_at: DateTime<Utc>,
+    pub supersedes_judgment_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -645,6 +884,9 @@ pub struct JudgmentView {
     pub confidence: f32,
     pub rationale: String,
     pub created_at: DateTime<Utc>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes_judgment_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -670,6 +912,7 @@ pub struct JudgmentInput {
     pub origin: String,
     pub confidence: f32,
     pub rationale: String,
+    pub supersedes_judgment_id: Option<Uuid>,
 }
 
 impl JudgmentInput {
@@ -730,11 +973,229 @@ pub struct TriggerRecord {
     pub reflex_capture: bool,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
+    #[serde(default = "default_trigger_sources")]
+    pub sources: Vec<String>,
+}
+
+pub fn default_trigger_sources() -> Vec<String> {
+    vec![SourceClass::Physical.as_str().into()]
+}
+
+/// Validates and canonicalizes a trigger `sources` list (defaults to physical only).
+pub fn normalize_trigger_sources(raw: Option<&[String]>) -> Result<Vec<String>> {
+    let Some(raw) = raw.filter(|r| !r.is_empty()) else {
+        return Ok(default_trigger_sources());
+    };
+    let mut out: Vec<String> = Vec::new();
+    for s in raw {
+        let src = SourceClass::parse(s).ok_or_else(|| {
+            StorageError::Invalid(format!(
+                "trigger source '{s}' must be one of physical | virtual | replay"
+            ))
+        })?;
+        if !out.iter().any(|o| o == src.as_str()) {
+            out.push(src.as_str().into());
+        }
+    }
+    Ok(out)
+}
+
+impl TriggerRecord {
+    pub fn accepts_source(&self, source: SourceClass) -> bool {
+        self.sources.iter().any(|s| s == source.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TriggerUpdate {
+    pub name: Option<String>,
+    pub filter: Option<Value>,
+    pub webhook_target: Option<String>,
+    pub reflex_capture: Option<bool>,
+    pub enabled: Option<bool>,
+    pub sources: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EmitterUpdate {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub site_tag: Option<Option<String>>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct EmitterSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub site_tag: Option<String>,
+    pub notes: String,
+    pub created_at: DateTime<Utc>,
+    pub judgment_count: i64,
+    pub last_judged_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum EmitterRemoval {
+    Deleted,
+    Merged { into: Uuid, judgments_moved: u64 },
+    NotFound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CaptureRequestRecord {
+    pub capture_id: Uuid,
+    pub receiver_id: String,
+    pub site_tag: String,
+    pub source: String,
+    pub band: String,
+    pub freq_hz: i64,
+    pub bw_hz: i32,
+    pub t0: DateTime<Utc>,
+    pub t1: DateTime<Utc>,
+    pub include_spectrogram: bool,
+    pub include_iq: bool,
+    pub reflex_bundle_id: Option<Uuid>,
+    pub status: String,
+    pub error: Option<String>,
+    pub observation_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+const CAPTURE_REQUEST_COLUMNS: &str = "capture_id, receiver_id, site_tag, source, band, freq_hz, bw_hz, t0, t1, \
+     include_spectrogram, include_iq, reflex_bundle_id, status, error, observation_id, created_at, updated_at, expires_at";
+
+#[derive(Debug, Clone, Default)]
+pub struct AircraftQuery {
+    pub icao_hex: Option<String>,
+    pub receiver_id: Option<String>,
+    pub callsign: Option<String>,
+    pub source: Option<String>,
+    pub site_tag: Option<String>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub max_alt_ft: Option<i32>,
+    /// `(lat, lon, radius_km)`: only aircraft with at least one point inside the circle.
+    pub near: Option<(f64, f64, f64)>,
+    pub orbiting: Option<bool>,
+    pub include_track: bool,
+    pub max_track_points: Option<i64>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AircraftSummary {
+    pub icao_hex: String,
+    pub source: String,
+    pub site_tag: String,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub point_count: i64,
+    pub min_alt_ft: Option<i32>,
+    pub max_alt_ft: Option<i32>,
+    pub last_lat: f64,
+    pub last_lon: f64,
+    pub last_alt_ft: Option<i32>,
+    pub last_gs_kt: Option<f32>,
+    pub last_track_deg: Option<f32>,
+    pub last_squawk: Option<String>,
+    pub on_ground: bool,
+    pub receivers: Vec<String>,
+    pub orbiting: bool,
+    /// Callsigns are RF-derived and always enveloped as untrusted content.
+    pub untrusted_rf_content: Vec<UntrustedRfContent>,
+    pub track: Vec<AdsbTrackPoint>,
+}
+
+#[derive(FromRow)]
+struct AircraftAggRow {
+    icao_hex: String,
+    source: String,
+    site_tag: String,
+    first_seen: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    point_count: i64,
+    min_alt_ft: Option<i32>,
+    max_alt_ft: Option<i32>,
+    last_lat: f64,
+    last_lon: f64,
+    last_alt_ft: Option<i32>,
+    last_gs_kt: Option<f32>,
+    last_track_deg: Option<f32>,
+    last_squawk: Option<String>,
+    on_ground: bool,
+    receivers: Vec<String>,
+    callsigns: Vec<String>,
+    orbiting: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChannelActivityQuery {
+    pub band: Option<String>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub site_tag: Option<String>,
+    pub freq_min_hz: Option<i64>,
+    pub freq_max_hz: Option<i64>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub min_occ_pct: Option<f32>,
+    pub min_snr_db: Option<f32>,
+    pub raster_hz: Option<i64>,
+    pub max_tiles: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+impl ChannelActivityQuery {
+    fn window(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+        let to = self.to.unwrap_or_else(Utc::now);
+        let from = self.from.unwrap_or(to - chrono::Duration::hours(1));
+        if from >= to {
+            return Err(StorageError::Invalid("from must be before to".into()));
+        }
+        Ok((from, to))
+    }
+
+    fn tile_filter<'a>(&'a self, source: Option<&'a str>) -> TileFilter<'a> {
+        TileFilter {
+            band: self.band.as_deref(),
+            source,
+            receiver_id: self.receiver_id.as_deref(),
+            site_tag: self.site_tag.as_deref(),
+            freq_min_hz: self.freq_min_hz,
+            freq_max_hz: self.freq_max_hz,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelActivity {
+    pub freq_hz: i64,
+    pub band: String,
+    pub tiles: usize,
+    pub mean_occ_pct: f32,
+    pub max_occ_pct: f32,
+    pub peak_p95_db: f32,
+    pub noise_p50_db: f32,
+    pub snr_db: f32,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub receivers: Vec<String>,
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct BaselineDiffQuery<'a> {
     pub band: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub receiver_id: Option<&'a str>,
+    pub site_tag: Option<&'a str>,
+    pub freq_min_hz: Option<i64>,
+    pub freq_max_hz: Option<i64>,
     pub recent_from: DateTime<Utc>,
     pub recent_to: DateTime<Utc>,
     pub baseline_from: DateTime<Utc>,
@@ -753,6 +1214,86 @@ pub struct McpAuditRecord {
     pub args_summary: String,
     pub ok: bool,
     pub outcome: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TileFilter<'a> {
+    band: Option<&'a str>,
+    source: Option<&'a str>,
+    receiver_id: Option<&'a str>,
+    site_tag: Option<&'a str>,
+    freq_min_hz: Option<i64>,
+    freq_max_hz: Option<i64>,
+}
+
+impl<'a> TileFilter<'a> {
+    fn from_baseline(q: &BaselineDiffQuery<'a>) -> Self {
+        Self {
+            band: q.band,
+            source: q.source,
+            receiver_id: q.receiver_id,
+            site_tag: q.site_tag,
+            freq_min_hz: q.freq_min_hz,
+            freq_max_hz: q.freq_max_hz,
+        }
+    }
+
+    fn push(&self, qb: &mut QueryBuilder<'_, Postgres>) -> Result<()> {
+        push_band_filter(qb, "band", self.band);
+        push_source_filter(qb, "source", self.source)?;
+        if let Some(rx) = self.receiver_id.map(str::trim).filter(|r| !r.is_empty()) {
+            qb.push(" AND receiver_id = ").push_bind(rx.to_string());
+        }
+        if let Some(site) = self.site_tag.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND lower(site_tag) = lower(")
+                .push_bind(site.to_string())
+                .push(")");
+        }
+        // Tiles span up to a few MHz; keep any tile whose span can overlap the requested range.
+        if let Some(lo) = self.freq_min_hz {
+            qb.push(" AND center_freq_hz >= ").push_bind(lo - 3_000_000);
+        }
+        if let Some(hi) = self.freq_max_hz {
+            qb.push(" AND center_freq_hz <= ").push_bind(hi + 3_000_000);
+        }
+        Ok(())
+    }
+}
+
+/// Point-level aircraft filters shared by the summary and its track, so a track never shows
+/// points the summary excluded.
+fn push_aircraft_point_filters(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    q: &AircraftQuery,
+) -> Result<()> {
+    if let Some(rid) = q
+        .receiver_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        qb.push(" AND receiver_id = ").push_bind(rid.to_string());
+    }
+    if let Some(max_alt) = q.max_alt_ft {
+        qb.push(" AND alt_baro_ft IS NOT NULL AND alt_baro_ft <= ")
+            .push_bind(max_alt);
+    }
+    if let Some((lat, lon, radius_km)) = q.near {
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) || radius_km <= 0.0 {
+            return Err(StorageError::Invalid(
+                "near needs a valid lat/lon and radius_km > 0".into(),
+            ));
+        }
+        qb.push(" AND 111.32 * sqrt(power(lat - ")
+            .push_bind(lat)
+            .push(", 2) + power((lon - ")
+            .push_bind(lon)
+            .push(") * cos(radians(")
+            .push_bind(lat)
+            .push(")), 2)) <= ")
+            .push_bind(radius_km);
+    }
+    Ok(())
 }
 
 fn like_pattern(raw: &str) -> String {
@@ -851,8 +1392,8 @@ impl Storage {
         for attempt in 0..2 {
             let res = sqlx::query(
                 "INSERT INTO spectrum_bins (ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, \
-                 observed_secs, gain_db, p50_db_x10, p95_db_x10, max_db_x10, occ_pct) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                 observed_secs, gain_db, p50_db_x10, p95_db_x10, max_db_x10, occ_pct, source) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
                  ON CONFLICT (ts, receiver_id, center_freq_hz) DO NOTHING",
             )
             .bind(tile.ts)
@@ -867,6 +1408,7 @@ impl Storage {
             .bind(&tile.p95_db_x10)
             .bind(&tile.max_db_x10)
             .bind(&tile.occ_pct)
+            .bind(&tile.source)
             .execute(&self.pool)
             .await;
             match res {
@@ -883,25 +1425,24 @@ impl Storage {
     pub async fn heatmap(
         &self,
         band: Option<&str>,
+        source: Option<&str>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         freq_range: Option<(i64, i64)>,
         limit: i64,
     ) -> Result<Vec<SpectrumTile>> {
-        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-            "SELECT ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, observed_secs, gain_db, \
-             p50_db_x10, p95_db_x10, max_db_x10, occ_pct FROM spectrum_bins WHERE ts >= ",
-        );
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {TILE_COLUMNS} FROM spectrum_bins WHERE ts >= "
+        ));
         qb.push_bind(from).push(" AND ts < ").push_bind(to);
-        if let Some(band) = band.filter(|b| !b.is_empty() && *b != "all") {
-            qb.push(" AND band = ").push_bind(band.to_string());
+        TileFilter {
+            band,
+            source,
+            freq_min_hz: freq_range.map(|r| r.0),
+            freq_max_hz: freq_range.map(|r| r.1),
+            ..Default::default()
         }
-        if let Some((lo, hi)) = freq_range {
-            qb.push(" AND center_freq_hz BETWEEN ")
-                .push_bind(lo - 3_000_000)
-                .push(" AND ")
-                .push_bind(hi + 3_000_000);
-        }
+        .push(&mut qb)?;
         qb.push(" ORDER BY ts DESC, center_freq_hz DESC LIMIT ")
             .push_bind(limit.clamp(1, 20_000));
         let mut tiles: Vec<SpectrumTile> = qb.build_query_as().fetch_all(&self.pool).await?;
@@ -914,8 +1455,8 @@ impl Storage {
             let res = sqlx::query(
                 "INSERT INTO observations (ts, id, kind, band, freq_hz, bw_hz, snr_db, gain_db, adc_clip_pct, \
                  receiver_id, site_tag, watch_id, reflex_bundle_id, payload, untrusted_rf_text, evidence_keys, \
-                 policy_class, retain_until) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
+                 policy_class, retain_until, source) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) \
                  ON CONFLICT (ts, id) DO NOTHING",
             )
             .bind(obs.ts)
@@ -936,6 +1477,7 @@ impl Storage {
             .bind(serde_json::to_value(&obs.evidence_keys).unwrap_or_default())
             .bind(&obs.policy_class)
             .bind(obs.retain_until)
+            .bind(&obs.source)
             .execute(&self.pool)
             .await;
             match res {
@@ -963,13 +1505,19 @@ impl Storage {
         Ok(obs)
     }
 
+    /// Upserts a capture observation; a second artifact for the same capture merges both
+    /// `evidence_keys` and the per-artifact descriptors in `payload.artifacts`.
     pub async fn attach_artifact(&self, obs: &NewObservation) -> Result<()> {
         for attempt in 0..2 {
             let res = sqlx::query(
                 "INSERT INTO observations (ts, id, kind, band, freq_hz, bw_hz, receiver_id, site_tag, \
-                 reflex_bundle_id, payload, evidence_keys, policy_class) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-                 ON CONFLICT (ts, id) DO UPDATE SET evidence_keys = observations.evidence_keys || EXCLUDED.evidence_keys",
+                 reflex_bundle_id, payload, evidence_keys, policy_class, retain_until, source) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                 ON CONFLICT (ts, id) DO UPDATE SET \
+                   evidence_keys = observations.evidence_keys || EXCLUDED.evidence_keys, \
+                   payload = jsonb_set(observations.payload, '{artifacts}', \
+                     COALESCE(observations.payload->'artifacts', '{}'::jsonb) \
+                       || COALESCE(EXCLUDED.payload->'artifacts', '{}'::jsonb), true)",
             )
             .bind(obs.ts)
             .bind(obs.id)
@@ -983,6 +1531,8 @@ impl Storage {
             .bind(&obs.payload)
             .bind(serde_json::to_value(&obs.evidence_keys).unwrap_or_default())
             .bind(&obs.policy_class)
+            .bind(obs.retain_until)
+            .bind(&obs.source)
             .execute(&self.pool)
             .await;
             match res {
@@ -1014,60 +1564,98 @@ impl Storage {
                 .push_bind(role.to_string());
         });
         qb.push(" ON CONFLICT DO NOTHING");
-        qb.build().execute(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(RETENTION_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+        qb.build().execute(&mut *tx).await?;
+        Self::promote_bundle_hold(&mut tx, bundle_id).await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Extends the bundle's live evidence hold (carried by its own trigger/capture rows, i.e.
+    /// `reflex_bundle_id = bundle`) to every non-virtual member such as airband context clips, so
+    /// retention never deletes audio that supports a held episode. `GREATEST` keeps a member's
+    /// longer hold; an indefinite (NULL) hold on either side stays indefinite.
+    async fn promote_bundle_hold(conn: &mut sqlx::PgConnection, bundle_id: Uuid) -> Result<u64> {
+        let res = sqlx::query(
+            "WITH hold AS ( \
+                 SELECT bool_or(o.retain_until IS NULL) AS indefinite, max(o.retain_until) AS until \
+                 FROM reflex_bundle_members m \
+                 JOIN observations o ON o.id = m.observation_id AND o.ts = m.observation_ts \
+                 WHERE m.bundle_id = $1 AND o.reflex_bundle_id = $1 \
+                   AND o.policy_class = 'evidence_hold' \
+                   AND (o.retain_until IS NULL OR o.retain_until > now())) \
+             UPDATE observations o SET policy_class = 'evidence_hold', \
+               retain_until = CASE \
+                 WHEN COALESCE(hold.indefinite, false) THEN NULL \
+                 WHEN o.policy_class = 'evidence_hold' AND o.retain_until IS NULL THEN NULL \
+                 ELSE GREATEST(o.retain_until, hold.until) END \
+             FROM hold, reflex_bundle_members m \
+             WHERE (COALESCE(hold.indefinite, false) OR hold.until IS NOT NULL) \
+               AND m.bundle_id = $1 AND o.id = m.observation_id AND o.ts = m.observation_ts \
+               AND o.source <> 'virtual' \
+               AND NOT (o.policy_class = 'evidence_hold' AND (o.retain_until IS NULL \
+                    OR (NOT COALESCE(hold.indefinite, false) AND o.retain_until >= hold.until)))",
+        )
+        .bind(bundle_id)
+        .execute(conn)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     pub async fn query_take(&self, q: &TakeQuery) -> Result<Vec<ObservationRow>> {
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
             "SELECT {OBSERVATION_COLUMNS} FROM observations o WHERE TRUE"
         ));
-        if let Some(band) = q.band.as_deref().filter(|b| !b.is_empty() && *b != "all") {
-            qb.push(" AND o.band = ").push_bind(band.to_string());
-        }
-        if let Some(from) = q.from {
-            qb.push(" AND o.ts >= ").push_bind(from);
-        }
-        if let Some(to) = q.to {
-            qb.push(" AND o.ts < ").push_bind(to);
-        }
-        if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            qb.push(" AND o.rf_text_tsv @@ websearch_to_tsquery('english', ")
-                .push_bind(text.to_string())
+        push_take_filters(&mut qb, q, true)?;
+        let (cmp, dir) = if q.oldest_first {
+            (">", "ASC")
+        } else {
+            ("<", "DESC")
+        };
+        if let Some((ts, id)) = q.cursor {
+            qb.push(format!(" AND (o.ts, o.id) {cmp} ("))
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
                 .push(")");
         }
-        if let Some(kind) = q.kind.as_deref().filter(|k| !k.is_empty()) {
-            qb.push(" AND o.kind = ").push_bind(kind.to_string());
-        }
-        if let Some(rx) = q.receiver_id.as_deref().filter(|r| !r.is_empty()) {
-            qb.push(" AND o.receiver_id = ").push_bind(rx.to_string());
-        }
-        if let Some(raw) = q.callsign.as_deref().filter(|c| !c.is_empty()) {
-            let callsign = sparks_proto::sanitize_adsb_callsign(raw).ok_or_else(|| {
-                StorageError::Invalid("callsign must match ^[A-Z0-9]{1,8}$".into())
-            })?;
-            qb.push(" AND o.payload @> jsonb_build_object('callsign', ")
-                .push_bind(callsign)
-                .push("::text)");
-        }
-        if let Some(bundle) = q.reflex_bundle_id {
-            qb.push(" AND (o.reflex_bundle_id = ")
-                .push_bind(bundle)
-                .push(" OR o.id IN (SELECT observation_id FROM reflex_bundle_members WHERE bundle_id = ")
-                .push_bind(bundle)
-                .push("))");
-        }
-        if let Some(watch) = q.watch_id {
-            qb.push(" AND o.watch_id = ").push_bind(watch);
-        }
-        if let Some(lo) = q.freq_min_hz {
-            qb.push(" AND o.freq_hz >= ").push_bind(lo);
-        }
-        if let Some(hi) = q.freq_max_hz {
-            qb.push(" AND o.freq_hz <= ").push_bind(hi);
-        }
-        qb.push(" ORDER BY o.ts DESC LIMIT ")
+        qb.push(format!(" ORDER BY o.ts {dir}, o.id {dir} LIMIT "))
             .push_bind(q.limit.unwrap_or(200).clamp(1, 1_000));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Real match counts per source class for `q`, ignoring its source filter, cursor and limit.
+    pub async fn take_source_counts(&self, q: &TakeQuery) -> Result<Vec<SourceCount>> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT o.source, count(*)::bigint AS count FROM observations o WHERE TRUE",
+        );
+        push_take_filters(&mut qb, q, false)?;
+        qb.push(" GROUP BY o.source ORDER BY o.source");
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Compact roll-up of every row matching `q` (cursor and limit ignored), largest groups first.
+    pub async fn take_aggregate(
+        &self,
+        q: &TakeQuery,
+        by: TakeAggregate,
+        limit: i64,
+    ) -> Result<Vec<TakeGroup>> {
+        let key = by.key_sql();
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {key} AS key, o.source, count(*)::bigint AS count, \
+             array_agg(DISTINCT o.kind ORDER BY o.kind) AS kinds, min(o.ts) AS first_ts, \
+             max(o.ts) AS last_ts, max(o.snr_db) AS max_snr_db FROM observations o WHERE TRUE"
+        ));
+        push_take_filters(&mut qb, q, true)?;
+        qb.push(format!(
+            " GROUP BY {key}, o.source ORDER BY count(*) DESC, {key} LIMIT "
+        ))
+        .push_bind(limit.clamp(1, 500));
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
@@ -1103,7 +1691,8 @@ impl Storage {
         for attempt in 0..2 {
             let res = sqlx::query(
                 "INSERT INTO adsb_tracks (ts, icao_hex, callsign, receiver_id, site_tag, lat, lon, alt_baro_ft, \
-                 track_deg, gs_kt, squawk, on_ground) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                 track_deg, gs_kt, squawk, on_ground, source) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
                  ON CONFLICT (ts, icao_hex, receiver_id) DO NOTHING",
             )
             .bind(p.ts)
@@ -1118,6 +1707,7 @@ impl Storage {
             .bind(p.gs_kt)
             .bind(&p.squawk)
             .bind(p.on_ground)
+            .bind(&p.source)
             .execute(&self.pool)
             .await;
             match res {
@@ -1135,17 +1725,17 @@ impl Storage {
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
+        source: Option<&str>,
         limit: i64,
     ) -> Result<Vec<AdsbTrackPoint>> {
-        Ok(sqlx::query_as(
-            "SELECT ts, icao_hex, callsign, receiver_id, site_tag, lat, lon, alt_baro_ft, track_deg, gs_kt, \
-             squawk, on_ground FROM adsb_tracks WHERE ts >= $1 AND ts < $2 ORDER BY icao_hex, ts LIMIT $3",
-        )
-        .bind(from)
-        .bind(to)
-        .bind(limit.clamp(1, 200_000))
-        .fetch_all(&self.pool)
-        .await?)
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE ts >= "
+        ));
+        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        push_source_filter(&mut qb, "source", source)?;
+        qb.push(" ORDER BY icao_hex, source, ts LIMIT ")
+            .push_bind(limit.clamp(1, 200_000));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
     pub async fn directory_search(
@@ -1163,7 +1753,7 @@ impl Storage {
             "SELECT p.name, p.site_tag, p.description, p.updated_by, p.updated_at FROM directory_profiles p \
              WHERE ($1::text IS NULL OR p.name ILIKE $1 OR p.description ILIKE $1 OR EXISTS ( \
                  SELECT 1 FROM directory_channels c WHERE c.profile_name = p.name AND c.label ILIKE $1)) \
-             AND ($2::text IS NULL OR p.site_tag IS NULL OR p.site_tag = $2) \
+             AND ($2::text IS NULL OR p.site_tag IS NULL OR lower(p.site_tag) = lower($2)) \
              AND ($3::bigint IS NULL OR EXISTS ( \
                  SELECT 1 FROM directory_channels c WHERE c.profile_name = p.name \
                  AND abs(c.freq_hz - $3) <= greatest(c.bw_hz / 2, 5000))) \
@@ -1321,6 +1911,16 @@ impl Storage {
             located.push((*id, ts));
         }
         let mut tx = self.pool.begin().await?;
+        if let Some(prev) = input.supersedes_judgment_id {
+            let found: Option<(Uuid,)> =
+                sqlx::query_as("SELECT id FROM identity_judgments WHERE id = $1")
+                    .bind(prev)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if found.is_none() {
+                return Err(StorageError::NotFound(format!("judgment {prev}")));
+            }
+        }
         let emitter: Emitter = match &input.emitter {
             EmitterRef::Existing { emitter_id } => sqlx::query_as(
                 "SELECT id, name, kind, site_tag, notes, created_at FROM emitters WHERE id = $1",
@@ -1350,8 +1950,9 @@ impl Storage {
         for (obs_id, obs_ts) in located {
             let j: IdentityJudgment = sqlx::query_as(
                 "INSERT INTO identity_judgments (id, observation_id, observation_ts, emitter_id, origin, \
-                 confidence, rationale) VALUES ($1, $2, $3, $4, $5, $6, $7) \
-                 RETURNING id, observation_id, observation_ts, emitter_id, origin, confidence, rationale, created_at",
+                 confidence, rationale, supersedes_judgment_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 RETURNING id, observation_id, observation_ts, emitter_id, origin, confidence, rationale, \
+                 created_at, supersedes_judgment_id",
             )
             .bind(sparks_proto::new_uuid_v7())
             .bind(obs_id)
@@ -1360,6 +1961,7 @@ impl Storage {
             .bind(&input.origin)
             .bind(input.confidence)
             .bind(&input.rationale)
+            .bind(input.supersedes_judgment_id)
             .fetch_one(&mut *tx)
             .await?;
             judgments.push(j);
@@ -1377,8 +1979,9 @@ impl Storage {
         }
         let rows: Vec<JudgmentView> = sqlx::query_as(
             "SELECT j.id, j.observation_id, j.emitter_id, e.name AS emitter_name, e.kind AS emitter_kind, \
-             j.origin, j.confidence, j.rationale, j.created_at FROM identity_judgments j \
-             JOIN emitters e ON e.id = j.emitter_id WHERE j.observation_id = ANY($1) ORDER BY j.created_at",
+             j.origin, j.confidence, j.rationale, j.created_at, j.supersedes_judgment_id \
+             FROM identity_judgments j JOIN emitters e ON e.id = j.emitter_id \
+             WHERE j.observation_id = ANY($1) ORDER BY j.created_at DESC, j.id DESC",
         )
         .bind(observation_ids)
         .fetch_all(&self.pool)
@@ -1388,6 +1991,37 @@ impl Storage {
             out.entry(row.observation_id).or_default().push(row);
         }
         Ok(out)
+    }
+
+    /// Judgments on any member of the sighting (not just a displayed page), newest-first.
+    pub async fn sighting_judgments(
+        &self,
+        sighting_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<JudgmentView>> {
+        Ok(sqlx::query_as(
+            "SELECT j.id, j.observation_id, j.emitter_id, e.name AS emitter_name, e.kind AS emitter_kind, \
+             j.origin, j.confidence, j.rationale, j.created_at, j.supersedes_judgment_id \
+             FROM sighting_members m \
+             JOIN identity_judgments j ON j.observation_id = m.observation_id \
+             JOIN emitters e ON e.id = j.emitter_id \
+             WHERE m.sighting_id = $1 ORDER BY j.created_at DESC, j.id DESC LIMIT $2",
+        )
+        .bind(sighting_id)
+        .bind(limit.clamp(1, 5_000))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Sightings that list any of `observation_ids` as a member.
+    pub async fn sightings_for_observations(&self, observation_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT DISTINCT sighting_id FROM sighting_members WHERE observation_id = ANY($1)",
+        )
+        .bind(observation_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
     pub async fn insert_watch(&self, w: &WatchRecord) -> Result<()> {
@@ -1451,8 +2085,8 @@ impl Storage {
 
     pub async fn insert_trigger(&self, t: &TriggerRecord) -> Result<()> {
         sqlx::query(
-            "INSERT INTO triggers (id, name, kind, filter, webhook_target, reflex_capture, enabled, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO triggers (id, name, kind, filter, webhook_target, reflex_capture, enabled, created_at, sources) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(t.id)
         .bind(&t.name)
@@ -1462,6 +2096,7 @@ impl Storage {
         .bind(t.reflex_capture)
         .bind(t.enabled)
         .bind(t.created_at)
+        .bind(normalize_trigger_sources(Some(&t.sources))?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1469,29 +2104,26 @@ impl Storage {
 
     pub async fn list_triggers(&self, enabled_only: bool) -> Result<Vec<TriggerRecord>> {
         Ok(sqlx::query_as(
-            "SELECT id, name, kind, filter, webhook_target, reflex_capture, enabled, created_at FROM triggers \
-             WHERE NOT $1 OR enabled ORDER BY created_at",
+            "SELECT id, name, kind, filter, webhook_target, reflex_capture, enabled, created_at, sources \
+             FROM triggers WHERE NOT $1 OR enabled ORDER BY created_at",
         )
         .bind(enabled_only)
         .fetch_all(&self.pool)
         .await?)
     }
 
-    pub async fn heatmap_recent(
+    async fn heatmap_recent(
         &self,
-        band: Option<&str>,
+        filter: &TileFilter<'_>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         limit: i64,
     ) -> Result<Vec<SpectrumTile>> {
-        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-            "SELECT ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, observed_secs, gain_db, \
-             p50_db_x10, p95_db_x10, max_db_x10, occ_pct FROM spectrum_bins WHERE ts >= ",
-        );
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {TILE_COLUMNS} FROM spectrum_bins WHERE ts >= "
+        ));
         qb.push_bind(from).push(" AND ts < ").push_bind(to);
-        if let Some(band) = band.filter(|b| !b.is_empty() && *b != "all") {
-            qb.push(" AND band = ").push_bind(band.to_string());
-        }
+        filter.push(&mut qb)?;
         qb.push(" ORDER BY ts DESC LIMIT ")
             .push_bind(limit.clamp(1, 5_000));
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
@@ -1542,7 +2174,7 @@ impl Storage {
 
     async fn baseline_window_stats(
         &self,
-        band: Option<&str>,
+        filter: &TileFilter<'_>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<(i64, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
@@ -1550,15 +2182,13 @@ impl Storage {
             "SELECT count(*)::bigint, min(ts), max(ts) FROM spectrum_bins WHERE ts >= ",
         );
         qb.push_bind(from).push(" AND ts < ").push_bind(to);
-        if let Some(band) = band.filter(|b| !b.is_empty() && *b != "all") {
-            qb.push(" AND band = ").push_bind(band.to_string());
-        }
+        filter.push(&mut qb)?;
         Ok(qb.build_query_as().fetch_one(&self.pool).await?)
     }
 
     async fn baseline_sample(
         &self,
-        band: Option<&str>,
+        filter: &TileFilter<'_>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         total_tiles: i64,
@@ -1566,21 +2196,17 @@ impl Storage {
     ) -> Result<Vec<SpectrumTile>> {
         let limit = limit.clamp(1, 5_000);
         if total_tiles <= limit {
-            return self.heatmap_recent(band, from, to, limit).await;
+            return self.heatmap_recent(filter, from, to, limit).await;
         }
         // Aim slightly below `limit` so the hash sample spans the entire baseline window
         // without truncating the oldest tail and without aliasing periodic multi-receiver cycles.
         let target = ((limit * 9) / 10).max(1);
         let stride = ((total_tiles + target - 1) / target).max(1);
-        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-            "SELECT ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, \
-                    observed_secs, gain_db, p50_db_x10, p95_db_x10, max_db_x10, occ_pct \
-             FROM spectrum_bins WHERE ts >= ",
-        );
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {TILE_COLUMNS} FROM spectrum_bins WHERE ts >= "
+        ));
         qb.push_bind(from).push(" AND ts < ").push_bind(to);
-        if let Some(band) = band.filter(|b| !b.is_empty() && *b != "all") {
-            qb.push(" AND band = ").push_bind(band.to_string());
-        }
+        filter.push(&mut qb)?;
         qb.push(
             " AND abs(hashtext(ts::text || '|' || receiver_id || '|' || center_freq_hz::text)::bigint) % ",
         )
@@ -1594,8 +2220,9 @@ impl Storage {
         &self,
         q: &BaselineDiffQuery<'_>,
     ) -> Result<crate::spectrogram::BaselineDiffReport> {
+        let filter = TileFilter::from_baseline(q);
         let (total_baseline, min_ts, max_ts) = self
-            .baseline_window_stats(q.band, q.baseline_from, q.recent_from)
+            .baseline_window_stats(&filter, q.baseline_from, q.recent_from)
             .await?;
         let total_baseline_usize = usize::try_from(total_baseline.max(0)).unwrap_or(usize::MAX);
         let span_hours = match (min_ts, max_ts) {
@@ -1608,11 +2235,11 @@ impl Storage {
         let requested_hours =
             (q.recent_from - q.baseline_from).num_seconds().max(0) as f64 / 3600.0;
         let recent = self
-            .heatmap_recent(q.band, q.recent_from, q.recent_to, 2_500)
+            .heatmap_recent(&filter, q.recent_from, q.recent_to, 2_500)
             .await?;
         let baseline = if total_baseline > 0 {
             self.baseline_sample(
-                q.band,
+                &filter,
                 q.baseline_from,
                 q.recent_from,
                 total_baseline,
@@ -1622,7 +2249,9 @@ impl Storage {
         } else {
             Vec::new()
         };
-        Ok(crate::spectrogram::compute_baseline_diff_report(
+        // Rank everything, drop out-of-range bins, then limit: a stronger carrier just outside
+        // the requested range must never push the requested one out of the result.
+        let mut report = crate::spectrogram::compute_baseline_diff_report(
             &recent,
             &baseline,
             Some(total_baseline_usize),
@@ -1632,8 +2261,37 @@ impl Storage {
             q.min_delta_db,
             q.min_baseline_tiles,
             q.require_mature,
-            q.limit.clamp(1, 200),
-        ))
+            usize::MAX,
+        );
+        report.anomalies.retain(|a| {
+            q.freq_min_hz.is_none_or(|lo| a.freq_hz >= lo)
+                && q.freq_max_hz.is_none_or(|hi| a.freq_hz <= hi)
+        });
+        report.anomalies.truncate(q.limit.clamp(1, 200));
+        Ok(report)
+    }
+
+    /// One baseline per source class, so simulated and physical tiles never share a bucket.
+    /// With several classes, classes with no tiles at all are omitted.
+    pub async fn baseline_diff_by_source(
+        &self,
+        q: &BaselineDiffQuery<'_>,
+        classes: &[SourceClass],
+    ) -> Result<Vec<(SourceClass, crate::spectrogram::BaselineDiffReport)>> {
+        let mut out = Vec::with_capacity(classes.len());
+        for class in classes {
+            let report = self
+                .baseline_diff(&BaselineDiffQuery {
+                    source: Some(class.as_str()),
+                    ..q.clone()
+                })
+                .await?;
+            if classes.len() > 1 && report.recent_tiles == 0 && report.baseline_tiles == 0 {
+                continue;
+            }
+            out.push((*class, report));
+        }
+        Ok(out)
     }
 }
 
@@ -1656,6 +2314,7 @@ pub struct SightingRow {
     pub untrusted_rf_payload: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1669,6 +2328,13 @@ pub struct SightingQuery {
     pub to: Option<DateTime<Utc>>,
     pub reflex_bundle_id: Option<Uuid>,
     pub limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_tag: Option<String>,
+    /// Keyset position `(last_seen_at, id)`: rows strictly older than it.
+    #[serde(skip)]
+    pub cursor: Option<(DateTime<Utc>, Uuid)>,
 }
 
 impl SightingQuery {
@@ -1688,6 +2354,7 @@ impl SightingQuery {
                 "sighting status must be active | closed".into(),
             ));
         }
+        source_filter(self.source.as_deref())?;
         Ok(())
     }
 }
@@ -1695,14 +2362,22 @@ impl SightingQuery {
 #[derive(Debug, Clone)]
 pub struct SightingDetail {
     pub sighting: SightingRow,
+    /// Newest `DETAIL_OBSERVATION_LIMIT` members, oldest-first.
     pub observations: Vec<ObservationRow>,
+    pub observations_total: i64,
+    /// Newest `DETAIL_TRACK_LIMIT` points, oldest-first.
     pub track_points: Vec<AdsbTrackPoint>,
+    pub track_points_total: i64,
     pub child_sightings: Vec<SightingRow>,
+    /// Newest-first.
     pub judgments: Vec<JudgmentView>,
 }
 
+pub const DETAIL_OBSERVATION_LIMIT: i64 = 200;
+pub const DETAIL_TRACK_LIMIT: i64 = 1_000;
+
 const SIGHTING_BASE_COLUMNS: &str = "id, kind, session_key, started_at, last_seen_at, band, freq_hz, site_tag, \
-     receiver_id, reflex_bundle_id, title, item_count, summary, untrusted_rf_payload, created_at, updated_at";
+     receiver_id, reflex_bundle_id, title, item_count, summary, untrusted_rf_payload, created_at, updated_at, source";
 
 fn effective_status_sql(alias: &str) -> String {
     let secs = |kind: &str| sightings::gap_for(kind).num_seconds();
@@ -1733,6 +2408,7 @@ fn sighting_select(alias: &str) -> String {
 
 struct Grow<'a> {
     kind: &'static str,
+    source: &'a str,
     session_key: String,
     ts: DateTime<Utc>,
     force_stitch: bool,
@@ -1757,6 +2433,53 @@ struct GrowTarget {
     freq_hz: Option<i64>,
     summary: Value,
     untrusted_rf_payload: Value,
+    untrusted_rf_text: String,
+}
+
+fn push_sighting_filters(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    q: &SightingQuery,
+    with_source: bool,
+) -> Result<()> {
+    if let Some(kind) = q.kind.as_deref().filter(|k| !k.is_empty()) {
+        qb.push(" AND kind = ").push_bind(kind.to_string());
+    }
+    push_band_filter(qb, "band", q.band.as_deref());
+    if with_source {
+        push_source_filter(qb, "source", q.source.as_deref())?;
+    }
+    if let Some(site) = q
+        .site_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        qb.push(" AND lower(site_tag) = lower(")
+            .push_bind(site.to_string())
+            .push(")");
+    }
+    if let Some(status) = q.status.as_deref().filter(|s| !s.is_empty()) {
+        qb.push(format!(" AND {} = ", effective_status_sql("")))
+            .push_bind(status.to_string());
+    }
+    if let Some(rx) = q.receiver_id.as_deref().filter(|r| !r.is_empty()) {
+        qb.push(" AND receiver_id = ").push_bind(rx.to_string());
+    }
+    if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        qb.push(" AND rf_text_tsv @@ websearch_to_tsquery('english', ")
+            .push_bind(text.to_string())
+            .push(")");
+    }
+    if let Some(from) = q.from {
+        qb.push(" AND last_seen_at >= ").push_bind(from);
+    }
+    if let Some(to) = q.to {
+        qb.push(" AND started_at < ").push_bind(to);
+    }
+    if let Some(bundle) = q.reflex_bundle_id {
+        qb.push(" AND reflex_bundle_id = ").push_bind(bundle);
+    }
+    Ok(())
 }
 
 fn non_empty(s: Option<&str>) -> Option<&str> {
@@ -1771,7 +2494,10 @@ impl Storage {
     ) -> Result<Uuid> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("sighting|{}|{}", g.kind, g.session_key))
+            .bind(format!(
+                "sighting|{}|{}|{}",
+                g.kind, g.source, g.session_key
+            ))
             .execute(&mut *tx)
             .await?;
         if let (true, Some((_, obs_id, _))) = (g.skip_known_member, g.member) {
@@ -1790,22 +2516,24 @@ impl Storage {
         }
         let current: Option<GrowTarget> = if g.force_stitch {
             sqlx::query_as(
-                "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
-                 WHERE kind = $1 AND session_key = $2 \
+                "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload, untrusted_rf_text FROM sightings \
+                 WHERE kind = $1 AND session_key = $2 AND source = $3 \
                  ORDER BY last_seen_at DESC LIMIT 1 FOR UPDATE",
             )
             .bind(g.kind)
             .bind(&g.session_key)
+            .bind(g.source)
             .fetch_optional(&mut *tx)
             .await?
         } else {
             sqlx::query_as(
-                "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
-                 WHERE kind = $1 AND session_key = $2 AND status = 'active' \
+                "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload, untrusted_rf_text FROM sightings \
+                 WHERE kind = $1 AND session_key = $2 AND source = $3 AND status = 'active' \
                  ORDER BY last_seen_at DESC LIMIT 1 FOR UPDATE",
             )
             .bind(g.kind)
             .bind(&g.session_key)
+            .bind(g.source)
             .fetch_optional(&mut *tx)
             .await?
         };
@@ -1831,8 +2559,8 @@ impl Storage {
                 // single-point closed sighting per replayed frame.
                 let gap_secs = sightings::gap_for(g.kind).num_seconds() as f64;
                 let historical: Option<GrowTarget> = sqlx::query_as(
-                    "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload \
-                     FROM sightings WHERE kind = $1 AND session_key = $2 \
+                    "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload, \
+                     untrusted_rf_text FROM sightings WHERE kind = $1 AND session_key = $2 AND source = $5 \
                        AND $3 >= started_at - make_interval(secs => $4) \
                        AND $3 <= last_seen_at + make_interval(secs => $4) \
                      ORDER BY ABS(EXTRACT(EPOCH FROM (last_seen_at - $3))) ASC LIMIT 1 FOR UPDATE",
@@ -1841,6 +2569,7 @@ impl Storage {
                 .bind(&g.session_key)
                 .bind(g.ts)
                 .bind(gap_secs)
+                .bind(g.source)
                 .fetch_optional(&mut *tx)
                 .await?;
                 match historical {
@@ -1861,13 +2590,23 @@ impl Storage {
         };
         let empty_payload = Value::Array(Vec::new());
         let empty_summary = Value::Object(Default::default());
-        let (prev_summary, prev_payload) = target
+        let (prev_summary, prev_payload, prev_text) = target
             .as_ref()
-            .map(|t| (&t.summary, &t.untrusted_rf_payload))
-            .unwrap_or((&empty_summary, &empty_payload));
+            .map(|t| {
+                (
+                    &t.summary,
+                    &t.untrusted_rf_payload,
+                    t.untrusted_rf_text.as_str(),
+                )
+            })
+            .unwrap_or((&empty_summary, &empty_payload, ""));
         let summary = merge(prev_summary);
-        let (payload, rf_text) =
-            sightings::append_untrusted(prev_payload, g.untrusted, sightings::UNTRUSTED_CAP);
+        let (payload, rf_text) = sightings::append_untrusted(
+            prev_payload,
+            g.untrusted,
+            sightings::UNTRUSTED_CAP,
+            prev_text,
+        );
         let band = match (g.band.trim(), &target) {
             ("", Some(t)) => t.band.clone(),
             (b, _) => b.to_string(),
@@ -1892,7 +2631,8 @@ impl Storage {
                     }
                     None => g.count_without_member,
                 };
-                let untrusted_changed = payload != t.untrusted_rf_payload;
+                let untrusted_changed =
+                    payload != t.untrusted_rf_payload || rf_text != t.untrusted_rf_text;
                 if untrusted_changed {
                     sqlx::query(
                         "UPDATE sightings SET status = $13, last_seen_at = GREATEST(last_seen_at, $2), \
@@ -1947,8 +2687,8 @@ impl Storage {
                 sqlx::query(
                     "INSERT INTO sightings (id, kind, session_key, status, started_at, last_seen_at, band, \
                      freq_hz, site_tag, receiver_id, reflex_bundle_id, title, item_count, summary, \
-                     untrusted_rf_payload, untrusted_rf_text) \
-                     VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                     untrusted_rf_payload, untrusted_rf_text, source) \
+                     VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
                 )
                 .bind(id)
                 .bind(g.kind)
@@ -1965,6 +2705,7 @@ impl Storage {
                 .bind(&summary)
                 .bind(&payload)
                 .bind(&rf_text)
+                .bind(g.source)
                 .execute(&mut *tx)
                 .await?;
                 id
@@ -1999,7 +2740,7 @@ impl Storage {
         Ok(())
     }
 
-    async fn episode_for_bundle(&self, bundle_id: Uuid) -> Result<Option<Uuid>> {
+    pub async fn episode_for_bundle(&self, bundle_id: Uuid) -> Result<Option<Uuid>> {
         let row: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM sightings WHERE kind = 'episode' AND reflex_bundle_id = $1 \
              ORDER BY last_seen_at DESC LIMIT 1",
@@ -2029,16 +2770,34 @@ impl Storage {
         Ok(())
     }
 
-    async fn link_triage_to_episode(&self, bundle_id: Uuid, triage_id: Uuid) -> Result<()> {
-        if let Some(episode) = self.episode_for_bundle(bundle_id).await? {
-            self.link_sightings(episode, triage_id, "capture").await?;
-            self.refresh_episode_counts(episode).await?;
+    async fn link_triage_to_episode(
+        &self,
+        bundle_id: Uuid,
+        triage_id: Uuid,
+        capture: Option<(DateTime<Utc>, Uuid)>,
+    ) -> Result<Option<Uuid>> {
+        let Some(episode) = self.episode_for_bundle(bundle_id).await? else {
+            return Ok(None);
+        };
+        self.link_sightings(episode, triage_id, "capture").await?;
+        if let Some((ts, obs_id)) = capture {
+            sqlx::query(
+                "INSERT INTO sighting_members (sighting_id, observation_ts, observation_id, role) \
+                 VALUES ($1, $2, $3, 'capture') ON CONFLICT DO NOTHING",
+            )
+            .bind(episode)
+            .bind(ts)
+            .bind(obs_id)
+            .execute(&self.pool)
+            .await?;
         }
-        Ok(())
+        self.refresh_episode_counts(episode).await?;
+        Ok(Some(episode))
     }
 
     async fn latest_flight_sighting(
         &self,
+        source: &str,
         site_tag: Option<&str>,
         icao_hex: &str,
         at: DateTime<Utc>,
@@ -2046,13 +2805,14 @@ impl Storage {
         let min_seen = at - chrono::Duration::minutes(15);
         let max_seen = at + chrono::Duration::minutes(15);
         let by_key: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM sightings WHERE kind = 'flight' AND session_key = $1 \
+            "SELECT id FROM sightings WHERE kind = 'flight' AND session_key = $1 AND source = $4 \
              AND last_seen_at BETWEEN $2 AND $3 \
              ORDER BY last_seen_at DESC LIMIT 1",
         )
-        .bind(sightings::flight_session_key(site_tag, icao_hex))
+        .bind(sightings::flight_session_key(site_tag, icao_hex, source))
         .bind(min_seen)
         .bind(max_seen)
+        .bind(source)
         .fetch_optional(&self.pool)
         .await?;
         if by_key.is_some() || non_empty(site_tag).is_some() {
@@ -2060,15 +2820,35 @@ impl Storage {
         }
         let fallback: Option<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM sightings WHERE kind = 'flight' AND summary->>'icao_hex' = $1 \
-             AND last_seen_at BETWEEN $2 AND $3 \
+             AND source = $4 AND last_seen_at BETWEEN $2 AND $3 \
              ORDER BY last_seen_at DESC LIMIT 1",
         )
         .bind(sightings::normalize_icao(icao_hex))
         .bind(min_seen)
         .bind(max_seen)
+        .bind(source)
         .fetch_optional(&self.pool)
         .await?;
         Ok(fallback.map(|(id,)| id))
+    }
+
+    /// True when a flight sighting for this point's session already spans `point.ts`, i.e. a
+    /// retried ADS-B frame was already folded into its sighting.
+    pub async fn flight_sighting_covers(&self, point: &AdsbTrackPoint) -> Result<bool> {
+        let (covered,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM sightings WHERE kind = 'flight' AND session_key = $1 \
+             AND source = $3 AND started_at <= $2 AND last_seen_at >= $2)",
+        )
+        .bind(sightings::flight_session_key(
+            non_empty(Some(&point.site_tag)),
+            &point.icao_hex,
+            &point.source,
+        ))
+        .bind(point.ts)
+        .bind(&point.source)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(covered)
     }
 
     async fn badge_flight(
@@ -2108,7 +2888,8 @@ impl Storage {
         self.grow_sighting(
             Grow {
                 kind: "flight",
-                session_key: sightings::flight_session_key(site, &point.icao_hex),
+                source: &point.source,
+                session_key: sightings::flight_session_key(site, &point.icao_hex, &point.source),
                 ts: point.ts,
                 force_stitch: false,
                 band: "adsb",
@@ -2136,7 +2917,6 @@ impl Storage {
         duration_ms: i64,
         mode: &str,
         label: &str,
-        is_virtual: bool,
     ) -> Result<Uuid> {
         let freq = obs.freq_hz.unwrap_or_default();
         let mut untrusted = Vec::new();
@@ -2152,11 +2932,12 @@ impl Storage {
             .grow_sighting(
                 Grow {
                     kind: "conversation",
+                    source: &obs.source,
                     session_key: sightings::conversation_session_key_for(
                         obs.site_tag.as_deref(),
                         &obs.band,
                         freq,
-                        is_virtual,
+                        &obs.source,
                     ),
                     ts: obs.ts,
                     force_stitch: false,
@@ -2194,12 +2975,14 @@ impl Storage {
         self.grow_sighting(
             Grow {
                 kind: "telemetry",
+                source: &obs.source,
                 session_key: sightings::telemetry_session_key(
                     obs.site_tag.as_deref(),
                     &obs.kind,
                     freq,
                     decoder,
                     device_hint,
+                    &obs.source,
                 ),
                 ts: obs.ts,
                 force_stitch: false,
@@ -2229,11 +3012,13 @@ impl Storage {
         site_tag: Option<&str>,
         bundle: Option<Uuid>,
         features: &Value,
+        source: &str,
     ) -> Result<Uuid> {
         let id = self
             .grow_sighting(
                 Grow {
                     kind: "triage",
+                    source,
                     session_key: sightings::triage_session_key(capture_id),
                     ts,
                     force_stitch: true,
@@ -2257,20 +3042,23 @@ impl Storage {
             )
             .await?;
         if let Some(b) = bundle {
-            self.link_triage_to_episode(b, id).await?;
+            self.link_triage_to_episode(b, id, None).await?;
         }
         Ok(id)
     }
 
+    /// Returns the triage sighting and, when the capture belongs to an orbit/reflex episode,
+    /// that parent episode (which also gains the capture as a member).
     pub async fn record_triage_sighting_iq(
         &self,
         obs: &ObservationRow,
         features: &Value,
-    ) -> Result<Uuid> {
+    ) -> Result<(Uuid, Option<Uuid>)> {
         let id = self
             .grow_sighting(
                 Grow {
                     kind: "triage",
+                    source: &obs.source,
                     session_key: sightings::triage_session_key(obs.id),
                     ts: obs.ts,
                     force_stitch: true,
@@ -2293,10 +3081,14 @@ impl Storage {
                 },
             )
             .await?;
-        if let Some(b) = obs.reflex_bundle_id {
-            self.link_triage_to_episode(b, id).await?;
-        }
-        Ok(id)
+        let episode = match obs.reflex_bundle_id {
+            Some(b) => {
+                self.link_triage_to_episode(b, id, Some((obs.ts, obs.id)))
+                    .await?
+            }
+            None => None,
+        };
+        Ok((id, episode))
     }
 
     pub async fn record_episode_sighting(
@@ -2312,6 +3104,7 @@ impl Storage {
             .grow_sighting(
                 Grow {
                     kind: "episode",
+                    source: &anomaly_obs.source,
                     session_key: sightings::episode_session_key(bundle_id),
                     ts: anomaly_obs.ts,
                     force_stitch: true,
@@ -2356,7 +3149,12 @@ impl Storage {
             }
         }
         if let Some(flight) = self
-            .latest_flight_sighting(anomaly_obs.site_tag.as_deref(), icao_hex, anomaly_obs.ts)
+            .latest_flight_sighting(
+                &anomaly_obs.source,
+                anomaly_obs.site_tag.as_deref(),
+                icao_hex,
+                anomaly_obs.ts,
+            )
             .await?
         {
             self.link_sightings(id, flight, "aircraft").await?;
@@ -2387,7 +3185,12 @@ impl Storage {
         metrics: &Value,
     ) -> Result<Option<Uuid>> {
         let Some(flight) = self
-            .latest_flight_sighting(anomaly_obs.site_tag.as_deref(), icao_hex, anomaly_obs.ts)
+            .latest_flight_sighting(
+                &anomaly_obs.source,
+                anomaly_obs.site_tag.as_deref(),
+                icao_hex,
+                anomaly_obs.ts,
+            )
             .await?
         else {
             return Ok(None);
@@ -2403,61 +3206,146 @@ impl Storage {
 
     pub async fn query_sightings(&self, q: &SightingQuery) -> Result<Vec<SightingRow>> {
         q.validate()?;
-        let status_expr = effective_status_sql("");
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
             "SELECT {} FROM sightings WHERE TRUE",
             sighting_select("")
         ));
-        if let Some(kind) = q.kind.as_deref().filter(|k| !k.is_empty()) {
-            qb.push(" AND kind = ").push_bind(kind.to_string());
-        }
-        if let Some(band) = q.band.as_deref().filter(|b| !b.is_empty() && *b != "all") {
-            qb.push(" AND band = ").push_bind(band.to_string());
-        }
-        if let Some(status) = q.status.as_deref().filter(|s| !s.is_empty()) {
-            qb.push(format!(" AND {status_expr} = "))
-                .push_bind(status.to_string());
-        }
-        if let Some(rx) = q.receiver_id.as_deref().filter(|r| !r.is_empty()) {
-            qb.push(" AND receiver_id = ").push_bind(rx.to_string());
-        }
-        if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            qb.push(" AND rf_text_tsv @@ websearch_to_tsquery('english', ")
-                .push_bind(text.to_string())
+        push_sighting_filters(&mut qb, q, true)?;
+        if let Some((ts, id)) = q.cursor {
+            qb.push(" AND (last_seen_at, id) < (")
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
                 .push(")");
-        }
-        if let Some(from) = q.from {
-            qb.push(" AND last_seen_at >= ").push_bind(from);
-        }
-        if let Some(to) = q.to {
-            qb.push(" AND started_at < ").push_bind(to);
-        }
-        if let Some(bundle) = q.reflex_bundle_id {
-            qb.push(" AND reflex_bundle_id = ").push_bind(bundle);
         }
         qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ")
             .push_bind(q.limit.unwrap_or(100).clamp(1, 500));
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// Real match counts per source class for `q`, ignoring its source filter, cursor and limit.
+    pub async fn sighting_source_counts(&self, q: &SightingQuery) -> Result<Vec<SourceCount>> {
+        q.validate()?;
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("SELECT source, count(*)::bigint AS count FROM sightings WHERE TRUE");
+        push_sighting_filters(&mut qb, q, false)?;
+        qb.push(" GROUP BY source ORDER BY source");
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// One keyset page of a sighting's member observations. `cursor` is `(ts, id)` of the last row
+    /// already seen in the same order.
+    pub async fn sighting_member_page(
+        &self,
+        sighting_id: Uuid,
+        cursor: Option<(DateTime<Utc>, Uuid)>,
+        oldest_first: bool,
+        limit: i64,
+    ) -> Result<Vec<ObservationRow>> {
+        let (cmp, dir) = if oldest_first {
+            (">", "ASC")
+        } else {
+            ("<", "DESC")
+        };
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {} FROM sighting_members m \
+             JOIN observations o ON o.id = m.observation_id AND o.ts = m.observation_ts \
+             WHERE m.sighting_id = ",
+            prefixed_columns(OBSERVATION_COLUMNS, "o.")
+        ));
+        qb.push_bind(sighting_id);
+        if let Some((ts, id)) = cursor {
+            qb.push(format!(" AND (m.observation_ts, m.observation_id) {cmp} ("))
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        qb.push(format!(
+            " ORDER BY m.observation_ts {dir}, m.observation_id {dir} LIMIT "
+        ))
+        .push_bind(limit.clamp(1, 1_000));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Member observation ids of a sighting, newest first.
+    pub async fn sighting_member_ids(&self, sighting_id: Uuid, limit: i64) -> Result<Vec<Uuid>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT observation_id FROM sighting_members WHERE sighting_id = $1 \
+             ORDER BY observation_ts DESC, observation_id DESC LIMIT $2",
+        )
+        .bind(sighting_id)
+        .bind(limit.clamp(1, 10_000))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    pub async fn sighting_exists(&self, id: Uuid) -> Result<bool> {
+        let row: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM sightings WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn triage_sighting_for_capture(&self, capture_id: Uuid) -> Result<Option<Uuid>> {
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM sightings WHERE kind = 'triage' AND session_key = $1 \
+             ORDER BY last_seen_at DESC LIMIT 1",
+        )
+        .bind(sightings::triage_session_key(capture_id))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id,)| id))
+    }
+
+    pub async fn get_emitter(&self, id: Uuid) -> Result<Option<EmitterSummary>> {
+        Ok(sqlx::query_as(
+            "SELECT e.id, e.name, e.kind, e.site_tag, e.notes, e.created_at, \
+                    count(j.id)::bigint AS judgment_count, max(j.created_at) AS last_judged_at \
+             FROM emitters e LEFT JOIN identity_judgments j ON j.emitter_id = e.id \
+             WHERE e.id = $1 GROUP BY e.id",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn track_points(
         &self,
+        sighting: &SightingRow,
         icao_hex: &str,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Result<Vec<AdsbTrackPoint>> {
-        let mut points: Vec<AdsbTrackPoint> = sqlx::query_as(
-            "SELECT ts, icao_hex, callsign, receiver_id, site_tag, lat, lon, alt_baro_ft, track_deg, gs_kt, \
-             squawk, on_ground FROM adsb_tracks WHERE icao_hex = $1 AND ts >= $2 AND ts <= $3 \
-             ORDER BY ts DESC LIMIT 1000",
-        )
-        .bind(icao_hex.to_ascii_lowercase())
+    ) -> Result<(Vec<AdsbTrackPoint>, i64)> {
+        let site = non_empty(sighting.site_tag.as_deref()).map(str::to_string);
+        let icao = icao_hex.to_ascii_lowercase();
+        let filters = "icao_hex = $1 AND ts >= $2 AND ts <= $3 AND source = $4 \
+             AND ($5::text IS NULL OR lower(site_tag) = lower($5))";
+        let (total,): (i64,) = sqlx::query_as(&format!(
+            "SELECT count(*)::bigint FROM adsb_tracks WHERE {filters}"
+        ))
+        .bind(&icao)
         .bind(from)
         .bind(to)
+        .bind(&sighting.source)
+        .bind(&site)
+        .fetch_one(&self.pool)
+        .await?;
+        let mut points: Vec<AdsbTrackPoint> = sqlx::query_as(&format!(
+            "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE {filters} ORDER BY ts DESC LIMIT $6"
+        ))
+        .bind(&icao)
+        .bind(from)
+        .bind(to)
+        .bind(&sighting.source)
+        .bind(&site)
+        .bind(DETAIL_TRACK_LIMIT)
         .fetch_all(&self.pool)
         .await?;
         points.reverse();
-        Ok(points)
+        Ok((points, total))
     }
 
     pub async fn get_sighting_detail(&self, id: Uuid) -> Result<Option<SightingDetail>> {
@@ -2471,14 +3359,22 @@ impl Storage {
         let Some(sighting) = row else {
             return Ok(None);
         };
-        let observations: Vec<ObservationRow> = sqlx::query_as(&format!(
-            "SELECT {OBSERVATION_COLUMNS} FROM sighting_members m \
+        let (observations_total,): (i64,) =
+            sqlx::query_as("SELECT count(*)::bigint FROM sighting_members WHERE sighting_id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        let mut observations: Vec<ObservationRow> = sqlx::query_as(&format!(
+            "SELECT {} FROM sighting_members m \
              JOIN observations o ON o.id = m.observation_id AND o.ts = m.observation_ts \
-             WHERE m.sighting_id = $1 ORDER BY m.observation_ts ASC LIMIT 200"
+             WHERE m.sighting_id = $1 ORDER BY m.observation_ts DESC, m.observation_id DESC LIMIT $2",
+            prefixed_columns(OBSERVATION_COLUMNS, "o.")
         ))
         .bind(id)
+        .bind(DETAIL_OBSERVATION_LIMIT)
         .fetch_all(&self.pool)
         .await?;
+        observations.reverse();
         let child_sightings: Vec<SightingRow> = sqlx::query_as(&format!(
             "SELECT {} FROM sighting_links l JOIN sightings s ON s.id = l.child_id \
              WHERE l.parent_id = $1 ORDER BY s.started_at ASC",
@@ -2492,37 +3388,828 @@ impl Storage {
             .get("icao_hex")
             .and_then(Value::as_str)
             .map(String::from);
-        let track_points = match (sighting.kind.as_str(), icao) {
+        let (track_points, track_points_total) = match (sighting.kind.as_str(), icao) {
             ("flight", Some(icao)) => {
-                self.track_points(&icao, sighting.started_at, sighting.last_seen_at)
+                self.track_points(&sighting, &icao, sighting.started_at, sighting.last_seen_at)
                     .await?
             }
             ("episode", Some(icao)) => {
                 self.track_points(
+                    &sighting,
                     &icao,
                     sighting.started_at - chrono::Duration::minutes(5),
                     sighting.last_seen_at + chrono::Duration::minutes(1),
                 )
                 .await?
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), 0),
         };
-        let ids: Vec<Uuid> = observations.iter().map(|o| o.id).collect();
-        let mut judgments: Vec<JudgmentView> = self
-            .judgments_for(&ids)
-            .await?
-            .into_values()
-            .flatten()
-            .collect();
-        judgments.sort_by_key(|j| j.created_at);
+        let judgments = self.sighting_judgments(id, 1_000).await?;
         Ok(Some(SightingDetail {
             sighting,
             observations,
+            observations_total,
             track_points,
+            track_points_total,
             child_sightings,
             judgments,
         }))
     }
+}
+
+impl Storage {
+    /// Persists only the coverage plan of a watch that is still active in Postgres, so a racing
+    /// plan refresh can never resurrect a watch an operator already paused or stopped.
+    pub async fn update_watch_plan_if_active(
+        &self,
+        id: Uuid,
+        coverage_plan: &Value,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE watches SET coverage_plan = $2, updated_at = now() WHERE id = $1 AND status = 'active'",
+        )
+        .bind(id)
+        .bind(coverage_plan)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn get_observation(
+        &self,
+        ts: DateTime<Utc>,
+        id: Uuid,
+    ) -> Result<Option<ObservationRow>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {OBSERVATION_COLUMNS} FROM observations WHERE ts = $1 AND id = $2"
+        ))
+        .bind(ts)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Voice clips whose transcription is still owed: `pending`, or a retryable failure with
+    /// attempts left, newer than `max_age`. A clip only becomes eligible once its conversation
+    /// membership has committed, so a transcript always has a sighting to merge into.
+    pub async fn pending_asr_observations(
+        &self,
+        max_age: chrono::Duration,
+        max_attempts: i64,
+        limit: i64,
+    ) -> Result<Vec<(DateTime<Utc>, Uuid)>> {
+        Ok(sqlx::query_as(
+            "SELECT o.ts, o.id FROM observations o WHERE o.kind = 'voice' AND o.ts >= $1 \
+             AND (o.payload->>'asr_status' = 'pending' \
+                  OR (o.payload->>'asr_status' = 'error' AND o.payload->>'asr_retryable' = 'true' \
+                      AND COALESCE((o.payload->>'asr_attempts')::int, 0) < $2)) \
+             AND EXISTS (SELECT 1 FROM sighting_members m WHERE m.observation_id = o.id) \
+             ORDER BY o.ts ASC LIMIT $3",
+        )
+        .bind(Utc::now() - max_age)
+        .bind(max_attempts)
+        .bind(limit.clamp(1, 1_000))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Writes an asynchronous ASR outcome onto its voice observation (`payload` is merged).
+    pub async fn update_observation_asr(
+        &self,
+        ts: DateTime<Utc>,
+        id: Uuid,
+        text: Option<&str>,
+        payload_patch: &Value,
+    ) -> Result<Option<ObservationRow>> {
+        Ok(sqlx::query_as(&format!(
+            "UPDATE observations SET untrusted_rf_text = $3, payload = payload || $4 \
+             WHERE ts = $1 AND id = $2 RETURNING {OBSERVATION_COLUMNS}"
+        ))
+        .bind(ts)
+        .bind(id)
+        .bind(text)
+        .bind(payload_patch)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Writes a finished transcript onto its voice observation and folds it into the conversation
+    /// that holds the clip as a turn, in one transaction: a crash can never leave the clip
+    /// transcribed while its conversation lacks the text. Returns the updated row and the
+    /// conversation it was merged into.
+    pub async fn complete_asr_observation(
+        &self,
+        ts: DateTime<Utc>,
+        id: Uuid,
+        text: Option<&str>,
+        payload_patch: &Value,
+    ) -> Result<Option<(ObservationRow, Option<Uuid>)>> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<ObservationRow> = sqlx::query_as(&format!(
+            "UPDATE observations SET untrusted_rf_text = $3, payload = payload || $4 \
+             WHERE ts = $1 AND id = $2 RETURNING {OBSERVATION_COLUMNS}"
+        ))
+        .bind(ts)
+        .bind(id)
+        .bind(text)
+        .bind(payload_patch)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let sighting = Self::merge_transcript_into_conversation(&mut tx, &row).await?;
+        tx.commit().await?;
+        Ok(Some((row, sighting)))
+    }
+
+    /// Folds a late transcript into the conversation that already holds `obs` as a turn.
+    async fn merge_transcript_into_conversation(
+        tx: &mut sqlx::PgConnection,
+        obs: &ObservationRow,
+    ) -> Result<Option<Uuid>> {
+        let Some(text) = non_empty(obs.untrusted_rf_text.as_deref()) else {
+            return Ok(None);
+        };
+        let mut untrusted: Vec<UntrustedRfContent> = sightings::extract_transcript_callsigns(text)
+            .into_iter()
+            .map(|c| UntrustedRfContent::new("transcript_callsign_mention", c))
+            .collect();
+        untrusted.push(UntrustedRfContent::new("voice_transcript", text));
+        let row: Option<(Uuid, Value, Value, String)> = sqlx::query_as(
+            "SELECT s.id, s.summary, s.untrusted_rf_payload, s.untrusted_rf_text FROM sighting_members m \
+             JOIN sightings s ON s.id = m.sighting_id \
+             WHERE m.observation_id = $1 AND s.kind = 'conversation' LIMIT 1 FOR UPDATE OF s",
+        )
+        .bind(obs.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((sid, summary, payload, prev_text)) = row else {
+            return Ok(None);
+        };
+        let (payload, rf_text) =
+            sightings::append_untrusted(&payload, untrusted, sightings::UNTRUSTED_CAP, &prev_text);
+        let mut summary = summary.as_object().cloned().unwrap_or_default();
+        summary.insert("has_transcripts".into(), Value::Bool(true));
+        sqlx::query(
+            "UPDATE sightings SET summary = $2, untrusted_rf_payload = $3, untrusted_rf_text = $4, \
+             updated_at = now() WHERE id = $1",
+        )
+        .bind(sid)
+        .bind(Value::Object(summary))
+        .bind(&payload)
+        .bind(&rf_text)
+        .execute(&mut *tx)
+        .await?;
+        Ok(Some(sid))
+    }
+
+    pub async fn upsert_capture_request(&self, r: &CaptureRequestRecord) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO capture_requests (capture_id, receiver_id, site_tag, source, band, freq_hz, bw_hz, \
+             t0, t1, include_spectrogram, include_iq, reflex_bundle_id, status, error, observation_id, \
+             created_at, updated_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now(), $17) \
+             ON CONFLICT (capture_id) DO UPDATE SET receiver_id = EXCLUDED.receiver_id, \
+               site_tag = EXCLUDED.site_tag, source = EXCLUDED.source, band = EXCLUDED.band, \
+               freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, t0 = EXCLUDED.t0, t1 = EXCLUDED.t1, \
+               include_spectrogram = EXCLUDED.include_spectrogram, include_iq = EXCLUDED.include_iq, \
+               reflex_bundle_id = EXCLUDED.reflex_bundle_id, status = EXCLUDED.status, \
+               error = EXCLUDED.error, observation_id = EXCLUDED.observation_id, \
+               expires_at = EXCLUDED.expires_at, updated_at = now()",
+        )
+        .bind(r.capture_id)
+        .bind(&r.receiver_id)
+        .bind(&r.site_tag)
+        .bind(&r.source)
+        .bind(&r.band)
+        .bind(r.freq_hz)
+        .bind(r.bw_hz)
+        .bind(r.t0)
+        .bind(r.t1)
+        .bind(r.include_spectrogram)
+        .bind(r.include_iq)
+        .bind(r.reflex_bundle_id)
+        .bind(&r.status)
+        .bind(&r.error)
+        .bind(r.observation_id)
+        .bind(r.created_at)
+        .bind(r.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_capture_request(
+        &self,
+        capture_id: Uuid,
+    ) -> Result<Option<CaptureRequestRecord>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {CAPTURE_REQUEST_COLUMNS} FROM capture_requests WHERE capture_id = $1"
+        ))
+        .bind(capture_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Records an uploaded artifact. The capture becomes `complete` (or `partial` when the node
+    /// reported partial ring coverage) only once the observation holds every requested artifact;
+    /// until then it keeps its in-flight status. Nothing downgrades `complete`. Returns the
+    /// resulting status, or `None` when no request row exists.
+    pub async fn complete_capture_request(
+        &self,
+        capture_id: Uuid,
+        observation_ts: DateTime<Utc>,
+        observation_id: Uuid,
+        partial: bool,
+    ) -> Result<Option<String>> {
+        let done = if partial { "partial" } else { "complete" };
+        let row: Option<(String,)> = sqlx::query_as(
+            "UPDATE capture_requests c SET status = CASE \
+               WHEN c.status = 'complete' THEN 'complete' \
+               WHEN (NOT c.include_iq OR o.evidence_keys ? 'iq.cu8') \
+                AND (NOT (c.include_spectrogram OR NOT c.include_iq) \
+                     OR o.evidence_keys ? 'spectrogram.png') THEN $4 \
+               WHEN c.status IN ('failed', 'pending') THEN 'accepted' \
+               ELSE c.status END, \
+             observation_id = $3, error = NULL, updated_at = now() \
+             FROM observations o \
+             WHERE c.capture_id = $1 AND o.ts = $2 AND o.id = $3 \
+             RETURNING c.status",
+        )
+        .bind(capture_id)
+        .bind(observation_ts)
+        .bind(observation_id)
+        .bind(done)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(s,)| s))
+    }
+
+    pub async fn mark_capture_request_accepted(&self, capture_id: Uuid) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE capture_requests SET status = 'accepted', updated_at = now() \
+             WHERE capture_id = $1 AND status = 'pending'",
+        )
+        .bind(capture_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn fail_capture_request(&self, capture_id: Uuid, error: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE capture_requests SET status = 'failed', error = $2, updated_at = now() \
+             WHERE capture_id = $1 AND status NOT IN ('complete', 'partial')",
+        )
+        .bind(capture_id)
+        .bind(
+            error
+                .chars()
+                .filter(|&c| c != '\0')
+                .take(1_000)
+                .collect::<String>(),
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_emitters(
+        &self,
+        query: Option<&str>,
+        kind: Option<&str>,
+        site_tag: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<EmitterSummary>> {
+        let pattern = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(like_pattern);
+        Ok(sqlx::query_as(
+            "SELECT e.id, e.name, e.kind, e.site_tag, e.notes, e.created_at, \
+                    count(j.id)::bigint AS judgment_count, max(j.created_at) AS last_judged_at \
+             FROM emitters e LEFT JOIN identity_judgments j ON j.emitter_id = e.id \
+             WHERE ($1::text IS NULL OR e.name ILIKE $1 OR e.notes ILIKE $1) \
+               AND ($2::text IS NULL OR lower(e.kind) = lower($2)) \
+               AND ($3::text IS NULL OR e.site_tag IS NULL OR lower(e.site_tag) = lower($3)) \
+             GROUP BY e.id ORDER BY max(j.created_at) DESC NULLS LAST, e.created_at DESC LIMIT $4",
+        )
+        .bind(pattern)
+        .bind(kind.map(str::trim).filter(|k| !k.is_empty()))
+        .bind(site_tag.map(str::trim).filter(|s| !s.is_empty()))
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Identity judgments, newest-first, optionally scoped to one emitter and/or observation.
+    pub async fn query_judgments(
+        &self,
+        emitter_id: Option<Uuid>,
+        observation_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<JudgmentView>> {
+        Ok(sqlx::query_as(
+            "SELECT j.id, j.observation_id, j.emitter_id, e.name AS emitter_name, e.kind AS emitter_kind, \
+             j.origin, j.confidence, j.rationale, j.created_at, j.supersedes_judgment_id \
+             FROM identity_judgments j JOIN emitters e ON e.id = j.emitter_id \
+             WHERE ($1::uuid IS NULL OR j.emitter_id = $1) AND ($2::uuid IS NULL OR j.observation_id = $2) \
+             ORDER BY j.created_at DESC, j.id DESC LIMIT $3",
+        )
+        .bind(emitter_id)
+        .bind(observation_id)
+        .bind(limit.clamp(1, 1_000))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn update_emitter(&self, id: Uuid, u: &EmitterUpdate) -> Result<Option<Emitter>> {
+        if u.name
+            .as_deref()
+            .is_some_and(|n| n.trim().is_empty() || n.len() > 128)
+            || u.kind
+                .as_deref()
+                .is_some_and(|k| k.trim().is_empty() || k.len() > 64)
+            || u.notes.as_deref().is_some_and(|n| n.len() > 4_000)
+        {
+            return Err(StorageError::Invalid(
+                "emitter name (1..128), kind (1..64) and notes (<=4000) bounds".into(),
+            ));
+        }
+        Ok(sqlx::query_as(
+            "UPDATE emitters SET name = COALESCE($2, name), kind = COALESCE($3, kind), \
+             site_tag = CASE WHEN $4 THEN $5 ELSE site_tag END, notes = COALESCE($6, notes) \
+             WHERE id = $1 RETURNING id, name, kind, site_tag, notes, created_at",
+        )
+        .bind(id)
+        .bind(u.name.as_deref().map(str::trim))
+        .bind(u.kind.as_deref().map(str::trim))
+        .bind(u.site_tag.is_some())
+        .bind(u.site_tag.clone().flatten())
+        .bind(&u.notes)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Deletes an emitter, or merges its judgments into `merge_into` first. An emitter that still
+    /// carries judgments is never silently dropped.
+    pub async fn delete_or_merge_emitter(
+        &self,
+        id: Uuid,
+        merge_into: Option<Uuid>,
+    ) -> Result<EmitterRemoval> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<(Uuid,)> =
+            sqlx::query_as("SELECT id FROM emitters WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            return Ok(EmitterRemoval::NotFound);
+        }
+        let outcome = match merge_into {
+            Some(target) if target == id => {
+                return Err(StorageError::Invalid(
+                    "cannot merge an emitter into itself".into(),
+                ));
+            }
+            Some(target) => {
+                let found: Option<(Uuid,)> =
+                    sqlx::query_as("SELECT id FROM emitters WHERE id = $1")
+                        .bind(target)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if found.is_none() {
+                    return Err(StorageError::NotFound(format!("emitter {target}")));
+                }
+                let moved = sqlx::query(
+                    "UPDATE identity_judgments SET emitter_id = $2 WHERE emitter_id = $1",
+                )
+                .bind(id)
+                .bind(target)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                EmitterRemoval::Merged {
+                    into: target,
+                    judgments_moved: moved,
+                }
+            }
+            None => {
+                let (n,): (i64,) = sqlx::query_as(
+                    "SELECT count(*)::bigint FROM identity_judgments WHERE emitter_id = $1",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if n > 0 {
+                    return Err(StorageError::Conflict(format!(
+                        "emitter {id} still has {n} judgment(s); pass merge_into to move them"
+                    )));
+                }
+                EmitterRemoval::Deleted
+            }
+        };
+        sqlx::query("DELETE FROM emitters WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    pub async fn get_trigger(&self, id: Uuid) -> Result<Option<TriggerRecord>> {
+        Ok(sqlx::query_as(
+            "SELECT id, name, kind, filter, webhook_target, reflex_capture, enabled, created_at, sources \
+             FROM triggers WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Partial update; callers validate `filter` against the trigger kind and `webhook_target`
+    /// against the allowlist before calling.
+    pub async fn update_trigger(
+        &self,
+        id: Uuid,
+        u: &TriggerUpdate,
+    ) -> Result<Option<TriggerRecord>> {
+        if u.name
+            .as_deref()
+            .is_some_and(|n| n.trim().is_empty() || n.len() > 128)
+        {
+            return Err(StorageError::Invalid(
+                "trigger name must be 1..128 bytes".into(),
+            ));
+        }
+        let sources = match &u.sources {
+            Some(s) => Some(normalize_trigger_sources(Some(s))?),
+            None => None,
+        };
+        Ok(sqlx::query_as(
+            "UPDATE triggers SET name = COALESCE($2, name), filter = COALESCE($3, filter), \
+             webhook_target = COALESCE($4, webhook_target), reflex_capture = COALESCE($5, reflex_capture), \
+             enabled = COALESCE($6, enabled), sources = COALESCE($7, sources) WHERE id = $1 \
+             RETURNING id, name, kind, filter, webhook_target, reflex_capture, enabled, created_at, sources",
+        )
+        .bind(id)
+        .bind(u.name.as_deref().map(str::trim))
+        .bind(&u.filter)
+        .bind(&u.webhook_target)
+        .bind(u.reflex_capture)
+        .bind(u.enabled)
+        .bind(sources)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn set_trigger_enabled(&self, id: Uuid, enabled: bool) -> Result<bool> {
+        let res = sqlx::query("UPDATE triggers SET enabled = $2 WHERE id = $1")
+            .bind(id)
+            .bind(enabled)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_trigger(&self, id: Uuid) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM triggers WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Per-aircraft ADS-B summaries over `adsb_tracks`, newest-first. Defaults to the last hour.
+    pub async fn query_aircraft_summary(&self, q: &AircraftQuery) -> Result<Vec<AircraftSummary>> {
+        let to = q.to.unwrap_or_else(Utc::now);
+        let from = q.from.unwrap_or(to - chrono::Duration::hours(1));
+        if from >= to {
+            return Err(StorageError::Invalid("from must be before to".into()));
+        }
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("WITH pts AS (SELECT * FROM adsb_tracks WHERE ts >= ");
+        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        push_source_filter(&mut qb, "source", q.source.as_deref())?;
+        if let Some(site) = q
+            .site_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            qb.push(" AND lower(site_tag) = lower(")
+                .push_bind(site.to_string())
+                .push(")");
+        }
+        if let Some(icao) = q
+            .icao_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let icao = icao.to_ascii_lowercase();
+            if icao.len() != 6 || !icao.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StorageError::Invalid(
+                    "icao_hex must be 6 hex digits".into(),
+                ));
+            }
+            qb.push(" AND icao_hex = ").push_bind(icao);
+        }
+        if let Some(raw) = q.callsign.as_deref().filter(|c| !c.trim().is_empty()) {
+            let cs = sparks_proto::sanitize_adsb_callsign(raw).ok_or_else(|| {
+                StorageError::Invalid("callsign must match ^[A-Z0-9]{1,8}$".into())
+            })?;
+            qb.push(
+                " AND (icao_hex, source, site_tag) IN (SELECT icao_hex, source, site_tag FROM adsb_tracks WHERE ts >= ",
+            )
+                .push_bind(from)
+                .push(" AND ts < ")
+                .push_bind(to)
+                .push(" AND callsign = ")
+                .push_bind(cs)
+                .push(")");
+        }
+        push_aircraft_point_filters(&mut qb, q)?;
+        qb.push(
+            "), agg AS (SELECT icao_hex, source, site_tag, min(ts) AS first_seen, max(ts) AS last_seen, \
+               count(*)::bigint AS point_count, min(alt_baro_ft) AS min_alt_ft, max(alt_baro_ft) AS max_alt_ft, \
+               array_agg(DISTINCT receiver_id) AS receivers, \
+               array_remove(array_agg(DISTINCT callsign), NULL) AS callsigns \
+               FROM pts GROUP BY icao_hex, source, site_tag), \
+             last AS (SELECT DISTINCT ON (icao_hex, source, site_tag) icao_hex, source, site_tag, lat, lon, \
+               alt_baro_ft, gs_kt, track_deg, squawk, on_ground FROM pts \
+               ORDER BY icao_hex, source, site_tag, ts DESC), \
+             rows AS (SELECT a.icao_hex, a.source, a.site_tag, a.first_seen, a.last_seen, a.point_count, \
+               a.min_alt_ft, a.max_alt_ft, l.lat AS last_lat, l.lon AS last_lon, l.alt_baro_ft AS last_alt_ft, \
+               l.gs_kt AS last_gs_kt, l.track_deg AS last_track_deg, l.squawk AS last_squawk, l.on_ground, \
+               a.receivers, a.callsigns, EXISTS (SELECT 1 FROM observations o WHERE o.kind = 'adsb_anomaly' \
+                 AND o.ts >= ",
+        );
+        qb.push_bind(from)
+            .push(" AND o.ts < ")
+            .push_bind(to + chrono::Duration::minutes(1))
+            .push(
+                " AND o.payload->>'anomaly_kind' = 'orbit' AND lower(o.payload->>'icao_hex') = a.icao_hex \
+                 AND o.source = a.source AND lower(COALESCE(o.site_tag, '')) = lower(a.site_tag)) AS orbiting \
+                 FROM agg a JOIN last l USING (icao_hex, source, site_tag)) \
+                 SELECT * FROM rows WHERE TRUE",
+            );
+        if let Some(orbiting) = q.orbiting {
+            qb.push(" AND orbiting = ").push_bind(orbiting);
+        }
+        let limit = q
+            .limit
+            .unwrap_or(100)
+            .clamp(1, if q.include_track { 50 } else { 1_000 });
+        qb.push(" ORDER BY last_seen DESC LIMIT ").push_bind(limit);
+        let rows: Vec<AircraftAggRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let max_points = q.max_track_points.unwrap_or(500).clamp(1, 5_000);
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let track = if q.include_track {
+                let mut tq: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+                    "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE icao_hex = "
+                ));
+                tq.push_bind(&r.icao_hex)
+                    .push(" AND source = ")
+                    .push_bind(&r.source)
+                    .push(" AND site_tag = ")
+                    .push_bind(&r.site_tag)
+                    .push(" AND ts >= ")
+                    .push_bind(from)
+                    .push(" AND ts < ")
+                    .push_bind(to);
+                push_aircraft_point_filters(&mut tq, q)?;
+                tq.push(" ORDER BY ts DESC LIMIT ").push_bind(max_points);
+                let mut pts: Vec<AdsbTrackPoint> =
+                    tq.build_query_as().fetch_all(&self.pool).await?;
+                pts.reverse();
+                pts
+            } else {
+                Vec::new()
+            };
+            out.push(AircraftSummary {
+                untrusted_rf_content: r
+                    .callsigns
+                    .iter()
+                    .map(|c| UntrustedRfContent::new("adsb_callsign", c.as_str()))
+                    .collect(),
+                icao_hex: r.icao_hex,
+                source: r.source,
+                site_tag: r.site_tag,
+                first_seen: r.first_seen,
+                last_seen: r.last_seen,
+                point_count: r.point_count,
+                min_alt_ft: r.min_alt_ft,
+                max_alt_ft: r.max_alt_ft,
+                last_lat: r.last_lat,
+                last_lon: r.last_lon,
+                last_alt_ft: r.last_alt_ft,
+                last_gs_kt: r.last_gs_kt,
+                last_track_deg: r.last_track_deg,
+                last_squawk: r.last_squawk,
+                on_ground: r.on_ground,
+                receivers: r.receivers,
+                orbiting: r.orbiting,
+                track,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Per-channel occupancy aggregated from stored PSD tiles, snapped to `raster_hz` and sorted
+    /// by mean occupancy. Defaults to the last hour.
+    pub async fn query_channel_activity(
+        &self,
+        q: &ChannelActivityQuery,
+    ) -> Result<Vec<ChannelActivity>> {
+        let tiles = self.spectrum_tiles(q).await?;
+        let mut rows = aggregate_channel_activity(&tiles, q);
+        rows.truncate(channel_limit(q));
+        Ok(rows)
+    }
+
+    /// Stored PSD tiles honoring every `ChannelActivityQuery` filter, newest first. Defaults to
+    /// the last hour.
+    pub async fn spectrum_tiles(&self, q: &ChannelActivityQuery) -> Result<Vec<SpectrumTile>> {
+        let (from, to) = q.window()?;
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {TILE_COLUMNS} FROM spectrum_bins WHERE ts >= "
+        ));
+        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        q.tile_filter(q.source.as_deref()).push(&mut qb)?;
+        qb.push(" ORDER BY ts DESC LIMIT ")
+            .push_bind(q.max_tiles.unwrap_or(5_000).clamp(1, 20_000));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Stored PSD tile counts per source class for `q`'s window and filters, ignoring `source`.
+    pub async fn tile_source_counts(&self, q: &ChannelActivityQuery) -> Result<Vec<SourceCount>> {
+        let (from, to) = q.window()?;
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT source, count(*)::bigint AS count FROM spectrum_bins WHERE ts >= ",
+        );
+        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        q.tile_filter(None).push(&mut qb)?;
+        qb.push(" GROUP BY source ORDER BY source");
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Distinct aircraft per source class in `q`'s window and site, ignoring every other filter.
+    pub async fn aircraft_source_counts(&self, q: &AircraftQuery) -> Result<Vec<SourceCount>> {
+        let to = q.to.unwrap_or_else(Utc::now);
+        let from = q.from.unwrap_or(to - chrono::Duration::hours(1));
+        Ok(sqlx::query_as(
+            "SELECT source, count(DISTINCT icao_hex)::bigint AS count FROM adsb_tracks \
+             WHERE ts >= $1 AND ts < $2 AND ($3::text IS NULL OR lower(site_tag) = lower($3)) \
+             GROUP BY source ORDER BY source",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(
+            q.site_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Active channels heard in stored spectrum with no directory channel within its bandwidth
+    /// (or `tolerance_hz`) for the site: leads an operator has not catalogued yet.
+    pub async fn directory_unlisted_active(
+        &self,
+        q: &ChannelActivityQuery,
+        tolerance_hz: i64,
+    ) -> Result<Vec<ChannelActivity>> {
+        let tiles = self.spectrum_tiles(q).await?;
+        let active = aggregate_channel_activity(&tiles, q);
+        let site = q
+            .site_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let listed: Vec<(i64, i32)> = sqlx::query_as(
+            "SELECT c.freq_hz, c.bw_hz FROM directory_channels c \
+             JOIN directory_profiles p ON p.name = c.profile_name \
+             WHERE $1::text IS NULL OR p.site_tag IS NULL OR lower(p.site_tag) = lower($1)",
+        )
+        .bind(site)
+        .fetch_all(&self.pool)
+        .await?;
+        // Exclude listed channels before limiting, so busy listed channels never crowd out
+        // the unlisted ones this query exists to find.
+        let mut unlisted: Vec<ChannelActivity> = active
+            .into_iter()
+            .filter(|a| {
+                !listed.iter().any(|(f, bw)| {
+                    (a.freq_hz - f).abs() <= (i64::from(*bw) / 2).max(tolerance_hz.max(0))
+                })
+            })
+            .collect();
+        unlisted.truncate(channel_limit(q));
+        Ok(unlisted)
+    }
+}
+
+fn aggregate_channel_activity(
+    tiles: &[SpectrumTile],
+    q: &ChannelActivityQuery,
+) -> Vec<ChannelActivity> {
+    #[derive(Default)]
+    struct Acc {
+        band: String,
+        n: usize,
+        occ_sum: f64,
+        occ_max: f32,
+        p95_max: f32,
+        p50: Vec<f32>,
+        first: Option<DateTime<Utc>>,
+        last: Option<DateTime<Utc>>,
+        receivers: std::collections::BTreeSet<String>,
+        sources: std::collections::BTreeSet<String>,
+    }
+    let raster = q.raster_hz.unwrap_or(12_500).clamp(1_000, 1_000_000);
+    let mut map: BTreeMap<i64, Acc> = BTreeMap::new();
+    for t in tiles {
+        for i in 0..t.p50_db_x10.len() {
+            let f = t.bin_freq_hz(i);
+            if q.freq_min_hz.is_some_and(|lo| f < lo) || q.freq_max_hz.is_some_and(|hi| f > hi) {
+                continue;
+            }
+            let snapped = (f + raster / 2).div_euclid(raster) * raster;
+            let acc = map.entry(snapped).or_default();
+            if acc.band.is_empty() {
+                acc.band = crate::scheduler::canonicalize_band(&t.band)
+                    .unwrap_or(&t.band)
+                    .to_string();
+            }
+            let occ = f32::from(t.occ_pct.get(i).copied().unwrap_or(0));
+            acc.n += 1;
+            acc.occ_sum += f64::from(occ);
+            acc.occ_max = acc.occ_max.max(occ);
+            let p95 = f32::from(t.p95_db_x10.get(i).copied().unwrap_or(i16::MIN)) / 10.0;
+            acc.p95_max = if acc.n == 1 {
+                p95
+            } else {
+                acc.p95_max.max(p95)
+            };
+            acc.p50.push(f32::from(t.p50_db_x10[i]) / 10.0);
+            acc.first = Some(acc.first.map_or(t.ts, |x| x.min(t.ts)));
+            acc.last = Some(acc.last.map_or(t.ts, |x| x.max(t.ts)));
+            acc.receivers.insert(t.receiver_id.clone());
+            acc.sources.insert(t.source.clone());
+        }
+    }
+    let min_occ = q.min_occ_pct.unwrap_or(10.0);
+    let min_snr = q.min_snr_db.unwrap_or(f32::NEG_INFINITY);
+    let mut out: Vec<ChannelActivity> = map
+        .into_iter()
+        .filter_map(|(freq_hz, mut a)| {
+            let (first_seen, last_seen) = (a.first?, a.last?);
+            a.p50.sort_by(f32::total_cmp);
+            let noise = a.p50[a.p50.len() / 2];
+            let mean = (a.occ_sum / a.n as f64) as f32;
+            let snr = a.p95_max - noise;
+            (mean >= min_occ && snr >= min_snr).then(|| ChannelActivity {
+                freq_hz,
+                band: a.band,
+                tiles: a.n,
+                mean_occ_pct: (mean * 10.0).round() / 10.0,
+                max_occ_pct: a.occ_max,
+                peak_p95_db: (a.p95_max * 10.0).round() / 10.0,
+                noise_p50_db: (noise * 10.0).round() / 10.0,
+                snr_db: (snr * 10.0).round() / 10.0,
+                first_seen,
+                last_seen,
+                receivers: a.receivers.into_iter().collect(),
+                sources: a.sources.into_iter().collect(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.mean_occ_pct
+            .total_cmp(&a.mean_occ_pct)
+            .then(b.snr_db.total_cmp(&a.snr_db))
+            .then(a.freq_hz.cmp(&b.freq_hz))
+    });
+    out
+}
+
+fn channel_limit(q: &ChannelActivityQuery) -> usize {
+    q.limit.unwrap_or(100).clamp(1, 1_000)
+}
+
+fn prefixed_columns(columns: &str, prefix: &str) -> String {
+    columns
+        .split(',')
+        .map(|c| format!("{prefix}{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn is_missing_partition(err: &sqlx::Error) -> bool {
@@ -2621,6 +4308,26 @@ pub fn partition_expired(
 pub struct MaintenanceReport {
     pub created: Vec<String>,
     pub detached: Vec<String>,
+    pub sightings: SightingHousekeeping,
+}
+
+/// A row is held while an unexpired `retain_until` covers it, or while it carries an
+/// `evidence_hold` without any bound. Bounded holds expire like ordinary rows. `$1` is `now`.
+const RETENTION_LOCK_KEY: i64 = 0x5350_4152_4b53_5254;
+
+const HELD_PREDICATE: &str = "(policy_class = 'evidence_hold' AND (retain_until IS NULL OR retain_until > $1)) \
+     OR (retain_until IS NOT NULL AND retain_until > $1)";
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct SightingHousekeeping {
+    pub closed: u64,
+    pub pruned: u64,
+}
+
+fn evidence_blob_keys<'a>(rows: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    rows.filter_map(Value::as_object)
+        .flat_map(|map| map.values().filter_map(Value::as_str).map(str::to_string))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -2628,6 +4335,7 @@ pub struct PartitionMaintainer {
     pool: PgPool,
     blobs: BlobStore,
     tables: Vec<PartitionedTable>,
+    observation_days: u32,
 }
 
 impl PartitionMaintainer {
@@ -2652,7 +4360,32 @@ impl PartitionMaintainer {
                     retention_days: retention.adsb_days,
                 },
             ],
+            observation_days: retention.observation_days,
         }
+    }
+
+    /// Persists `closed` for sightings past their inactivity gap (the API only computed it on
+    /// read) and drops sightings older than observation retention with no surviving members, so
+    /// copied transcripts in `untrusted_rf_payload` never outlive their observations.
+    pub async fn housekeep_sightings(&self, now: DateTime<Utc>) -> Result<SightingHousekeeping> {
+        let closed = sqlx::query(&format!(
+            "UPDATE sightings SET status = 'closed', updated_at = now() \
+             WHERE status = 'active' AND {} = 'closed'",
+            effective_status_sql("")
+        ))
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        let cutoff = now - chrono::Duration::days(i64::from(self.observation_days));
+        let pruned = sqlx::query(
+            "DELETE FROM sightings s WHERE s.last_seen_at < $1 \
+             AND NOT EXISTS (SELECT 1 FROM sighting_members m WHERE m.sighting_id = s.id)",
+        )
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(SightingHousekeeping { closed, pruned })
     }
 
     pub async fn ensure_partitions(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
@@ -2679,7 +4412,55 @@ impl PartitionMaintainer {
         Ok(created)
     }
 
+    async fn partition_blob_keys(&self, partition: &str) -> Result<Vec<String>> {
+        let rows: Vec<(Value,)> = sqlx::query_as(&format!("SELECT evidence_keys FROM {partition}"))
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(evidence_blob_keys(rows.iter().map(|(k,)| k)))
+    }
+
+    /// Deletes exactly the blobs referenced by dropped rows; legacy blobs filed under another
+    /// day's directory belong to rows that may still be live, so day directories are never swept.
+    async fn remove_blob_keys(&self, partition: &str, keys: &[String]) {
+        let obs_root = self.blobs.root().join("obs");
+        for key in keys {
+            if let Err(err) = self.blobs.remove_key(key).await {
+                tracing::warn!(
+                    partition = %partition,
+                    blob_key = %key,
+                    "failed to remove pruned observation blob: {err}"
+                );
+            } else if let Ok(path) = self.blobs.resolve(key)
+                && let Some(parent) = path.parent()
+                && parent != self.blobs.root()
+                && parent != obs_root
+            {
+                let _ = tokio::fs::remove_dir(parent).await;
+            }
+        }
+    }
+
+    /// Holds the retention lock across each held-row check and the drop it decides, so a
+    /// concurrent bundle-hold promotion lands either before the check or after the drop.
     pub async fn detach_expired(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(RETENTION_LOCK_KEY)
+            .execute(&mut *conn)
+            .await?;
+        let result = self.detach_expired_locked(now).await;
+        if sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(RETENTION_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .is_err()
+        {
+            conn.detach();
+        }
+        result
+    }
+
+    async fn detach_expired_locked(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
         let mut detached = Vec::new();
         for t in &self.tables {
             let parts: Vec<(String, bool)> = sqlx::query_as(
@@ -2705,36 +4486,22 @@ impl PartitionMaintainer {
                     // or rows whose retain_until has not yet elapsed. Prune expired non-held rows
                     // in-place so standard retention still applies while held evidence stays intact.
                     let (has_held,): (bool,) = sqlx::query_as(&format!(
-                        "SELECT EXISTS(SELECT 1 FROM {name} \
-                         WHERE policy_class = 'evidence_hold' \
-                            OR (retain_until IS NOT NULL AND retain_until > $1))"
+                        "SELECT EXISTS(SELECT 1 FROM {name} WHERE {HELD_PREDICATE})"
                     ))
                     .bind(now)
                     .fetch_one(&self.pool)
                     .await?;
                     if has_held {
                         let pruned: Vec<(Uuid, Value)> = sqlx::query_as(&format!(
-                            "DELETE FROM {name} \
-                             WHERE policy_class <> 'evidence_hold' \
-                               AND (retain_until IS NULL OR retain_until <= $1) \
+                            "DELETE FROM {name} WHERE NOT ({HELD_PREDICATE}) \
                              RETURNING id, evidence_keys"
                         ))
                         .bind(now)
                         .fetch_all(&self.pool)
                         .await?;
                         if !pruned.is_empty() {
-                            let mut ids = Vec::with_capacity(pruned.len());
-                            let mut blob_keys = Vec::new();
-                            for (id, evidence_keys) in pruned {
-                                ids.push(id);
-                                if let Some(map) = evidence_keys.as_object() {
-                                    for val in map.values() {
-                                        if let Some(key) = val.as_str() {
-                                            blob_keys.push(key.to_string());
-                                        }
-                                    }
-                                }
-                            }
+                            let ids: Vec<Uuid> = pruned.iter().map(|(id, _)| *id).collect();
+                            let blob_keys = evidence_blob_keys(pruned.iter().map(|(_, k)| k));
                             sqlx::query(
                                 "DELETE FROM reflex_bundle_members WHERE observation_id = ANY($1)",
                             )
@@ -2747,22 +4514,7 @@ impl PartitionMaintainer {
                             .bind(&ids)
                             .execute(&self.pool)
                             .await?;
-                            let obs_root = self.blobs.root().join("obs");
-                            for key in &blob_keys {
-                                if let Err(err) = self.blobs.remove_key(key).await {
-                                    tracing::warn!(
-                                        partition = %name,
-                                        blob_key = %key,
-                                        "failed to remove pruned observation blob: {err}"
-                                    );
-                                } else if let Ok(path) = self.blobs.resolve(key)
-                                    && let Some(parent) = path.parent()
-                                    && parent != self.blobs.root()
-                                    && parent != obs_root
-                                {
-                                    let _ = tokio::fs::remove_dir(parent).await;
-                                }
-                            }
+                            self.remove_blob_keys(&name, &blob_keys).await;
                         }
                         tracing::info!(
                             partition = %name,
@@ -2771,6 +4523,11 @@ impl PartitionMaintainer {
                         continue;
                     }
                 }
+                let blob_keys = if t.table == "observations" {
+                    self.partition_blob_keys(&name).await?
+                } else {
+                    Vec::new()
+                };
                 let mode = if pending { "FINALIZE" } else { "CONCURRENTLY" };
                 sqlx::raw_sql(&format!(
                     "ALTER TABLE {} DETACH PARTITION {name} {mode}",
@@ -2782,11 +4539,7 @@ impl PartitionMaintainer {
                     .execute(&self.pool)
                     .await?;
                 if t.table == "observations" {
-                    let mut day = start;
-                    while day < end {
-                        self.blobs.remove_observation_day(day).await?;
-                        day = day + Days::new(1);
-                    }
+                    self.remove_blob_keys(&name, &blob_keys).await;
                     // Strictly bound member deletion to [start_ts, end_ts) so dropping a newer
                     // expired week NEVER wipes links belonging to an older held partition.
                     sqlx::query(
@@ -2831,9 +4584,7 @@ impl PartitionMaintainer {
                 let end_ts = Utc.from_utc_datetime(&end.and_time(chrono::NaiveTime::MIN));
                 if t.table == "observations" {
                     let (has_held,): (bool,) = sqlx::query_as(&format!(
-                        "SELECT EXISTS(SELECT 1 FROM {orphan} \
-                         WHERE policy_class = 'evidence_hold' \
-                            OR (retain_until IS NOT NULL AND retain_until > $1))"
+                        "SELECT EXISTS(SELECT 1 FROM {orphan} WHERE {HELD_PREDICATE})"
                     ))
                     .bind(now)
                     .fetch_one(&self.pool)
@@ -2842,15 +4593,16 @@ impl PartitionMaintainer {
                         continue;
                     }
                 }
+                let blob_keys = if t.table == "observations" {
+                    self.partition_blob_keys(&orphan).await?
+                } else {
+                    Vec::new()
+                };
                 sqlx::raw_sql(&format!("DROP TABLE IF EXISTS {orphan}"))
                     .execute(&self.pool)
                     .await?;
                 if t.table == "observations" {
-                    let mut day = start;
-                    while day < end {
-                        self.blobs.remove_observation_day(day).await?;
-                        day = day + Days::new(1);
-                    }
+                    self.remove_blob_keys(&orphan, &blob_keys).await;
                     sqlx::query(
                         "DELETE FROM reflex_bundle_members \
                          WHERE observation_ts >= $1 AND observation_ts < $2",
@@ -2877,6 +4629,7 @@ impl PartitionMaintainer {
     pub async fn run_once(&self, now: DateTime<Utc>) -> Result<MaintenanceReport> {
         let created = self.ensure_partitions(now).await?;
         let detached = self.detach_expired(now).await?;
+        let sightings = self.housekeep_sightings(now).await?;
         let _ = sqlx::query(
             "DELETE FROM mcp_audit_log WHERE id < COALESCE(( \
                 SELECT id FROM mcp_audit_log ORDER BY id DESC OFFSET 10000 LIMIT 1 \
@@ -2884,7 +4637,11 @@ impl PartitionMaintainer {
         )
         .execute(&self.pool)
         .await;
-        Ok(MaintenanceReport { created, detached })
+        Ok(MaintenanceReport {
+            created,
+            detached,
+            sightings,
+        })
     }
 
     pub fn spawn(self, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
@@ -2912,9 +4669,11 @@ mod tests {
     #[test]
     fn blob_keys_are_deterministic_and_reject_traversal() {
         let id = sparks_proto::new_uuid_v7();
-        let ts = sparks_proto::uuidv7_timestamp(id).unwrap();
-        let key = BlobStore::observation_key(id, Utc::now(), "audio.wav").unwrap();
-        assert_eq!(key, format!("obs/{}/{id}/audio.wav", ts.format("%Y-%m-%d")));
+        // The day directory follows the observation's partition timestamp, not the UUID mint
+        // time, so replayed or rewound observations prune with their partition.
+        let ts = Utc.with_ymd_and_hms(2026, 3, 9, 23, 59, 59).unwrap();
+        let key = BlobStore::observation_key(id, ts, "audio.wav").unwrap();
+        assert_eq!(key, format!("obs/2026-03-09/{id}/audio.wav"));
         assert!(validate_blob_key(&key).is_ok());
         for bad in [
             "../etc/passwd",

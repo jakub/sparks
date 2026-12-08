@@ -47,16 +47,50 @@ pub enum TranscriptSource {
     Precomputed,
 }
 
+/// Outcome of transcribing one clip, persisted as `payload.asr_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrStatus {
+    Transcribed,
+    /// Speech-like output existed but every segment/sentence was gated as hallucination or noise.
+    LowQuality,
+    /// The model returned no segments at all: nothing was filtered.
+    NoSpeech,
+    Error,
+}
+
+impl AsrStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Transcribed => "transcribed",
+            Self::LowQuality => "low_quality",
+            Self::NoSpeech => "no_speech",
+            Self::Error => "error",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transcript {
     pub text: Option<String>,
     pub source: TranscriptSource,
+    pub status: AsrStatus,
     pub prompt: Option<String>,
     pub prompt_callsigns: usize,
     pub filtered: bool,
     pub latency_ms: Option<u64>,
     pub avg_no_speech_prob: Option<f32>,
+    pub raw_segments: usize,
+    pub dropped_segments: usize,
     pub conditioned: bool,
+}
+
+fn status_for(kept: Option<&str>, raw_empty: bool) -> AsrStatus {
+    match (kept, raw_empty) {
+        (Some(_), _) => AsrStatus::Transcribed,
+        (None, true) => AsrStatus::NoSpeech,
+        (None, false) => AsrStatus::LowQuality,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +108,18 @@ pub enum AsrError {
     Status(u16),
     #[error("audio encoding failed: {0}")]
     Audio(String),
+}
+
+impl AsrError {
+    /// Network failures, timeouts, 429 and 5xx are worth retrying; malformed audio and other 4xx
+    /// responses are not.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Http(e) => !e.is_builder() && !e.is_decode(),
+            Self::Status(code) => *code == 429 || *code >= 500,
+            Self::Audio(_) => false,
+        }
+    }
 }
 
 pub fn clip_audio(clip: &pb::VoiceClipEvent) -> Result<Option<ClipAudio>, AsrError> {
@@ -421,9 +467,39 @@ fn has_repetition_loop(text: &str) -> bool {
     false
 }
 
+const NOISE_TOKENS: &[&str] = &["inaudible", "blank_audio", "blank audio"];
+
+/// Removes Whisper's bracketed non-speech markers (`[INAUDIBLE]`, `(inaudible)`,
+/// `[BLANK_AUDIO]`) so they never reach stored transcripts.
+pub fn strip_noise_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(['[', '(']) {
+        let close_ch = if rest.as_bytes()[open] == b'[' {
+            ']'
+        } else {
+            ')'
+        };
+        let Some(close_rel) = rest[open + 1..].find(close_ch) else {
+            break;
+        };
+        let inner = rest[open + 1..open + 1 + close_rel]
+            .trim()
+            .to_ascii_lowercase();
+        out.push_str(&rest[..open]);
+        if !NOISE_TOKENS.contains(&inner.as_str()) {
+            out.push_str(&rest[open..open + close_rel + 2]);
+        }
+        rest = &rest[open + close_rel + 2..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn filter_hallucination(text: &str, prompt: Option<&str>) -> Option<String> {
+    let text = strip_noise_tokens(text);
     let mut kept: Vec<&str> = Vec::new();
-    for sentence in sentences(text) {
+    for sentence in sentences(&text) {
         let n = normalize(sentence);
         let n = n.trim_end_matches('.').trim();
         if n.is_empty() || HALLUCINATIONS.iter().any(|h| n.contains(h)) || has_repetition_loop(n) {
@@ -474,13 +550,16 @@ struct WhisperResponse {
 struct GatedText {
     text: String,
     avg_no_speech_prob: Option<f32>,
+    raw_segments: usize,
     dropped_segments: usize,
 }
 
 fn gate_segments(resp: WhisperResponse) -> GatedText {
     let Some(segments) = resp.segments else {
+        let text = resp.text.trim().to_string();
         return GatedText {
-            text: resp.text.trim().to_string(),
+            raw_segments: usize::from(!text.is_empty()),
+            text,
             avg_no_speech_prob: None,
             dropped_segments: 0,
         };
@@ -489,6 +568,7 @@ fn gate_segments(resp: WhisperResponse) -> GatedText {
         return GatedText {
             text: String::new(),
             avg_no_speech_prob: None,
+            raw_segments: 0,
             dropped_segments: 0,
         };
     }
@@ -521,6 +601,7 @@ fn gate_segments(resp: WhisperResponse) -> GatedText {
     GatedText {
         text: kept.join("\n"),
         avg_no_speech_prob: avg,
+        raw_segments: segments.len(),
         dropped_segments: dropped,
     }
 }
@@ -559,19 +640,43 @@ impl AsrClient {
         if !pre.is_empty() {
             let kept = filter_hallucination(pre, None);
             let filtered = kept.as_deref() != Some(pre);
+            let raw_empty = strip_noise_tokens(pre).is_empty();
             return Ok(Some(Transcript {
+                status: status_for(kept.as_deref(), raw_empty),
+                filtered: filtered && !raw_empty,
                 text: kept,
                 source: TranscriptSource::Precomputed,
                 prompt: None,
                 prompt_callsigns: 0,
-                filtered,
                 latency_ms: None,
                 avg_no_speech_prob: None,
+                raw_segments: 1,
+                dropped_segments: 0,
                 conditioned: false,
             }));
         }
-        let (Some(url), Some(audio)) = (&self.url, audio) else {
+        let Some(audio) = audio else {
             return Ok(None);
+        };
+        if self.url.is_none() {
+            return Ok(None);
+        }
+        self.transcribe_audio(&clip.event_id, audio, band, nearby_callsigns)
+            .await
+            .map(Some)
+    }
+
+    /// Sends one clip to whisper.cpp and quality-gates the result. Used directly by the async
+    /// ASR workers, which reload the audio from the blob store.
+    pub async fn transcribe_audio(
+        &self,
+        event_id: &str,
+        audio: &ClipAudio,
+        band: &str,
+        nearby_callsigns: &[String],
+    ) -> Result<Transcript, AsrError> {
+        let Some(url) = &self.url else {
+            return Err(AsrError::Audio("ASR is not configured".into()));
         };
         let (prompt, prompt_callsigns) = prompt_for_band_with_count(band, nearby_callsigns);
         let endpoint = if url.ends_with("/inference") {
@@ -587,7 +692,7 @@ impl AsrClient {
             match condition_radio_wav(&audio.bytes) {
                 Ok(b) => (b, true),
                 Err(err) => {
-                    tracing::warn!(event_id = %clip.event_id, error = %err, "radio conditioning failed; sending raw audio");
+                    tracing::warn!(%event_id, error = %err, "radio conditioning failed; sending raw audio");
                     (audio.bytes.clone(), false)
                 }
             }
@@ -613,8 +718,12 @@ impl AsrClient {
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let gated = gate_segments(body);
         let kept = filter_hallucination(&gated.text, prompt.as_deref());
-        let filtered = gated.dropped_segments > 0 || kept.as_deref() != Some(gated.text.as_str());
-        Ok(Some(Transcript {
+        // An empty model output with nothing dropped is silence, not a filtered hallucination.
+        let raw_empty = gated.dropped_segments == 0 && strip_noise_tokens(&gated.text).is_empty();
+        let filtered = !raw_empty
+            && (gated.dropped_segments > 0 || kept.as_deref() != Some(gated.text.as_str()));
+        Ok(Transcript {
+            status: status_for(kept.as_deref(), raw_empty),
             text: kept,
             source: TranscriptSource::Whisper,
             prompt,
@@ -622,8 +731,10 @@ impl AsrClient {
             filtered,
             latency_ms: Some(latency_ms),
             avg_no_speech_prob: gated.avg_no_speech_prob,
+            raw_segments: gated.raw_segments,
+            dropped_segments: gated.dropped_segments,
             conditioned,
-        }))
+        })
     }
 }
 
@@ -854,6 +965,7 @@ mod tests {
             GatedText {
                 text: "Tower, N623PD.".into(),
                 avg_no_speech_prob: None,
+                raw_segments: 1,
                 dropped_segments: 0,
             }
         );
@@ -897,5 +1009,95 @@ mod tests {
             Some("Phoenix tower, Southwest one four two two")
         );
         assert_eq!((t.latency_ms, t.conditioned), (None, false));
+    }
+
+    #[test]
+    fn noise_tokens_are_stripped_not_transcribed() {
+        assert_eq!(
+            strip_noise_tokens("[INAUDIBLE] Phoenix tower (inaudible) roger [BLANK_AUDIO]"),
+            "Phoenix tower roger"
+        );
+        assert_eq!(
+            strip_noise_tokens("runway (two five left) [ATC]"),
+            "runway (two five left) [ATC]"
+        );
+        assert_eq!(
+            strip_noise_tokens("unbalanced [INAUDIBLE"),
+            "unbalanced [INAUDIBLE"
+        );
+        assert_eq!(
+            filter_hallucination("[INAUDIBLE] Southwest one four two two, roger.", None),
+            Some("Southwest one four two two, roger.".into())
+        );
+        assert_eq!(filter_hallucination("[BLANK_AUDIO]", None), None);
+    }
+
+    #[test]
+    fn transient_errors_are_classified() {
+        assert!(AsrError::Status(503).is_transient());
+        assert!(AsrError::Status(429).is_transient());
+        assert!(!AsrError::Status(400).is_transient());
+        assert!(!AsrError::Audio("bad".into()).is_transient());
+    }
+
+    async fn mock_whisper(body: &'static str) -> String {
+        let app = axum::Router::new().route(
+            "/inference",
+            axum::routing::post(move || async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn empty_whisper_output_is_no_speech_not_filtered() {
+        let audio = ClipAudio {
+            bytes: tone_wav(16_000, 0.2, &[(1_000.0, 0.3)]),
+            artifact: "audio.wav",
+            content_type: "audio/wav",
+        };
+        let client = AsrClient::new(Some(mock_whisper(r#"{"text": "", "segments": []}"#).await));
+        let t = client
+            .transcribe_audio("e1", &audio, "airband", &[])
+            .await
+            .unwrap();
+        assert_eq!(t.status, AsrStatus::NoSpeech);
+        assert!(!t.filtered);
+        assert_eq!((t.raw_segments, t.dropped_segments), (0, 0));
+        assert!(t.text.is_none());
+
+        let client = AsrClient::new(Some(
+            mock_whisper(
+                r#"{"text": "Thanks for watching!", "segments": [{"text": " Subscribe", "no_speech_prob": 0.9}]}"#,
+            )
+            .await,
+        ));
+        let t = client
+            .transcribe_audio("e2", &audio, "airband", &[])
+            .await
+            .unwrap();
+        assert_eq!(t.status, AsrStatus::LowQuality);
+        assert!(t.filtered);
+        assert_eq!((t.raw_segments, t.dropped_segments), (1, 1));
+
+        let client = AsrClient::new(Some(
+            mock_whisper(
+                r#"{"text": "x", "segments": [{"text": " [INAUDIBLE] Phoenix tower, roger.", "no_speech_prob": 0.1}]}"#,
+            )
+            .await,
+        ));
+        let t = client
+            .transcribe_audio("e3", &audio, "airband", &[])
+            .await
+            .unwrap();
+        assert_eq!(t.status, AsrStatus::Transcribed);
+        assert_eq!(t.text.as_deref(), Some("Phoenix tower, roger."));
     }
 }

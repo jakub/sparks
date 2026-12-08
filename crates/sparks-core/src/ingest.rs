@@ -2,31 +2,65 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sparks_proto::{UntrustedRfContent, pb};
 use uuid::Uuid;
 
-use crate::asr::clip_audio;
+use crate::asr::{AsrStatus, ClipAudio, clip_audio};
 use crate::orbit::{AdsbEvent, EmergencySquawk, OrbitAnomaly, TriggerEvent};
-use crate::scheduler::{band_for_freq, dispatch, named_band};
-use crate::state::{AppState, TriggerContext};
+use crate::scheduler::{FleetState, band_for_freq, dispatch, named_band};
+use crate::state::{AppState, AsrJob, TriggerContext};
 use crate::storage::{
-    AdsbTrackPoint, NewObservation, SpectrumTile, StorageError, TakeQuery, ms_to_datetime,
+    AdsbTrackPoint, DEFAULT_EVIDENCE_HOLD_DAYS, NewObservation, ObservationRow, SourceClass,
+    SpectrumTile, StorageError, TakeQuery, ms_to_datetime,
 };
 use crate::views::dashboard_url;
 
 const REFLEX_LOOKBACK: Duration = Duration::minutes(5);
 const REFLEX_CAPTURE_SECS: i64 = 60;
+/// Keyword rewinds run past the end of the matching clip so the trigger speech is inside them.
+const KEYWORD_REFLEX_TAIL: Duration = Duration::seconds(2);
 const ADSB_FREQ_HZ: i64 = 1_090_000_000;
 const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;
+/// Waits between the 3 attempts an ASR worker makes on transient failures.
+pub const ASR_RETRY_BACKOFF: [StdDuration; 2] =
+    [StdDuration::from_secs(2), StdDuration::from_secs(6)];
+pub const ASR_BACKFILL_MAX_AGE: Duration = Duration::hours(24);
+const ASR_MAX_TOTAL_ATTEMPTS: i64 = 9;
+const ASR_BACKFILL_BATCH: i64 = 500;
 
 fn is_corpus_replay_receiver(receiver_id: Option<&str>) -> bool {
     receiver_id.is_some_and(|id| id.to_ascii_lowercase().contains("corpus"))
+}
+
+/// Provenance of a receiver's output. Unknown receivers that look simulated are virtual, so
+/// simulated traffic never fails open as physical.
+pub fn classify_source(fleet: &FleetState, receiver_id: Option<&str>) -> SourceClass {
+    let rx = receiver_id.map(str::trim).filter(|r| !r.is_empty());
+    if is_corpus_replay_receiver(rx) {
+        SourceClass::Replay
+    } else if rx.is_some_and(|r| fleet.is_virtual_receiver(r)) {
+        SourceClass::Virtual
+    } else {
+        SourceClass::Physical
+    }
+}
+
+/// Short lowercase demodulator names shared with `TapMode` and the directory (`am`, `nfm`...).
+pub fn demod_mode_str(mode: i32) -> &'static str {
+    match pb::DemodMode::try_from(mode) {
+        Ok(pb::DemodMode::Am) => "am",
+        Ok(pb::DemodMode::Nfm) => "nfm",
+        Ok(pb::DemodMode::WfmMpx) => "wfm_mpx",
+        Ok(pb::DemodMode::RawAdsb) => "raw_adsb",
+        Ok(pb::DemodMode::RawIq) => "raw_iq",
+        _ => "",
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -80,18 +114,20 @@ fn opt_str(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Canonical band tag for an event: a named alias (`ham_2m`) becomes its tag (`2m`), and a band
+/// that contradicts the frequency is replaced by the frequency's band.
 pub(crate) fn band_or_infer(band: &str, freq_hz: u64) -> String {
     let inferred = (freq_hz > 0).then(|| band_for_freq(freq_hz)).flatten();
     match opt_str(band) {
-        Some(given) => {
-            if let Some(nb) = inferred
-                && let Some(given_nb) = named_band(&given)
-                && !(given_nb.start_hz..=given_nb.end_hz).contains(&freq_hz)
-            {
-                return nb.tag.to_string();
-            }
-            given
-        }
+        Some(given) => match named_band(&given) {
+            Some(given_nb) => match inferred {
+                Some(nb) if !(given_nb.start_hz..=given_nb.end_hz).contains(&freq_hz) => {
+                    nb.tag.to_string()
+                }
+                _ => given_nb.tag.to_string(),
+            },
+            None => given,
+        },
         None => inferred.map(|b| b.tag.to_string()).unwrap_or_default(),
     }
 }
@@ -158,8 +194,41 @@ fn select_reflex_target(
     }
 }
 
+fn asr_payload(t: &crate::asr::Transcript) -> Value {
+    json!({
+        "asr_status": t.status.as_str(),
+        "transcript_source": t.source,
+        "asr_prompt_callsigns": t.prompt_callsigns,
+        "asr_filtered": t.filtered,
+        "asr_latency_ms": t.latency_ms,
+        "asr_avg_no_speech_prob": t.avg_no_speech_prob,
+        "asr_raw_segments": t.raw_segments,
+        "asr_dropped_segments": t.dropped_segments,
+        "asr_conditioned": t.conditioned,
+        "asr_error": Value::Null,
+        "asr_retryable": false,
+    })
+}
+
+fn evidence_audio(obs: &ObservationRow) -> Option<(String, &'static str, &'static str)> {
+    let keys = obs.evidence_keys.as_object()?;
+    [
+        ("audio.wav", "audio/wav"),
+        ("audio.opus", "audio/ogg"),
+        ("audio.bin", "application/octet-stream"),
+    ]
+    .into_iter()
+    .find_map(|(name, ct)| {
+        keys.get(name)
+            .and_then(Value::as_str)
+            .map(|k| (k.to_string(), name, ct))
+    })
+}
+
 type VerifyCache = Arc<Mutex<HashMap<(i64, Option<String>), Instant>>>;
-type FlightTriggerCache = Arc<Mutex<HashMap<String, (String, Instant)>>>;
+type FlightTriggerCache = Arc<Mutex<HashMap<FlightTriggerKey, Instant>>>;
+/// `(source, lowercased site, icao, callsign)`: one source class or site never throttles another.
+type FlightTriggerKey = (SourceClass, String, String, String);
 
 #[derive(Clone)]
 pub struct Ingestor {
@@ -177,24 +246,41 @@ impl Ingestor {
         }
     }
 
-    fn should_check_flight_trigger(&self, icao_hex: &str, callsign: &str, now: Instant) -> bool {
+    fn source_of(&self, receiver_id: Option<&str>) -> SourceClass {
+        classify_source(&self.state.fleet, receiver_id)
+    }
+
+    fn should_check_flight_trigger(
+        &self,
+        source: SourceClass,
+        site_tag: &str,
+        icao_hex: &str,
+        callsign: &str,
+        now: Instant,
+    ) -> bool {
         let mut cache = self
             .flight_trigger_last
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((prev_cs, prev_at)) = cache.get(icao_hex)
-            && prev_cs == callsign
-            && now.duration_since(*prev_at) < FLIGHT_TRIGGER_CHECK_COOLDOWN
+        let key = (
+            source,
+            site_tag.trim().to_ascii_lowercase(),
+            icao_hex.to_string(),
+            callsign.to_string(),
+        );
+        if cache
+            .get(&key)
+            .is_some_and(|at| now.duration_since(*at) < FLIGHT_TRIGGER_CHECK_COOLDOWN)
         {
             return false;
         }
         if cache.len() >= MAX_VERIFY_CACHE_ENTRIES {
-            cache.retain(|_, (_, at)| now.duration_since(*at) < FLIGHT_TRIGGER_CHECK_COOLDOWN);
+            cache.retain(|_, at| now.duration_since(*at) < FLIGHT_TRIGGER_CHECK_COOLDOWN);
             if cache.len() >= MAX_VERIFY_CACHE_ENTRIES {
                 cache.clear();
             }
         }
-        cache.insert(icao_hex.to_string(), (callsign.to_string(), now));
+        cache.insert(key, now);
         true
     }
 
@@ -216,26 +302,27 @@ impl Ingestor {
         true
     }
 
+    /// Stamps directory channels as heard. Only physical receivers count, and the source check
+    /// runs before callers consume the throttle slot.
     async fn mark_directory_verified(
         &self,
-        receiver_id: Option<&str>,
+        source: SourceClass,
         freq_hz: i64,
         snr_db: Option<f32>,
         site_tag: Option<&str>,
     ) {
-        if freq_hz <= 0
-            || is_corpus_replay_receiver(receiver_id)
-            || receiver_id.is_some_and(|id| self.state.fleet.is_virtual_receiver(id))
-        {
+        if freq_hz <= 0 || source != SourceClass::Physical {
             return;
         }
-        if let Err(err) = self
+        match self
             .state
             .storage
             .directory_mark_verified(freq_hz, snr_db, site_tag)
             .await
         {
-            tracing::warn!(freq_hz, error = %err, "directory verify stamp failed");
+            Ok(n) if n > 0 => self.state.notify_fleet_changed("directory_verified"),
+            Ok(_) => {}
+            Err(err) => tracing::warn!(freq_hz, error = %err, "directory verify stamp failed"),
         }
     }
 
@@ -293,56 +380,63 @@ impl Ingestor {
         }
         let mut row = SpectrumTile::from_pb(&tile);
         row.band = band_or_infer(&tile.band, tile.center_freq_hz);
+        row.source = self.source_of(Some(&tile.receiver_id)).as_str().into();
         self.state.storage.insert_spectrum_tile(&row).await?;
         Ok(())
     }
 
+    /// Callsigns of live aircraft near the receiver, used to bias airband Whisper prompts. Only
+    /// aircraft from the same source class qualify, and stale/replayed clips get no bias.
+    fn prompt_callsigns(
+        &self,
+        band: &str,
+        receiver_id: Option<&str>,
+        ts: DateTime<Utc>,
+        source: SourceClass,
+    ) -> Vec<String> {
+        if !band.trim().eq_ignore_ascii_case(crate::asr::PROMPT_BAND) {
+            return Vec::new();
+        }
+        let now = Utc::now();
+        let orbit = self.state.orbit();
+        if now - ts > orbit.config().stale_after {
+            return Vec::new();
+        }
+        let location = receiver_id.and_then(|r| self.state.fleet.receiver_location(r));
+        orbit
+            .active_flights(now, location, usize::MAX)
+            .into_iter()
+            .filter(|f| f.source == source.as_str())
+            .take(crate::asr::MAX_PROMPT_CALLSIGNS)
+            .map(|f| f.callsign)
+            .collect()
+    }
+
+    /// Commits a voice clip without waiting on Whisper. Precomputed transcripts (and deployments
+    /// without ASR) finish inline; otherwise the clip is stored `asr_status = pending` and handed
+    /// to the ASR worker pool so telemetry acks never stall behind HTTP transcription.
     async fn voice(&self, clip: pb::VoiceClipEvent) -> Result<(), IngestError> {
         let id = event_uuid(&clip.event_id)?;
         let ts = validate_event_ts(clip.start_unix_ms)?;
         let audio = clip_audio(&clip).map_err(|e| IngestError::Audio(e.to_string()))?;
         let band = band_or_infer(&clip.band, clip.freq_hz);
-        let needs_whisper = clip.precomputed_transcript.trim().is_empty()
-            && self.state.asr.enabled()
-            && audio.is_some();
-        let clip_is_virtual = self.state.fleet.is_virtual_receiver(&clip.receiver_id);
-        let callsigns: Vec<String> =
-            if needs_whisper && band.trim().eq_ignore_ascii_case(crate::asr::PROMPT_BAND) {
-                let now = Utc::now();
-                let orbit = self.state.orbit();
-                // Omit live flight prompt bias for delayed/replayed clips outside the live tracking horizon.
-                if now - ts <= orbit.config().stale_after {
-                    let location = self.state.fleet.receiver_location(&clip.receiver_id);
-                    orbit
-                        .active_flights(now, location, usize::MAX)
-                        .into_iter()
-                        .filter(|f| {
-                            self.state.fleet.is_virtual_receiver(&f.receiver_id) == clip_is_virtual
-                        })
-                        .take(crate::asr::MAX_PROMPT_CALLSIGNS)
-                        .map(|f| f.callsign)
-                        .collect()
-                } else {
-                    Vec::new()
+        let receiver_id = opt_str(&clip.receiver_id);
+        let source = self.source_of(receiver_id.as_deref());
+        let precomputed = !clip.precomputed_transcript.trim().is_empty();
+        let deferred = !precomputed && self.state.asr.enabled() && audio.is_some();
+        let transcript = if precomputed {
+            match self.state.asr.transcribe(&clip, None, &band, &[]).await {
+                Ok(t) => t,
+                Err(err) => {
+                    tracing::warn!(event_id = %clip.event_id, error = %err, "precomputed transcript rejected");
+                    None
                 }
-            } else {
-                Vec::new()
-            };
-        let (transcript, asr_error) = match self
-            .state
-            .asr
-            .transcribe(&clip, audio.as_ref(), &band, &callsigns)
-            .await
-        {
-            Ok(t) => (t, None),
-            Err(err) => {
-                tracing::warn!(event_id = %clip.event_id, error = %err, "asr failed; committing clip without transcript");
-                (None, Some(err.to_string()))
             }
+        } else {
+            None
         };
-        let mode = pb::DemodMode::try_from(clip.mode)
-            .map(|m| m.as_str_name().to_string())
-            .unwrap_or_default();
+        let mode = demod_mode_str(clip.mode);
+        let duration_ms = clip.end_unix_ms.saturating_sub(clip.start_unix_ms).max(0);
         let mut obs = NewObservation::new(id, ts, "voice");
         obs.band = band.clone();
         obs.freq_hz = Some(clip.freq_hz as i64);
@@ -350,24 +444,29 @@ impl Ingestor {
         obs.snr_db = Some(clip.snr_db);
         obs.gain_db = Some(clip.gain_db);
         obs.adc_clip_pct = Some(clip.adc_clip_pct);
-        obs.receiver_id = opt_str(&clip.receiver_id);
+        obs.receiver_id = receiver_id;
         obs.site_tag = opt_str(&clip.site_tag);
         obs.watch_id = opt_uuid(&clip.watch_id);
         obs.reflex_bundle_id = opt_uuid(&clip.reflex_bundle_id);
-        obs.payload = json!({
+        obs.source = source.as_str().into();
+        let mut payload = json!({
             "mode": mode,
             "label": clip.label,
             "end_ts": ms_to_datetime(clip.end_unix_ms),
-            "duration_ms": clip.end_unix_ms.saturating_sub(clip.start_unix_ms).max(0),
+            "duration_ms": duration_ms,
             "audio_format": clip.audio_format,
-            "transcript_source": transcript.as_ref().map(|t| t.source),
-            "asr_prompt_callsigns": transcript.as_ref().map(|t| t.prompt_callsigns),
-            "asr_filtered": transcript.as_ref().map(|t| t.filtered),
-            "asr_latency_ms": transcript.as_ref().and_then(|t| t.latency_ms),
-            "asr_avg_no_speech_prob": transcript.as_ref().and_then(|t| t.avg_no_speech_prob),
-            "asr_conditioned": transcript.as_ref().is_some_and(|t| t.conditioned),
-            "asr_error": asr_error,
+            "asr_attempts": 0,
         });
+        let status_patch = match (&transcript, deferred, audio.is_some()) {
+            (Some(t), _, _) => asr_payload(t),
+            (None, true, _) => json!({ "asr_status": "pending" }),
+            (None, false, false) => json!({ "asr_status": "no_audio" }),
+            (None, false, true) => json!({ "asr_status": "disabled" }),
+        };
+        if let (Value::Object(base), Value::Object(patch)) = (&mut payload, status_patch) {
+            base.extend(patch);
+        }
+        obs.payload = payload;
         obs.untrusted_rf_text = transcript.as_ref().and_then(|t| t.text.clone());
         let artifacts = audio
             .map(|a| vec![(a.artifact.to_string(), a.bytes)])
@@ -383,69 +482,93 @@ impl Ingestor {
                 .add_bundle_members(bundle, &[(obs.ts, obs.id, "reflex_audio")])
                 .await?;
         }
+        let row = obs.to_row();
         let sighting_id = self
             .state
             .storage
-            .record_voice_sighting(
-                &obs.to_row(),
-                clip.end_unix_ms.saturating_sub(clip.start_unix_ms).max(0),
-                &mode,
-                &clip.label,
-                clip_is_virtual,
-            )
+            .record_voice_sighting(&row, duration_ms, mode, &clip.label)
             .await?;
         self.state
             .notify_sighting_updated(sighting_id, "conversation");
-        if let Some(text) = transcript.as_ref().and_then(|t| t.text.as_deref()) {
-            self.mark_directory_verified(
-                obs.receiver_id.as_deref(),
-                clip.freq_hz as i64,
-                Some(clip.snr_db),
+        if let Some(bundle) = obs.reflex_bundle_id
+            && let Some(episode) = self.state.storage.episode_for_bundle(bundle).await?
+        {
+            self.state.notify_sighting_updated(episode, "episode");
+        }
+        if deferred {
+            self.state.asr_queue.enqueue(AsrJob {
+                observation_id: obs.id,
+                ts: obs.ts,
+            });
+        } else if let Some(text) = row.untrusted_rf_text.as_deref() {
+            self.after_transcript(&row, text).await?;
+        }
+        Ok(())
+    }
+
+    /// Side effects of a transcript (inline or from an ASR worker): directory verification,
+    /// keyword triggers and their reflex capture.
+    async fn after_transcript(&self, obs: &ObservationRow, text: &str) -> Result<(), IngestError> {
+        let source = SourceClass::parse(&obs.source).unwrap_or(SourceClass::Physical);
+        let freq_hz = obs.freq_hz.unwrap_or_default().max(0);
+        self.mark_directory_verified(source, freq_hz, obs.snr_db, obs.site_tag.as_deref())
+            .await;
+        let clip_end = obs
+            .payload
+            .get("end_ts")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(obs.ts);
+        let event = TriggerEvent::Transcript {
+            band: &obs.band,
+            freq_hz: freq_hz as u64,
+            text,
+        };
+        let ctx = TriggerContext {
+            event: "keyword",
+            source,
+            observation_id: Some(obs.id),
+            reflex_bundle_id: obs.reflex_bundle_id,
+            summary: json!({ "band": obs.band, "freq_hz": freq_hz, "snr_db": obs.snr_db, "receiver_id": obs.receiver_id, "source": source }),
+            untrusted: vec![UntrustedRfContent::new(
+                "voice_transcript",
+                text.to_string(),
+            )],
+            dashboard_url: dashboard_url(
+                &self.state.config.public_url,
+                "take",
+                &TakeQuery {
+                    band: Some(obs.band.clone()),
+                    from: Some(obs.ts - Duration::minutes(5)),
+                    to: Some(obs.ts + Duration::minutes(1)),
+                    ..Default::default()
+                },
+            ),
+        };
+        let fired = self.state.fire_triggers(&event, ctx).await;
+        if fired.wants_reflex_capture()
+            && let Some(bundle) = fired.reflex_bundle_id
+        {
+            self.state
+                .storage
+                .add_bundle_members(bundle, &[(obs.ts, obs.id, "trigger")])
+                .await?;
+            let bw = obs
+                .bw_hz
+                .and_then(|b| u32::try_from(b).ok())
+                .unwrap_or(DEFAULT_REFLEX_BW_HZ)
+                .max(MIN_REFLEX_BW_HZ);
+            let targets = [(obs.receiver_id.as_deref(), freq_hz as u64, bw)];
+            self.reflex_capture(
+                &obs.band,
+                bundle,
+                clip_end + KEYWORD_REFLEX_TAIL,
+                &targets,
                 obs.site_tag.as_deref(),
+                source,
             )
             .await;
-            let event = TriggerEvent::Transcript {
-                band: &band,
-                freq_hz: clip.freq_hz,
-                text,
-            };
-            let ctx = TriggerContext {
-                event: "keyword",
-                observation_id: Some(obs.id),
-                reflex_bundle_id: obs.reflex_bundle_id,
-                summary: json!({ "band": band, "freq_hz": clip.freq_hz, "snr_db": clip.snr_db, "receiver_id": clip.receiver_id }),
-                untrusted: vec![UntrustedRfContent::new(
-                    "voice_transcript",
-                    text.to_string(),
-                )],
-                dashboard_url: dashboard_url(
-                    &self.state.config.public_url,
-                    "take",
-                    &TakeQuery {
-                        band: Some(band.clone()),
-                        from: Some(ts - Duration::minutes(5)),
-                        to: Some(ts + Duration::minutes(1)),
-                        ..Default::default()
-                    },
-                ),
-            };
-            let fired = self.state.fire_triggers(&event, ctx).await;
-            if fired.iter().any(|t| t.reflex_capture) {
-                let targets = [(
-                    obs.receiver_id.as_deref(),
-                    clip.freq_hz,
-                    clip.bw_hz.max(MIN_REFLEX_BW_HZ),
-                )];
-                self.reflex_capture(
-                    &band,
-                    sparks_proto::new_uuid_v7(),
-                    ts,
-                    &targets,
-                    obs.site_tag.as_deref(),
-                    Some(clip_is_virtual),
-                )
-                .await;
-            }
         }
         Ok(())
     }
@@ -453,32 +576,44 @@ impl Ingestor {
     async fn adsb(&self, frame: pb::AdsbFrameEvent) -> Result<(), IngestError> {
         event_uuid(&frame.event_id)?;
         validate_event_ts(frame.ts_unix_ms)?;
-        let point = AdsbTrackPoint::from_pb(&frame)
+        let mut point = AdsbTrackPoint::from_pb(&frame)
             .ok_or_else(|| IngestError::Invalid("malformed ADS-B frame".into()))?;
+        let source = self.source_of(Some(&point.receiver_id));
+        point.source = source.as_str().into();
         let inserted = self.state.storage.insert_adsb_point(&point).await?;
-        if inserted {
+        // A retried frame whose first attempt inserted the point but failed later must still
+        // reach its sighting and side effects.
+        let fresh = inserted || !self.state.storage.flight_sighting_covers(&point).await?;
+        if fresh {
             let sighting_id = self.state.storage.record_flight_sighting(&point).await?;
             self.state.notify_sighting_updated(sighting_id, "flight");
             let site = opt_str(&point.site_tag);
-            let rx = opt_str(&point.receiver_id);
-            if !is_corpus_replay_receiver(rx.as_deref())
+            if source == SourceClass::Physical
                 && self.should_verify_throttled(ADSB_FREQ_HZ, site.as_deref(), Instant::now())
             {
                 let snr = frame.snr_db.filter(|s| s.is_finite() && *s != 0.0);
-                self.mark_directory_verified(rx.as_deref(), ADSB_FREQ_HZ, snr, site.as_deref())
+                self.mark_directory_verified(source, ADSB_FREQ_HZ, snr, site.as_deref())
                     .await;
             }
             if let Some(cs) = point.callsign.as_deref()
-                && self.should_check_flight_trigger(&point.icao_hex, cs, Instant::now())
+                && self.should_check_flight_trigger(
+                    source,
+                    &point.site_tag,
+                    &point.icao_hex,
+                    cs,
+                    Instant::now(),
+                )
             {
                 let ctx = TriggerContext {
                     event: "callsign_match",
+                    source,
                     observation_id: None,
                     reflex_bundle_id: None,
                     summary: json!({
                         "icao_hex": point.icao_hex,
                         "receiver_id": point.receiver_id,
                         "site_tag": point.site_tag,
+                        "source": source,
                         "lat": point.lat,
                         "lon": point.lon,
                         "alt_baro_ft": point.alt_baro_ft,
@@ -500,34 +635,27 @@ impl Ingestor {
                     .state
                     .fire_triggers(&TriggerEvent::Flight(&point), ctx)
                     .await;
-                if fired.iter().any(|t| t.reflex_capture) {
-                    let is_virt = self.state.fleet.is_virtual_receiver(&point.receiver_id);
-                    self.reflex_capture(
-                        "airband",
-                        sparks_proto::new_uuid_v7(),
-                        point.ts,
-                        &[],
-                        opt_str(&point.site_tag).as_deref(),
-                        Some(is_virt),
-                    )
-                    .await;
+                if fired.wants_reflex_capture()
+                    && let Some(bundle) = fired.reflex_bundle_id
+                {
+                    self.reflex_capture("airband", bundle, point.ts, &[], site.as_deref(), source)
+                        .await;
                 }
             }
         }
-        let point_is_virtual = self.state.fleet.is_virtual_receiver(&point.receiver_id);
         let events = self
             .state
             .orbit()
-            .ingest_scoped(point.clone(), point_is_virtual);
+            .ingest_scoped(point.clone(), source.as_str());
         for event in events {
-            match event {
-                AdsbEvent::Orbit(anomaly) => {
-                    if let Err(err) = self.orbit_anomaly(&anomaly).await {
-                        self.state.orbit().clear_orbit_alert(&anomaly.icao_hex);
-                        return Err(err);
-                    }
-                }
-                AdsbEvent::Emergency(e) => self.emergency(&e).await?,
+            let result = match event {
+                AdsbEvent::Orbit(anomaly) => self.orbit_anomaly(&anomaly).await,
+                AdsbEvent::Emergency(e) => self.emergency(&e).await,
+            };
+            if let Err(err) = result {
+                // Un-arm the detector so the node's retry of this frame re-detects the event.
+                self.state.orbit().rollback_point(&point);
+                return Err(err);
             }
         }
         Ok(())
@@ -538,37 +666,36 @@ impl Ingestor {
         let mut obs =
             NewObservation::new(sparks_proto::new_uuid_v7(), a.detected_at, "adsb_anomaly");
         let orbit_site = opt_str(&a.site_tag);
-        let orbit_is_virtual = self.state.fleet.is_virtual_receiver(&a.receiver_id);
-        let recent: Vec<_> =
-            self.state
-                .storage
-                .query_take(&TakeQuery {
-                    kind: Some("voice".into()),
-                    band: Some("airband".into()),
-                    from: Some(a.detected_at - REFLEX_LOOKBACK),
-                    to: Some(a.detected_at + Duration::seconds(1)),
-                    limit: Some(200),
-                    ..Default::default()
-                })
-                .await?
-                .into_iter()
-                .filter(|o| {
-                    let site_ok = match (&orbit_site, o.site_tag.as_deref()) {
-                        (Some(a_site), Some(o_site)) => a_site.eq_ignore_ascii_case(o_site),
-                        _ => true,
-                    };
-                    let source_ok = o.receiver_id.as_deref().is_none_or(|r| {
-                        self.state.fleet.is_virtual_receiver(r) == orbit_is_virtual
-                    });
-                    site_ok && source_ok
-                })
-                .collect();
+        let source = self.source_of(Some(&a.receiver_id));
+        let recent: Vec<_> = self
+            .state
+            .storage
+            .query_take(&TakeQuery {
+                kind: Some("voice".into()),
+                band: Some("airband".into()),
+                source: Some(source.as_str().into()),
+                from: Some(a.detected_at - REFLEX_LOOKBACK),
+                to: Some(a.detected_at + Duration::seconds(1)),
+                limit: Some(200),
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .filter(|o| match (&orbit_site, o.site_tag.as_deref()) {
+                (Some(a_site), Some(o_site)) => a_site.eq_ignore_ascii_case(o_site),
+                _ => true,
+            })
+            .collect();
         obs.band = "adsb".into();
-        obs.freq_hz = Some(1_090_000_000);
+        obs.freq_hz = Some(ADSB_FREQ_HZ);
         obs.receiver_id = opt_str(&a.receiver_id);
         obs.site_tag = orbit_site.clone();
         obs.reflex_bundle_id = Some(bundle);
-        obs.policy_class = "evidence_hold".into();
+        obs.source = source.as_str().into();
+        if source == SourceClass::Physical {
+            obs.policy_class = "evidence_hold".into();
+            obs.retain_until = Some(Utc::now() + Duration::days(DEFAULT_EVIDENCE_HOLD_DAYS));
+        }
         let mut payload = json!({
             "anomaly_kind": "orbit",
             "icao_hex": a.icao_hex,
@@ -602,6 +729,7 @@ impl Ingestor {
             m.remove("callsign");
             m.remove("linked_observation_ids");
             m.insert("linked_observations".into(), json!(recent.len()));
+            m.insert("source".into(), json!(source));
         }
         let recent_ids: Vec<Uuid> = recent.iter().map(|o| o.id).collect();
         let ep_id = self
@@ -617,7 +745,7 @@ impl Ingestor {
             )
             .await?;
         self.state.notify_sighting_updated(ep_id, "episode");
-        tracing::info!(icao = %a.icao_hex, turns = a.turns, bbox_km = a.bbox_km, %bundle, "ADS-B orbit anomaly");
+        tracing::info!(icao = %a.icao_hex, turns = a.turns, bbox_km = a.bbox_km, %bundle, source = source.as_str(), "ADS-B orbit anomaly");
 
         let targets: Vec<(Option<&str>, u64, u32)> = recent
             .iter()
@@ -637,11 +765,12 @@ impl Ingestor {
             a.detected_at,
             &targets,
             orbit_site.as_deref(),
-            Some(orbit_is_virtual),
+            source,
         )
         .await;
         let ctx = TriggerContext {
             event: "adsb_orbit",
+            source,
             observation_id: Some(obs.id),
             reflex_bundle_id: Some(bundle),
             summary,
@@ -664,12 +793,14 @@ impl Ingestor {
     }
 
     async fn emergency(&self, e: &EmergencySquawk) -> Result<(), IngestError> {
+        let source = self.source_of(Some(&e.receiver_id));
         let mut obs =
             NewObservation::new(sparks_proto::new_uuid_v7(), e.detected_at, "adsb_anomaly");
         obs.band = "adsb".into();
-        obs.freq_hz = Some(1_090_000_000);
+        obs.freq_hz = Some(ADSB_FREQ_HZ);
         obs.receiver_id = opt_str(&e.receiver_id);
         obs.site_tag = opt_str(&e.site_tag);
+        obs.source = source.as_str().into();
         let mut payload = json!({
             "anomaly_kind": "emergency_squawk",
             "icao_hex": e.icao_hex,
@@ -687,12 +818,20 @@ impl Ingestor {
         if let Value::Object(m) = &mut payload {
             m.remove("callsign");
         }
-        self.state
+        if let Some(flight) = self
+            .state
             .storage
             .record_flight_anomaly(&e.icao_hex, &obs.to_row(), &payload)
-            .await?;
+            .await?
+        {
+            self.state.notify_sighting_updated(flight, "flight");
+        }
+        if let Value::Object(m) = &mut payload {
+            m.insert("source".into(), json!(source));
+        }
         let ctx = TriggerContext {
             event: "emergency_squawk",
+            source,
             observation_id: Some(obs.id),
             reflex_bundle_id: None,
             summary: payload,
@@ -715,21 +854,28 @@ impl Ingestor {
             .state
             .fire_triggers(&TriggerEvent::Emergency(e), ctx)
             .await;
-        if fired.iter().any(|t| t.reflex_capture) {
-            let is_virt = self.state.fleet.is_virtual_receiver(&e.receiver_id);
+        if fired.wants_reflex_capture()
+            && let Some(bundle) = fired.reflex_bundle_id
+        {
+            self.state
+                .storage
+                .add_bundle_members(bundle, &[(obs.ts, obs.id, "trigger")])
+                .await?;
             self.reflex_capture(
                 "airband",
-                sparks_proto::new_uuid_v7(),
+                bundle,
                 e.detected_at,
                 &[],
                 opt_str(&e.site_tag).as_deref(),
-                Some(is_virt),
+                source,
             )
             .await;
         }
         Ok(())
     }
 
+    /// Requests a rewind capture on every live receiver of the same source class tuned to
+    /// `band`, persisting each grant. Replayed corpora have no live ring to rewind.
     async fn reflex_capture(
         &self,
         band: &str,
@@ -737,14 +883,18 @@ impl Ingestor {
         at: chrono::DateTime<Utc>,
         targets: &[(Option<&str>, u64, u32)],
         site_tag: Option<&str>,
-        is_virtual: Option<bool>,
+        source: SourceClass,
     ) {
+        if source == SourceClass::Replay {
+            return;
+        }
         let mut outbound = Vec::new();
-        for (receiver_id, center, rate) in self
-            .state
-            .fleet
-            .band_receivers_scoped(band, site_tag, is_virtual)
-        {
+        let mut records = Vec::new();
+        for (receiver_id, center, rate) in self.state.fleet.band_receivers_scoped(
+            band,
+            site_tag,
+            Some(source == SourceClass::Virtual),
+        ) {
             let (freq_hz, bw_hz) = select_reflex_target(&receiver_id, center, rate, targets);
             let req = pb::CaptureRequest {
                 capture_id: sparks_proto::new_uuid_v7().to_string(),
@@ -757,8 +907,16 @@ impl Ingestor {
                 include_spectrogram: true,
                 reflex_bundle_id: bundle.to_string(),
             };
-            if let Some((_, out)) = self.state.fleet.request_capture(req, band) {
-                outbound.push(out);
+            if let Some(granted) = self.state.fleet.request_capture(req, band) {
+                records.push(granted);
+            }
+        }
+        for (record, out) in records {
+            match self.state.persist_capture_grant(&record).await {
+                Ok(()) => outbound.push(out),
+                Err(err) => {
+                    tracing::warn!(capture_id = %record.capture_id, error = %err, "reflex capture not dispatched: grant not persisted");
+                }
             }
         }
         if !outbound.is_empty() {
@@ -795,6 +953,8 @@ impl Ingestor {
         obs.receiver_id = opt_str(&p.receiver_id);
         obs.site_tag = opt_str(&p.site_tag);
         obs.watch_id = opt_uuid(&p.watch_id);
+        let source = self.source_of(obs.receiver_id.as_deref());
+        obs.source = source.as_str().into();
         obs.payload = json!({
             "decoder": p.decoder,
             "untrusted": decoded.map(|d| json!({ "decoded_payload": d })).unwrap_or_else(|| json!({})),
@@ -807,7 +967,7 @@ impl Ingestor {
             .record_telemetry_sighting(&obs.to_row(), &p.decoder, &hint)
             .await?;
         self.state.notify_sighting_updated(sighting_id, "telemetry");
-        if !is_corpus_replay_receiver(obs.receiver_id.as_deref())
+        if source == SourceClass::Physical
             && self.should_verify_throttled(
                 p.freq_hz as i64,
                 obs.site_tag.as_deref(),
@@ -815,13 +975,8 @@ impl Ingestor {
             )
         {
             let snr = (p.snr_db.is_finite() && p.snr_db != 0.0).then_some(p.snr_db);
-            self.mark_directory_verified(
-                obs.receiver_id.as_deref(),
-                p.freq_hz as i64,
-                snr,
-                obs.site_tag.as_deref(),
-            )
-            .await;
+            self.mark_directory_verified(source, p.freq_hz as i64, snr, obs.site_tag.as_deref())
+                .await;
         }
         Ok(())
     }
@@ -830,6 +985,7 @@ impl Ingestor {
         let id = event_uuid(&g.event_id)?;
         let mut obs = NewObservation::new(id, validate_event_ts(g.start_unix_ms)?, "gap");
         obs.receiver_id = opt_str(&g.receiver_id);
+        obs.source = self.source_of(obs.receiver_id.as_deref()).as_str().into();
         obs.payload = json!({
             "reason": g.reason,
             "dropped_events": g.dropped_events,
@@ -838,11 +994,217 @@ impl Ingestor {
         self.state.storage.insert_observation(&obs).await?;
         Ok(())
     }
+
+    async fn load_clip_audio(&self, obs: &ObservationRow) -> Option<ClipAudio> {
+        let (key, artifact, content_type) = evidence_audio(obs)?;
+        match self.state.storage.blobs().read(&key).await {
+            Ok(bytes) => Some(ClipAudio {
+                bytes,
+                artifact,
+                content_type,
+            }),
+            Err(err) => {
+                tracing::warn!(observation_id = %obs.id, blob_key = %key, error = %err, "asr audio blob unreadable");
+                None
+            }
+        }
+    }
+
+    /// Transcribes one pending clip with bounded retries, then applies the transcript to the
+    /// observation, its conversation sighting and keyword triggers.
+    pub async fn run_asr_job(&self, job: AsrJob) {
+        let storage = &self.state.storage;
+        let obs = match storage.get_observation(job.ts, job.observation_id).await {
+            Ok(Some(o)) => o,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(observation_id = %job.observation_id, error = %err, "asr job lookup failed");
+                return;
+            }
+        };
+        let status = obs.payload.get("asr_status").and_then(Value::as_str);
+        if !matches!(status, Some("pending") | Some("error")) {
+            return;
+        }
+        let prior_attempts = obs
+            .payload
+            .get("asr_attempts")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let Some(audio) = self.load_clip_audio(&obs).await else {
+            let patch = json!({ "asr_status": "error", "asr_error": "audio blob missing", "asr_retryable": false });
+            if let Err(err) = storage
+                .update_observation_asr(obs.ts, obs.id, None, &patch)
+                .await
+            {
+                tracing::warn!(observation_id = %obs.id, error = %err, "asr status update failed");
+            }
+            return;
+        };
+        let source = SourceClass::parse(&obs.source).unwrap_or(SourceClass::Physical);
+        let callsigns =
+            self.prompt_callsigns(&obs.band, obs.receiver_id.as_deref(), obs.ts, source);
+        let event_id = obs.id.to_string();
+        let mut attempts: i64 = 0;
+        let result = loop {
+            attempts += 1;
+            match self
+                .state
+                .asr
+                .transcribe_audio(&event_id, &audio, &obs.band, &callsigns)
+                .await
+            {
+                Ok(t) => break Ok(t),
+                Err(err)
+                    if err.is_transient() && (attempts as usize) <= ASR_RETRY_BACKOFF.len() =>
+                {
+                    tracing::warn!(observation_id = %obs.id, attempt = attempts, error = %err, "asr attempt failed; retrying");
+                    tokio::time::sleep(ASR_RETRY_BACKOFF[attempts as usize - 1]).await;
+                }
+                Err(err) => break Err(err),
+            }
+        };
+        let total_attempts = prior_attempts + attempts;
+        match result {
+            Ok(t) => {
+                let mut patch = asr_payload(&t);
+                patch["asr_attempts"] = json!(total_attempts);
+                let (row, sighting) = match storage
+                    .complete_asr_observation(obs.ts, obs.id, t.text.as_deref(), &patch)
+                    .await
+                {
+                    Ok(Some(done)) => done,
+                    Ok(None) => return,
+                    Err(err) => {
+                        tracing::warn!(observation_id = %obs.id, error = %err, "asr result write failed");
+                        return;
+                    }
+                };
+                if let Some(sid) = sighting {
+                    self.state.notify_sighting_updated(sid, "conversation");
+                }
+                let Some(text) = row.untrusted_rf_text.clone() else {
+                    return;
+                };
+                if let Err(err) = self.after_transcript(&row, &text).await {
+                    tracing::warn!(observation_id = %obs.id, error = %err, "asr trigger side effects failed");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(observation_id = %obs.id, attempts = total_attempts, error = %err, "asr failed");
+                let patch = json!({
+                    "asr_status": AsrStatus::Error.as_str(),
+                    "asr_error": err.to_string(),
+                    "asr_retryable": err.is_transient(),
+                    "asr_attempts": total_attempts,
+                });
+                if let Err(e) = storage
+                    .update_observation_asr(obs.ts, obs.id, None, &patch)
+                    .await
+                {
+                    tracing::warn!(observation_id = %obs.id, error = %e, "asr status update failed");
+                }
+            }
+        }
+    }
+}
+
+/// Starts `workers` ASR tasks draining the shared queue. Call once at startup.
+pub fn spawn_asr_workers(state: &AppState, workers: usize) -> Vec<tokio::task::JoinHandle<()>> {
+    let Some(rx) = state.asr_queue.take_receiver() else {
+        return Vec::new();
+    };
+    let rx = Arc::new(tokio::sync::Mutex::new(rx));
+    (0..workers.max(1))
+        .map(|_| {
+            let ingestor = Ingestor::new(state.clone());
+            let rx = rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let job = { rx.lock().await.recv().await };
+                    let Some(job) = job else { break };
+                    ingestor.run_asr_job(job).await;
+                    ingestor.state.asr_queue.finish(job.observation_id);
+                }
+            })
+        })
+        .collect()
+}
+
+/// Re-enqueues recent clips still owed a transcript (cold boot, ASR restarts, queue overflow).
+pub async fn backfill_pending_asr(state: &AppState) -> usize {
+    if !state.asr.enabled() {
+        return 0;
+    }
+    match state
+        .storage
+        .pending_asr_observations(
+            ASR_BACKFILL_MAX_AGE,
+            ASR_MAX_TOTAL_ATTEMPTS,
+            ASR_BACKFILL_BATCH,
+        )
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|(ts, id)| {
+                state.asr_queue.enqueue(AsrJob {
+                    observation_id: *id,
+                    ts: *ts,
+                })
+            })
+            .count(),
+        Err(err) => {
+            tracing::warn!(error = %err, "asr backfill scan failed");
+            0
+        }
+    }
+}
+
+pub fn spawn_asr_backfill(state: &AppState, every: StdDuration) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let n = backfill_pending_asr(&state).await;
+            if n > 0 {
+                tracing::info!(requeued = n, "asr backfill re-enqueued pending clips");
+            }
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn callsign_throttle_is_scoped_by_source_and_site() {
+        let ingestor = Ingestor::new(crate::mcp::tests::test_state(None));
+        let now = Instant::now();
+        let check = |source, site: &str| {
+            ingestor.should_check_flight_trigger(source, site, "a1b2c3", "N623PD", now)
+        };
+        assert!(check(SourceClass::Virtual, "phx"));
+        assert!(
+            check(SourceClass::Physical, "phx"),
+            "a simulated frame never consumes the physical throttle"
+        );
+        assert!(check(SourceClass::Physical, "tus"), "sites throttle apart");
+        assert!(
+            !check(SourceClass::Physical, "PHX"),
+            "site match is case-insensitive"
+        );
+        assert!(ingestor.should_check_flight_trigger(
+            SourceClass::Physical,
+            "phx",
+            "a1b2c3",
+            "N623PE",
+            now
+        ));
+    }
 
     #[test]
     fn reflex_target_prefers_receiver_local_channel_in_span_and_falls_back_to_wideband() {
@@ -874,7 +1236,11 @@ mod tests {
     #[test]
     fn band_or_infer_fixes_cross_band_mismatch_and_preserves_aliases() {
         assert_eq!(band_or_infer("airband", 146_730_000), "2m");
-        assert_eq!(band_or_infer("ham_2m", 146_520_000), "ham_2m");
+        assert_eq!(band_or_infer("ham_2m", 146_520_000), "2m");
+        assert_eq!(band_or_infer("ham:2m", 146_520_000), "2m");
+        assert_eq!(band_or_infer("ism_433", 433_920_000), "ism433");
+        assert_eq!(band_or_infer("hf", 7_200_000), "hf");
+        assert_eq!(band_or_infer("custom-band", 7_200_000), "custom-band");
         assert_eq!(band_or_infer("airband", 119_200_000), "airband");
         assert_eq!(band_or_infer("ism433", 433_920_000), "ism433");
         assert_eq!(band_or_infer("70cm", 433_920_000), "70cm");
@@ -898,5 +1264,52 @@ mod tests {
             !IngestError::Storage(StorageError::Io(std::io::Error::other("disk full")))
                 .is_permanent()
         );
+    }
+
+    #[test]
+    fn demod_modes_are_short_lowercase_names() {
+        assert_eq!(demod_mode_str(pb::DemodMode::Am as i32), "am");
+        assert_eq!(demod_mode_str(pb::DemodMode::Nfm as i32), "nfm");
+        assert_eq!(demod_mode_str(pb::DemodMode::WfmMpx as i32), "wfm_mpx");
+        assert_eq!(demod_mode_str(pb::DemodMode::RawIq as i32), "raw_iq");
+        assert_eq!(demod_mode_str(pb::DemodMode::RawAdsb as i32), "raw_adsb");
+        assert_eq!(demod_mode_str(0), "");
+        assert_eq!(demod_mode_str(99), "");
+    }
+
+    #[test]
+    fn sources_classify_replay_then_virtual_then_physical() {
+        let fleet = FleetState::new(sparks_proto::BandPolicy::default_rx_only());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "n".into(),
+                receivers: vec![
+                    pb::ReceiverCapabilities {
+                        receiver_id: "roof-stub".into(),
+                        is_virtual: true,
+                        ..Default::default()
+                    },
+                    pb::ReceiverCapabilities {
+                        receiver_id: "phx-v4-01".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            tx,
+        );
+        let c = |rx: Option<&str>| classify_source(&fleet, rx);
+        assert_eq!(c(Some("phx-v4-01")), SourceClass::Physical);
+        assert_eq!(c(Some("roof-stub")), SourceClass::Virtual);
+        assert_eq!(
+            c(Some("phx-sim-09")),
+            SourceClass::Virtual,
+            "unknown sim ids stay virtual"
+        );
+        assert_eq!(c(Some("phx-corpus-2m")), SourceClass::Replay);
+        assert_eq!(c(Some("sim-corpus")), SourceClass::Replay);
+        assert_eq!(c(None), SourceClass::Physical);
+        assert_eq!(c(Some("  ")), SourceClass::Physical);
     }
 }

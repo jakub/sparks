@@ -120,6 +120,7 @@ pub struct ActiveFlight {
     pub icao_hex: String,
     pub callsign: String,
     pub receiver_id: String,
+    pub source: String,
     pub distance_km: f64,
     pub last_seen: DateTime<Utc>,
 }
@@ -143,7 +144,7 @@ pub fn distance_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 pub struct OrbitDetector {
     cfg: OrbitConfig,
     /// Keyed by `(site_tag_lower, is_virtual, icao_hex)` so multi-site and sim/real tracks stay isolated.
-    tracks: HashMap<(String, bool, String), TrackHistory>,
+    tracks: HashMap<(String, String, String), TrackHistory>,
 }
 
 impl OrbitDetector {
@@ -159,21 +160,28 @@ impl OrbitDetector {
     }
 
     pub fn ingest(&mut self, p: AdsbTrackPoint) -> Vec<AdsbEvent> {
-        self.ingest_scoped(p, false)
+        let source = p.source.clone();
+        self.ingest_scoped(p, &source)
     }
 
-    pub fn ingest_scoped(&mut self, p: AdsbTrackPoint, is_virtual: bool) -> Vec<AdsbEvent> {
+    fn track_key(p: &AdsbTrackPoint, source: &str) -> (String, String, String) {
+        (
+            p.site_tag.trim().to_ascii_lowercase(),
+            source.to_string(),
+            p.icao_hex.clone(),
+        )
+    }
+
+    /// Tracks are scoped per (site, source class, ICAO) so simulated or replayed aircraft never
+    /// share orbit state with physical ones.
+    pub fn ingest_scoped(&mut self, p: AdsbTrackPoint, source: &str) -> Vec<AdsbEvent> {
         let mut events = Vec::new();
         // Guard against far-future clock outliers that would otherwise freeze a track's monotonic clock.
         if p.ts > Utc::now() + chrono::Duration::minutes(5) {
             return events;
         }
         let cfg = self.cfg.clone();
-        let key = (
-            p.site_tag.trim().to_ascii_lowercase(),
-            is_virtual,
-            p.icao_hex.clone(),
-        );
+        let key = Self::track_key(&p, source);
         let track = self.tracks.entry(key).or_default();
         if track.points.back().is_some_and(|last| p.ts <= last.ts) {
             return events;
@@ -223,6 +231,27 @@ impl OrbitDetector {
         events
     }
 
+    /// Undoes `ingest` of `p` after its side effects failed: drops the point and disarms any
+    /// orbit/emergency cooldown it armed, so the node's retry of the same frame re-detects.
+    pub fn rollback_point(&mut self, p: &AdsbTrackPoint) {
+        let Some(track) = self.tracks.get_mut(&Self::track_key(p, &p.source)) else {
+            return;
+        };
+        if track.points.back().is_some_and(|last| last.ts == p.ts) {
+            track.points.pop_back();
+        }
+        if track
+            .last_emergency
+            .as_ref()
+            .is_some_and(|(_, at)| *at == p.ts)
+        {
+            track.last_emergency = None;
+        }
+        if track.last_orbit_alert == Some(p.ts) {
+            track.last_orbit_alert = None;
+        }
+    }
+
     pub fn clear_orbit_alert(&mut self, icao_hex: &str) {
         for ((_, _, icao), t) in &mut self.tracks {
             if icao == icao_hex {
@@ -258,6 +287,7 @@ impl OrbitDetector {
                     icao_hex: last.icao_hex.clone(),
                     callsign,
                     receiver_id: last.receiver_id.clone(),
+                    source: last.source.clone(),
                     distance_km: distance,
                     last_seen: last.ts,
                 })
@@ -318,15 +348,17 @@ fn evaluate_orbit(cfg: &OrbitConfig, points: &VecDeque<AdsbTrackPoint>) -> Optio
         max_lon = max_lon.max(p.lon);
         sum_lat += p.lat;
         sum_lon += p.lon;
-        let alt = p.alt_baro_ft?;
-        min_alt = min_alt.min(alt);
-        max_alt = max_alt.max(alt);
+        // A single frame without altitude must not void the whole window.
+        if let Some(alt) = p.alt_baro_ft {
+            min_alt = min_alt.min(alt);
+            max_alt = max_alt.max(alt);
+        }
         if let Some(gs) = p.gs_kt {
             sum_gs += f64::from(gs);
             gs_n += 1;
         }
     }
-    if max_alt >= cfg.max_alt_ft {
+    if min_alt > max_alt || max_alt >= cfg.max_alt_ft {
         return None;
     }
     let mid_lat = (min_lat + max_lat) / 2.0;
@@ -542,10 +574,14 @@ pub fn trigger_matches(kind: TriggerKind, filter: &Value, event: &TriggerEvent<'
                 .is_some_and(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(c)))
         }
         (TriggerKind::Keyword, TriggerEvent::Transcript { band, text, .. }) => {
+            let canon = |b: &str| {
+                crate::scheduler::canonicalize_band(b)
+                    .map_or_else(|| b.trim().to_ascii_lowercase(), String::from)
+            };
             if filter
                 .get("band")
                 .and_then(Value::as_str)
-                .is_some_and(|b| b != *band)
+                .is_some_and(|b| canon(b) != canon(band))
             {
                 return false;
             }
@@ -590,6 +626,20 @@ pub enum WebhookError {
     Config(String),
     #[error("webhook delivery to '{target}' failed: {reason}")]
     Delivery { target: String, reason: String },
+}
+
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// Numeric `Retry-After` seconds, capped so a hostile sink cannot park delivery tasks.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let secs: u64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
 }
 
 pub struct WebhookDispatcher {
@@ -692,9 +742,11 @@ impl WebhookDispatcher {
         let signature = sign_payload(&t.secret, &body);
         let delivery = sparks_proto::new_uuid_v7().to_string();
         let mut last_err = String::new();
+        let mut retry_wait: Option<Duration> = None;
         for attempt in 0..3u32 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
+                let backoff = Duration::from_millis(500 * 2u64.pow(attempt));
+                tokio::time::sleep(retry_wait.take().unwrap_or(backoff)).await;
             }
             let res = self
                 .client
@@ -708,6 +760,10 @@ impl WebhookDispatcher {
                 .await;
             match res {
                 Ok(resp) if resp.status().is_success() => return Ok(resp.status().as_u16()),
+                Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    last_err = format!("HTTP {}", resp.status());
+                    retry_wait = retry_after(resp.headers());
+                }
                 Ok(resp) if resp.status().is_client_error() => {
                     return Err(WebhookError::Delivery {
                         target: target.into(),
@@ -744,6 +800,7 @@ mod tests {
             gs_kt: Some(gs),
             squawk: Some("1200".into()),
             on_ground: false,
+            source: "physical".into(),
         }
     }
 
@@ -1067,12 +1124,109 @@ mod tests {
         det.ingest(normal);
         assert!(
             det.tracks
-                .get(&("phx".into(), false, "a1b2c3".into()))
+                .get(&("phx".into(), "physical".into(), "a1b2c3".into()))
                 .is_some_and(|t| t.points.len() == 1)
         );
-        // Virtual and physical tracks for the same ICAO at the same site stay isolated.
+        // Virtual, replayed and physical tracks for the same ICAO at the same site stay isolated.
         let virt = point(3, 33.45, -112.07, 180.0, 100.0, 1_500);
-        det.ingest_scoped(virt, true);
-        assert_eq!(det.tracks.len(), 2);
+        det.ingest_scoped(virt, "virtual");
+        let replay = point(3, 33.45, -112.07, 180.0, 100.0, 1_500);
+        det.ingest_scoped(replay, "replay");
+        assert_eq!(det.tracks.len(), 3);
+    }
+
+    #[test]
+    fn missing_altitude_sample_does_not_void_orbit_window() {
+        let mut det = OrbitDetector::new(OrbitConfig::default());
+        let mut fired = 0;
+        for (i, mut p) in orbit_points(290, 360.0 / 140.0, 70.0, 0.8, 1_200)
+            .into_iter()
+            .enumerate()
+        {
+            if i % 7 == 3 {
+                p.alt_baro_ft = None;
+            }
+            for e in det.ingest(p) {
+                if let AdsbEvent::Orbit(o) = e {
+                    assert_eq!(o.max_alt_ft, 1_200);
+                    fired += 1;
+                }
+            }
+        }
+        assert_eq!(fired, 1);
+        let mut none = OrbitDetector::new(OrbitConfig::default());
+        let silent: usize = orbit_points(290, 360.0 / 140.0, 70.0, 0.8, 1_200)
+            .into_iter()
+            .map(|mut p| {
+                p.alt_baro_ft = None;
+                none.ingest(p).len()
+            })
+            .sum();
+        assert_eq!(
+            silent, 0,
+            "no valid altitude at all must not report an orbit"
+        );
+    }
+
+    #[test]
+    fn rollback_rearms_emergency_and_drops_the_point() {
+        let mut det = OrbitDetector::new(OrbitConfig::default());
+        let mut p = point(10, 33.45, -112.07, 90.0, 100.0, 1_500);
+        p.squawk = Some("7700".into());
+        assert_eq!(det.ingest(p.clone()).len(), 1);
+        assert!(det.ingest(p.clone()).is_empty(), "duplicate ts is ignored");
+        det.rollback_point(&p);
+        let again = det.ingest(p.clone());
+        assert!(
+            matches!(again.as_slice(), [AdsbEvent::Emergency(_)]),
+            "retry after rollback re-detects the emergency"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_retries_429_honoring_retry_after() {
+        use axum::response::IntoResponse;
+        use serde_json::json;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move || {
+                let h = h.clone();
+                async move {
+                    if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [(axum::http::header::RETRY_AFTER, "0")],
+                            "slow down",
+                        )
+                            .into_response()
+                    } else {
+                        "ok".into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let d = WebhookDispatcher::from_json(Some(
+            &json!({ "sink": { "url": format!("http://{addr}/hook"), "secret": "0123456789abcdef" } })
+                .to_string(),
+        ))
+        .unwrap();
+        let status = d.deliver("sink", "test", &json!({"x": 1})).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            retry_after(&{
+                let mut h = reqwest::header::HeaderMap::new();
+                h.insert(reqwest::header::RETRY_AFTER, "3600".parse().unwrap());
+                h
+            }),
+            Some(MAX_RETRY_AFTER)
+        );
     }
 }

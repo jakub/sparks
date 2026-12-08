@@ -59,6 +59,15 @@ struct Args {
     bootstrap_profile: String,
     #[arg(long, env = "SPARKS_HOP_DWELL_SECS", default_value_t = 5)]
     hop_dwell_secs: u64,
+    /// Serve /mcp without a bearer token on a non-loopback address (trusted LAN/dev only).
+    #[arg(
+        long,
+        env = "SPARKS_ALLOW_UNAUTHENTICATED_MCP",
+        default_value_t = false
+    )]
+    allow_unauthenticated_mcp: bool,
+    #[arg(long, env = "SPARKS_ASR_WORKERS", default_value_t = 2)]
+    asr_workers: usize,
 }
 
 #[tokio::main]
@@ -70,6 +79,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
+    if sparks_core::mcp::check_mcp_exposure(
+        args.http_addr,
+        args.mcp_token.as_deref(),
+        args.allow_unauthenticated_mcp,
+    )? {
+        tracing::warn!(
+            http_addr = %args.http_addr,
+            "MCP is served WITHOUT authentication on a non-loopback address (--allow-unauthenticated-mcp)"
+        );
+    }
 
     let pool = PgPoolOptions::new()
         .max_connections(16)
@@ -96,6 +115,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         created = report.created.len(),
         detached = report.detached.len(),
+        sightings_closed = report.sightings.closed,
+        sightings_pruned = report.sightings.pruned,
         "partitions ready"
     );
     maintainer.spawn(Duration::from_secs(3_600));
@@ -132,6 +153,12 @@ async fn main() -> anyhow::Result<()> {
             web_dir: args.web_dir.clone(),
         },
     );
+    if state.asr.enabled() {
+        let workers = sparks_core::ingest::spawn_asr_workers(&state, args.asr_workers.clamp(1, 8));
+        let requeued = sparks_core::ingest::backfill_pending_asr(&state).await;
+        sparks_core::ingest::spawn_asr_backfill(&state, Duration::from_secs(300));
+        tracing::info!(workers = workers.len(), requeued, "asr worker pool started");
+    }
     let restored = state.restore_watches().await?;
     let seeded = apply_bootstrap_profile(&state, &args.bootstrap_profile).await?;
     tracing::info!(

@@ -164,7 +164,7 @@ pub const NAMED_BANDS: &[NamedBand] = &[
         start_hz: 144_000_000,
         end_hz: 148_000_000,
         mode: TapMode::Nfm,
-        channel_bw_hz: 12_500,
+        channel_bw_hz: 25_000,
     },
     NamedBand {
         name: "ham:70cm",
@@ -222,24 +222,95 @@ pub const NAMED_BANDS: &[NamedBand] = &[
         mode: TapMode::WfmMpx,
         channel_bw_hz: 200_000,
     },
+    NamedBand {
+        name: "hf",
+        tag: "hf",
+        start_hz: 500_000,
+        end_hz: 30_000_000,
+        mode: TapMode::Am,
+        channel_bw_hz: 10_000,
+    },
 ];
 
+pub const DEFAULT_FIXED_GAIN_DB: f32 = 29.7;
+
+/// Resolves a band by its name or tag, ignoring case and `:`/`_`/`-`/space separators
+/// (`ham:2m`, `ham_2m`, `HAM-2M`, `2m`). Anything else, including qualified or misspelled
+/// forms like `2m:typo`, is not a band.
 pub fn named_band(name: &str) -> Option<&'static NamedBand> {
-    let n = name.trim().to_ascii_lowercase().replace('_', ":");
-    let squashed: String = n
-        .chars()
-        .filter(|c| !matches!(c, ':' | '-' | ' '))
-        .collect();
-    let first = n.split(':').next().unwrap_or(&n);
-    let last = n.rsplit(':').next().unwrap_or(&n);
-    NAMED_BANDS.iter().find(|b| {
-        b.name == n
-            || b.tag == n
-            || b.tag == squashed
-            || b.tag == last
-            || b.tag == first
-            || b.name == first
-    })
+    let squash = |s: &str| -> String {
+        s.trim()
+            .chars()
+            .filter(|c| !matches!(c, ':' | '_' | '-' | ' '))
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let wanted = squash(name);
+    if wanted.is_empty() {
+        return None;
+    }
+    NAMED_BANDS
+        .iter()
+        .find(|b| squash(b.name) == wanted || squash(b.tag) == wanted)
+}
+
+pub fn canonicalize_band(raw: &str) -> Option<&'static str> {
+    named_band(raw).map(|nb| nb.tag)
+}
+
+/// Every spelling a stored `band` column may hold for a canonical band (legacy rows kept aliases).
+pub fn band_aliases(raw: &str) -> Option<Vec<String>> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+        return None;
+    }
+    let Some(nb) = named_band(raw) else {
+        return Some(vec![raw.to_string()]);
+    };
+    let mut out: Vec<String> = Vec::new();
+    for v in [
+        nb.tag.to_string(),
+        nb.name.to_string(),
+        nb.name.replace(':', "_"),
+        nb.name.replace(':', ""),
+        nb.name.replace(':', "-"),
+    ] {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+fn site_matches(caps: &pb::ReceiverCapabilities, site_tag: Option<&str>) -> bool {
+    site_tag.is_none_or(|s| caps.site_tag.trim().eq_ignore_ascii_case(s.trim()))
+}
+
+fn looks_virtual(receiver_id: &str) -> bool {
+    let id = receiver_id.to_ascii_lowercase();
+    id.contains("-sim-") || id.contains("virtual")
+}
+
+fn fixed_gain_for(caps: &pb::ReceiverCapabilities, band: &str) -> f32 {
+    let table = &caps.fixed_gain_table;
+    let finite = |v: &f32| v.is_finite();
+    if let Some(g) = canonicalize_band(band)
+        .and_then(|tag| table.get(tag))
+        .or_else(|| table.get(band))
+        .copied()
+        .filter(finite)
+    {
+        return g;
+    }
+    if let Some(g) = table.get("airband").copied().filter(finite) {
+        return g;
+    }
+    let mut gains: Vec<f32> = table.values().copied().filter(finite).collect();
+    if gains.is_empty() {
+        return DEFAULT_FIXED_GAIN_DB;
+    }
+    gains.sort_by(f32::total_cmp);
+    gains[gains.len() / 2]
 }
 
 pub fn band_for_freq(freq_hz: u64) -> Option<&'static NamedBand> {
@@ -776,7 +847,25 @@ impl<'a> Planner<'a> {
         req_bands
     }
 
-    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (i32, usize, bool) {
+    /// True when some usable physical receiver explicitly lists every requested band, which is
+    /// the only case where a virtual receiver loses a merit tie to hardware.
+    fn physical_explicitly_supports(&self, bands: &[&str]) -> bool {
+        if bands.is_empty() {
+            return false;
+        }
+        let canon = |b: &str| canonicalize_band(b).unwrap_or(b).to_string();
+        self.geoms.iter().enumerate().any(|(ri, g)| {
+            let c = &self.receivers[ri].caps;
+            g.is_some()
+                && !c.is_virtual
+                && bands.iter().all(|b| {
+                    let want = canon(b);
+                    c.supported_bands.iter().any(|s| canon(s) == want)
+                })
+        })
+    }
+
+    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (i32, bool, usize, bool) {
         let c = &self.receivers[ri].caps;
         let spec = if c.supported_bands.is_empty() {
             usize::MAX
@@ -785,6 +874,7 @@ impl<'a> Planner<'a> {
         };
         (
             merit_sort_key(antenna_merit_db(c, bands)),
+            c.is_virtual && self.physical_explicitly_supports(bands),
             spec,
             c.is_virtual,
         )
@@ -1405,13 +1495,24 @@ pub struct WatchState {
 pub struct CaptureRecord {
     pub capture_id: String,
     pub receiver_id: String,
+    pub site_tag: String,
+    pub is_virtual: bool,
     pub freq_hz: u64,
     pub bw_hz: u32,
     pub band: String,
+    pub t0: DateTime<Utc>,
+    pub t1: DateTime<Utc>,
     pub include_iq: bool,
     pub include_spectrogram: bool,
     pub reflex_bundle_id: Option<Uuid>,
     pub requested_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureCommandOutcome {
+    pub capture_id: String,
+    pub accepted: bool,
+    pub error: String,
 }
 
 const MAX_PENDING_COMMANDS: usize = 1_024;
@@ -1420,6 +1521,7 @@ const MAX_PENDING_COMMANDS: usize = 1_024;
 struct PendingCommand {
     receiver_id: String,
     is_allocation: bool,
+    capture_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -1435,11 +1537,22 @@ struct FleetInner {
 
 impl FleetInner {
     fn record_command(&mut self, cmd_id: &str, receiver_id: &str, is_allocation: bool) {
+        self.record_command_for(cmd_id, receiver_id, is_allocation, None);
+    }
+
+    fn record_command_for(
+        &mut self,
+        cmd_id: &str,
+        receiver_id: &str,
+        is_allocation: bool,
+        capture_id: Option<String>,
+    ) {
         self.pending_commands.insert(
             cmd_id.to_string(),
             PendingCommand {
                 receiver_id: receiver_id.to_string(),
                 is_allocation,
+                capture_id,
             },
         );
         self.pending_command_order.push_back(cmd_id.to_string());
@@ -1595,6 +1708,7 @@ fn window_band(spec_band: Option<&str>, window: &WindowAlloc, targets: &[Target]
         .then(|| band_for_freq(sample_freq))
         .flatten()
         .or_else(|| band_for_freq(window.center_freq_hz));
+    let canonical = |b: &str| canonicalize_band(b).unwrap_or(b).to_string();
     match (spec_band.filter(|s| !s.trim().is_empty()), inferred) {
         (Some(given), Some(nb)) => {
             if let Some(given_nb) = named_band(given)
@@ -1603,10 +1717,10 @@ fn window_band(spec_band: Option<&str>, window: &WindowAlloc, targets: &[Target]
             {
                 nb.tag.to_string()
             } else {
-                given.to_string()
+                canonical(given)
             }
         }
-        (Some(given), None) => given.to_string(),
+        (Some(given), None) => canonical(given),
         (None, Some(nb)) => nb.tag.to_string(),
         (None, None) => String::new(),
     }
@@ -1986,7 +2100,7 @@ impl FleetState {
             receiver_generation: r.generation(),
             center_freq_hz: window.center_freq_hz,
             sample_rate_hz: window.sample_rate_hz,
-            fixed_gain_db: r.caps.fixed_gain_table.get(&band).copied().unwrap_or(0.0),
+            fixed_gain_db: fixed_gain_for(&r.caps, &band),
             priority: priority.to_pb() as i32,
             offline_deadline_unix_ms: offline_deadline_ms(priority, hold_id.is_some()),
             hold_id: hold_id.unwrap_or_default().to_string(),
@@ -2143,21 +2257,35 @@ impl FleetState {
         out
     }
 
-    pub fn apply_command_result(&self, node_id: &str, result: &pb::CommandResult) {
-        self.apply_command_result_for_conn(node_id, None, result);
+    pub fn apply_command_result(
+        &self,
+        node_id: &str,
+        result: &pb::CommandResult,
+    ) -> Option<CaptureCommandOutcome> {
+        self.apply_command_result_for_conn(node_id, None, result)
     }
 
+    /// Returns the capture outcome when the acknowledged command was a CaptureRequest so the
+    /// caller can persist the grant's lifecycle.
     pub fn apply_command_result_for_conn(
         &self,
         node_id: &str,
         conn_id: Option<Uuid>,
         result: &pb::CommandResult,
-    ) {
+    ) -> Option<CaptureCommandOutcome> {
         let mut inner = self.write();
         if !Self::conn_is_current(&inner, node_id, conn_id) {
-            return;
+            return None;
         }
         let pending = inner.pending_commands.remove(&result.command_id);
+        let capture = pending
+            .as_ref()
+            .and_then(|p| p.capture_id.clone())
+            .map(|capture_id| CaptureCommandOutcome {
+                capture_id,
+                accepted: result.accepted,
+                error: result.error.clone(),
+            });
         if result.accepted {
             if let Some(p) = pending
                 && p.is_allocation
@@ -2166,7 +2294,7 @@ impl FleetState {
             {
                 r.last_error = None;
             }
-            return;
+            return capture;
         }
         tracing::warn!(
             node_id,
@@ -2184,6 +2312,7 @@ impl FleetState {
         {
             r.last_error = Some(result.error.clone());
         }
+        capture
     }
 
     pub fn receivers_view(&self) -> Vec<ReceiverView> {
@@ -2296,7 +2425,14 @@ impl FleetState {
             return out;
         };
         let mut grouped: HashMap<String, Vec<WindowAlloc>> = HashMap::new();
+        let mut may_preempt: HashMap<String, HashSet<Uuid>> = HashMap::new();
         for w in &plan.windows {
+            if let Some(victim) = w.preempts_watch_id {
+                may_preempt
+                    .entry(w.receiver_id.clone())
+                    .or_default()
+                    .insert(victim);
+            }
             grouped
                 .entry(w.receiver_id.clone())
                 .or_default()
@@ -2305,6 +2441,37 @@ impl FleetState {
                     sample_rate_hz: w.sample_rate_hz,
                     targets: w.targets.clone(),
                 });
+        }
+        // Never displace another watch unless the plan declared a preemption of a strictly
+        // lower-priority holder; a stale plan must not steal a receiver from a peer.
+        let blocked: Vec<String> = grouped
+            .keys()
+            .filter(|rid| {
+                inner
+                    .receivers
+                    .get(*rid)
+                    .and_then(|r| r.assignment.as_ref())
+                    .is_some_and(|a| {
+                        a.watch_id != watch_id
+                            && !(a.priority < priority
+                                && may_preempt
+                                    .get(*rid)
+                                    .is_some_and(|v| v.contains(&a.watch_id)))
+                    })
+            })
+            .cloned()
+            .collect();
+        for rid in &blocked {
+            tracing::warn!(%watch_id, receiver_id = %rid, "refusing to displace a peer watch without a valid preemption");
+            grouped.remove(rid);
+        }
+        if !blocked.is_empty()
+            && let Some(ws) = inner.watches.get_mut(&watch_id)
+        {
+            ws.plan.status = PlanStatus::Degraded;
+            ws.plan
+                .windows
+                .retain(|w| !blocked.contains(&w.receiver_id));
         }
         let keep: HashSet<String> = grouped.keys().cloned().collect();
         out.extend(self.release_watch_receivers(inner, watch_id, &keep));
@@ -2354,11 +2521,20 @@ impl FleetState {
         out
     }
 
+    /// Installs `watch`, re-planning under the fleet write lock: `plan` was computed before the
+    /// caller awaited Postgres, and receivers may have connected, failed or been claimed since.
     pub fn activate_watch(&self, watch: Watch, plan: CoveragePlan) -> Vec<Outbound> {
         let mut out = Vec::new();
         {
             let mut inner = self.write();
             let id = watch.id;
+            let fresh = Self::plan_with(&inner, &watch, watch.spec.on_contention, &self.policy);
+            let plan = if fresh.windows == plan.windows && fresh.status == plan.status {
+                plan
+            } else {
+                tracing::info!(watch_id = %id, "fleet changed while activating watch; re-planned");
+                fresh
+            };
             inner.watches.insert(
                 id,
                 WatchState {
@@ -2670,6 +2846,10 @@ impl FleetState {
             return Vec::new();
         };
         source.hold_id = Some(hc.hold_id.clone());
+        let source_virtual = source.caps.is_virtual || looks_virtual(&source.caps.receiver_id);
+        let source_site = Some(source.caps.site_tag.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let Some(a) = source.assignment.clone() else {
             return Vec::new();
         };
@@ -2688,6 +2868,7 @@ impl FleetState {
         };
         let band = ws.watch.spec.band.clone();
         let targets = ws.watch.spec.targets.clone();
+        let site_tag = source_site.or_else(|| ws.watch.spec.site_tag.clone());
         let mut used: HashSet<String> = HashSet::new();
         let mut plan: Vec<(String, WindowAlloc)> = Vec::new();
         for (i, window) in a.windows.iter().enumerate() {
@@ -2699,6 +2880,9 @@ impl FleetState {
                 .values()
                 .filter(|f| {
                     f.caps.receiver_id != hc.receiver_id
+                        && (f.caps.is_virtual || looks_virtual(&f.caps.receiver_id))
+                            == source_virtual
+                        && site_matches(&f.caps, site_tag.as_deref())
                         && f.is_available()
                         && f.cover.is_none()
                         && f.hold_id.is_none()
@@ -2937,11 +3121,14 @@ impl FleetState {
         (r.caps.lat != 0.0 || r.caps.lon != 0.0).then_some((r.caps.lat, r.caps.lon))
     }
 
+    /// Unknown or disconnected receivers fall back to the `-sim-` / `virtual` naming convention so
+    /// simulated traffic never fails open as physical.
     pub fn is_virtual_receiver(&self, receiver_id: &str) -> bool {
         self.read()
             .receivers
             .get(receiver_id)
             .is_some_and(|r| r.caps.is_virtual)
+            || looks_virtual(receiver_id)
     }
 
     pub fn request_capture(
@@ -2978,13 +3165,19 @@ impl FleetState {
             .filter(|r| r.is_available())?;
         let tx = Self::node_tx(&inner, &r.node_id)?;
         let node_id = r.node_id.clone();
+        let site_tag = r.caps.site_tag.clone();
+        let is_virtual = r.caps.is_virtual || looks_virtual(&receiver_id);
         req.receiver_id = receiver_id.clone();
         let record = CaptureRecord {
             capture_id: req.capture_id.clone(),
             receiver_id,
+            site_tag,
+            is_virtual,
             freq_hz: req.freq_hz,
             bw_hz: req.bw_hz,
-            band: band.to_string(),
+            band: canonicalize_band(band).unwrap_or(band).to_string(),
+            t0: crate::storage::ms_to_datetime(req.t0_unix_ms),
+            t1: crate::storage::ms_to_datetime(req.t1_unix_ms),
             include_iq: req.include_iq,
             include_spectrogram: req.include_spectrogram,
             reflex_bundle_id: req.reflex_bundle_id.parse().ok(),
@@ -2993,10 +3186,15 @@ impl FleetState {
         inner
             .captures
             .insert(record.capture_id.clone(), record.clone());
-        let cutoff = Utc::now() - chrono::Duration::hours(6);
+        let cutoff = Utc::now() - crate::state::CAPTURE_GRANT_TTL;
         inner.captures.retain(|_, c| c.requested_at > cutoff);
         let cmd_id = command_id();
-        inner.record_command(&cmd_id, &record.receiver_id, false);
+        inner.record_command_for(
+            &cmd_id,
+            &record.receiver_id,
+            false,
+            Some(record.capture_id.clone()),
+        );
         Some((
             record,
             Outbound {
@@ -3010,8 +3208,18 @@ impl FleetState {
         ))
     }
 
+    /// Unexpired in-memory grant; the persisted lookup applies the same TTL.
     pub fn capture(&self, capture_id: &str) -> Option<CaptureRecord> {
-        self.read().captures.get(capture_id).cloned()
+        let cutoff = Utc::now() - crate::state::CAPTURE_GRANT_TTL;
+        self.read()
+            .captures
+            .get(capture_id)
+            .filter(|c| c.requested_at > cutoff)
+            .cloned()
+    }
+
+    pub fn cancel_capture(&self, capture_id: &str) {
+        self.write().captures.remove(capture_id);
     }
 
     pub fn band_receivers(&self, band: &str) -> Vec<(String, u64, u32)> {
@@ -3321,7 +3529,11 @@ mod tests {
     fn named_bands_resolve() {
         assert_eq!(named_band("ham:2m").unwrap().tag, "2m");
         assert_eq!(named_band("2m").unwrap().name, "ham:2m");
-        assert_eq!(named_band("airband:KPHX").unwrap().tag, "airband");
+        assert!(named_band("airband:KPHX").is_none());
+        assert!(named_band("2m:typo").is_none());
+        assert!(named_band("typo:2m").is_none());
+        assert_eq!(named_band("HAM-2M").unwrap().tag, "2m");
+        assert_eq!(named_band("ism 433").unwrap().tag, "ism433");
         assert_eq!(band_for_freq(1_090_000_000).unwrap().tag, "adsb");
     }
 
@@ -4175,7 +4387,8 @@ mod tests {
             chan("ISM", 433.92),
         ];
         assert_eq!(window_band(Some("airband"), &win_2m, &targets), "2m");
-        assert_eq!(window_band(Some("ham_2m"), &win_2m, &targets), "ham_2m");
+        // Aliases are canonicalized so allocations, fixed-gain lookups and stored rows agree.
+        assert_eq!(window_band(Some("ham_2m"), &win_2m, &targets), "2m");
         let win_ism = WindowAlloc {
             center_freq_hz: 433_920_000,
             sample_rate_hz: 2_400_000,
@@ -4457,5 +4670,328 @@ mod tests {
                 .assignment
                 .is_some()
         );
+    }
+
+    fn connected_fleet(
+        receivers: Vec<pb::ReceiverCapabilities>,
+    ) -> (FleetState, mpsc::Receiver<pb::ControlCommand>) {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, rx) = mpsc::channel(64);
+        let statuses = receivers
+            .iter()
+            .map(|r| pb::ReceiverStatus {
+                receiver_id: r.receiver_id.clone(),
+                receiver_generation: 1,
+                center_freq_hz: 119_000_000,
+                sample_rate_hz: 2_400_000,
+                ..Default::default()
+            })
+            .collect();
+        fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-a".into(),
+                site_tag: "phx".into(),
+                receivers,
+                statuses,
+                ..Default::default()
+            },
+            tx,
+        );
+        (fleet, rx)
+    }
+
+    fn assigned_watch(fleet: &FleetState, receiver_id: &str) -> Option<Uuid> {
+        fleet
+            .snapshot()
+            .1
+            .into_iter()
+            .find(|r| r.receiver_id == receiver_id)
+            .and_then(|r| r.assignment.map(|a| a.watch_id))
+    }
+
+    #[test]
+    fn bands_canonicalize_including_hf_and_wide_2m_channels() {
+        assert_eq!(canonicalize_band("ham_2m"), Some("2m"));
+        assert_eq!(canonicalize_band("ham:2m"), Some("2m"));
+        assert_eq!(canonicalize_band("ism_433"), Some("ism433"));
+        assert_eq!(canonicalize_band("HF"), Some("hf"));
+        assert_eq!(canonicalize_band("nope"), None);
+        assert_eq!(band_for_freq(7_200_000).unwrap().tag, "hf");
+        assert_eq!(band_for_freq(500_000).unwrap().tag, "hf");
+        assert!(band_for_freq(30_000_001).is_none());
+        assert_eq!(named_band("ham:2m").unwrap().channel_bw_hz, 25_000);
+        let aliases = band_aliases("2m").unwrap();
+        for a in ["2m", "ham:2m", "ham_2m"] {
+            assert!(
+                aliases.contains(&a.to_string()),
+                "{a} missing from {aliases:?}"
+            );
+        }
+        assert_eq!(band_aliases("all"), None);
+        assert_eq!(band_aliases(" "), None);
+        assert_eq!(band_aliases("custom"), Some(vec!["custom".to_string()]));
+    }
+
+    #[test]
+    fn fixed_gain_never_falls_back_to_zero_db() {
+        let mut c = caps("rx", &["airband", "2m"], 24_000_000, 1_766_000_000, 0);
+        c.fixed_gain_table = [("airband".to_string(), 29.7), ("2m".to_string(), 32.8)].into();
+        assert_eq!(fixed_gain_for(&c, "ham_2m"), 32.8);
+        assert_eq!(
+            fixed_gain_for(&c, "ism915"),
+            29.7,
+            "unmapped band uses airband gain"
+        );
+        c.fixed_gain_table = [
+            ("2m".to_string(), 32.8),
+            ("70cm".to_string(), 36.4),
+            ("noaa".to_string(), 40.2),
+        ]
+        .into();
+        assert_eq!(fixed_gain_for(&c, "ism915"), 36.4, "then the median gain");
+        c.fixed_gain_table.clear();
+        assert_eq!(fixed_gain_for(&c, "hf"), DEFAULT_FIXED_GAIN_DB);
+    }
+
+    #[test]
+    fn unknown_simulated_receivers_never_fail_open_as_physical() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        assert!(fleet.is_virtual_receiver("phx-sim-02"));
+        assert!(fleet.is_virtual_receiver("roof-virtual-1"));
+        assert!(!fleet.is_virtual_receiver("phx-v4-01"));
+        assert!(!fleet.is_virtual_receiver("noo2"));
+    }
+
+    #[test]
+    fn physical_wins_merit_ties_only_with_explicit_band_support() {
+        let policy = BandPolicy::default_rx_only();
+        let targets = [chan("Approach", 119.2)];
+        let mut sim = caps("a-sim", &["airband"], 24_000_000, 1_766_000_000, 0);
+        sim.is_virtual = true;
+        let hw = caps(
+            "z-hw",
+            &["airband", "2m", "noaa", "fm"],
+            24_000_000,
+            1_766_000_000,
+            0,
+        );
+        let r = req(
+            &targets,
+            Some("airband"),
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let plan = plan_coverage(&r, &[view(sim.clone(), None), view(hw, None)], &policy);
+        assert_eq!(plan.windows[0].receiver_id, "z-hw");
+        let wide_hw = caps("z-hw", &[], 24_000_000, 1_766_000_000, 0);
+        let plan = plan_coverage(&r, &[view(sim.clone(), None), view(wide_hw, None)], &policy);
+        assert_eq!(
+            plan.windows[0].receiver_id, "a-sim",
+            "without explicit hardware support the specialized simulator keeps its tie"
+        );
+        let mut strong_sim = sim;
+        strong_sim.antenna_band_gain_db = [("airband".to_string(), 6.0)].into();
+        let hw = caps("z-hw", &["airband"], 24_000_000, 1_766_000_000, 0);
+        let plan = plan_coverage(&r, &[view(strong_sim, None), view(hw, None)], &policy);
+        assert_eq!(
+            plan.windows[0].receiver_id, "a-sim",
+            "the tie-breaker never overrides real antenna merit"
+        );
+    }
+
+    #[test]
+    fn stale_plans_never_displace_a_peer_watch() {
+        let (fleet, _rx) =
+            connected_fleet(vec![caps("rx", &["airband"], 24_000_000, 1_766_000_000, 0)]);
+        let a = watch(
+            vec![chan("Approach", 119.2)],
+            "airband",
+            Priority::P3,
+            ContentionPolicy::Fail,
+        );
+        let b = watch(
+            vec![chan("Tower", 118.7)],
+            "airband",
+            Priority::P3,
+            ContentionPolicy::Fail,
+        );
+        let plan_a = fleet.plan_watch(&a);
+        let stale_b = fleet.plan_watch(&b);
+        assert_eq!(stale_b.status, PlanStatus::Ok);
+        fleet.activate_watch(a.clone(), plan_a);
+        assert_eq!(assigned_watch(&fleet, "rx"), Some(a.id));
+
+        // Activation re-plans under the lock: the receiver is now held by an equal-priority watch.
+        fleet.activate_watch(b.clone(), stale_b.clone());
+        assert_eq!(assigned_watch(&fleet, "rx"), Some(a.id));
+        assert_eq!(
+            fleet.watch(b.id).unwrap().plan.status,
+            PlanStatus::Contention
+        );
+
+        // install_plan itself refuses a stale window that declares no preemption.
+        let out = {
+            let mut inner = fleet.write();
+            fleet.install_plan(&mut inner, b.id, &stale_b)
+        };
+        assert!(out.is_empty());
+        assert_eq!(assigned_watch(&fleet, "rx"), Some(a.id));
+        assert_eq!(fleet.watch(b.id).unwrap().plan.status, PlanStatus::Degraded);
+    }
+
+    #[test]
+    fn capture_grants_carry_window_and_command_results_report_them() {
+        let (fleet, mut rx) = connected_fleet(vec![caps(
+            "rx",
+            &["airband", "2m"],
+            24_000_000,
+            1_766_000_000,
+            0,
+        )]);
+        let capture_id = sparks_proto::new_uuid_v7().to_string();
+        let (record, out) = fleet
+            .request_capture(
+                pb::CaptureRequest {
+                    capture_id: capture_id.clone(),
+                    receiver_id: "rx".into(),
+                    freq_hz: 146_940_000,
+                    bw_hz: 25_000,
+                    t0_unix_ms: 1_765_000_000_000,
+                    t1_unix_ms: 1_765_000_030_000,
+                    include_spectrogram: true,
+                    ..Default::default()
+                },
+                "ham_2m",
+            )
+            .unwrap();
+        assert_eq!(record.band, "2m");
+        assert_eq!(record.site_tag, "phx");
+        assert!(!record.is_virtual);
+        assert_eq!(record.t0.timestamp_millis(), 1_765_000_000_000);
+        assert_eq!(record.t1.timestamp_millis(), 1_765_000_030_000);
+        let cmd_id = out.command.command_id.clone();
+        drop(out);
+        while rx.try_recv().is_ok() {}
+        let outcome = fleet.apply_command_result(
+            "node-a",
+            &pb::CommandResult {
+                command_id: cmd_id,
+                accepted: false,
+                error: "rewind window evicted".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            outcome,
+            Some(CaptureCommandOutcome {
+                capture_id,
+                accepted: false,
+                error: "rewind window evicted".into(),
+            })
+        );
+        assert_eq!(
+            fleet.apply_command_result(
+                "node-a",
+                &pb::CommandResult {
+                    command_id: "unknown".into(),
+                    accepted: true,
+                    ..Default::default()
+                },
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn hold_cover_never_recruits_virtual_or_cross_site_floaters() {
+        let cover_for = |float: pb::ReceiverCapabilities| -> usize {
+            let fleet = FleetState::with_timing(
+                BandPolicy::default_rx_only(),
+                FleetTiming {
+                    hop_dwell: HOP_DWELL,
+                    preempt_cooldown: Duration::ZERO,
+                },
+            );
+            let (tx, _rx) = mpsc::channel(64);
+            fleet.connect_node(
+                &snapshot(vec![
+                    caps("noo1", &["2m"], 24_000_000, 1_700_000_000, 0),
+                    float,
+                ]),
+                tx,
+            );
+            let survey = watch(
+                vec![chan("wx", 162.475)],
+                "noaa",
+                Priority::P1,
+                ContentionPolicy::Fail,
+            );
+            let plan = fleet.plan_watch(&survey);
+            assert_eq!(plan.windows[0].receiver_id, "noo2");
+            fleet.activate_watch(survey, plan);
+            let w = watch(
+                span_targets("2m", 144_000_000, 148_000_000, TapMode::Nfm),
+                "2m",
+                Priority::P2,
+                ContentionPolicy::Hop,
+            );
+            let plan = fleet.plan_watch(&w);
+            assert!(plan.windows.iter().all(|w| w.receiver_id == "noo1"));
+            fleet.activate_watch(w.clone(), plan);
+            let out = fleet.handle_hold_change(
+                "node-a",
+                &pb::HoldStateChange {
+                    receiver_id: "noo1".into(),
+                    receiver_generation: 3,
+                    hold_id: "hold-iso".into(),
+                    active: true,
+                    center_freq_hz: 145_000_000,
+                    watch_id: w.id.to_string(),
+                    timestamp_unix_ms: 0,
+                },
+            );
+            payloads(&out)
+                .into_iter()
+                .filter(|p| matches!(p, pb::control_command::Payload::ApplyAllocation(_)))
+                .count()
+        };
+        let wide = || caps("noo2", &["wideband"], 24_000_000, 1_700_000_000, 0);
+        assert_eq!(cover_for(wide()), 1, "same-site physical floater covers");
+        let mut virt = wide();
+        virt.is_virtual = true;
+        assert_eq!(cover_for(virt), 0, "a physical hold never recruits a stub");
+        let mut far = wide();
+        far.site_tag = "tus".into();
+        assert_eq!(cover_for(far), 0, "a hold never recruits another site");
+    }
+
+    #[test]
+    fn expired_in_memory_capture_grants_are_not_honored() {
+        let (fleet, _rx) =
+            connected_fleet(vec![caps("rx", &["airband"], 24_000_000, 1_766_000_000, 0)]);
+        let capture_id = sparks_proto::new_uuid_v7().to_string();
+        fleet
+            .request_capture(
+                pb::CaptureRequest {
+                    capture_id: capture_id.clone(),
+                    receiver_id: "rx".into(),
+                    freq_hz: 119_250_000,
+                    bw_hz: 25_000,
+                    include_spectrogram: true,
+                    ..Default::default()
+                },
+                "airband",
+            )
+            .unwrap();
+        assert!(fleet.capture(&capture_id).is_some());
+        fleet
+            .write()
+            .captures
+            .get_mut(&capture_id)
+            .unwrap()
+            .requested_at -= crate::state::CAPTURE_GRANT_TTL + chrono::Duration::seconds(1);
+        assert!(fleet.capture(&capture_id).is_none());
+        fleet.cancel_capture(&capture_id);
+        assert!(!fleet.read().captures.contains_key(&capture_id));
     }
 }

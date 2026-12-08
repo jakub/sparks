@@ -11,9 +11,11 @@ use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
 use crate::ingest::Ingestor;
-use crate::scheduler::dispatch;
+use crate::scheduler::{CaptureCommandOutcome, CaptureRecord, dispatch};
 use crate::state::AppState;
-use crate::storage::{BlobStore, NewObservation, sanitize_artifact_name};
+use crate::storage::{
+    BlobStore, DEFAULT_EVIDENCE_HOLD_DAYS, NewObservation, SourceClass, sanitize_artifact_name,
+};
 
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -50,6 +52,75 @@ impl NodeControlService {
     fn authorize_node(&self, metadata: &tonic::metadata::MetadataMap) -> Result<(), Status> {
         check_node_token(self.state.config.node_token.as_deref(), metadata)
     }
+
+    /// The in-memory grant map is lost on restart; fall back to the persisted grant so uploads
+    /// already in flight still land.
+    async fn persisted_grant(&self, capture_id: Uuid) -> Result<Option<CaptureRecord>, Status> {
+        let Some(row) = self
+            .state
+            .storage
+            .get_capture_request(capture_id)
+            .await
+            .map_err(status_from_storage)?
+        else {
+            return Ok(None);
+        };
+        if row.status == "failed" || row.expires_at <= Utc::now() {
+            return Ok(None);
+        }
+        Ok(Some(CaptureRecord {
+            capture_id: row.capture_id.to_string(),
+            receiver_id: row.receiver_id,
+            site_tag: row.site_tag,
+            is_virtual: row.source == SourceClass::Virtual.as_str(),
+            freq_hz: u64::try_from(row.freq_hz).unwrap_or_default(),
+            bw_hz: u32::try_from(row.bw_hz).unwrap_or_default(),
+            band: row.band,
+            t0: row.t0,
+            t1: row.t1,
+            include_iq: row.include_iq,
+            include_spectrogram: row.include_spectrogram,
+            reflex_bundle_id: row.reflex_bundle_id,
+            requested_at: row.created_at,
+        }))
+    }
+
+    async fn record_capture_outcome(&self, outcome: CaptureCommandOutcome) {
+        let Ok(id) = Uuid::parse_str(&outcome.capture_id) else {
+            return;
+        };
+        let res = if outcome.accepted {
+            self.state.storage.mark_capture_request_accepted(id).await
+        } else {
+            let error = if outcome.error.trim().is_empty() {
+                "node rejected capture request"
+            } else {
+                outcome.error.as_str()
+            };
+            self.state.storage.fail_capture_request(id, error).await
+        };
+        if let Err(err) = res {
+            tracing::warn!(capture_id = %outcome.capture_id, error = %err, "capture status update failed");
+        }
+    }
+}
+
+/// Capture observations are stamped with the signal window start so time-window queries find
+/// the rewind; a `t0` outside retention (judged at grant time, so every artifact of one capture
+/// gets the same answer) falls back to the core-minted UUIDv7 time.
+fn capture_observation_ts(
+    record: &CaptureRecord,
+    observation_id: Uuid,
+    retention_days: u32,
+) -> chrono::DateTime<Utc> {
+    let granted = record.requested_at;
+    let floor = granted - chrono::Duration::days(i64::from(retention_days));
+    if record.t0 > floor && record.t0 <= granted + chrono::Duration::days(1) {
+        return record.t0;
+    }
+    sparks_proto::uuidv7_timestamp(observation_id)
+        .filter(|_| observation_id.get_version_num() == 7)
+        .unwrap_or(granted)
 }
 
 fn check_node_token(
@@ -152,7 +223,11 @@ impl NodeControl for NodeControlService {
                         fleet.handle_hold_change_for_conn(&node_id, Some(conn_id), &h),
                     ),
                     Some(pb::node_event::Payload::CommandResult(r)) => {
-                        fleet.apply_command_result_for_conn(&node_id, Some(conn_id), &r);
+                        if let Some(outcome) =
+                            fleet.apply_command_result_for_conn(&node_id, Some(conn_id), &r)
+                        {
+                            svc.record_capture_outcome(outcome).await;
+                        }
                         (Some("command_result"), Vec::new())
                     }
                     None => (None, Vec::new()),
@@ -229,11 +304,13 @@ impl NodeControl for NodeControlService {
             serde_json::from_str(&first.metadata_json)
                 .map_err(|e| Status::invalid_argument(format!("metadata_json: {e}")))?
         };
-        let record = self
-            .state
-            .fleet
-            .capture(&first.capture_id)
-            .ok_or_else(|| Status::permission_denied("unknown or expired capture_id"))?;
+        let record = match self.state.fleet.capture(&first.capture_id) {
+            Some(r) => r,
+            None => self
+                .persisted_grant(observation_id)
+                .await?
+                .ok_or_else(|| Status::permission_denied("unknown or expired capture_id"))?,
+        };
         if !first.receiver_id.is_empty() && first.receiver_id != record.receiver_id {
             return Err(Status::permission_denied(format!(
                 "capture_id '{}' belongs to receiver '{}', not '{}'",
@@ -251,9 +328,20 @@ impl NodeControl for NodeControlService {
                 first.capture_id
             )));
         }
-        let ts = sparks_proto::uuidv7_timestamp(observation_id)
-            .filter(|_| observation_id.get_version_num() == 7)
-            .unwrap_or_else(Utc::now);
+        let ts = match self
+            .state
+            .storage
+            .locate_observation(observation_id)
+            .await
+            .map_err(status_from_storage)?
+        {
+            Some(existing) => existing,
+            None => capture_observation_ts(
+                &record,
+                observation_id,
+                self.state.storage.retention().observation_days,
+            ),
+        };
         let key = BlobStore::observation_key(observation_id, ts, &artifact)
             .map_err(status_from_storage)?;
         let mut writer = self
@@ -309,20 +397,33 @@ impl NodeControl for NodeControlService {
             .get("partial_coverage")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let source = if record.is_virtual {
+            SourceClass::Virtual
+        } else {
+            SourceClass::Physical
+        };
         let mut obs = NewObservation::new(observation_id, ts, "capture");
         obs.freq_hz = Some(record.freq_hz as i64);
         obs.band = crate::ingest::band_or_infer(&record.band, record.freq_hz);
         obs.bw_hz = Some(record.bw_hz as i32);
         obs.receiver_id = Some(record.receiver_id.clone());
-        obs.site_tag = (!first.site_tag.is_empty()).then(|| first.site_tag.clone());
-        obs.reflex_bundle_id = bundle;
-        obs.policy_class = if bundle.is_some() {
-            "evidence_hold".into()
+        obs.site_tag = if first.site_tag.is_empty() {
+            (!record.site_tag.is_empty()).then(|| record.site_tag.clone())
         } else {
-            "standard".into()
+            Some(first.site_tag.clone())
         };
+        obs.reflex_bundle_id = bundle;
+        obs.source = source.as_str().into();
+        // Reflex evidence is held for a bounded window; simulated captures never pin partitions.
+        if bundle.is_some() && source == SourceClass::Physical {
+            obs.policy_class = "evidence_hold".into();
+            obs.retain_until =
+                Some(Utc::now() + chrono::Duration::days(DEFAULT_EVIDENCE_HOLD_DAYS));
+        }
         obs.payload = json!({
             "capture_id": first.capture_id,
+            "t0": record.t0,
+            "t1": record.t1,
             "partial_coverage": partial,
             "artifacts": { artifact.clone(): { "content_type": first.content_type, "bytes": size } },
             "node_metadata": metadata,
@@ -343,7 +444,15 @@ impl NodeControl for NodeControlService {
                 .await
                 .map_err(status_from_storage)?;
         }
-        let triage_id = self
+        if let Err(err) = self
+            .state
+            .storage
+            .complete_capture_request(observation_id, ts, observation_id, partial)
+            .await
+        {
+            tracing::warn!(capture_id = %first.capture_id, error = %err, "capture status update failed");
+        }
+        let (triage_id, episode) = self
             .state
             .storage
             .record_triage_sighting_iq(
@@ -353,6 +462,9 @@ impl NodeControl for NodeControlService {
             .await
             .map_err(status_from_storage)?;
         self.state.notify_sighting_updated(triage_id, "triage");
+        if let Some(ep) = episode {
+            self.state.notify_sighting_updated(ep, "episode");
+        }
         Ok(Response::new(pb::ArtifactReceipt {
             capture_id: first.capture_id,
             observation_id: observation_id.to_string(),
@@ -367,6 +479,46 @@ impl NodeControl for NodeControlService {
 mod tests {
     use super::*;
     use tonic::metadata::{MetadataMap, MetadataValue};
+
+    fn record(t0: chrono::DateTime<Utc>, requested_at: chrono::DateTime<Utc>) -> CaptureRecord {
+        CaptureRecord {
+            capture_id: String::new(),
+            receiver_id: "rx".into(),
+            site_tag: String::new(),
+            is_virtual: false,
+            freq_hz: 119_250_000,
+            bw_hz: 25_000,
+            band: "airband".into(),
+            t0,
+            t1: t0 + chrono::Duration::seconds(30),
+            include_iq: false,
+            include_spectrogram: true,
+            reflex_bundle_id: None,
+            requested_at,
+        }
+    }
+
+    #[test]
+    fn capture_ts_uses_signal_start_within_retention_judged_at_grant_time() {
+        let granted = Utc::now() - chrono::Duration::hours(2);
+        let id = sparks_proto::new_uuid_v7();
+        let rewind = granted - chrono::Duration::seconds(20);
+        // One-day retention still stamps an ordinary rewind at its signal start.
+        assert_eq!(
+            capture_observation_ts(&record(rewind, granted), id, 1),
+            rewind
+        );
+        // The answer depends only on the grant, so later artifacts land on the same row.
+        assert_eq!(
+            capture_observation_ts(&record(rewind, granted), id, 1),
+            capture_observation_ts(&record(rewind, granted), id, 1)
+        );
+        let ancient = granted - chrono::Duration::days(2);
+        assert_eq!(
+            capture_observation_ts(&record(ancient, granted), id, 1),
+            sparks_proto::uuidv7_timestamp(id).unwrap()
+        );
+    }
 
     #[test]
     fn node_token_auth_allows_unset_and_enforces_bearer_when_set() {

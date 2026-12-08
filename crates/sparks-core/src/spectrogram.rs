@@ -569,6 +569,7 @@ mod tests {
             p95_db_x10: p95,
             max_db_x10: max,
             occ_pct: occ,
+            source: "physical".into(),
         }
     }
 
@@ -619,6 +620,7 @@ mod tests {
             p95_db_x10: p95,
             max_db_x10: max,
             occ_pct: occ,
+            source: "physical".into(),
         }
     }
 

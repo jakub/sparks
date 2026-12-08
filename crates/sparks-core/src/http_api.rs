@@ -21,10 +21,13 @@ use uuid::Uuid;
 
 use crate::mcp;
 use crate::state::{AppState, StreamEvent};
-use crate::storage::{AdsbTrackPoint, SightingQuery, StorageError, TakeQuery, validate_blob_key};
+use crate::storage::{
+    AdsbTrackPoint, SightingQuery, StorageError, TakeQuery, source_filter, validate_blob_key,
+};
 use crate::views::{
     ObservationView, UNTRUSTED_NOTICE, observation_view, sighting_detail_view, sighting_view,
 };
+use sparks_proto::UntrustedRfContent;
 
 #[derive(Debug)]
 pub struct ApiError(StatusCode, String);
@@ -96,6 +99,12 @@ pub struct WindowParams {
     pub band: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
+    pub source: Option<String>,
+}
+
+/// HTTP reads default to every source so existing dashboards keep working; `?source=` narrows.
+fn source_param(raw: Option<&str>) -> ApiResult<Option<String>> {
+    Ok(source_filter(raw)?.map(|s| s.as_str().to_string()))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -109,6 +118,7 @@ pub struct TakeParams {
     pub receiver_id: Option<String>,
     pub reflex_bundle_id: Option<String>,
     pub limit: Option<i64>,
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -123,6 +133,7 @@ pub struct SightingParams {
     pub since_minutes: Option<i64>,
     pub reflex_bundle_id: Option<String>,
     pub limit: Option<i64>,
+    pub source: Option<String>,
 }
 
 fn non_empty(v: Option<String>) -> Option<String> {
@@ -170,6 +181,9 @@ pub fn sighting_query(p: SightingParams) -> ApiResult<SightingQuery> {
         to,
         reflex_bundle_id: bundle,
         limit: Some(p.limit.unwrap_or(100).clamp(1, 500)),
+        source: source_param(p.source.as_deref())?,
+        site_tag: None,
+        cursor: None,
     };
     q.validate()?;
     Ok(q)
@@ -183,6 +197,7 @@ pub struct AuditParams {
 #[derive(Debug, Default, Deserialize)]
 pub struct BaselineDiffParams {
     pub band: Option<String>,
+    pub source: Option<String>,
     pub recent_minutes: Option<i64>,
     pub baseline_hours: Option<i64>,
     pub limit: Option<usize>,
@@ -387,34 +402,86 @@ async fn baseline_diff(
     let limit = p.limit.unwrap_or(25).clamp(1, 200);
     let recent_from = now - Duration::minutes(recent_minutes);
     let baseline_from = recent_from - Duration::hours(baseline_hours);
-    let report = state
+    let source = source_param(p.source.as_deref())?;
+    let classes: Vec<crate::storage::SourceClass> = match source
+        .as_deref()
+        .and_then(crate::storage::SourceClass::parse)
+    {
+        Some(class) => vec![class],
+        None => crate::storage::SourceClass::ALL.to_vec(),
+    };
+    let reports = state
         .storage
-        .baseline_diff(&crate::storage::BaselineDiffQuery {
-            band: p.band.as_deref(),
-            recent_from,
-            recent_to: now,
-            baseline_from,
-            min_delta_occ_pct: 10.0,
-            min_delta_db: 6.0,
-            min_baseline_tiles: crate::spectrogram::DEFAULT_MIN_BASELINE_BIN_TILES,
-            require_mature: true,
-            limit,
-        })
+        .baseline_diff_by_source(
+            &crate::storage::BaselineDiffQuery {
+                band: p.band.as_deref(),
+                source: None,
+                receiver_id: None,
+                site_tag: None,
+                freq_min_hz: None,
+                freq_max_hz: None,
+                recent_from,
+                recent_to: now,
+                baseline_from,
+                min_delta_occ_pct: 10.0,
+                min_delta_db: 6.0,
+                min_baseline_tiles: crate::spectrogram::DEFAULT_MIN_BASELINE_BIN_TILES,
+                require_mature: true,
+                limit,
+            },
+            &classes,
+        )
         .await?;
+    let mut anomalies: Vec<Value> = Vec::new();
+    let mut baselines = serde_json::Map::new();
+    let mut notes: Vec<String> = Vec::new();
+    let (mut recent_tiles, mut baseline_tiles) = (0usize, 0usize);
+    for (class, report) in &reports {
+        recent_tiles += report.recent_tiles;
+        baseline_tiles += report.baseline_tiles;
+        if let Some(n) = &report.note {
+            notes.push(if reports.len() > 1 {
+                format!("{}: {n}", class.as_str())
+            } else {
+                n.clone()
+            });
+        }
+        baselines.insert(
+            class.as_str().into(),
+            json!({
+                "recent_tiles": report.recent_tiles,
+                "baseline_tiles": report.baseline_tiles,
+                "baseline_span_hours": report.baseline_span_hours,
+                "baseline_mature": report.baseline_mature,
+            }),
+        );
+        for a in &report.anomalies {
+            let mut v = serde_json::to_value(a).unwrap_or(Value::Null);
+            v["source"] = json!(class.as_str());
+            anomalies.push(v);
+        }
+    }
+    anomalies.sort_by(|a, b| {
+        let d = |v: &Value| v["delta_occ_pct"].as_f64().unwrap_or(0.0);
+        d(b).total_cmp(&d(a))
+    });
+    anomalies.truncate(limit);
     let mut body = json!({
         "band": p.band,
+        "source": source.as_deref().unwrap_or("all"),
         "recent_from": recent_from,
         "recent_to": now,
         "baseline_from": baseline_from,
-        "recent_tiles": report.recent_tiles,
-        "baseline_tiles": report.baseline_tiles,
-        "baseline_span_hours": report.baseline_span_hours,
-        "baseline_mature": report.baseline_mature,
-        "count": report.anomalies.len(),
-        "anomalies": report.anomalies,
+        "recent_tiles": recent_tiles,
+        "baseline_tiles": baseline_tiles,
+        "baseline_span_hours": reports.iter().map(|(_, r)| r.baseline_span_hours).fold(0.0, f64::max),
+        "baseline_mature": !reports.is_empty() && reports.iter().all(|(_, r)| r.baseline_mature),
+        "baselines": baselines,
+        "count": anomalies.len(),
+        "anomalies": anomalies,
     });
-    if let Some(note) = report.note {
-        body["note"] = Value::String(note);
+    if !notes.is_empty() {
+        body["note"] = Value::String(notes.join("; "));
     }
     Ok(Json(body))
 }
@@ -429,12 +496,13 @@ async fn heatmap(
         Duration::hours(1),
         Duration::days(7),
     )?;
+    let source = source_param(p.source.as_deref())?;
     let tiles = state
         .storage
-        .heatmap(p.band.as_deref(), from, to, None, 20_000)
+        .heatmap(p.band.as_deref(), source.as_deref(), from, to, None, 20_000)
         .await?;
     Ok(Json(
-        json!({ "from": from, "to": to, "band": p.band, "tiles": tiles }),
+        json!({ "from": from, "to": to, "band": p.band, "source": source.as_deref().unwrap_or("all"), "tiles": tiles }),
     ))
 }
 
@@ -479,6 +547,7 @@ async fn take(
         receiver_id: non_empty(p.receiver_id),
         reflex_bundle_id: bundle,
         limit: Some(p.limit.unwrap_or(500).clamp(1, 1_000)),
+        source: source_param(p.source.as_deref())?,
         ..Default::default()
     };
     Ok(Json(
@@ -535,29 +604,43 @@ pub struct TrackPointView {
     pub receiver_id: String,
 }
 
+/// One aircraft per (ICAO, source). Callsigns are RF-derived and only appear inside
+/// `untrusted_rf_content`, most recent last.
 #[derive(Debug, Serialize)]
 pub struct AircraftView {
     pub icao_hex: String,
-    pub callsign: Option<String>,
+    pub source: String,
     pub squawk: Option<String>,
     pub orbiting: bool,
     pub points: Vec<TrackPointView>,
+    pub untrusted_rf_content: Vec<UntrustedRfContent>,
 }
 
-pub fn group_tracks(points: Vec<AdsbTrackPoint>, orbiting: &HashSet<String>) -> Vec<AircraftView> {
-    let mut by_icao: BTreeMap<String, AircraftView> = BTreeMap::new();
+pub fn group_tracks(
+    points: Vec<AdsbTrackPoint>,
+    orbiting: &HashSet<(String, String)>,
+) -> Vec<AircraftView> {
+    let mut by_icao: BTreeMap<(String, String), AircraftView> = BTreeMap::new();
     for p in points {
-        let entry = by_icao
-            .entry(p.icao_hex.clone())
-            .or_insert_with(|| AircraftView {
-                icao_hex: p.icao_hex.clone(),
-                callsign: None,
-                squawk: None,
-                orbiting: orbiting.contains(&p.icao_hex),
-                points: Vec::new(),
-            });
-        if p.callsign.is_some() {
-            entry.callsign = p.callsign.clone();
+        let key = (p.icao_hex.clone(), p.source.clone());
+        let entry = by_icao.entry(key.clone()).or_insert_with(|| AircraftView {
+            icao_hex: p.icao_hex.clone(),
+            source: p.source.clone(),
+            squawk: None,
+            orbiting: orbiting.contains(&key),
+            points: Vec::new(),
+            untrusted_rf_content: Vec::new(),
+        });
+        if let Some(cs) = p.callsign.as_deref()
+            && entry
+                .untrusted_rf_content
+                .last()
+                .is_none_or(|e| e.text != cs)
+        {
+            entry.untrusted_rf_content.retain(|e| e.text != cs);
+            entry
+                .untrusted_rf_content
+                .push(UntrustedRfContent::new("adsb_callsign", cs));
         }
         if p.squawk.is_some() {
             entry.squawk = p.squawk.clone();
@@ -586,6 +669,7 @@ async fn adsb_tracks(
         Duration::minutes(30),
         Duration::hours(24),
     )?;
+    let source = source_param(p.source.as_deref())?;
     let anomalies = observation_views(
         &state,
         &TakeQuery {
@@ -593,24 +677,33 @@ async fn adsb_tracks(
             from: Some(from),
             to: Some(to),
             limit: Some(1_000),
+            source: source.clone(),
             ..Default::default()
         },
     )
     .await?;
-    let orbiting: HashSet<String> = anomalies
+    let orbiting: HashSet<(String, String)> = anomalies
         .iter()
         .filter(|a| a.metadata.get("anomaly_kind").and_then(Value::as_str) == Some("orbit"))
         .filter_map(|a| {
             a.metadata
                 .get("icao_hex")
                 .and_then(Value::as_str)
-                .map(String::from)
+                .map(|icao| (icao.to_ascii_lowercase(), a.source.clone()))
         })
         .collect();
-    let points = state.storage.adsb_points(from, to, 200_000).await?;
-    Ok(Json(
-        json!({ "from": from, "to": to, "aircraft": group_tracks(points, &orbiting), "anomalies": anomalies }),
-    ))
+    let points = state
+        .storage
+        .adsb_points(from, to, source.as_deref(), 200_000)
+        .await?;
+    Ok(Json(json!({
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "from": from,
+        "to": to,
+        "source": source.as_deref().unwrap_or("all"),
+        "aircraft": group_tracks(points, &orbiting),
+        "anomalies": anomalies,
+    })))
 }
 
 async fn directory(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -895,22 +988,41 @@ mod tests {
             gs_kt: Some(70.0),
             squawk: None,
             on_ground: false,
+            source: "physical".into(),
         };
-        let orbiting: HashSet<String> = ["a1b2c3".to_string()].into();
+        let orbiting: HashSet<(String, String)> =
+            [("a1b2c3".to_string(), "physical".to_string())].into();
+        let mut sim = p("a1b2c3", 2, Some("SIM1"));
+        sim.source = "virtual".into();
         let tracks = group_tracks(
             vec![
                 p("a1b2c3", 0, None),
                 p("a1b2c3", 1, Some("N623PD")),
                 p("abc123", 0, None),
+                sim,
             ],
             &orbiting,
         );
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(
+            tracks.len(),
+            3,
+            "same ICAO from another source is its own aircraft"
+        );
         assert_eq!(tracks[0].icao_hex, "a1b2c3");
+        assert_eq!(tracks[0].source, "physical");
         assert!(tracks[0].orbiting);
-        assert_eq!(tracks[0].callsign.as_deref(), Some("N623PD"));
+        assert_eq!(tracks[0].untrusted_rf_content.len(), 1);
+        assert_eq!(tracks[0].untrusted_rf_content[0].text, "N623PD");
+        assert_eq!(
+            tracks[0].untrusted_rf_content[0].source_kind,
+            "adsb_callsign"
+        );
         assert_eq!(tracks[0].points.len(), 2);
+        assert_eq!(tracks[1].source, "virtual");
         assert!(!tracks[1].orbiting);
+        let json = serde_json::to_value(&tracks[0]).unwrap();
+        assert!(json.get("callsign").is_none());
+        assert!(!tracks[2].orbiting);
     }
 
     #[tokio::test]
