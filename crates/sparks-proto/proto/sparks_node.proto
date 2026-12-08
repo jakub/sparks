@@ -219,12 +219,12 @@ message AdsbFrameEvent {
   string callsign = 6;
   double lat = 7;
   double lon = 8;
-  int32 alt_baro_ft = 9;
-  float track_deg = 10;
-  float gs_kt = 11;
+  optional int32 alt_baro_ft = 9;
+  optional float track_deg = 10;
+  optional float gs_kt = 11;
   string squawk = 12;
   bool on_ground = 13;
-  float snr_db = 14;
+  optional float snr_db = 14;
 }
 
 message DecodedPacketEvent {

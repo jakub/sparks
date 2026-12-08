@@ -55,10 +55,12 @@ pub struct DecodedAdsbFrame {
     pub raw_hex: String,
     /// The frame passed CRC only after a single-bit correction.
     pub crc_corrected: bool,
+    /// True only when this specific frame decoded a fresh position fix (not a cached fix carried over from an earlier frame).
+    pub position_updated: bool,
 }
 
 impl DecodedAdsbFrame {
-    /// Proto event with absent fields left at their proto3 defaults; the caller fills
+    /// Proto event preserving optional telemetry presence; the caller fills
     /// `event_id`, `receiver_id` and `site_tag`.
     pub fn to_event(&self) -> pb::AdsbFrameEvent {
         pb::AdsbFrameEvent {
@@ -67,12 +69,12 @@ impl DecodedAdsbFrame {
             callsign: self.callsign.clone().unwrap_or_default(),
             lat: self.lat.unwrap_or_default(),
             lon: self.lon.unwrap_or_default(),
-            alt_baro_ft: self.alt_baro_ft.unwrap_or_default(),
-            track_deg: self.track_deg.unwrap_or_default(),
-            gs_kt: self.gs_kt.unwrap_or_default(),
+            alt_baro_ft: self.alt_baro_ft,
+            track_deg: self.track_deg,
+            gs_kt: self.gs_kt,
             squawk: self.squawk.clone().unwrap_or_default(),
             on_ground: self.on_ground,
-            snr_db: self.snr_db,
+            snr_db: self.snr_db.is_finite().then_some(self.snr_db),
             ..Default::default()
         }
     }
@@ -216,6 +218,11 @@ fn decode_ac12(ac12: u32) -> Option<i32> {
         .map(|h| h * 100)
 }
 
+/// 12-bit GNSS height (TC 20..22): straight unsigned binary height in meters, converted to feet.
+fn decode_gnss_alt_ft(raw: u32) -> Option<i32> {
+    (raw != 0).then(|| (f64::from(raw) / 0.3048).round() as i32)
+}
+
 /// Number of CPR longitude zones at `lat` (NZ = 15).
 fn cpr_nl(lat: f64) -> i32 {
     let lat = lat.abs();
@@ -296,11 +303,11 @@ fn surface_speed_kt(movement: u32) -> Option<f32> {
     match movement {
         1 => Some(0.0),
         2..=8 => Some(0.125 * (m - 1.0)),
-        9..=12 => Some(1.0 + 0.25 * (m - 8.0)),
-        13..=38 => Some(2.0 + 0.5 * (m - 12.0)),
-        39..=93 => Some(15.0 + (m - 38.0)),
-        94..=108 => Some(70.0 + 2.0 * (m - 93.0)),
-        109..=123 => Some(100.0 + 5.0 * (m - 108.0)),
+        9..=12 => Some(1.0 + 0.25 * (m - 9.0)),
+        13..=38 => Some(2.0 + 0.5 * (m - 13.0)),
+        39..=93 => Some(15.0 + (m - 39.0)),
+        94..=108 => Some(70.0 + 2.0 * (m - 94.0)),
+        109..=123 => Some(100.0 + 5.0 * (m - 109.0)),
         124 => Some(175.0),
         _ => None,
     }
@@ -740,7 +747,7 @@ impl AdsbDecoder {
             }
         }
         let tc = bits(&msg, 32, 5) as u8;
-        apply_me(track, &msg, tc, wall_unix_ms, receiver);
+        let position_updated = apply_me(track, &msg, tc, wall_unix_ms, receiver);
 
         self.accepted += 1;
         if self.accepted.is_multiple_of(PURGE_EVERY_FRAMES) {
@@ -766,6 +773,7 @@ impl AdsbDecoder {
             ts_unix_ms: wall_unix_ms,
             raw_hex: to_hex(&msg),
             crc_corrected: corrected,
+            position_updated,
         })
     }
 
@@ -793,7 +801,7 @@ fn apply_me(
     tc: u8,
     now_ms: i64,
     receiver: Option<(f64, f64)>,
-) {
+) -> bool {
     match tc {
         1..=4 => {
             let callsign: Option<String> = (0..8)
@@ -805,6 +813,7 @@ fn apply_me(
             {
                 track.callsign = Some(cs);
             }
+            false
         }
         5..=8 => {
             track.on_ground = true;
@@ -814,26 +823,30 @@ fn apply_me(
             if bits(msg, 44, 1) == 1 {
                 track.track_deg = Some(bits(msg, 45, 7) as f32 * 360.0 / 128.0);
             }
-            apply_position(track, msg, now_ms, receiver, true);
+            apply_position(track, msg, now_ms, receiver, true)
         }
-        9..=18 | 20..=22 => {
+        9..=18 => {
             track.on_ground = false;
-            let alt = decode_ac12(bits(msg, 40, 12));
-            if tc <= 18 {
-                track.alt_baro_ft = alt.or(track.alt_baro_ft);
-            } else {
-                track.alt_geom_ft = alt.or(track.alt_geom_ft);
-            }
-            apply_position(track, msg, now_ms, receiver, false);
+            track.alt_baro_ft = decode_ac12(bits(msg, 40, 12)).or(track.alt_baro_ft);
+            apply_position(track, msg, now_ms, receiver, false)
         }
-        19 => apply_velocity(track, msg),
+        20..=22 => {
+            track.on_ground = false;
+            track.alt_geom_ft = decode_gnss_alt_ft(bits(msg, 40, 12)).or(track.alt_geom_ft);
+            apply_position(track, msg, now_ms, receiver, false)
+        }
+        19 => {
+            apply_velocity(track, msg);
+            false
+        }
         28 if bits(msg, 37, 3) == 1 => {
             let id = decode_id13(bits(msg, 43, 13));
             if id != 0 {
                 track.squawk = Some(format!("{id:04x}"));
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -865,7 +878,7 @@ fn apply_position(
     now_ms: i64,
     receiver: Option<(f64, f64)>,
     surface: bool,
-) {
+) -> bool {
     let frame = CprFrame {
         lat: cpr_fraction(bits(msg, 54, 17)),
         lon: cpr_fraction(bits(msg, 71, 17)),
@@ -898,7 +911,7 @@ fn apply_position(
             ts_ms: now_ms,
             anchored: true,
         });
-        return;
+        return track.position.is_some();
     }
     let anchor = track
         .position
@@ -906,7 +919,7 @@ fn apply_position(
         .map(|p| (p.lat, p.lon));
     let Some((reference, anchored)) = anchor.map(|a| (a, true)).or(receiver.map(|r| (r, false)))
     else {
-        return;
+        return false;
     };
     let span = if surface { 90.0 } else { 360.0 };
     let (lat, lon) = cpr_local(reference.0, reference.1, frame, odd, span);
@@ -917,7 +930,9 @@ fn apply_position(
             ts_ms: now_ms,
             anchored,
         });
+        return true;
     }
+    false
 }
 
 /// Synthesizes clean-pulse Mode-S PPM bursts as `cu8` IQ for tests and evals.
@@ -1267,11 +1282,42 @@ mod tests {
     fn proto_event_mirrors_fields() {
         let mut dec = AdsbDecoder::new(REF.0, REF.1);
         let f = dec.decode_frame_bytes(&frame(POS_EVEN), 21.5, 42).unwrap();
+        assert!(f.position_updated);
         let ev = f.to_event();
         assert_eq!(ev.icao_hex, "40621D");
-        assert_eq!(ev.alt_baro_ft, 38_000);
+        assert_eq!(ev.alt_baro_ft, Some(38_000));
+        assert_eq!(ev.track_deg, None);
+        assert_eq!(ev.gs_kt, None);
         assert_eq!(ev.ts_unix_ms, 42);
         assert!(close(ev.lat, 52.2572, 1e-3));
-        assert_eq!(ev.snr_db, 21.5);
+        assert_eq!(ev.snr_db, Some(21.5));
+
+        // Non-position follow-up frame retains cached track state but marks position_updated = false.
+        let cs = dec.decode_frame_bytes(&frame(CALLSIGN), 20.0, 50).unwrap();
+        assert!(!cs.position_updated);
+    }
+
+    #[test]
+    fn surface_speed_and_gnss_altitude_match_icao_tables() {
+        assert_eq!(surface_speed_kt(0), None);
+        assert_eq!(surface_speed_kt(1), Some(0.0));
+        assert_eq!(surface_speed_kt(2), Some(0.125));
+        assert_eq!(surface_speed_kt(8), Some(0.875));
+        assert_eq!(surface_speed_kt(9), Some(1.0));
+        assert_eq!(surface_speed_kt(12), Some(1.75));
+        assert_eq!(surface_speed_kt(13), Some(2.0));
+        assert_eq!(surface_speed_kt(38), Some(14.5));
+        assert_eq!(surface_speed_kt(39), Some(15.0));
+        assert_eq!(surface_speed_kt(93), Some(69.0));
+        assert_eq!(surface_speed_kt(94), Some(70.0));
+        assert_eq!(surface_speed_kt(108), Some(98.0));
+        assert_eq!(surface_speed_kt(109), Some(100.0));
+        assert_eq!(surface_speed_kt(123), Some(170.0));
+        assert_eq!(surface_speed_kt(124), Some(175.0));
+        assert_eq!(surface_speed_kt(125), None);
+
+        assert_eq!(decode_gnss_alt_ft(0), None);
+        assert_eq!(decode_gnss_alt_ft(1000), Some(3_281));
+        assert_eq!(decode_gnss_alt_ft(3048), Some(10_000));
     }
 }

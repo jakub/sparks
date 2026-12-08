@@ -1548,14 +1548,18 @@ pub fn check_origin(public_url: &str, headers: &HeaderMap) -> bool {
     let Ok(origin) = reqwest::Url::parse(origin) else {
         return false;
     };
+    if !matches!(origin.scheme(), "http" | "https") {
+        return false;
+    }
     let host = origin.host_str().unwrap_or_default();
     if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
         return true;
     }
-    reqwest::Url::parse(public_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .is_some_and(|h| h == host)
+    reqwest::Url::parse(public_url).ok().is_some_and(|u| {
+        u.scheme() == origin.scheme()
+            && u.host_str() == Some(host)
+            && u.port_or_known_default() == origin.port_or_known_default()
+    })
 }
 
 pub fn routing_name(req: &RpcRequest) -> Option<String> {

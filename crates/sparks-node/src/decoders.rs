@@ -46,15 +46,21 @@ pub struct DecoderContext {
     pub gain_db: f32,
 }
 
-/// Keeps only frames Core can place on a map: a decoded position and a real ICAO address
-/// (`~`-prefixed addresses are anonymous / TIS-B).
+/// Keeps only frames Core can place on a map: a freshly decoded position (or an emergency squawk
+/// on an already-positioned aircraft) and a real ICAO address (`~` is anonymous / TIS-B).
 pub fn adsb_event(
     frame: &DecodedAdsbFrame,
     receiver_id: &str,
     site_tag: &str,
 ) -> Option<pb::AdsbFrameEvent> {
     let positioned = frame.lat.is_some() && frame.lon.is_some();
-    if !positioned || frame.icao_hex.starts_with('~') || frame.icao_hex.is_empty() {
+    let emergency_squawk =
+        frame.type_code == 28 && matches!(frame.squawk.as_deref(), Some("7500" | "7600" | "7700"));
+    if !positioned
+        || (!frame.position_updated && !emergency_squawk)
+        || frame.icao_hex.starts_with('~')
+        || frame.icao_hex.is_empty()
+    {
         return None;
     }
     let mut event = frame.to_event();
@@ -722,6 +728,7 @@ mod tests {
             ts_unix_ms: 1_000,
             raw_hex: String::new(),
             crc_corrected: false,
+            position_updated: lat.is_some(),
         }
     }
 
@@ -732,6 +739,17 @@ mod tests {
         let mut lat_only = frame("A1B2C3", Some(33.4));
         lat_only.lon = None;
         assert!(adsb_event(&lat_only, "rx", "PHX").is_none());
+        // Cached position carried onto a non-position frame (e.g. TC 19 velocity) is not re-emitted.
+        let mut stale_vel = frame("A1B2C3", Some(33.4));
+        stale_vel.type_code = 19;
+        stale_vel.position_updated = false;
+        assert!(adsb_event(&stale_vel, "rx", "PHX").is_none());
+        // Emergency squawk TC 28 with a cached position still emits immediately.
+        let mut emerg = frame("A1B2C3", Some(33.4));
+        emerg.type_code = 28;
+        emerg.squawk = Some("7700".into());
+        emerg.position_updated = false;
+        assert!(adsb_event(&emerg, "rx", "PHX").is_some());
 
         let ev = adsb_event(&frame("A1B2C3", Some(33.4)), "rx", "PHX").unwrap();
         assert_eq!(

@@ -3015,13 +3015,29 @@ impl FleetState {
     }
 
     pub fn band_receivers(&self, band: &str) -> Vec<(String, u64, u32)> {
+        self.band_receivers_scoped(band, None, None)
+    }
+
+    pub fn band_receivers_scoped(
+        &self,
+        band: &str,
+        site_tag: Option<&str>,
+        is_virtual: Option<bool>,
+    ) -> Vec<(String, u64, u32)> {
         let inner = self.read();
         let wanted_nb = named_band(band);
         let wanted_tag = wanted_nb.map_or(band, |nb| nb.tag);
+        let wanted_site = site_tag.map(str::trim).filter(|s| !s.is_empty());
         inner
             .receivers
             .values()
             .filter(|r| r.is_available())
+            .filter(|r| is_virtual.is_none_or(|v| r.caps.is_virtual == v))
+            .filter(|r| {
+                wanted_site.is_none_or(|site| {
+                    r.caps.site_tag.is_empty() || r.caps.site_tag.eq_ignore_ascii_case(site)
+                })
+            })
             .filter_map(|r| {
                 let s = r.status.as_ref()?;
                 let matches = if s.center_freq_hz > 0

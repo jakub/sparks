@@ -20,6 +20,7 @@ const REFLEX_LOOKBACK: Duration = Duration::minutes(5);
 const REFLEX_CAPTURE_SECS: i64 = 60;
 const ADSB_FREQ_HZ: i64 = 1_090_000_000;
 const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
+const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;
@@ -153,11 +154,13 @@ fn select_reflex_target(
 }
 
 type VerifyCache = Arc<Mutex<HashMap<(i64, Option<String>), Instant>>>;
+type FlightTriggerCache = Arc<Mutex<HashMap<String, (String, Instant)>>>;
 
 #[derive(Clone)]
 pub struct Ingestor {
     state: AppState,
     verify_last: VerifyCache,
+    flight_trigger_last: FlightTriggerCache,
 }
 
 impl Ingestor {
@@ -165,7 +168,29 @@ impl Ingestor {
         Self {
             state,
             verify_last: Arc::new(Mutex::new(HashMap::new())),
+            flight_trigger_last: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn should_check_flight_trigger(&self, icao_hex: &str, callsign: &str, now: Instant) -> bool {
+        let mut cache = self
+            .flight_trigger_last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_cs, prev_at)) = cache.get(icao_hex)
+            && prev_cs == callsign
+            && now.duration_since(*prev_at) < FLIGHT_TRIGGER_CHECK_COOLDOWN
+        {
+            return false;
+        }
+        if cache.len() >= MAX_VERIFY_CACHE_ENTRIES {
+            cache.retain(|_, (_, at)| now.duration_since(*at) < FLIGHT_TRIGGER_CHECK_COOLDOWN);
+            if cache.len() >= MAX_VERIFY_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(icao_hex.to_string(), (callsign.to_string(), now));
+        true
     }
 
     fn should_verify_throttled(&self, freq_hz: i64, site_tag: Option<&str>, now: Instant) -> bool {
@@ -276,21 +301,28 @@ impl Ingestor {
             && self.state.asr.enabled()
             && audio.is_some();
         let clip_is_virtual = self.state.fleet.is_virtual_receiver(&clip.receiver_id);
-        let callsigns: Vec<String> = if needs_whisper
-            && band.trim().eq_ignore_ascii_case(crate::asr::PROMPT_BAND)
-        {
-            let location = self.state.fleet.receiver_location(&clip.receiver_id);
-            self.state
-                .orbit()
-                .active_flights(Utc::now(), location, usize::MAX)
-                .into_iter()
-                .filter(|f| self.state.fleet.is_virtual_receiver(&f.receiver_id) == clip_is_virtual)
-                .take(crate::asr::MAX_PROMPT_CALLSIGNS)
-                .map(|f| f.callsign)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let callsigns: Vec<String> =
+            if needs_whisper && band.trim().eq_ignore_ascii_case(crate::asr::PROMPT_BAND) {
+                let now = Utc::now();
+                let orbit = self.state.orbit();
+                // Omit live flight prompt bias for delayed/replayed clips outside the live tracking horizon.
+                if now - ts <= orbit.config().stale_after {
+                    let location = self.state.fleet.receiver_location(&clip.receiver_id);
+                    orbit
+                        .active_flights(now, location, usize::MAX)
+                        .into_iter()
+                        .filter(|f| {
+                            self.state.fleet.is_virtual_receiver(&f.receiver_id) == clip_is_virtual
+                        })
+                        .take(crate::asr::MAX_PROMPT_CALLSIGNS)
+                        .map(|f| f.callsign)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
         let (transcript, asr_error) = match self
             .state
             .asr
@@ -399,8 +431,15 @@ impl Ingestor {
                     clip.freq_hz,
                     clip.bw_hz.max(MIN_REFLEX_BW_HZ),
                 )];
-                self.reflex_capture(&band, sparks_proto::new_uuid_v7(), ts, &targets)
-                    .await;
+                self.reflex_capture(
+                    &band,
+                    sparks_proto::new_uuid_v7(),
+                    ts,
+                    &targets,
+                    obs.site_tag.as_deref(),
+                    Some(clip_is_virtual),
+                )
+                .await;
             }
         }
         Ok(())
@@ -411,7 +450,8 @@ impl Ingestor {
         validate_event_ts(frame.ts_unix_ms)?;
         let point = AdsbTrackPoint::from_pb(&frame)
             .ok_or_else(|| IngestError::Invalid("malformed ADS-B frame".into()))?;
-        if self.state.storage.insert_adsb_point(&point).await? {
+        let inserted = self.state.storage.insert_adsb_point(&point).await?;
+        if inserted {
             let sighting_id = self.state.storage.record_flight_sighting(&point).await?;
             self.state.notify_sighting_updated(sighting_id, "flight");
             let site = opt_str(&point.site_tag);
@@ -419,9 +459,54 @@ impl Ingestor {
             if !is_corpus_replay_receiver(rx.as_deref())
                 && self.should_verify_throttled(ADSB_FREQ_HZ, site.as_deref(), Instant::now())
             {
-                let snr = (frame.snr_db.is_finite() && frame.snr_db != 0.0).then_some(frame.snr_db);
+                let snr = frame.snr_db.filter(|s| s.is_finite() && *s != 0.0);
                 self.mark_directory_verified(rx.as_deref(), ADSB_FREQ_HZ, snr, site.as_deref())
                     .await;
+            }
+            if let Some(cs) = point.callsign.as_deref()
+                && self.should_check_flight_trigger(&point.icao_hex, cs, Instant::now())
+            {
+                let ctx = TriggerContext {
+                    event: "callsign_match",
+                    observation_id: None,
+                    reflex_bundle_id: None,
+                    summary: json!({
+                        "icao_hex": point.icao_hex,
+                        "receiver_id": point.receiver_id,
+                        "site_tag": point.site_tag,
+                        "lat": point.lat,
+                        "lon": point.lon,
+                        "alt_baro_ft": point.alt_baro_ft,
+                        "gs_kt": point.gs_kt,
+                        "track_deg": point.track_deg,
+                    }),
+                    untrusted: vec![UntrustedRfContent::new("adsb_callsign", cs.to_string())],
+                    dashboard_url: dashboard_url(
+                        &self.state.config.public_url,
+                        "adsb",
+                        &TakeQuery {
+                            from: Some(point.ts - Duration::minutes(10)),
+                            to: Some(point.ts + Duration::minutes(1)),
+                            ..Default::default()
+                        },
+                    ),
+                };
+                let fired = self
+                    .state
+                    .fire_triggers(&TriggerEvent::Flight(&point), ctx)
+                    .await;
+                if fired.iter().any(|t| t.reflex_capture) {
+                    let is_virt = self.state.fleet.is_virtual_receiver(&point.receiver_id);
+                    self.reflex_capture(
+                        "airband",
+                        sparks_proto::new_uuid_v7(),
+                        point.ts,
+                        &[],
+                        opt_str(&point.site_tag).as_deref(),
+                        Some(is_virt),
+                    )
+                    .await;
+                }
             }
         }
         let events = self.state.orbit().ingest(point.clone());
@@ -443,22 +528,36 @@ impl Ingestor {
         let bundle = sparks_proto::new_uuid_v7();
         let mut obs =
             NewObservation::new(sparks_proto::new_uuid_v7(), a.detected_at, "adsb_anomaly");
-        let recent = self
-            .state
-            .storage
-            .query_take(&TakeQuery {
-                kind: Some("voice".into()),
-                band: Some("airband".into()),
-                from: Some(a.detected_at - REFLEX_LOOKBACK),
-                to: Some(a.detected_at + Duration::seconds(1)),
-                limit: Some(200),
-                ..Default::default()
-            })
-            .await?;
+        let orbit_site = opt_str(&a.site_tag);
+        let orbit_is_virtual = self.state.fleet.is_virtual_receiver(&a.receiver_id);
+        let recent: Vec<_> =
+            self.state
+                .storage
+                .query_take(&TakeQuery {
+                    kind: Some("voice".into()),
+                    band: Some("airband".into()),
+                    from: Some(a.detected_at - REFLEX_LOOKBACK),
+                    to: Some(a.detected_at + Duration::seconds(1)),
+                    limit: Some(200),
+                    ..Default::default()
+                })
+                .await?
+                .into_iter()
+                .filter(|o| {
+                    let site_ok = match (&orbit_site, o.site_tag.as_deref()) {
+                        (Some(a_site), Some(o_site)) => a_site.eq_ignore_ascii_case(o_site),
+                        _ => true,
+                    };
+                    let source_ok = o.receiver_id.as_deref().is_none_or(|r| {
+                        self.state.fleet.is_virtual_receiver(r) == orbit_is_virtual
+                    });
+                    site_ok && source_ok
+                })
+                .collect();
         obs.band = "adsb".into();
         obs.freq_hz = Some(1_090_000_000);
         obs.receiver_id = opt_str(&a.receiver_id);
-        obs.site_tag = opt_str(&a.site_tag);
+        obs.site_tag = orbit_site.clone();
         obs.reflex_bundle_id = Some(bundle);
         obs.policy_class = "evidence_hold".into();
         let mut payload = json!({
@@ -523,8 +622,15 @@ impl Ingestor {
                 Some((o.receiver_id.as_deref(), freq, bw))
             })
             .collect();
-        self.reflex_capture("airband", bundle, a.detected_at, &targets)
-            .await;
+        self.reflex_capture(
+            "airband",
+            bundle,
+            a.detected_at,
+            &targets,
+            orbit_site.as_deref(),
+            Some(orbit_is_virtual),
+        )
+        .await;
         let ctx = TriggerContext {
             event: "adsb_orbit",
             observation_id: Some(obs.id),
@@ -554,6 +660,7 @@ impl Ingestor {
         obs.band = "adsb".into();
         obs.freq_hz = Some(1_090_000_000);
         obs.receiver_id = opt_str(&e.receiver_id);
+        obs.site_tag = opt_str(&e.site_tag);
         let mut payload = json!({
             "anomaly_kind": "emergency_squawk",
             "icao_hex": e.icao_hex,
@@ -600,8 +707,16 @@ impl Ingestor {
             .fire_triggers(&TriggerEvent::Emergency(e), ctx)
             .await;
         if fired.iter().any(|t| t.reflex_capture) {
-            self.reflex_capture("airband", sparks_proto::new_uuid_v7(), e.detected_at, &[])
-                .await;
+            let is_virt = self.state.fleet.is_virtual_receiver(&e.receiver_id);
+            self.reflex_capture(
+                "airband",
+                sparks_proto::new_uuid_v7(),
+                e.detected_at,
+                &[],
+                opt_str(&e.site_tag).as_deref(),
+                Some(is_virt),
+            )
+            .await;
         }
         Ok(())
     }
@@ -612,9 +727,15 @@ impl Ingestor {
         bundle: Uuid,
         at: chrono::DateTime<Utc>,
         targets: &[(Option<&str>, u64, u32)],
+        site_tag: Option<&str>,
+        is_virtual: Option<bool>,
     ) {
         let mut outbound = Vec::new();
-        for (receiver_id, center, rate) in self.state.fleet.band_receivers(band) {
+        for (receiver_id, center, rate) in self
+            .state
+            .fleet
+            .band_receivers_scoped(band, site_tag, is_virtual)
+        {
             let (freq_hz, bw_hz) = select_reflex_target(&receiver_id, center, rate, targets);
             let req = pb::CaptureRequest {
                 capture_id: sparks_proto::new_uuid_v7().to_string(),

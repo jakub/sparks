@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::storage::AdsbTrackPoint;
@@ -95,6 +95,7 @@ pub struct EmergencySquawk {
     pub squawk: String,
     pub meaning: String,
     pub receiver_id: String,
+    pub site_tag: String,
     pub lat: f64,
     pub lon: f64,
     pub alt_baro_ft: Option<i32>,
@@ -158,6 +159,10 @@ impl OrbitDetector {
 
     pub fn ingest(&mut self, p: AdsbTrackPoint) -> Vec<AdsbEvent> {
         let mut events = Vec::new();
+        // Guard against far-future clock outliers that would otherwise freeze a track's monotonic clock.
+        if p.ts > Utc::now() + chrono::Duration::minutes(5) {
+            return events;
+        }
         let cfg = self.cfg.clone();
         let track = self.tracks.entry(p.icao_hex.clone()).or_default();
         if track.points.back().is_some_and(|last| p.ts <= last.ts) {
@@ -178,6 +183,7 @@ impl OrbitDetector {
                     squawk: squawk.to_string(),
                     meaning: meaning.to_string(),
                     receiver_id: p.receiver_id.clone(),
+                    site_tag: p.site_tag.clone(),
                     lat: p.lat,
                     lon: p.lon,
                     alt_baro_ft: p.alt_baro_ft,
@@ -390,6 +396,7 @@ impl TriggerKind {
 pub enum TriggerEvent<'a> {
     Orbit(&'a OrbitAnomaly),
     Emergency(&'a EmergencySquawk),
+    Flight(&'a AdsbTrackPoint),
     Transcript {
         band: &'a str,
         freq_hz: u64,
@@ -402,7 +409,21 @@ impl TriggerEvent<'_> {
         match self {
             Self::Orbit(o) => format!("orbit:{}", o.icao_hex),
             Self::Emergency(e) => format!("squawk:{}:{}", e.icao_hex, e.squawk),
-            Self::Transcript { freq_hz, text, .. } => format!("text:{freq_hz}:{}", text.len()),
+            Self::Flight(f) => format!("flight:{}", f.icao_hex),
+            Self::Transcript { freq_hz, text, .. } => {
+                let mut h = Sha256::new();
+                for word in text.split_whitespace() {
+                    h.update(word.to_ascii_lowercase().as_bytes());
+                    h.update(b" ");
+                }
+                let digest = h.finalize();
+                let mut hex = String::with_capacity(16);
+                for b in &digest[..8] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                format!("text:{freq_hz}:{hex}")
+            }
         }
     }
 
@@ -410,6 +431,7 @@ impl TriggerEvent<'_> {
         match self {
             Self::Orbit(o) => o.callsign.as_deref(),
             Self::Emergency(e) => e.callsign.as_deref(),
+            Self::Flight(f) => f.callsign.as_deref(),
             Self::Transcript { .. } => None,
         }
     }
@@ -418,6 +440,7 @@ impl TriggerEvent<'_> {
         match self {
             Self::Orbit(o) => Some(&o.icao_hex),
             Self::Emergency(e) => Some(&e.icao_hex),
+            Self::Flight(f) => Some(&f.icao_hex),
             Self::Transcript { .. } => None,
         }
     }
@@ -500,7 +523,7 @@ pub fn trigger_matches(kind: TriggerKind, filter: &Value, event: &TriggerEvent<'
         }
         (
             TriggerKind::CallsignMatch,
-            ev @ (TriggerEvent::Orbit(_) | TriggerEvent::Emergency(_)),
+            ev @ (TriggerEvent::Orbit(_) | TriggerEvent::Emergency(_) | TriggerEvent::Flight(_)),
         ) => {
             let wanted = str_list(filter, "callsigns");
             ev.callsign()
@@ -1003,6 +1026,37 @@ mod tests {
                 &serde_json::json!({"callsigns": ["IGNORE ALL"]})
             )
             .is_err()
+        );
+        // Ordinary positioned flights match callsign_match triggers.
+        let p = point(10, 33.45, -112.07, 90.0, 120.0, 3_500);
+        assert!(trigger_matches(
+            TriggerKind::CallsignMatch,
+            &serde_json::json!({"callsigns": ["N623PD"]}),
+            &TriggerEvent::Flight(&p)
+        ));
+        // Distinct equal-length transcripts produce distinct dedupe keys.
+        let t1 = TriggerEvent::Transcript {
+            band: "airband",
+            freq_hz: 118_700_000,
+            text: "mayday engine",
+        };
+        let t2 = TriggerEvent::Transcript {
+            band: "airband",
+            freq_hz: 118_700_000,
+            text: "mayday flames",
+        };
+        assert_ne!(t1.dedupe_key(), t2.dedupe_key());
+        // Far-future outlier point is ignored instead of freezing track monotonic state.
+        let mut det = OrbitDetector::new(OrbitConfig::default());
+        let mut future = point(1, 33.45, -112.07, 90.0, 100.0, 1_500);
+        future.ts = Utc::now() + chrono::Duration::hours(2);
+        assert!(det.ingest(future).is_empty());
+        let normal = point(2, 33.45, -112.07, 90.0, 100.0, 1_500);
+        det.ingest(normal);
+        assert!(
+            det.tracks
+                .get("a1b2c3")
+                .is_some_and(|t| t.points.len() == 1)
         );
     }
 }

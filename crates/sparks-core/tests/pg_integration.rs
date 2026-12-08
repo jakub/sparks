@@ -107,12 +107,12 @@ fn orbit_frames(start_ms: i64, seconds: i64) -> Vec<pb::TelemetryItem> {
                     callsign: "N623PD".into(),
                     lat: clat + radius_km * th.cos() / 111.32,
                     lon: clon + radius_km * th.sin() / (111.32 * clat.to_radians().cos()),
-                    alt_baro_ft: 1_200,
-                    track_deg: heading as f32,
-                    gs_kt: 70.0,
+                    alt_baro_ft: Some(1_200),
+                    track_deg: Some(heading as f32),
+                    gs_kt: Some(70.0),
                     squawk: "1200".into(),
                     on_ground: false,
-                    snr_db: 20.0,
+                    snr_db: Some(20.0),
                 })),
             }
         })
@@ -1238,6 +1238,26 @@ async fn sightings_lifecycle_against_postgres() {
     }
     let fd = storage.get_sighting_detail(f2).await.unwrap().unwrap();
     assert_eq!(fd.sighting.item_count, 3);
+
+    // Late/replayed ADS-B burst older than active sighting f2 stitches into ONE closed sighting.
+    let late_id = storage
+        .record_flight_sighting(&adsb_point(now - min(90), 33.30, 2_000))
+        .await
+        .unwrap();
+    assert_ne!(late_id, f2);
+    for (ts, lat, alt) in [(now - min(89), 33.31, 2_100), (now - min(88), 33.32, 2_200)] {
+        let got = storage
+            .record_flight_sighting(&adsb_point(ts, lat, alt))
+            .await
+            .unwrap();
+        assert_eq!(
+            got, late_id,
+            "late replayed points must stitch into one closed sighting instead of spawning single-point rows"
+        );
+    }
+    let late_detail = storage.get_sighting_detail(late_id).await.unwrap().unwrap();
+    assert_eq!(late_detail.sighting.item_count, 3);
+    assert_eq!(late_detail.sighting.status, "closed");
     assert_eq!(fd.sighting.summary["min_alt_ft"], 1_100.0);
     assert_eq!(fd.sighting.summary["max_alt_ft"], 1_500.0);
     assert_eq!(fd.track_points.len(), 2);

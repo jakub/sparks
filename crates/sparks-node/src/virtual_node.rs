@@ -404,12 +404,12 @@ fn adsb_frame(aircraft: &Aircraft, tick: u64) -> pb::AdsbFrameEvent {
         callsign: aircraft.callsign.into(),
         lat: aircraft.lat,
         lon: aircraft.lon,
-        alt_baro_ft: aircraft.alt_baro_ft,
-        track_deg: aircraft.track_deg,
-        gs_kt: aircraft.gs_kt,
+        alt_baro_ft: Some(aircraft.alt_baro_ft),
+        track_deg: Some(aircraft.track_deg),
+        gs_kt: Some(aircraft.gs_kt),
         squawk: aircraft.squawk.into(),
         on_ground: false,
-        snr_db: 16.0 + (unit_hash(tick ^ aircraft.alt_baro_ft as u64) * 10.0) as f32,
+        snr_db: Some(16.0 + (unit_hash(tick ^ aircraft.alt_baro_ft as u64) * 10.0) as f32),
     }
 }
 

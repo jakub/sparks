@@ -482,9 +482,9 @@ impl AdsbTrackPoint {
             site_tag: frame.site_tag.clone(),
             lat: frame.lat,
             lon: frame.lon,
-            alt_baro_ft: Some(frame.alt_baro_ft),
-            track_deg: frame.track_deg.is_finite().then_some(frame.track_deg),
-            gs_kt: frame.gs_kt.is_finite().then_some(frame.gs_kt),
+            alt_baro_ft: frame.alt_baro_ft,
+            track_deg: frame.track_deg.filter(|v| v.is_finite()),
+            gs_kt: frame.gs_kt.filter(|v| v.is_finite()),
             squawk,
             on_ground: frame.on_ground,
         })
@@ -1729,6 +1729,7 @@ struct Grow<'a> {
 #[derive(FromRow)]
 struct GrowTarget {
     id: Uuid,
+    status: String,
     started_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
     band: String,
@@ -1768,7 +1769,7 @@ impl Storage {
         }
         let current: Option<GrowTarget> = if g.force_stitch {
             sqlx::query_as(
-                "SELECT id, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
+                "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
                  WHERE kind = $1 AND session_key = $2 \
                  ORDER BY last_seen_at DESC LIMIT 1 FOR UPDATE",
             )
@@ -1778,7 +1779,7 @@ impl Storage {
             .await?
         } else {
             sqlx::query_as(
-                "SELECT id, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
+                "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
                  WHERE kind = $1 AND session_key = $2 AND status = 'active' \
                  ORDER BY last_seen_at DESC LIMIT 1 FOR UPDATE",
             )
@@ -1787,7 +1788,7 @@ impl Storage {
             .fetch_optional(&mut *tx)
             .await?
         };
-        let (target, insert_status) = match current {
+        let (target, row_status) = match current {
             Some(c)
                 if g.force_stitch
                     || sightings::should_stitch(g.kind, c.started_at, c.last_seen_at, g.ts) =>
@@ -1803,7 +1804,38 @@ impl Storage {
                 .await?;
                 (None, "active")
             }
-            Some(_) => (None, "closed"),
+            Some(_) => {
+                // Late/replayed event older than the active sighting: stitch into a matching
+                // historical sighting if one covers this window, instead of spawning one
+                // single-point closed sighting per replayed frame.
+                let gap_secs = sightings::gap_for(g.kind).num_seconds() as f64;
+                let historical: Option<GrowTarget> = sqlx::query_as(
+                    "SELECT id, status, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload \
+                     FROM sightings WHERE kind = $1 AND session_key = $2 \
+                       AND $3 >= started_at - make_interval(secs => $4) \
+                       AND $3 <= last_seen_at + make_interval(secs => $4) \
+                     ORDER BY ABS(EXTRACT(EPOCH FROM (last_seen_at - $3))) ASC LIMIT 1 FOR UPDATE",
+                )
+                .bind(g.kind)
+                .bind(&g.session_key)
+                .bind(g.ts)
+                .bind(gap_secs)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match historical {
+                    Some(h)
+                        if sightings::should_stitch(g.kind, h.started_at, h.last_seen_at, g.ts) =>
+                    {
+                        let keep_status = if h.status == "active" {
+                            "active"
+                        } else {
+                            "closed"
+                        };
+                        (Some(h), keep_status)
+                    }
+                    _ => (None, "closed"),
+                }
+            }
             None => (None, "active"),
         };
         let empty_payload = Value::Array(Vec::new());
@@ -1842,7 +1874,7 @@ impl Storage {
                 let untrusted_changed = payload != t.untrusted_rf_payload;
                 if untrusted_changed {
                     sqlx::query(
-                        "UPDATE sightings SET status = 'active', last_seen_at = GREATEST(last_seen_at, $2), \
+                        "UPDATE sightings SET status = $13, last_seen_at = GREATEST(last_seen_at, $2), \
                          started_at = LEAST(started_at, $2), band = $3, freq_hz = $4, \
                          site_tag = COALESCE($5, site_tag), receiver_id = COALESCE($6, receiver_id), \
                          reflex_bundle_id = COALESCE(reflex_bundle_id, $7), title = $8, \
@@ -1861,11 +1893,12 @@ impl Storage {
                     .bind(&summary)
                     .bind(&payload)
                     .bind(&rf_text)
+                    .bind(row_status)
                     .execute(&mut *tx)
                     .await?;
                 } else {
                     sqlx::query(
-                        "UPDATE sightings SET status = 'active', last_seen_at = GREATEST(last_seen_at, $2), \
+                        "UPDATE sightings SET status = $11, last_seen_at = GREATEST(last_seen_at, $2), \
                          started_at = LEAST(started_at, $2), band = $3, freq_hz = $4, \
                          site_tag = COALESCE($5, site_tag), receiver_id = COALESCE($6, receiver_id), \
                          reflex_bundle_id = COALESCE(reflex_bundle_id, $7), title = $8, \
@@ -1881,6 +1914,7 @@ impl Storage {
                     .bind(&title)
                     .bind(i32::from(new_member))
                     .bind(&summary)
+                    .bind(row_status)
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -1898,7 +1932,7 @@ impl Storage {
                 .bind(id)
                 .bind(g.kind)
                 .bind(&g.session_key)
-                .bind(insert_status)
+                .bind(row_status)
                 .bind(g.ts)
                 .bind(&band)
                 .bind(freq_hz)
@@ -2918,5 +2952,27 @@ mod tests {
     #[test]
     fn like_pattern_escapes_wildcards() {
         assert_eq!(like_pattern("50%_x"), "%50\\%\\_x%");
+    }
+
+    #[test]
+    fn adsb_from_pb_preserves_missing_optional_fields() {
+        let frame = pb::AdsbFrameEvent {
+            event_id: sparks_proto::new_uuid_v7().to_string(),
+            ts_unix_ms: Utc::now().timestamp_millis(),
+            receiver_id: "rx-1".into(),
+            site_tag: "phx".into(),
+            icao_hex: "A1B2C3".into(),
+            lat: 33.45,
+            lon: -112.07,
+            alt_baro_ft: None,
+            track_deg: None,
+            gs_kt: None,
+            snr_db: None,
+            ..Default::default()
+        };
+        let pt = AdsbTrackPoint::from_pb(&frame).unwrap();
+        assert_eq!(pt.alt_baro_ft, None);
+        assert_eq!(pt.track_deg, None);
+        assert_eq!(pt.gs_kt, None);
     }
 }
