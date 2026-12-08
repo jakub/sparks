@@ -87,6 +87,7 @@ fn status_from_storage(err: crate::storage::StorageError) -> Status {
         crate::storage::StorageError::InvalidKey(m) | crate::storage::StorageError::Invalid(m) => {
             Status::invalid_argument(m)
         }
+        crate::storage::StorageError::Conflict(m) => Status::already_exists(m),
         other => Status::unavailable(other.to_string()),
     }
 }
@@ -143,14 +144,15 @@ impl NodeControl for NodeControlService {
                         (None, Vec::new())
                     }
                     Some(pb::node_event::Payload::Status(s)) => {
-                        let out = fleet.apply_status(&node_id, s);
+                        let out = fleet.apply_status_for_conn(&node_id, Some(conn_id), s);
                         (Some("status"), out)
                     }
-                    Some(pb::node_event::Payload::HoldChange(h)) => {
-                        (Some("hold_change"), fleet.handle_hold_change(&node_id, &h))
-                    }
+                    Some(pb::node_event::Payload::HoldChange(h)) => (
+                        Some("hold_change"),
+                        fleet.handle_hold_change_for_conn(&node_id, Some(conn_id), &h),
+                    ),
                     Some(pb::node_event::Payload::CommandResult(r)) => {
-                        fleet.apply_command_result(&node_id, &r);
+                        fleet.apply_command_result_for_conn(&node_id, Some(conn_id), &r);
                         (Some("command_result"), Vec::new())
                     }
                     None => (None, Vec::new()),
@@ -224,7 +226,28 @@ impl NodeControl for NodeControlService {
             serde_json::from_str(&first.metadata_json)
                 .map_err(|e| Status::invalid_argument(format!("metadata_json: {e}")))?
         };
-        let record = self.state.fleet.capture(&first.capture_id);
+        let record = self
+            .state
+            .fleet
+            .capture(&first.capture_id)
+            .ok_or_else(|| Status::permission_denied("unknown or expired capture_id"))?;
+        if !first.receiver_id.is_empty() && first.receiver_id != record.receiver_id {
+            return Err(Status::permission_denied(format!(
+                "capture_id '{}' belongs to receiver '{}', not '{}'",
+                first.capture_id, record.receiver_id, first.receiver_id
+            )));
+        }
+        let allowed_artifact = match artifact.as_str() {
+            "iq.cu8" => record.include_iq,
+            "spectrogram.png" => record.include_spectrogram || !record.include_iq,
+            _ => false,
+        };
+        if !allowed_artifact {
+            return Err(Status::permission_denied(format!(
+                "artifact '{artifact}' was not authorized for capture '{}'",
+                first.capture_id
+            )));
+        }
         let ts = sparks_proto::uuidv7_timestamp(observation_id)
             .filter(|_| observation_id.get_version_num() == 7)
             .unwrap_or_else(Utc::now);
@@ -276,34 +299,18 @@ impl NodeControl for NodeControlService {
             ));
         }
         let size = writer.written();
-        let key = writer.commit().await.map_err(status_from_storage)?;
+        let (key, created_new) = writer.commit_once().await.map_err(status_from_storage)?;
 
-        let bundle = record
-            .as_ref()
-            .and_then(|r| r.reflex_bundle_id)
-            .or_else(|| {
-                metadata
-                    .get("reflex_bundle_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-            });
+        let bundle = record.reflex_bundle_id;
         let partial = metadata
             .get("partial_coverage")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let mut obs = NewObservation::new(observation_id, ts, "capture");
-        let raw_band = record.as_ref().map(|r| r.band.as_str()).unwrap_or_default();
-        obs.freq_hz = record.as_ref().map(|r| r.freq_hz as i64);
-        obs.band = crate::ingest::band_or_infer(raw_band, record.as_ref().map_or(0, |r| r.freq_hz));
-        obs.bw_hz = record.as_ref().map(|r| r.bw_hz as i32);
-        obs.receiver_id = Some(if first.receiver_id.is_empty() {
-            record
-                .as_ref()
-                .map(|r| r.receiver_id.clone())
-                .unwrap_or_default()
-        } else {
-            first.receiver_id.clone()
-        });
+        obs.freq_hz = Some(record.freq_hz as i64);
+        obs.band = crate::ingest::band_or_infer(&record.band, record.freq_hz);
+        obs.bw_hz = Some(record.bw_hz as i32);
+        obs.receiver_id = Some(record.receiver_id.clone());
         obs.site_tag = (!first.site_tag.is_empty()).then(|| first.site_tag.clone());
         obs.reflex_bundle_id = bundle;
         obs.policy_class = if bundle.is_some() {
@@ -337,7 +344,12 @@ impl NodeControl for NodeControlService {
             self.state.notify_sighting_updated(triage_id, "triage");
             Ok::<_, crate::storage::StorageError>(())
         };
-        db.await.map_err(status_from_storage)?;
+        if let Err(err) = db.await {
+            if created_new {
+                let _ = self.state.storage.blobs().remove_key(&key).await;
+            }
+            return Err(status_from_storage(err));
+        }
         Ok(Response::new(pb::ArtifactReceipt {
             capture_id: first.capture_id,
             observation_id: observation_id.to_string(),

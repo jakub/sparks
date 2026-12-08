@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as AxPath, Query, State};
+use axum::extract::{Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -41,6 +42,7 @@ impl From<StorageError> for ApiError {
                 Self(StatusCode::BAD_REQUEST, m)
             }
             StorageError::NotFound(m) => Self(StatusCode::NOT_FOUND, m),
+            StorageError::Conflict(m) => Self(StatusCode::CONFLICT, m),
             other => {
                 tracing::warn!(error = %other, "api storage error");
                 Self(
@@ -186,6 +188,62 @@ pub struct BaselineDiffParams {
     pub limit: Option<usize>,
 }
 
+pub fn host_allowed(host_header: &str, public_url: &str) -> bool {
+    let raw = host_header.trim();
+    if raw.is_empty() {
+        return true;
+    }
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        raw.split(':').next().unwrap_or_default()
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || !lower.contains('.')
+        || (lower.ends_with(".local") && lower.len() > ".local".len())
+    {
+        // Loopback, mDNS .local, or single-label local/Docker service hostname (e.g. sparks-core).
+        return !lower.is_empty();
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let [a, b, _, _] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || (a == 100 && (64..=127).contains(&b)) // Tailscale / CGNAT 100.64.0.0/10
+            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    reqwest::Url::parse(public_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == lower)
+}
+
+async fn reject_untrusted_host(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(host) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        && !host_allowed(host, &state.config.public_url)
+    {
+        return (
+            StatusCode::MISDIRECTED_REQUEST,
+            Json(json!({ "error": "untrusted Host header" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -205,6 +263,10 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/assets/{*path}", get(asset))
         .fallback(fallback)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            reject_untrusted_host,
+        ))
         .with_state(state)
 }
 
@@ -252,6 +314,7 @@ async fn stream(
     tokio::spawn(async move {
         loop {
             let next = tokio::select! {
+                _ = tx.closed() => break,
                 _ = async { let _ = shutdown.wait_for(|&stopped| stopped).await; } => break,
                 msg = rx.recv() => msg,
             };
@@ -273,7 +336,11 @@ async fn stream(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
-            if tx.send(Ok(event)).await.is_err() {
+            let sent = tokio::select! {
+                _ = async { let _ = shutdown.wait_for(|&stopped| stopped).await; } => false,
+                res = tx.send(Ok(event)) => res.is_ok(),
+            };
+            if !sent {
                 break;
             }
         }
@@ -754,9 +821,21 @@ async fn fallback(State(state): State<AppState>, uri: axum::http::Uri) -> Respon
     if let Some(full) = safe_join(&state.config.web_dir, rel)
         && let Ok(bytes) = tokio::fs::read(&full).await
     {
+        let ct = content_type_for(rel);
+        if ct.starts_with("text/html") {
+            return (
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CONTENT_SECURITY_POLICY, WEB_CSP),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
         return (
             [
-                (header::CONTENT_TYPE, content_type_for(rel)),
+                (header::CONTENT_TYPE, ct),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             bytes,
@@ -962,5 +1041,34 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=-0", 100), None);
         assert_eq!(parse_byte_range("bytes=0-5,10-15", 100), None);
         assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[test]
+    fn host_allowed_protects_against_dns_rebinding() {
+        let pub_url = "http://10.0.0.10:8080";
+        for good in [
+            "localhost:8080",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "10.0.0.10:8080",
+            "192.168.1.50:8080",
+            "100.64.0.10:8080",
+            "sparks-core:8080",
+            "myhost.local:8080",
+        ] {
+            assert!(host_allowed(good, pub_url), "{good} should be allowed");
+        }
+        assert!(host_allowed(
+            "sparks.example.net:8080",
+            "https://sparks.example.net"
+        ));
+        for bad in [
+            "evil.example:8080",
+            "rebind.attacker.com",
+            "1.2.3.4:8080",
+            "100.128.0.1:8080",
+        ] {
+            assert!(!host_allowed(bad, pub_url), "{bad} should be rejected");
+        }
     }
 }

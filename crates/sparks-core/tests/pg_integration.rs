@@ -506,6 +506,32 @@ async fn full_pipeline_against_postgres() {
         .await;
     assert_eq!(bad.unwrap_err().code(), tonic::Code::InvalidArgument);
 
+    // Upload without a core-issued capture grant is rejected.
+    let ungranted = client
+        .upload_artifact(tokio_stream::iter(vec![pb::ArtifactChunk {
+            capture_id: sparks_proto::new_uuid_v7().to_string(),
+            receiver_id: "v4".into(),
+            artifact_name: "spectrogram.png".into(),
+            is_last: true,
+            data: b"fake".to_vec(),
+            ..Default::default()
+        }]))
+        .await;
+    assert_eq!(ungranted.unwrap_err().code(), tonic::Code::PermissionDenied);
+
+    // Overwriting an existing artifact with different bytes fails with AlreadyExists.
+    let conflict = client
+        .upload_artifact(tokio_stream::iter(vec![pb::ArtifactChunk {
+            capture_id: capture.capture_id.clone(),
+            receiver_id: "v4".into(),
+            artifact_name: "spectrogram.png".into(),
+            is_last: true,
+            data: b"tampered-png".to_vec(),
+            ..Default::default()
+        }]))
+        .await;
+    assert_eq!(conflict.unwrap_err().code(), tonic::Code::AlreadyExists);
+
     let blob = http
         .get(format!("{base}/api/v1/artifacts/{}", receipt.blob_key))
         .send()
@@ -1536,6 +1562,62 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
     assert_eq!(second.watches_seeded, 0);
     assert_eq!(second.triggers_seeded, 0);
     assert_eq!(second.profiles_seeded, 0);
+
+    // 4. On-demand partition creation handles valid historical timestamps outside the 2d lookback,
+    //    and evidence_hold prevents detach_expired from dropping held observation partitions.
+    let hist_ts = now - chrono::Duration::days(10);
+    let inserted = storage
+        .insert_spectrum_tile(&sparks_core::storage::SpectrumTile {
+            ts: hist_ts,
+            receiver_id: "rx-hist".into(),
+            site_tag: "phx".into(),
+            band: "2m".into(),
+            center_freq_hz: 146_520_000,
+            bin_width_hz: 2343,
+            observed_secs: 5,
+            gain_db: 28.0,
+            p50_db_x10: vec![-900; 8],
+            p95_db_x10: vec![-880; 8],
+            max_db_x10: vec![-850; 8],
+            occ_pct: vec![0; 8],
+        })
+        .await
+        .unwrap();
+    assert!(inserted);
+
+    let old_obs_ts = now - chrono::Duration::days(120);
+    let hold_maintainer = PartitionMaintainer::new(
+        &storage,
+        RetentionPolicy {
+            spectrum_days: 14,
+            observation_days: 90,
+            adsb_days: 30,
+        },
+    );
+    let old_parts = hold_maintainer.ensure_partitions(old_obs_ts).await.unwrap();
+    assert!(old_parts.iter().any(|p| p.starts_with("observations_p")));
+    let mut held =
+        sparks_core::storage::NewObservation::new(sparks_proto::new_uuid_v7(), old_obs_ts, "voice");
+    held.band = "airband".into();
+    held.policy_class = "evidence_hold".into();
+    storage.insert_observation(&held).await.unwrap();
+    let held_part = sparks_core::storage::partition_name(
+        "observations",
+        sparks_core::storage::PartitionCadence::Weekly.floor(old_obs_ts.date_naive()),
+    );
+    let detached = hold_maintainer.detach_expired(now).await.unwrap();
+    assert!(
+        !detached.contains(&held_part),
+        "observations partition {held_part} with evidence_hold must not be detached: {detached:?}"
+    );
+    assert!(
+        detached.iter().any(|p| p.starts_with("observations_p")),
+        "empty expired observations partitions should still detach: {detached:?}"
+    );
+    assert!(
+        storage.locate_observation(held.id).await.unwrap().is_some(),
+        "held observation must remain queryable after detach_expired"
+    );
 
     pool.close().await;
     sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))

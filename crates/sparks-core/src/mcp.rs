@@ -77,6 +77,7 @@ impl From<StorageError> for ToolError {
         match err {
             StorageError::Invalid(m) | StorageError::InvalidKey(m) => Self::Invalid(m),
             StorageError::NotFound(m) => Self::Invalid(format!("not found: {m}")),
+            StorageError::Conflict(m) => Self::Invalid(format!("conflict: {m}")),
             other => Self::Internal(other.to_string()),
         }
     }
@@ -928,6 +929,11 @@ async fn create_watch(state: &AppState, args: &Value) -> ToolResult {
     });
     let on_contention = parse_policy(args)?.unwrap_or_default();
     let dry_run = args_bool(args, "dry_run", false);
+    let _watch_guard = if dry_run {
+        None
+    } else {
+        Some(state.watch_lock.lock().await)
+    };
     let (targets, band, profile, site_tag) = resolve_targets(state, kind, args).await?;
     let watch = Watch {
         id: sparks_proto::new_uuid_v7(),
@@ -960,7 +966,7 @@ async fn create_watch(state: &AppState, args: &Value) -> ToolResult {
                 "status": "contention",
                 "created": false,
                 "contention": plan.contention,
-                "coverage": plan.report,
+                "coverage": compact_report(&plan.report),
                 "hint": "retry with on_contention=hop or preempt_lower, a higher priority, or fewer targets",
             })));
         }
@@ -1025,6 +1031,11 @@ async fn load_watch(
 async fn manage_watch(state: &AppState, args: &Value) -> ToolResult {
     let action = args_str(args, "action").ok_or_else(|| invalid("action is required"))?;
     let id = args_uuid(args, "watch_id")?.ok_or_else(|| invalid("watch_id is required"))?;
+    let _watch_guard = if action == "inspect" {
+        None
+    } else {
+        Some(state.watch_lock.lock().await)
+    };
     let (mut watch, plan) = load_watch(state, id).await?;
     let receivers = |state: &AppState| {
         let (_, receivers) = state.fleet.snapshot();

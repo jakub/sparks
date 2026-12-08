@@ -1309,8 +1309,14 @@ pub struct Outbound {
 
 pub async fn dispatch(outbound: Vec<Outbound>) {
     for o in outbound {
-        if o.tx.send(o.command).await.is_err() {
-            tracing::warn!(node_id = %o.node_id, "control stream closed before command delivery");
+        match o.tx.try_send(o.command) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(node_id = %o.node_id, "control stream queue full; dropping command to avoid stalling fleet");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(node_id = %o.node_id, "control stream closed before command delivery");
+            }
         }
     }
 }
@@ -1397,6 +1403,8 @@ pub struct CaptureRecord {
     pub freq_hz: u64,
     pub bw_hz: u32,
     pub band: String,
+    pub include_iq: bool,
+    pub include_spectrogram: bool,
     pub reflex_bundle_id: Option<Uuid>,
     pub requested_at: DateTime<Utc>,
 }
@@ -1984,8 +1992,27 @@ impl FleetState {
         out.into_iter().collect()
     }
 
+    fn conn_is_current(inner: &FleetInner, node_id: &str, conn_id: Option<Uuid>) -> bool {
+        match conn_id {
+            None => true,
+            Some(cid) => inner.nodes.get(node_id).is_some_and(|n| n.conn_id == cid),
+        }
+    }
+
     pub fn apply_status(&self, node_id: &str, status: pb::ReceiverStatus) -> Vec<Outbound> {
+        self.apply_status_for_conn(node_id, None, status)
+    }
+
+    pub fn apply_status_for_conn(
+        &self,
+        node_id: &str,
+        conn_id: Option<Uuid>,
+        status: pb::ReceiverStatus,
+    ) -> Vec<Outbound> {
         let mut inner = self.write();
+        if !Self::conn_is_current(&inner, node_id, conn_id) {
+            return Vec::new();
+        }
         if let Some(node) = inner.nodes.get_mut(node_id) {
             node.last_seen = Utc::now();
         }
@@ -2015,7 +2042,19 @@ impl FleetState {
     }
 
     pub fn apply_command_result(&self, node_id: &str, result: &pb::CommandResult) {
+        self.apply_command_result_for_conn(node_id, None, result);
+    }
+
+    pub fn apply_command_result_for_conn(
+        &self,
+        node_id: &str,
+        conn_id: Option<Uuid>,
+        result: &pb::CommandResult,
+    ) {
         let mut inner = self.write();
+        if !Self::conn_is_current(&inner, node_id, conn_id) {
+            return;
+        }
         let pending = inner.pending_commands.remove(&result.command_id);
         if result.accepted {
             if let Some(p) = pending
@@ -2177,6 +2216,7 @@ impl FleetState {
             };
             let unchanged = r.assignment.as_ref().is_some_and(|a| {
                 a.watch_id == watch_id
+                    && a.priority == priority
                     && a.windows.len() == windows.len()
                     && a.windows.iter().zip(&windows).all(|(x, y)| {
                         x.center_freq_hz == y.center_freq_hz && x.targets == y.targets
@@ -2487,7 +2527,19 @@ impl FleetState {
     }
 
     pub fn handle_hold_change(&self, node_id: &str, hc: &pb::HoldStateChange) -> Vec<Outbound> {
+        self.handle_hold_change_for_conn(node_id, None, hc)
+    }
+
+    pub fn handle_hold_change_for_conn(
+        &self,
+        node_id: &str,
+        conn_id: Option<Uuid>,
+        hc: &pb::HoldStateChange,
+    ) -> Vec<Outbound> {
         let mut inner = self.write();
+        if !Self::conn_is_current(&inner, node_id, conn_id) {
+            return Vec::new();
+        }
         let Some(r) = inner.receivers.get(&hc.receiver_id) else {
             return Vec::new();
         };
@@ -2826,13 +2878,15 @@ impl FleetState {
             freq_hz: req.freq_hz,
             bw_hz: req.bw_hz,
             band: band.to_string(),
+            include_iq: req.include_iq,
+            include_spectrogram: req.include_spectrogram,
             reflex_bundle_id: req.reflex_bundle_id.parse().ok(),
             requested_at: Utc::now(),
         };
         inner
             .captures
             .insert(record.capture_id.clone(), record.clone());
-        let cutoff = Utc::now() - chrono::Duration::hours(1);
+        let cutoff = Utc::now() - chrono::Duration::hours(6);
         inner.captures.retain(|_, c| c.requested_at > cutoff);
         let cmd_id = command_id();
         inner.record_command(&cmd_id, &record.receiver_id, false);
@@ -4048,5 +4102,118 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rec.receiver_id, "phx-v4-01");
+    }
+
+    #[test]
+    fn conn_id_fencing_and_priority_update() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let snap = pb::ReceiverSnapshot {
+            node_id: "node-1".into(),
+            site_tag: "phx".into(),
+            receivers: vec![caps(
+                "rx-1",
+                &["airband"],
+                24_000_000,
+                1_766_000_000,
+                10_000,
+            )],
+            statuses: vec![pb::ReceiverStatus {
+                receiver_id: "rx-1".into(),
+                center_freq_hz: 0,
+                sample_rate_hz: 2_400_000,
+                receiver_generation: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (tx1, _rx1) = mpsc::channel(8);
+        let (conn1, _) = fleet.connect_node(&snap, tx1);
+
+        // Reconnect replaces conn1 with conn2.
+        let (tx2, _rx2) = mpsc::channel(8);
+        let (conn2, _) = fleet.connect_node(&snap, tx2);
+        assert_ne!(conn1, conn2);
+
+        // Activate a watch to get a real command_id for testing stale command result fencing.
+        let mut watch = Watch {
+            id: sparks_proto::new_uuid_v7(),
+            name: "w-prio".into(),
+            priority: Priority::P3,
+            status: WatchStatus::Active,
+            spec: WatchSpec {
+                kind: WatchKind::Pinned,
+                band: Some("airband".into()),
+                profile: None,
+                site_tag: Some("phx".into()),
+                targets: vec![chan("Approach", 119.2)],
+                on_contention: ContentionPolicy::Fail,
+            },
+            created_at: Utc::now(),
+        };
+        let plan = fleet.plan_watch(&watch);
+        let out = fleet.activate_watch(watch.clone(), plan);
+        let cmd_id = out[0].command.command_id.clone();
+
+        // Stale conn1 status and command error must be ignored.
+        fleet.apply_status_for_conn(
+            "node-1",
+            Some(conn1),
+            pb::ReceiverStatus {
+                receiver_id: "rx-1".into(),
+                center_freq_hz: 162_550_000,
+                sample_rate_hz: 2_400_000,
+                receiver_generation: 99,
+                ..Default::default()
+            },
+        );
+        fleet.apply_command_result_for_conn(
+            "node-1",
+            Some(conn1),
+            &pb::CommandResult {
+                command_id: cmd_id,
+                accepted: false,
+                error: "stale failure".into(),
+                receiver_generation: 99,
+            },
+        );
+        let (_, rxs) = fleet.snapshot();
+        assert_eq!(rxs[0].status.as_ref().unwrap().center_freq_hz, 0);
+        assert!(rxs[0].last_error.is_none());
+
+        // Current conn2 status is applied.
+        fleet.apply_status_for_conn(
+            "node-1",
+            Some(conn2),
+            pb::ReceiverStatus {
+                receiver_id: "rx-1".into(),
+                center_freq_hz: 119_200_000,
+                sample_rate_hz: 2_400_000,
+                receiver_generation: 1,
+                ..Default::default()
+            },
+        );
+        let (_, rxs) = fleet.snapshot();
+        assert_eq!(rxs[0].status.as_ref().unwrap().center_freq_hz, 119_200_000);
+
+        // Priority-only watch update refreshes assignment.priority.
+        assert_eq!(
+            fleet.read().receivers["rx-1"]
+                .assignment
+                .as_ref()
+                .unwrap()
+                .priority,
+            Priority::P3
+        );
+        watch.priority = Priority::P1;
+        let plan2 = fleet.plan_watch(&watch);
+        fleet.activate_watch(watch, plan2);
+        assert_eq!(
+            fleet.read().receivers["rx-1"]
+                .assignment
+                .as_ref()
+                .unwrap()
+                .priority,
+            Priority::P1
+        );
     }
 }

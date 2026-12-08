@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Datelike, Days, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sparks_proto::{UntrustedRfContent, pb};
 use sqlx::postgres::PgPool;
 use sqlx::{FromRow, Postgres, QueryBuilder};
@@ -28,6 +29,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -165,6 +168,30 @@ impl BlobStore {
             Err(err) => Err(err.into()),
         }
     }
+
+    pub async fn remove_key(&self, key: &str) -> Result<()> {
+        let path = self.resolve(key)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().into())
 }
 
 pub struct BlobWriter {
@@ -201,6 +228,47 @@ impl BlobWriter {
             .await
             .map_err(std::io::Error::other)??;
         Ok(self.key)
+    }
+
+    /// Write-once commit: atomically links into place without overwriting an existing blob.
+    /// Returns `(key, true)` if newly created, `(key, false)` on an identical-content retry,
+    /// or `StorageError::Conflict` if different bytes already exist at `dest`.
+    pub async fn commit_once(mut self) -> Result<(String, bool)> {
+        self.file.flush().await?;
+        self.file.sync_all().await?;
+        drop(self.file);
+        match tokio::fs::hard_link(&self.tmp, &self.dest).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&self.tmp).await;
+                let parent = self.parent.clone();
+                tokio::task::spawn_blocking(move || std::fs::File::open(parent)?.sync_all())
+                    .await
+                    .map_err(std::io::Error::other)??;
+                Ok((self.key, true))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let tmp = self.tmp.clone();
+                let dest = self.dest.clone();
+                let same = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+                    Ok(sha256_file(&tmp)? == sha256_file(&dest)?)
+                })
+                .await
+                .map_err(std::io::Error::other)??;
+                let _ = tokio::fs::remove_file(&self.tmp).await;
+                if same {
+                    Ok((self.key, false))
+                } else {
+                    Err(StorageError::Conflict(format!(
+                        "artifact '{}' already exists with different content",
+                        self.key
+                    )))
+                }
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&self.tmp).await;
+                Err(err.into())
+            }
+        }
     }
 
     pub async fn abort(self) {
@@ -728,28 +796,67 @@ impl Storage {
         sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
     }
 
+    async fn ensure_partition_for(&self, table: &str, ts: DateTime<Utc>) -> Result<()> {
+        let cadence = match table {
+            "spectrum_bins" | "adsb_tracks" => PartitionCadence::Daily,
+            "observations" => PartitionCadence::Weekly,
+            _ => {
+                return Err(StorageError::Invalid(format!(
+                    "unknown partitioned table '{table}'"
+                )));
+            }
+        };
+        let now = Utc::now();
+        let min_ts = now - chrono::Duration::days(90);
+        let max_ts = now + chrono::Duration::days(2);
+        if ts < min_ts || ts > max_ts {
+            return Err(StorageError::Invalid(format!(
+                "no partition for {table} at {ts} (outside auto-create window)"
+            )));
+        }
+        let start = cadence.floor(ts.date_naive());
+        let end = start + cadence.step();
+        let name = partition_name(table, start);
+        let ddl = format!(
+            "CREATE TABLE IF NOT EXISTS {name} PARTITION OF {table} \
+             FOR VALUES FROM ('{start} 00:00:00+00') TO ('{end} 00:00:00+00')"
+        );
+        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
+        tracing::info!(table, partition = %name, "created missing partition on demand");
+        Ok(())
+    }
+
     pub async fn insert_spectrum_tile(&self, tile: &SpectrumTile) -> Result<bool> {
-        let res = sqlx::query(
-            "INSERT INTO spectrum_bins (ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, \
-             observed_secs, gain_db, p50_db_x10, p95_db_x10, max_db_x10, occ_pct) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-             ON CONFLICT (ts, receiver_id, center_freq_hz) DO NOTHING",
-        )
-        .bind(tile.ts)
-        .bind(&tile.receiver_id)
-        .bind(&tile.site_tag)
-        .bind(&tile.band)
-        .bind(tile.center_freq_hz)
-        .bind(tile.bin_width_hz)
-        .bind(tile.observed_secs)
-        .bind(tile.gain_db)
-        .bind(&tile.p50_db_x10)
-        .bind(&tile.p95_db_x10)
-        .bind(&tile.max_db_x10)
-        .bind(&tile.occ_pct)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() == 1)
+        for attempt in 0..2 {
+            let res = sqlx::query(
+                "INSERT INTO spectrum_bins (ts, receiver_id, site_tag, band, center_freq_hz, bin_width_hz, \
+                 observed_secs, gain_db, p50_db_x10, p95_db_x10, max_db_x10, occ_pct) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                 ON CONFLICT (ts, receiver_id, center_freq_hz) DO NOTHING",
+            )
+            .bind(tile.ts)
+            .bind(&tile.receiver_id)
+            .bind(&tile.site_tag)
+            .bind(&tile.band)
+            .bind(tile.center_freq_hz)
+            .bind(tile.bin_width_hz)
+            .bind(tile.observed_secs)
+            .bind(tile.gain_db)
+            .bind(&tile.p50_db_x10)
+            .bind(&tile.p95_db_x10)
+            .bind(&tile.max_db_x10)
+            .bind(&tile.occ_pct)
+            .execute(&self.pool)
+            .await;
+            match res {
+                Ok(done) => return Ok(done.rows_affected() == 1),
+                Err(err) if attempt == 0 && is_missing_partition(&err) => {
+                    self.ensure_partition_for("spectrum_bins", tile.ts).await?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        unreachable!()
     }
 
     pub async fn heatmap(
@@ -774,40 +881,51 @@ impl Storage {
                 .push(" AND ")
                 .push_bind(hi + 3_000_000);
         }
-        qb.push(" ORDER BY ts ASC, center_freq_hz ASC LIMIT ")
+        qb.push(" ORDER BY ts DESC, center_freq_hz DESC LIMIT ")
             .push_bind(limit.clamp(1, 20_000));
-        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+        let mut tiles: Vec<SpectrumTile> = qb.build_query_as().fetch_all(&self.pool).await?;
+        tiles.reverse();
+        Ok(tiles)
     }
 
     pub async fn insert_observation(&self, obs: &NewObservation) -> Result<bool> {
-        let res = sqlx::query(
-            "INSERT INTO observations (ts, id, kind, band, freq_hz, bw_hz, snr_db, gain_db, adc_clip_pct, \
-             receiver_id, site_tag, watch_id, reflex_bundle_id, payload, untrusted_rf_text, evidence_keys, \
-             policy_class, retain_until) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
-             ON CONFLICT (ts, id) DO NOTHING",
-        )
-        .bind(obs.ts)
-        .bind(obs.id)
-        .bind(&obs.kind)
-        .bind(&obs.band)
-        .bind(obs.freq_hz)
-        .bind(obs.bw_hz)
-        .bind(obs.snr_db)
-        .bind(obs.gain_db)
-        .bind(obs.adc_clip_pct)
-        .bind(&obs.receiver_id)
-        .bind(&obs.site_tag)
-        .bind(obs.watch_id)
-        .bind(obs.reflex_bundle_id)
-        .bind(&obs.payload)
-        .bind(&obs.untrusted_rf_text)
-        .bind(serde_json::to_value(&obs.evidence_keys).unwrap_or_default())
-        .bind(&obs.policy_class)
-        .bind(obs.retain_until)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() == 1)
+        for attempt in 0..2 {
+            let res = sqlx::query(
+                "INSERT INTO observations (ts, id, kind, band, freq_hz, bw_hz, snr_db, gain_db, adc_clip_pct, \
+                 receiver_id, site_tag, watch_id, reflex_bundle_id, payload, untrusted_rf_text, evidence_keys, \
+                 policy_class, retain_until) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
+                 ON CONFLICT (ts, id) DO NOTHING",
+            )
+            .bind(obs.ts)
+            .bind(obs.id)
+            .bind(&obs.kind)
+            .bind(&obs.band)
+            .bind(obs.freq_hz)
+            .bind(obs.bw_hz)
+            .bind(obs.snr_db)
+            .bind(obs.gain_db)
+            .bind(obs.adc_clip_pct)
+            .bind(&obs.receiver_id)
+            .bind(&obs.site_tag)
+            .bind(obs.watch_id)
+            .bind(obs.reflex_bundle_id)
+            .bind(&obs.payload)
+            .bind(&obs.untrusted_rf_text)
+            .bind(serde_json::to_value(&obs.evidence_keys).unwrap_or_default())
+            .bind(&obs.policy_class)
+            .bind(obs.retain_until)
+            .execute(&self.pool)
+            .await;
+            match res {
+                Ok(done) => return Ok(done.rows_affected() == 1),
+                Err(err) if attempt == 0 && is_missing_partition(&err) => {
+                    self.ensure_partition_for("observations", obs.ts).await?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        unreachable!()
     }
 
     pub async fn commit_observation(
@@ -825,27 +943,36 @@ impl Storage {
     }
 
     pub async fn attach_artifact(&self, obs: &NewObservation) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO observations (ts, id, kind, band, freq_hz, bw_hz, receiver_id, site_tag, \
-             reflex_bundle_id, payload, evidence_keys, policy_class) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-             ON CONFLICT (ts, id) DO UPDATE SET evidence_keys = observations.evidence_keys || EXCLUDED.evidence_keys",
-        )
-        .bind(obs.ts)
-        .bind(obs.id)
-        .bind(&obs.kind)
-        .bind(&obs.band)
-        .bind(obs.freq_hz)
-        .bind(obs.bw_hz)
-        .bind(&obs.receiver_id)
-        .bind(&obs.site_tag)
-        .bind(obs.reflex_bundle_id)
-        .bind(&obs.payload)
-        .bind(serde_json::to_value(&obs.evidence_keys).unwrap_or_default())
-        .bind(&obs.policy_class)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        for attempt in 0..2 {
+            let res = sqlx::query(
+                "INSERT INTO observations (ts, id, kind, band, freq_hz, bw_hz, receiver_id, site_tag, \
+                 reflex_bundle_id, payload, evidence_keys, policy_class) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                 ON CONFLICT (ts, id) DO UPDATE SET evidence_keys = observations.evidence_keys || EXCLUDED.evidence_keys",
+            )
+            .bind(obs.ts)
+            .bind(obs.id)
+            .bind(&obs.kind)
+            .bind(&obs.band)
+            .bind(obs.freq_hz)
+            .bind(obs.bw_hz)
+            .bind(&obs.receiver_id)
+            .bind(&obs.site_tag)
+            .bind(obs.reflex_bundle_id)
+            .bind(&obs.payload)
+            .bind(serde_json::to_value(&obs.evidence_keys).unwrap_or_default())
+            .bind(&obs.policy_class)
+            .execute(&self.pool)
+            .await;
+            match res {
+                Ok(_) => return Ok(()),
+                Err(err) if attempt == 0 && is_missing_partition(&err) => {
+                    self.ensure_partition_for("observations", obs.ts).await?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        unreachable!()
     }
 
     pub async fn add_bundle_members(
@@ -952,26 +1079,35 @@ impl Storage {
     }
 
     pub async fn insert_adsb_point(&self, p: &AdsbTrackPoint) -> Result<bool> {
-        let res = sqlx::query(
-            "INSERT INTO adsb_tracks (ts, icao_hex, callsign, receiver_id, site_tag, lat, lon, alt_baro_ft, \
-             track_deg, gs_kt, squawk, on_ground) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-             ON CONFLICT (ts, icao_hex, receiver_id) DO NOTHING",
-        )
-        .bind(p.ts)
-        .bind(&p.icao_hex)
-        .bind(&p.callsign)
-        .bind(&p.receiver_id)
-        .bind(&p.site_tag)
-        .bind(p.lat)
-        .bind(p.lon)
-        .bind(p.alt_baro_ft)
-        .bind(p.track_deg)
-        .bind(p.gs_kt)
-        .bind(&p.squawk)
-        .bind(p.on_ground)
-        .execute(&self.pool)
-        .await?;
-        Ok(res.rows_affected() == 1)
+        for attempt in 0..2 {
+            let res = sqlx::query(
+                "INSERT INTO adsb_tracks (ts, icao_hex, callsign, receiver_id, site_tag, lat, lon, alt_baro_ft, \
+                 track_deg, gs_kt, squawk, on_ground) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                 ON CONFLICT (ts, icao_hex, receiver_id) DO NOTHING",
+            )
+            .bind(p.ts)
+            .bind(&p.icao_hex)
+            .bind(&p.callsign)
+            .bind(&p.receiver_id)
+            .bind(&p.site_tag)
+            .bind(p.lat)
+            .bind(p.lon)
+            .bind(p.alt_baro_ft)
+            .bind(p.track_deg)
+            .bind(p.gs_kt)
+            .bind(&p.squawk)
+            .bind(p.on_ground)
+            .execute(&self.pool)
+            .await;
+            match res {
+                Ok(done) => return Ok(done.rows_affected() == 1),
+                Err(err) if attempt == 0 && is_missing_partition(&err) => {
+                    self.ensure_partition_for("adsb_tracks", p.ts).await?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        unreachable!()
     }
 
     pub async fn adsb_points(
@@ -2334,6 +2470,13 @@ impl Storage {
     }
 }
 
+fn is_missing_partition(err: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(db) = err else {
+        return false;
+    };
+    db.code().as_deref() == Some("23514") && db.message().contains("no partition of relation")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionCadence {
     Daily,
@@ -2499,6 +2642,25 @@ impl PartitionMaintainer {
                 if !partition_expired(t.cadence, start, t.retention_days, now) {
                     continue;
                 }
+                if t.table == "observations" {
+                    // Never drop an observations partition that still holds evidence_hold rows
+                    // or rows whose retain_until has not yet elapsed.
+                    let (has_held,): (bool,) = sqlx::query_as(&format!(
+                        "SELECT EXISTS(SELECT 1 FROM {name} \
+                         WHERE policy_class = 'evidence_hold' \
+                            OR (retain_until IS NOT NULL AND retain_until > $1))"
+                    ))
+                    .bind(now)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    if has_held {
+                        tracing::info!(
+                            partition = %name,
+                            "preserving expired observations partition due to evidence_hold / retain_until"
+                        );
+                        continue;
+                    }
+                }
                 let mode = if pending { "FINALIZE" } else { "CONCURRENTLY" };
                 sqlx::raw_sql(&format!(
                     "ALTER TABLE {} DETACH PARTITION {name} {mode}",
@@ -2526,6 +2688,37 @@ impl PartitionMaintainer {
                         .await?;
                 }
                 detached.push(name);
+            }
+            // Sweep any previously detached orphan partition left by a crash between DETACH and DROP.
+            let orphans: Vec<(String,)> = sqlx::query_as(
+                "SELECT c.relname::text FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = current_schema() AND c.relkind = 'r' \
+                   AND c.relname LIKE $1 \
+                   AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)",
+            )
+            .bind(format!("{}_p________", t.table))
+            .fetch_all(&self.pool)
+            .await?;
+            for (orphan,) in orphans {
+                let Some(start) = parse_partition_start(t.table, &orphan) else {
+                    continue;
+                };
+                if !partition_expired(t.cadence, start, t.retention_days, now) {
+                    continue;
+                }
+                sqlx::raw_sql(&format!("DROP TABLE IF EXISTS {orphan}"))
+                    .execute(&self.pool)
+                    .await?;
+                if t.table == "observations" {
+                    let end = start + t.cadence.step();
+                    let mut day = start;
+                    while day < end {
+                        self.blobs.remove_observation_day(day).await?;
+                        day = day + Days::new(1);
+                    }
+                }
+                detached.push(orphan);
             }
         }
         Ok(detached)
@@ -2686,6 +2879,40 @@ mod tests {
         input.name = "airband:kphx".into();
         input.channels[0].mode = "usb-tx".into();
         assert!(input.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn blob_writer_commit_once_is_write_once_and_idempotent() {
+        let root =
+            std::env::temp_dir().join(format!("sparks-blob-once-{}", sparks_proto::new_uuid_v7()));
+        let store = BlobStore::new(&root);
+        let key = "obs/2026-12-07/x/spectrogram.png";
+
+        let mut w1 = store.writer(key).await.unwrap();
+        w1.write(b"png-bytes-v1").await.unwrap();
+        assert_eq!(w1.commit_once().await.unwrap(), (key.to_string(), true));
+
+        // Identical retry succeeds idempotently without reporting newly created.
+        let mut w2 = store.writer(key).await.unwrap();
+        w2.write(b"png-bytes-v1").await.unwrap();
+        assert_eq!(w2.commit_once().await.unwrap(), (key.to_string(), false));
+
+        // Conflicting overwrite attempt is rejected and leaves original bytes intact.
+        let mut w3 = store.writer(key).await.unwrap();
+        w3.write(b"tampered-bytes").await.unwrap();
+        assert!(matches!(
+            w3.commit_once().await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert_eq!(store.read(key).await.unwrap(), b"png-bytes-v1");
+
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("obs/2026-12-07/x"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

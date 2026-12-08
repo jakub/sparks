@@ -38,9 +38,31 @@ pub enum IngestError {
     Audio(String),
 }
 
+impl IngestError {
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::Invalid(_) | Self::Audio(_) | Self::Storage(StorageError::Invalid(_))
+        )
+    }
+}
+
 pub fn event_uuid(event_id: &str) -> Result<Uuid, IngestError> {
     Uuid::parse_str(event_id.trim())
         .map_err(|_| IngestError::Invalid(format!("event_id '{event_id}' is not a UUID")))
+}
+
+pub fn validate_event_ts(ms: i64) -> Result<chrono::DateTime<Utc>, IngestError> {
+    // Reject epoch-0 / pre-2020 (e.g., RTC-less Pi pre-NTP) and far-future timestamps as invalid
+    // so bad clocks don't poison partitions or tracks.
+    const MIN_VALID_MS: i64 = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+    let max_valid_ms = (Utc::now() + Duration::days(1)).timestamp_millis();
+    if ms < MIN_VALID_MS || ms > max_valid_ms {
+        return Err(IngestError::Invalid(format!(
+            "event timestamp {ms} ms is outside valid range"
+        )));
+    }
+    Ok(ms_to_datetime(ms))
 }
 
 fn opt_uuid(s: &str) -> Option<Uuid> {
@@ -194,10 +216,15 @@ impl Ingestor {
             let event_id = item_event_id(&item);
             match self.process_item(item).await {
                 Ok(()) => ack.committed_event_ids.push(event_id),
-                Err(err) => {
+                Err(err) if err.is_permanent() => {
                     tracing::warn!(node_id = %batch.node_id, %event_id, error = %err, "telemetry item rejected");
                     errors.push(format!("{event_id}: {err}"));
                     ack.rejected_event_ids.push(event_id);
+                }
+                Err(err) => {
+                    // Retryable storage / IO failures stay unsettled so the node spool requeues them.
+                    tracing::warn!(node_id = %batch.node_id, %event_id, error = %err, "telemetry item failed (retryable)");
+                    errors.push(format!("{event_id}: {err}"));
                 }
             }
         }
@@ -219,6 +246,7 @@ impl Ingestor {
 
     async fn psd(&self, tile: pb::PsdTile) -> Result<(), IngestError> {
         event_uuid(&tile.event_id)?;
+        validate_event_ts(tile.ts_unix_ms)?;
         let n = tile.p50_db_x10.len();
         if n == 0
             || n > 8_192
@@ -238,7 +266,7 @@ impl Ingestor {
 
     async fn voice(&self, clip: pb::VoiceClipEvent) -> Result<(), IngestError> {
         let id = event_uuid(&clip.event_id)?;
-        let ts = ms_to_datetime(clip.start_unix_ms);
+        let ts = validate_event_ts(clip.start_unix_ms)?;
         let audio = clip_audio(&clip).map_err(|e| IngestError::Audio(e.to_string()))?;
         let band = band_or_infer(&clip.band, clip.freq_hz);
         let needs_whisper = clip.precomputed_transcript.trim().is_empty()
@@ -377,6 +405,7 @@ impl Ingestor {
 
     async fn adsb(&self, frame: pb::AdsbFrameEvent) -> Result<(), IngestError> {
         event_uuid(&frame.event_id)?;
+        validate_event_ts(frame.ts_unix_ms)?;
         let point = AdsbTrackPoint::from_pb(&frame)
             .ok_or_else(|| IngestError::Invalid("malformed ADS-B frame".into()))?;
         if self.state.storage.insert_adsb_point(&point).await? {
@@ -624,7 +653,7 @@ impl Ingestor {
         let decoded = opt_str(&p.payload_json)
             .map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw)));
         let hint = device_hint(decoded.as_ref());
-        let mut obs = NewObservation::new(id, ms_to_datetime(p.ts_unix_ms), kind);
+        let mut obs = NewObservation::new(id, validate_event_ts(p.ts_unix_ms)?, kind);
         obs.band = band_or_infer(&p.band, p.freq_hz);
         obs.freq_hz = Some(p.freq_hz as i64);
         obs.bw_hz = Some(p.bw_hz as i32);
@@ -666,7 +695,7 @@ impl Ingestor {
 
     async fn gap(&self, g: pb::GapEvent) -> Result<(), IngestError> {
         let id = event_uuid(&g.event_id)?;
-        let mut obs = NewObservation::new(id, ms_to_datetime(g.start_unix_ms), "gap");
+        let mut obs = NewObservation::new(id, validate_event_ts(g.start_unix_ms)?, "gap");
         obs.receiver_id = opt_str(&g.receiver_id);
         obs.payload = json!({
             "reason": g.reason,
@@ -718,5 +747,23 @@ mod tests {
         assert_eq!(band_or_infer("70cm", 433_920_000), "70cm");
         assert_eq!(band_or_infer("", 433_920_000), "ism433");
         assert_eq!(band_or_infer("", 146_940_000), "2m");
+    }
+
+    #[test]
+    fn validate_event_ts_and_error_classification() {
+        let now_ms = Utc::now().timestamp_millis();
+        assert!(validate_event_ts(now_ms).is_ok());
+        assert!(validate_event_ts(now_ms - 3_600_000).is_ok());
+        assert!(validate_event_ts(0).is_err());
+        assert!(validate_event_ts(1_577_836_799_000).is_err());
+        assert!(validate_event_ts(now_ms + 3 * 86_400_000).is_err());
+
+        assert!(IngestError::Invalid("bad".into()).is_permanent());
+        assert!(IngestError::Audio("bad wav".into()).is_permanent());
+        assert!(IngestError::Storage(StorageError::Invalid("no partition".into())).is_permanent());
+        assert!(
+            !IngestError::Storage(StorageError::Io(std::io::Error::other("disk full")))
+                .is_permanent()
+        );
     }
 }

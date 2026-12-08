@@ -194,6 +194,12 @@ impl TuneEpochRing {
         self.epochs.iter().map(|e| &e.header)
     }
 
+    /// Ends the current active epoch (for example on USB disconnect) so the next ingested chunk
+    /// opens a fresh epoch rather than stitching across the outage.
+    pub fn end_epoch(&mut self) {
+        self.active = false;
+    }
+
     /// Starts a new epoch when the tuning changed or samples were dropped; otherwise returns the
     /// current one. A policy rejection deactivates the ring so later pushes cannot be attributed to
     /// the previous tuning.
@@ -345,6 +351,35 @@ impl TuneEpochRing {
         t1_unix_ms: i64,
         expected_center_hz: u64,
     ) -> Result<RewindResult, RingError> {
+        self.rewind_matching(t0_unix_ms, t1_unix_ms, expected_center_hz, |e| {
+            e.header.center_freq_hz == expected_center_hz
+        })
+    }
+
+    /// Returns the samples in `[t0_unix_ms, t1_unix_ms)` from the most recent retained epoch whose
+    /// passband covers `target_freq_hz` (preferring an exact center match when available).
+    pub fn rewind_covering(
+        &self,
+        t0_unix_ms: i64,
+        t1_unix_ms: i64,
+        target_freq_hz: u64,
+    ) -> Result<RewindResult, RingError> {
+        if let Ok(exact) = self.rewind(t0_unix_ms, t1_unix_ms, target_freq_hz) {
+            return Ok(exact);
+        }
+        self.rewind_matching(t0_unix_ms, t1_unix_ms, target_freq_hz, |e| {
+            let half = u64::from(e.header.sample_rate_hz) / 2;
+            e.header.center_freq_hz.abs_diff(target_freq_hz) <= half
+        })
+    }
+
+    fn rewind_matching(
+        &self,
+        t0_unix_ms: i64,
+        t1_unix_ms: i64,
+        missing_freq_hz: u64,
+        predicate: impl Fn(&Epoch) -> bool,
+    ) -> Result<RewindResult, RingError> {
         if t0_unix_ms >= t1_unix_ms {
             return Err(RingError::InvalidWindow {
                 t0: t0_unix_ms,
@@ -358,12 +393,12 @@ impl TuneEpochRing {
             .enumerate()
             .rev()
             .find(|(_, e)| {
-                e.header.center_freq_hz == expected_center_hz
+                predicate(e)
                     && !e.chunks.is_empty()
                     && (e.header.start_unix_ms as f64) < t1
                     && e.end_unix_ms() > t0
             })
-            .ok_or(RingError::NoMatchingEpoch(expected_center_hz))?;
+            .ok_or(RingError::NoMatchingEpoch(missing_freq_hz))?;
         let header = &epoch.header;
         let rate = f64::from(header.sample_rate_hz);
 
@@ -586,5 +621,27 @@ mod tests {
             samples_cu8: vec![1, 2, 3],
         };
         assert_eq!(ring.ingest(&chunk), Err(RingError::OddLength(3)));
+    }
+
+    #[test]
+    fn end_epoch_and_rewind_covering_report_partial_coverage() {
+        let mut ring = TuneEpochRing::new(BandPolicy::default_rx_only(), 2_000_000);
+        ring.begin_epoch(tune(119_687_500), 1_000, 0).unwrap();
+        push_ms(&mut ring, 42, 1_000, 200);
+        // Channel 119.6 MHz lies inside the 240 kS/s span centered at 119.6875 MHz,
+        // while 119.2 MHz is outside the passband.
+        assert!(ring.rewind_covering(900, 1_300, 119_200_000).is_err());
+        let hit = ring.rewind_covering(900, 1_300, 119_600_000).unwrap();
+        assert_eq!(hit.center_freq_hz, 119_687_500);
+        assert!(hit.partial_coverage);
+        assert!(!hit.samples_cu8.is_empty());
+
+        // end_epoch closes active epoch so subsequent pushes must start a fresh epoch.
+        ring.end_epoch();
+        assert!(ring.current_epoch().is_none());
+        assert_eq!(
+            ring.push_samples(&[127, 127], 1_500),
+            Err(RingError::NoActiveEpoch)
+        );
     }
 }

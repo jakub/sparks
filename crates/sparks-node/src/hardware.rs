@@ -62,7 +62,7 @@ struct DeviceInfo {
 }
 
 enum ReaderCommand {
-    Retune(Tuning),
+    Retune(Tuning, std::sync::mpsc::SyncSender<anyhow::Result<()>>),
     Shutdown,
 }
 
@@ -418,6 +418,7 @@ impl Dongle {
                         live,
                         tuning: initial,
                         discard_bytes: settle_bytes(initial.sample_rate_hz),
+                        disconnected_at_ms: None,
                     }
                     .run(&command_rx);
                 }
@@ -469,7 +470,9 @@ impl Dongle {
         let mut psd = None;
 
         if tick.is_multiple_of(PSD_PERIOD_TICKS) {
-            match lock(&self.ring).rewind(now - PSD_WINDOW_MS, now, center) {
+            // Drop the ring mutex guard BEFORE running the Welch PSD FFT so the USB reader never stalls.
+            let rewound = lock(&self.ring).rewind(now - PSD_WINDOW_MS, now, center);
+            match rewound {
                 Ok(window) if !window.samples_cu8.is_empty() => {
                     let summary = compute_psd_tile(
                         &window.samples_cu8,
@@ -769,9 +772,13 @@ impl Dongle {
             bail!("IQ stream is down");
         }
         self.live.settled.store(false, Ordering::Release);
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         lock(&self.commands)
-            .send(ReaderCommand::Retune(*tuning))
-            .map_err(|_| anyhow!("IQ reader has exited"))
+            .send(ReaderCommand::Retune(*tuning, ack_tx))
+            .map_err(|_| anyhow!("IQ reader has exited"))?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| anyhow!("hardware retune timed out"))?
     }
 
     fn capture(
@@ -788,14 +795,21 @@ impl Dongle {
         } else {
             now_unix_ms()
         };
-        let t0 = if request.t0_unix_ms > 0 {
+        let req_t0 = if request.t0_unix_ms > 0 {
             request.t0_unix_ms
         } else {
             t1 - 2_000
         };
-        let t0 = t0.max(t1 - 10_000);
+        let max_span_ms = (RING_SECONDS as i64) * 1_000;
+        let t0 = req_t0.max(t1 - max_span_ms);
+        let clipped = req_t0 < t0;
+        let target_freq = if request.freq_hz > 0 {
+            request.freq_hz
+        } else {
+            tuning.center_freq_hz
+        };
         let window = lock(&self.ring)
-            .rewind(t0, t1, tuning.center_freq_hz)
+            .rewind_covering(t0, t1, target_freq)
             .context("rewind IQ ring")?;
         if window.samples_cu8.is_empty() {
             bail!("ring holds no IQ for the requested window");
@@ -805,7 +819,10 @@ impl Dongle {
             center_freq_hz: window.center_freq_hz,
             gain_db: window.gain_db,
             start_unix_ms: window.start_unix_ms.map_or(t0, |t| t as i64),
-            partial_coverage: window.partial_coverage || window.epoch_gap || window.overrun,
+            partial_coverage: clipped
+                || window.partial_coverage
+                || window.epoch_gap
+                || window.overrun,
             samples_cu8: window.samples_cu8,
         })
     }
@@ -842,34 +859,45 @@ struct Reader {
     live: Arc<Live>,
     tuning: Tuning,
     discard_bytes: usize,
+    disconnected_at_ms: Option<i64>,
 }
 
 impl Reader {
     /// Returns `false` on shutdown.
     fn handle(&mut self, command: ReaderCommand) -> bool {
-        let ReaderCommand::Retune(next) = command else {
+        let ReaderCommand::Retune(next, ack) = command else {
             return false;
         };
-        if let Some(sdr) = self.sdr.as_mut() {
+        let result = (|| -> anyhow::Result<()> {
+            let Some(sdr) = self.sdr.as_mut() else {
+                bail!("IQ stream is down");
+            };
             // Reset RTL2832U USB FIFO before I2C writes to avoid EP0 stall (-9) after bulk reads on Blog V4.
             let _ = sdr.reset_buffer();
-            if next.center_freq_hz != self.tuning.center_freq_hz
-                && let Err(error) = sdr.set_center_freq(next.center_freq_hz as u32)
-            {
-                error!("retune failed: {error}");
+            if next.center_freq_hz != self.tuning.center_freq_hz {
+                sdr.set_center_freq(next.center_freq_hz as u32)
+                    .map_err(|e| anyhow!("retune failed: {e}"))?;
             }
-            if gain_tenth_db(next.gain_db) != gain_tenth_db(self.tuning.gain_db)
-                && let Err(error) = sdr.set_gain_manual(gain_tenth_db(next.gain_db))
-            {
-                error!("gain change failed: {error}");
+            if gain_tenth_db(next.gain_db) != gain_tenth_db(self.tuning.gain_db) {
+                sdr.set_gain_manual(gain_tenth_db(next.gain_db))
+                    .map_err(|e| anyhow!("gain change failed: {e}"))?;
             }
-            if let Err(error) = sdr.reset_buffer() {
-                error!("reset buffer failed: {error}");
+            sdr.reset_buffer()
+                .map_err(|e| anyhow!("reset buffer failed: {e}"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.discard_bytes = settle_bytes(next.sample_rate_hz);
+                self.tuning = next;
+                self.live.settled.store(false, Ordering::Release);
+                let _ = ack.send(Ok(()));
+            }
+            Err(err) => {
+                error!(receiver_id = self.receiver_id, "{err:#}");
+                let _ = ack.send(Err(err));
             }
         }
-        self.discard_bytes = settle_bytes(next.sample_rate_hz);
-        self.tuning = next;
-        self.live.settled.store(false, Ordering::Release);
         true
     }
 
@@ -921,6 +949,8 @@ impl Reader {
                         REOPEN_EVERY.as_secs()
                     );
                     self.sdr = None;
+                    self.disconnected_at_ms.get_or_insert_with(now_unix_ms);
+                    lock(&self.ring).end_epoch();
                     self.live.failed.store(true, Ordering::Release);
                     self.live.settled.store(false, Ordering::Release);
                     next_reopen = Instant::now() + REOPEN_EVERY;
@@ -943,6 +973,12 @@ impl Reader {
         let tuning = self.tuning;
         let end_ms = now_unix_ms();
         let span_ms = (samples.len() as u64 / 2 * 1000 / u64::from(tuning.sample_rate_hz)) as i64;
+        let dropped = self.disconnected_at_ms.take().map_or(0, |since_ms| {
+            let gap_ms = (end_ms - span_ms - since_ms).max(1) as u64;
+            let est = (gap_ms.saturating_mul(u64::from(tuning.sample_rate_hz)) / 1000).max(1);
+            self.live.dropped_samples.fetch_add(est, Ordering::AcqRel);
+            est
+        });
         let iq = IqChunk {
             tune: TuneParams {
                 center_freq_hz: tuning.center_freq_hz,
@@ -950,7 +986,7 @@ impl Reader {
                 gain_db: tuning.gain_db,
             },
             wall_unix_ms: end_ms - span_ms,
-            dropped_samples: 0,
+            dropped_samples: dropped,
             samples_cu8: samples.to_vec(),
         };
         let mut ring = lock(&self.ring);
