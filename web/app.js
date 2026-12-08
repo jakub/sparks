@@ -46,6 +46,11 @@
     mode: 0, // 0 = Sightings, 1 = Missions & Fleet
     rangeKey: '1h',
     kindFilter: '',
+    bandFilter: '',
+    receiverFilter: '',
+    bundleFilter: '',
+    fromIso: '',
+    toIso: '',
     hwOnly: false,
     q: '',
     brush: null, // [startMs, endMs] | null
@@ -72,6 +77,7 @@
     sseBackoffMs: 2000,
     sseState: 'connecting',
     audio: null,
+    audioCleanup: null,
     visibleIds: [],
   };
 
@@ -136,6 +142,8 @@
   }
 
   function stopAudio() {
+    const cleanup = state.audioCleanup;
+    state.audioCleanup = null;
     if (state.audio) {
       try {
         state.audio.pause();
@@ -143,6 +151,9 @@
         state.audio.load();
       } catch (_) {}
       state.audio = null;
+    }
+    if (typeof cleanup === 'function') {
+      try { cleanup(); } catch (_) {}
     }
   }
 
@@ -320,7 +331,15 @@
   async function loadSightings() {
     try {
       const params = new URLSearchParams();
-      params.set('since_minutes', String(rangeMins()));
+      if (state.fromIso) {
+        params.set('from', state.fromIso);
+        if (state.toIso) params.set('to', state.toIso);
+      } else if (!state.bundleFilter) {
+        params.set('since_minutes', String(rangeMins()));
+      }
+      if (state.bandFilter) params.set('band', state.bandFilter);
+      if (state.receiverFilter) params.set('receiver_id', state.receiverFilter);
+      if (state.bundleFilter) params.set('reflex_bundle_id', state.bundleFilter);
       params.set('limit', '500');
       const sRes = await fetchJson('/api/v1/sightings?' + params.toString());
       state.sightings = sRes.sightings || [];
@@ -392,9 +411,34 @@
   }
 
   // ── SSE Live Stream with Reconnect Backoff ─────────────────────────────
-  let fleetDebounce = null;
-  let sightingDebounce = null;
+  let fleetTimer = null;
+  let sightingTimer = null;
+  let pendingSelectedRefresh = false;
   let reconnectTimer = null;
+
+  function scheduleFleetRefresh(delayMs = 350) {
+    if (fleetTimer) return;
+    fleetTimer = setTimeout(() => {
+      fleetTimer = null;
+      loadFleet(false);
+    }, delayMs);
+  }
+
+  function scheduleSightingRefresh(updatedId) {
+    if (!updatedId || updatedId === state.selectedId) {
+      pendingSelectedRefresh = true;
+    }
+    if (sightingTimer) return;
+    sightingTimer = setTimeout(() => {
+      sightingTimer = null;
+      const refreshSelected = pendingSelectedRefresh;
+      pendingSelectedRefresh = false;
+      loadSightings();
+      if (refreshSelected && state.mode === 0 && state.selectedId && !isAudioPlaying()) {
+        loadSightingDetail(state.selectedId, true);
+      }
+    }, 700);
+  }
 
   function setLiveState(kind, label) {
     state.sseState = kind;
@@ -443,14 +487,8 @@
         scheduleSseReconnect();
       }
     };
-    es.addEventListener('fleet_changed', () => {
-      clearTimeout(fleetDebounce);
-      fleetDebounce = setTimeout(() => loadFleet(false), 300);
-    });
-    es.addEventListener('audit_logged', () => {
-      clearTimeout(fleetDebounce);
-      fleetDebounce = setTimeout(() => loadFleet(false), 400);
-    });
+    es.addEventListener('fleet_changed', () => scheduleFleetRefresh(300));
+    es.addEventListener('audit_logged', () => scheduleFleetRefresh(400));
     es.addEventListener('resync', () => {
       state.detailCache.clear();
       loadFleet(true);
@@ -463,13 +501,7 @@
         updatedId = parsed.sighting_id || null;
         if (updatedId) state.detailCache.delete(updatedId);
       } catch (_) {}
-      clearTimeout(sightingDebounce);
-      sightingDebounce = setTimeout(() => {
-        loadSightings();
-        if (state.mode === 0 && state.selectedId && (!updatedId || updatedId === state.selectedId) && !isAudioPlaying()) {
-          loadSightingDetail(state.selectedId, true);
-        }
-      }, 700);
+      scheduleSightingRefresh(updatedId);
     });
   }
 
@@ -848,6 +880,7 @@
         elapsed.textContent = `${fmt(a.currentTime)} / ${fmt(a.duration)}`;
       };
       play.onclick = () => {
+        if (state.audio && state.audio !== a) stopAudio();
         if (!a) {
           a = new Audio(url);
           a.preload = 'metadata';
@@ -857,8 +890,12 @@
           a.onpause = () => { play.textContent = '▶'; play.setAttribute('aria-label', 'Play audio'); };
           a.onended = () => { play.textContent = '▶'; play.setAttribute('aria-label', 'Play audio'); };
         }
-        if (state.audio && state.audio !== a) stopAudio();
         state.audio = a;
+        state.audioCleanup = () => {
+          a = null;
+          play.textContent = '▶';
+          play.setAttribute('aria-label', 'Play audio');
+        };
         if (a.paused) {
           a.play().catch(() => { elapsed.textContent = 'Audio unavailable'; });
         } else {
@@ -891,10 +928,19 @@
     let rows = tiles;
     if (centerFreqHz) {
       const matching = tiles.filter(t => {
-        const half = (t.bin_width_hz * (t.p95_db_x10?.length || 1)) / 2;
-        return Math.abs(t.center_freq_hz - centerFreqHz) <= Math.max(half, 1_500_000);
+        const bins = t.p95_db_x10 || [];
+        const bw = Number(t.bin_width_hz) || 0;
+        if (!bins.length || bw <= 0) return false;
+        const half = (bw * bins.length) / 2;
+        return centerFreqHz >= t.center_freq_hz - half && centerFreqHz <= t.center_freq_hz + half;
       });
-      if (matching.length) rows = matching;
+      if (!matching.length) {
+        ctx.fillStyle = '#7f9694';
+        ctx.font = '12px ui-monospace, monospace';
+        ctx.fillText(`No spectrum coverage for ${fmtMHz(centerFreqHz)} in this window`, 14, H / 2 + 4);
+        return;
+      }
+      rows = matching;
     }
 
     // Group by frequency span cleanly: compute global [loHz, hiHz] across selected rows
@@ -1834,6 +1880,9 @@
     all('#ranges button').forEach(b => {
       b.onclick = () => {
         state.rangeKey = b.dataset.range;
+        state.fromIso = '';
+        state.toIso = '';
+        state.bundleFilter = '';
         state.brush = null;
         renderControls();
         loadSightings();
@@ -1938,16 +1987,86 @@
     };
     $('#hist').onpointercancel = () => { dragStart = null; };
     $('#reset-brush').onclick = () => {
+      const hadDeepLink = !!(state.fromIso || state.toIso || state.bandFilter || state.receiverFilter || state.bundleFilter);
       state.brush = null;
+      state.fromIso = '';
+      state.toIso = '';
+      state.bandFilter = '';
+      state.receiverFilter = '';
+      state.bundleFilter = '';
       renderHist();
-      renderTimeline(false);
+      if (hadDeepLink) loadSightings();
+      else renderTimeline(false);
     };
   }
 
+  function applyUrlParams() {
+    const qs = new URLSearchParams(window.location.search || '');
+    const view = (qs.get('view') || '').trim().toLowerCase();
+    if (view === 'fleet' || view === 'missions' || view === 'waterfall' || view === 'heatmap') {
+      state.mode = 1;
+    } else if (view === 'adsb') {
+      state.mode = 0;
+      state.kindFilter = 'flight';
+    } else if (view === 'take' || view === 'sightings') {
+      state.mode = 0;
+    }
+    const kindParam = (qs.get('kind') || '').trim().toLowerCase();
+    const kindMap = {
+      episode: 'episode',
+      adsb_anomaly: 'episode',
+      flight: 'flight',
+      adsb: 'flight',
+      conversation: 'conversation',
+      voice: 'conversation',
+      triage: 'triage',
+      capture: 'triage',
+      telemetry: 'telemetry',
+      ism: 'telemetry',
+      rds: 'telemetry',
+      packet: 'telemetry',
+    };
+    if (kindMap[kindParam]) state.kindFilter = kindMap[kindParam];
+
+    const band = (qs.get('band') || '').trim();
+    if (band && band !== 'all') {
+      state.bandFilter = band;
+      state.heatmapBand = band;
+    }
+    const receiverId = (qs.get('receiver_id') || '').trim();
+    if (receiverId) state.receiverFilter = receiverId;
+    const bundleId = (qs.get('reflex_bundle_id') || '').trim();
+    if (bundleId) state.bundleFilter = bundleId;
+
+    const q = (qs.get('q') || qs.get('callsign') || '').trim();
+    if (q) {
+      state.q = q;
+      const input = $('#search-input');
+      if (input) input.value = q;
+    }
+
+    const fromRaw = (qs.get('from') || '').trim();
+    const toRaw = (qs.get('to') || '').trim();
+    const fromMs = fromRaw ? Date.parse(fromRaw) : NaN;
+    const toMs = toRaw ? Date.parse(toRaw) : NaN;
+    if (Number.isFinite(fromMs)) {
+      state.fromIso = new Date(fromMs).toISOString();
+      if (Number.isFinite(toMs) && toMs > fromMs) {
+        state.toIso = new Date(toMs).toISOString();
+      }
+      const ageMins = Math.max(1, (Date.now() - fromMs) / 60000);
+      const fit = RANGES.find(r => r.mins >= ageMins) || RANGES[RANGES.length - 1];
+      state.rangeKey = fit.key;
+      state.brush = [fromMs, Number.isFinite(toMs) && toMs > fromMs ? toMs : Date.now()];
+    }
+  }
+
   // ── Bootstrap ──────────────────────────────────────────────────────────
+  applyUrlParams();
   renderControls();
   initEvents();
   Promise.all([loadFleet(true), loadSightings()]).then(() => {
+    if (state.mode === 1) loadHeatmap(state.heatmapBand);
     connectSse();
   });
   setInterval(() => {

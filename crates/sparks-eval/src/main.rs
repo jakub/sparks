@@ -58,8 +58,8 @@ struct Args {
     /// Defaults per provider when omitted.
     #[arg(long)]
     agent_model: Option<String>,
-    /// Falls back to ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY for the chosen provider.
-    #[arg(long)]
+    /// Prefer SPARKS_AGENT_API_KEY (or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY) over passing secrets on the command line.
+    #[arg(long, env = "SPARKS_AGENT_API_KEY", hide_env_values = true)]
     agent_api_key: Option<String>,
     /// Override the provider endpoint, e.g. an OpenAI-compatible Ollama/vLLM/LiteLLM URL.
     #[arg(long)]
