@@ -16,8 +16,10 @@ use uuid::Uuid;
 
 use crate::mcp;
 use crate::state::AppState;
-use crate::storage::{AdsbTrackPoint, StorageError, TakeQuery, validate_blob_key};
-use crate::views::{ObservationView, observation_view};
+use crate::storage::{AdsbTrackPoint, SightingQuery, StorageError, TakeQuery, validate_blob_key};
+use crate::views::{
+    ObservationView, UNTRUSTED_NOTICE, observation_view, sighting_detail_view, sighting_view,
+};
 
 #[derive(Debug)]
 pub struct ApiError(StatusCode, String);
@@ -102,12 +104,76 @@ pub struct TakeParams {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct SightingParams {
+    pub kind: Option<String>,
+    pub band: Option<String>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub since_minutes: Option<i64>,
+    pub reflex_bundle_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn sighting_query(p: SightingParams) -> ApiResult<SightingQuery> {
+    let bundle = p
+        .reflex_bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Uuid::parse_str(s).map_err(|_| bad_request("reflex_bundle_id must be a UUID")))
+        .transpose()?;
+    let raw_from = non_empty(p.from);
+    let raw_to = non_empty(p.to);
+    let (from, to) = if bundle.is_some() && raw_from.is_none() && raw_to.is_none() {
+        (None, None)
+    } else if raw_to.is_none() {
+        let f = match parse_time(raw_from.as_deref(), "from")? {
+            Some(t) => t,
+            None => {
+                Utc::now()
+                    - Duration::minutes(p.since_minutes.unwrap_or(1_440).clamp(1, 60 * 24 * 90))
+            }
+        };
+        (Some(f), None)
+    } else {
+        let default = Duration::minutes(p.since_minutes.unwrap_or(1_440).clamp(1, 60 * 24 * 90));
+        let (f, t) = window(
+            raw_from.as_deref(),
+            raw_to.as_deref(),
+            default,
+            Duration::days(90),
+        )?;
+        (Some(f), Some(t))
+    };
+    let q = SightingQuery {
+        kind: non_empty(p.kind),
+        band: non_empty(p.band),
+        status: non_empty(p.status),
+        q: non_empty(p.q),
+        from,
+        to,
+        reflex_bundle_id: bundle,
+        limit: Some(p.limit.unwrap_or(100).clamp(1, 500)),
+    };
+    q.validate()?;
+    Ok(q)
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/heatmap", get(heatmap))
         .route("/api/v1/take", get(take))
+        .route("/api/v1/sightings", get(sightings))
+        .route("/api/v1/sightings/{id}", get(sighting_detail))
         .route("/api/v1/adsb/tracks", get(adsb_tracks))
         .route("/api/v1/directory", get(directory))
         .route("/api/v1/artifacts/{*key}", get(artifact))
@@ -208,6 +274,43 @@ async fn take(
     Ok(Json(
         json!({ "observations": observation_views(&state, &q).await? }),
     ))
+}
+
+async fn sightings(
+    State(state): State<AppState>,
+    Query(p): Query<SightingParams>,
+) -> ApiResult<Json<Value>> {
+    let q = sighting_query(p)?;
+    let now = Utc::now();
+    let rows: Vec<_> = state
+        .storage
+        .query_sightings(&q)
+        .await?
+        .into_iter()
+        .map(|r| sighting_view(r, now))
+        .collect();
+    Ok(Json(json!({
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "count": rows.len(),
+        "filters": q,
+        "sightings": rows,
+    })))
+}
+
+async fn sighting_detail(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    let id = Uuid::parse_str(id.trim()).map_err(|_| bad_request("sighting id must be a UUID"))?;
+    let detail = state
+        .storage
+        .get_sighting_detail(id)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("sighting {id} not found")))?;
+    Ok(Json(json!({
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "sighting": sighting_detail_view(detail, Utc::now(), ""),
+    })))
 }
 
 #[derive(Debug, Serialize)]
@@ -525,6 +628,54 @@ mod tests {
         .unwrap();
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(state.storage.blobs().root());
+    }
+
+    #[test]
+    fn sighting_params_validate() {
+        let q = sighting_query(SightingParams {
+            kind: Some("conversation".into()),
+            status: Some("active".into()),
+            since_minutes: Some(30),
+            limit: Some(9_999),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(q.limit, Some(500));
+        let f = q.from.unwrap();
+        assert!(q.to.is_none());
+        assert!((Utc::now() - f).num_minutes().abs_diff(30) <= 1);
+        let b = sparks_proto::new_uuid_v7();
+        let q = sighting_query(SightingParams {
+            reflex_bundle_id: Some(b.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(q.from.is_none() && q.to.is_none());
+        for bad in [
+            SightingParams {
+                kind: Some("voice".into()),
+                ..Default::default()
+            },
+            SightingParams {
+                status: Some("stale".into()),
+                ..Default::default()
+            },
+            SightingParams {
+                reflex_bundle_id: Some("nope".into()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(sighting_query(bad).unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn sighting_detail_rejects_invalid_uuid() {
+        let state = test_state(None);
+        let err = sighting_detail(State(state), AxPath("not-a-uuid".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
     }
 
     #[test]

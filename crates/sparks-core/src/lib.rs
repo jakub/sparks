@@ -5,6 +5,7 @@ pub mod ingest;
 pub mod mcp;
 pub mod orbit;
 pub mod scheduler;
+pub mod sightings;
 pub mod spectrogram;
 pub mod state;
 pub mod storage;

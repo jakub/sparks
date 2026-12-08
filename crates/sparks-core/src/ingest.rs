@@ -47,6 +47,21 @@ fn band_or_infer(band: &str, freq_hz: u64) -> String {
     })
 }
 
+pub fn device_hint(decoded: Option<&Value>) -> String {
+    let Some(Value::Object(m)) = decoded else {
+        return String::new();
+    };
+    ["model", "id", "channel"]
+        .iter()
+        .filter_map(|k| m.get(*k))
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 fn item_event_id(item: &pb::TelemetryItem) -> String {
     use pb::telemetry_item::Item;
     match &item.item {
@@ -196,6 +211,15 @@ impl Ingestor {
                 .add_bundle_members(bundle, &[(obs.ts, obs.id, "reflex_audio")])
                 .await?;
         }
+        self.state
+            .storage
+            .record_voice_sighting(
+                &obs.to_row(),
+                clip.end_unix_ms.saturating_sub(clip.start_unix_ms).max(0),
+                &mode,
+                &clip.label,
+            )
+            .await?;
         if let Some(text) = transcript.as_ref().and_then(|t| t.text.as_deref()) {
             if let Err(err) = self
                 .state
@@ -247,7 +271,9 @@ impl Ingestor {
         event_uuid(&frame.event_id)?;
         let point = AdsbTrackPoint::from_pb(&frame)
             .ok_or_else(|| IngestError::Invalid("malformed ADS-B frame".into()))?;
-        self.state.storage.insert_adsb_point(&point).await?;
+        if self.state.storage.insert_adsb_point(&point).await? {
+            self.state.storage.record_flight_sighting(&point).await?;
+        }
         let events = self.state.orbit().ingest(point.clone());
         for event in events {
             match event {
@@ -313,15 +339,27 @@ impl Ingestor {
             .storage
             .add_bundle_members(bundle, &members)
             .await?;
-        tracing::info!(icao = %a.icao_hex, turns = a.turns, bbox_km = a.bbox_km, %bundle, "ADS-B orbit anomaly");
-
-        self.reflex_capture("airband", bundle, a.detected_at).await;
         let mut summary = payload;
         if let Value::Object(m) = &mut summary {
             m.remove("callsign");
             m.remove("linked_observation_ids");
             m.insert("linked_observations".into(), json!(recent.len()));
         }
+        let recent_ids: Vec<Uuid> = recent.iter().map(|o| o.id).collect();
+        self.state
+            .storage
+            .record_episode_sighting(
+                bundle,
+                &obs.to_row(),
+                &a.icao_hex,
+                a.callsign.as_deref(),
+                summary.clone(),
+                &recent_ids,
+            )
+            .await?;
+        tracing::info!(icao = %a.icao_hex, turns = a.turns, bbox_km = a.bbox_km, %bundle, "ADS-B orbit anomaly");
+
+        self.reflex_capture("airband", bundle, a.detected_at).await;
         let ctx = TriggerContext {
             event: "adsb_orbit",
             observation_id: Some(obs.id),
@@ -368,6 +406,10 @@ impl Ingestor {
         if let Value::Object(m) = &mut payload {
             m.remove("callsign");
         }
+        self.state
+            .storage
+            .record_flight_anomaly(&e.icao_hex, &obs.to_row(), &payload)
+            .await?;
         let ctx = TriggerContext {
             event: "emergency_squawk",
             observation_id: Some(obs.id),
@@ -438,6 +480,7 @@ impl Ingestor {
         }
         let decoded = opt_str(&p.payload_json)
             .map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw)));
+        let hint = device_hint(decoded.as_ref());
         let mut obs = NewObservation::new(id, ms_to_datetime(p.ts_unix_ms), kind);
         obs.band = band_or_infer(&p.band, p.freq_hz);
         obs.freq_hz = Some(p.freq_hz as i64);
@@ -453,6 +496,10 @@ impl Ingestor {
         });
         obs.untrusted_rf_text = opt_str(&p.untrusted_text);
         self.state.storage.insert_observation(&obs).await?;
+        self.state
+            .storage
+            .record_telemetry_sighting(&obs.to_row(), &p.decoder, &hint)
+            .await?;
         Ok(())
     }
 

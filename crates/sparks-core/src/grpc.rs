@@ -277,6 +277,13 @@ impl NodeControl for NodeControlService {
                     .add_bundle_members(b, &[(obs.ts, obs.id, "reflex_capture")])
                     .await?;
             }
+            self.state
+                .storage
+                .record_triage_sighting_iq(
+                    &obs.to_row(),
+                    metadata.get("features").unwrap_or(&Value::Null),
+                )
+                .await?;
             Ok::<_, crate::storage::StorageError>(())
         };
         db.await.map_err(status_from_storage)?;

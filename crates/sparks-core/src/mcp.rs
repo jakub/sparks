@@ -17,9 +17,12 @@ use crate::scheduler::{
 use crate::spectrogram;
 use crate::state::{AppState, watch_to_record};
 use crate::storage::{
-    DirectoryProfileInput, EmitterRef, JudgmentInput, StorageError, TakeQuery, TriggerRecord,
+    DirectoryProfileInput, EmitterRef, JudgmentInput, SightingQuery, StorageError, TakeQuery,
+    TriggerRecord,
 };
-use crate::views::{UNTRUSTED_NOTICE, dashboard_url, observation_view, rfc3339};
+use crate::views::{
+    UNTRUSTED_NOTICE, dashboard_url, observation_view, rfc3339, sighting_detail_view, sighting_view,
+};
 
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 const SUPPORTED_VERSIONS: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
@@ -273,7 +276,9 @@ pub fn tool_definitions() -> Vec<Value> {
             "Query full take",
             "Search the full-take archive by band, time window, frequency range, full-text transcript search (q), kind \
              (voice, adsb_anomaly, capture, packet, gap), callsign or reflex_bundle_id. Trusted metadata and evidence URLs are returned \
-             separately from untrusted_rf_content envelopes, which hold attacker-controllable over-the-air text.",
+             separately from untrusted_rf_content envelopes, which hold attacker-controllable over-the-air text. view=sightings returns \
+             growing stateful sessions instead (kind: flight, conversation, telemetry, triage, episode; status: active|closed); \
+             sighting_id returns one sighting with its member observations, track points and child sightings.",
             true,
             false,
             json!({
@@ -289,7 +294,19 @@ pub fn tool_definitions() -> Vec<Value> {
                     "reflex_bundle_id": { "type": "string", "format": "uuid" },
                     "freq_min_hz": { "type": "integer" },
                     "freq_max_hz": { "type": "integer" },
-                    "limit": { "type": "integer", "default": 50, "maximum": MAX_TAKE_LIMIT }
+                    "limit": { "type": "integer", "default": 50, "maximum": MAX_TAKE_LIMIT },
+                    "view": {
+                        "type": "string",
+                        "enum": ["raw", "sightings"],
+                        "default": "raw",
+                        "description": "raw returns atomic observations; sightings returns growing stateful sessions (flights, conversations, telemetry, triage, episodes)"
+                    },
+                    "status": { "type": "string", "enum": ["active", "closed"], "description": "view=sightings only: effective status filter" },
+                    "sighting_id": {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "fetch full polymorphic detail for one sighting (track points, conversation turns, child sightings, captures)"
+                    }
                 }
             }),
         ),
@@ -1050,6 +1067,21 @@ async fn capture(state: &AppState, args: &Value) -> ToolResult {
             base64::engine::general_purpose::STANDARD.encode(png),
             "image/png",
         ));
+        let features_val = serde_json::to_value(&features).unwrap_or(Value::Null);
+        let sighting_id = state
+            .storage
+            .record_triage_sighting_coarse(
+                capture_id,
+                now,
+                &band,
+                freq as i64,
+                receiver_id.as_deref(),
+                None,
+                bundle,
+                &features_val,
+            )
+            .await?;
+        out["triage"]["sighting_id"] = json!(sighting_id);
     }
     Ok(ToolOutput {
         structured: out,
@@ -1089,7 +1121,73 @@ pub fn take_query_from_args(args: &Value) -> Result<TakeQuery, ToolError> {
     })
 }
 
+pub fn sighting_query_from_args(args: &Value) -> Result<SightingQuery, ToolError> {
+    let bundle = args_uuid(args, "reflex_bundle_id")?;
+    let to = args_time(args, "to")?;
+    let from = match args_time(args, "from")? {
+        Some(f) => Some(f),
+        None if bundle.is_some() => None,
+        None => {
+            let minutes = args_i64(args, "since_minutes")
+                .unwrap_or(1_440)
+                .clamp(1, 60 * 24 * 90);
+            Some(to.unwrap_or_else(Utc::now) - Duration::minutes(minutes))
+        }
+    };
+    let q = SightingQuery {
+        kind: args_str(args, "kind").map(String::from),
+        band: args_str(args, "band").map(String::from),
+        status: args_str(args, "status").map(String::from),
+        q: args_str(args, "q").map(String::from),
+        from,
+        to,
+        reflex_bundle_id: bundle,
+        limit: Some(
+            args_i64(args, "limit")
+                .unwrap_or(50)
+                .clamp(1, MAX_TAKE_LIMIT),
+        ),
+    };
+    q.validate()?;
+    Ok(q)
+}
+
+async fn query_sightings(state: &AppState, args: &Value) -> ToolResult {
+    let now = Utc::now();
+    if let Some(id) = args_uuid(args, "sighting_id")? {
+        let detail = state
+            .storage
+            .get_sighting_detail(id)
+            .await?
+            .ok_or_else(|| invalid(format!("not found: sighting {id}")))?;
+        return Ok(ToolOutput::json(json!({
+            "untrusted_notice": UNTRUSTED_NOTICE,
+            "sighting": sighting_detail_view(detail, now, &state.config.public_url),
+        })));
+    }
+    let q = sighting_query_from_args(args)?;
+    let sightings: Vec<_> = state
+        .storage
+        .query_sightings(&q)
+        .await?
+        .into_iter()
+        .map(|r| sighting_view(r, now))
+        .collect();
+    Ok(ToolOutput::json(json!({
+        "view": "sightings",
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "count": sightings.len(),
+        "filters": q,
+        "sightings": sightings,
+    })))
+}
+
 async fn query_take(state: &AppState, args: &Value) -> ToolResult {
+    match args_str(args, "view") {
+        None | Some("raw") if args_str(args, "sighting_id").is_none() => {}
+        None | Some("raw") | Some("sightings") => return query_sightings(state, args).await,
+        Some(other) => return Err(invalid(format!("view '{other}' must be raw | sightings"))),
+    }
     let q = take_query_from_args(args)?;
     let rows = state.storage.query_take(&q).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
@@ -1665,6 +1763,46 @@ pub(crate) mod tests {
         assert!(check_routing_headers(&h, &req).is_err());
         h.insert("mcp-method", HeaderValue::from_static("tools/list"));
         assert!(check_routing_headers(&h, &req).is_err());
+    }
+
+    #[tokio::test]
+    async fn query_take_sightings_view_validates_arguments() {
+        let state = test_state(None);
+        for args in [
+            json!({"view": "bogus"}),
+            json!({"view": "sightings", "kind": "voice"}),
+            json!({"view": "sightings", "status": "stale"}),
+            json!({"sighting_id": "not-a-uuid"}),
+        ] {
+            let resp = handle_rpc(
+                &state,
+                rpc(
+                    "tools/call",
+                    json!({"name": "query_take", "arguments": args}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], true, "{args}");
+        }
+        let q = sighting_query_from_args(
+            &json!({"view": "sightings", "kind": "flight", "status": "active", "limit": 9999}),
+        )
+        .unwrap();
+        assert_eq!(q.limit, Some(MAX_TAKE_LIMIT));
+        assert!(q.from.is_some());
+        let schema = tool_definitions()
+            .into_iter()
+            .find(|t| t["name"] == "query_take")
+            .unwrap();
+        assert_eq!(
+            schema["inputSchema"]["properties"]["view"]["default"],
+            "raw"
+        );
+        assert_eq!(
+            schema["inputSchema"]["properties"]["sighting_id"]["format"],
+            "uuid"
+        );
     }
 
     #[test]

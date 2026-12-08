@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Datelike, Days, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sparks_proto::pb;
+use sparks_proto::{UntrustedRfContent, pb};
 use sqlx::postgres::PgPool;
 use sqlx::{FromRow, Postgres, QueryBuilder};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+
+use crate::sightings;
+use crate::views::split_untrusted;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -259,6 +262,29 @@ impl NewObservation {
             evidence_keys: BTreeMap::new(),
             policy_class: "standard".into(),
             retain_until: None,
+        }
+    }
+
+    pub fn to_row(&self) -> ObservationRow {
+        ObservationRow {
+            ts: self.ts,
+            id: self.id,
+            kind: self.kind.clone(),
+            band: self.band.clone(),
+            freq_hz: self.freq_hz,
+            bw_hz: self.bw_hz,
+            snr_db: self.snr_db,
+            gain_db: self.gain_db,
+            adc_clip_pct: self.adc_clip_pct,
+            receiver_id: self.receiver_id.clone(),
+            site_tag: self.site_tag.clone(),
+            watch_id: self.watch_id,
+            reflex_bundle_id: self.reflex_bundle_id,
+            payload: self.payload.clone(),
+            untrusted_rf_text: self.untrusted_rf_text.clone(),
+            evidence_keys: serde_json::to_value(&self.evidence_keys).unwrap_or_default(),
+            policy_class: self.policy_class.clone(),
+            retain_until: self.retain_until,
         }
     }
 }
@@ -1267,6 +1293,854 @@ impl Storage {
     }
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct SightingRow {
+    pub id: Uuid,
+    pub kind: String,
+    pub session_key: String,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub band: String,
+    pub freq_hz: Option<i64>,
+    pub site_tag: Option<String>,
+    pub receiver_id: Option<String>,
+    pub reflex_bundle_id: Option<Uuid>,
+    pub title: String,
+    pub item_count: i32,
+    pub summary: Value,
+    pub untrusted_rf_payload: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SightingQuery {
+    pub kind: Option<String>,
+    pub band: Option<String>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub reflex_bundle_id: Option<Uuid>,
+    pub limit: Option<i64>,
+}
+
+impl SightingQuery {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(kind) = self.kind.as_deref().filter(|k| !k.is_empty())
+            && !sightings::KINDS.contains(&kind)
+        {
+            return Err(StorageError::Invalid(format!(
+                "sighting kind must be one of {:?}",
+                sightings::KINDS
+            )));
+        }
+        if let Some(status) = self.status.as_deref().filter(|s| !s.is_empty())
+            && !sightings::STATUSES.contains(&status)
+        {
+            return Err(StorageError::Invalid(
+                "sighting status must be active | closed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SightingDetail {
+    pub sighting: SightingRow,
+    pub observations: Vec<ObservationRow>,
+    pub track_points: Vec<AdsbTrackPoint>,
+    pub child_sightings: Vec<SightingRow>,
+    pub judgments: Vec<JudgmentView>,
+}
+
+const SIGHTING_BASE_COLUMNS: &str = "id, kind, session_key, started_at, last_seen_at, band, freq_hz, site_tag, \
+     receiver_id, reflex_bundle_id, title, item_count, summary, untrusted_rf_payload, created_at, updated_at";
+
+fn effective_status_sql(alias: &str) -> String {
+    let secs = |kind: &str| sightings::gap_for(kind).num_seconds();
+    format!(
+        "(CASE WHEN {a}status = 'active' \
+         AND {a}last_seen_at >= now() - make_interval(secs => CASE {a}kind \
+             WHEN 'flight' THEN {f} WHEN 'conversation' THEN {c} WHEN 'telemetry' THEN {t} \
+             WHEN 'triage' THEN {tr} ELSE {e} END) \
+         AND ({a}kind <> 'telemetry' OR ({a}last_seen_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date) \
+         THEN 'active' ELSE 'closed' END)",
+        a = alias,
+        f = secs("flight"),
+        c = secs("conversation"),
+        t = secs("telemetry"),
+        tr = secs("triage"),
+        e = secs("episode"),
+    )
+}
+
+fn sighting_select(alias: &str) -> String {
+    let cols = SIGHTING_BASE_COLUMNS
+        .split(", ")
+        .map(|c| format!("{alias}{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{cols}, {} AS status", effective_status_sql(alias))
+}
+
+struct Grow<'a> {
+    kind: &'static str,
+    session_key: String,
+    ts: DateTime<Utc>,
+    force_stitch: bool,
+    band: &'a str,
+    freq_hz: Option<i64>,
+    site_tag: Option<&'a str>,
+    receiver_id: Option<&'a str>,
+    reflex_bundle_id: Option<Uuid>,
+    member: Option<(DateTime<Utc>, Uuid, &'a str)>,
+    skip_known_member: bool,
+    count_without_member: bool,
+    untrusted: Vec<UntrustedRfContent>,
+}
+
+#[derive(FromRow)]
+struct GrowTarget {
+    id: Uuid,
+    started_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+    band: String,
+    freq_hz: Option<i64>,
+    summary: Value,
+    untrusted_rf_payload: Value,
+}
+
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl Storage {
+    async fn grow_sighting(
+        &self,
+        g: Grow<'_>,
+        merge: impl FnOnce(&Value) -> Value,
+    ) -> Result<Uuid> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("sighting|{}|{}", g.kind, g.session_key))
+            .execute(&mut *tx)
+            .await?;
+        if let (true, Some((_, obs_id, _))) = (g.skip_known_member, g.member) {
+            let known: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT m.sighting_id FROM sighting_members m JOIN sightings s ON s.id = m.sighting_id \
+                 WHERE m.observation_id = $1 AND s.kind = $2 LIMIT 1",
+            )
+            .bind(obs_id)
+            .bind(g.kind)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id,)) = known {
+                tx.commit().await?;
+                return Ok(id);
+            }
+        }
+        let current: Option<GrowTarget> = if g.force_stitch {
+            sqlx::query_as(
+                "SELECT id, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
+                 WHERE kind = $1 AND session_key = $2 \
+                 ORDER BY last_seen_at DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(g.kind)
+            .bind(&g.session_key)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, started_at, last_seen_at, band, freq_hz, summary, untrusted_rf_payload FROM sightings \
+                 WHERE kind = $1 AND session_key = $2 AND status = 'active' \
+                 ORDER BY last_seen_at DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(g.kind)
+            .bind(&g.session_key)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        let (target, insert_status) = match current {
+            Some(c)
+                if g.force_stitch
+                    || sightings::should_stitch(g.kind, c.started_at, c.last_seen_at, g.ts) =>
+            {
+                (Some(c), "active")
+            }
+            Some(stale) if g.ts > stale.last_seen_at => {
+                sqlx::query(
+                    "UPDATE sightings SET status = 'closed', updated_at = now() WHERE id = $1",
+                )
+                .bind(stale.id)
+                .execute(&mut *tx)
+                .await?;
+                (None, "active")
+            }
+            Some(_) => (None, "closed"),
+            None => (None, "active"),
+        };
+        let empty_payload = Value::Array(Vec::new());
+        let empty_summary = Value::Object(Default::default());
+        let (prev_summary, prev_payload) = target
+            .as_ref()
+            .map(|t| (&t.summary, &t.untrusted_rf_payload))
+            .unwrap_or((&empty_summary, &empty_payload));
+        let summary = merge(prev_summary);
+        let (payload, rf_text) =
+            sightings::append_untrusted(prev_payload, g.untrusted, sightings::UNTRUSTED_CAP);
+        let band = match (g.band.trim(), &target) {
+            ("", Some(t)) => t.band.clone(),
+            (b, _) => b.to_string(),
+        };
+        let freq_hz = g.freq_hz.or(target.as_ref().and_then(|t| t.freq_hz));
+        let title = sightings::title_for(g.kind, &summary, &band, freq_hz);
+        let site_tag = non_empty(g.site_tag);
+        let receiver_id = non_empty(g.receiver_id);
+
+        let id = match &target {
+            Some(t) => {
+                let new_member = match g.member {
+                    Some((_, obs_id, _)) => {
+                        let (exists,): (bool,) = sqlx::query_as(
+                            "SELECT EXISTS (SELECT 1 FROM sighting_members WHERE sighting_id = $1 AND observation_id = $2)",
+                        )
+                        .bind(t.id)
+                        .bind(obs_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        !exists
+                    }
+                    None => g.count_without_member,
+                };
+                let untrusted_changed = payload != t.untrusted_rf_payload;
+                if untrusted_changed {
+                    sqlx::query(
+                        "UPDATE sightings SET status = 'active', last_seen_at = GREATEST(last_seen_at, $2), \
+                         started_at = LEAST(started_at, $2), band = $3, freq_hz = $4, \
+                         site_tag = COALESCE($5, site_tag), receiver_id = COALESCE($6, receiver_id), \
+                         reflex_bundle_id = COALESCE(reflex_bundle_id, $7), title = $8, \
+                         item_count = item_count + $9, summary = $10, untrusted_rf_payload = $11, \
+                         untrusted_rf_text = $12, updated_at = now() WHERE id = $1",
+                    )
+                    .bind(t.id)
+                    .bind(g.ts)
+                    .bind(&band)
+                    .bind(freq_hz)
+                    .bind(site_tag)
+                    .bind(receiver_id)
+                    .bind(g.reflex_bundle_id)
+                    .bind(&title)
+                    .bind(i32::from(new_member))
+                    .bind(&summary)
+                    .bind(&payload)
+                    .bind(&rf_text)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE sightings SET status = 'active', last_seen_at = GREATEST(last_seen_at, $2), \
+                         started_at = LEAST(started_at, $2), band = $3, freq_hz = $4, \
+                         site_tag = COALESCE($5, site_tag), receiver_id = COALESCE($6, receiver_id), \
+                         reflex_bundle_id = COALESCE(reflex_bundle_id, $7), title = $8, \
+                         item_count = item_count + $9, summary = $10, updated_at = now() WHERE id = $1",
+                    )
+                    .bind(t.id)
+                    .bind(g.ts)
+                    .bind(&band)
+                    .bind(freq_hz)
+                    .bind(site_tag)
+                    .bind(receiver_id)
+                    .bind(g.reflex_bundle_id)
+                    .bind(&title)
+                    .bind(i32::from(new_member))
+                    .bind(&summary)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                t.id
+            }
+            None => {
+                let id = sparks_proto::new_uuid_v7();
+                let count = i32::from(g.member.is_some() || g.count_without_member);
+                sqlx::query(
+                    "INSERT INTO sightings (id, kind, session_key, status, started_at, last_seen_at, band, \
+                     freq_hz, site_tag, receiver_id, reflex_bundle_id, title, item_count, summary, \
+                     untrusted_rf_payload, untrusted_rf_text) \
+                     VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                )
+                .bind(id)
+                .bind(g.kind)
+                .bind(&g.session_key)
+                .bind(insert_status)
+                .bind(g.ts)
+                .bind(&band)
+                .bind(freq_hz)
+                .bind(site_tag)
+                .bind(receiver_id)
+                .bind(g.reflex_bundle_id)
+                .bind(&title)
+                .bind(count)
+                .bind(&summary)
+                .bind(&payload)
+                .bind(&rf_text)
+                .execute(&mut *tx)
+                .await?;
+                id
+            }
+        };
+        if let Some((ts, obs_id, role)) = g.member {
+            sqlx::query(
+                "INSERT INTO sighting_members (sighting_id, observation_ts, observation_id, role) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(ts)
+            .bind(obs_id)
+            .bind(role)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn link_sightings(&self, parent: Uuid, child: Uuid, relation: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO sighting_links (parent_id, child_id, relation) VALUES ($1, $2, $3) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(parent)
+        .bind(child)
+        .bind(relation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn episode_for_bundle(&self, bundle_id: Uuid) -> Result<Option<Uuid>> {
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM sightings WHERE kind = 'episode' AND reflex_bundle_id = $1 \
+             ORDER BY last_seen_at DESC LIMIT 1",
+        )
+        .bind(bundle_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id,)| id))
+    }
+
+    async fn refresh_episode_counts(&self, episode_id: Uuid) -> Result<()> {
+        sqlx::query(
+            "UPDATE sightings s SET summary = s.summary || jsonb_build_object( \
+                 'linked_flights', (SELECT count(*) FROM sighting_links l JOIN sightings c ON c.id = l.child_id \
+                     WHERE l.parent_id = s.id AND c.kind = 'flight'), \
+                 'linked_conversations', (SELECT count(*) FROM sighting_links l JOIN sightings c ON c.id = l.child_id \
+                     WHERE l.parent_id = s.id AND c.kind = 'conversation'), \
+                 'linked_captures', (SELECT count(*) FROM sighting_links l JOIN sightings c ON c.id = l.child_id \
+                     WHERE l.parent_id = s.id AND c.kind = 'triage'), \
+                 'member_observations', (SELECT count(*) FROM sighting_members m WHERE m.sighting_id = s.id)), \
+             item_count = (SELECT count(*) FROM sighting_members m WHERE m.sighting_id = s.id), \
+             updated_at = now() WHERE s.id = $1",
+        )
+        .bind(episode_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn link_triage_to_episode(&self, bundle_id: Uuid, triage_id: Uuid) -> Result<()> {
+        if let Some(episode) = self.episode_for_bundle(bundle_id).await? {
+            self.link_sightings(episode, triage_id, "capture").await?;
+            self.refresh_episode_counts(episode).await?;
+        }
+        Ok(())
+    }
+
+    async fn latest_flight_sighting(
+        &self,
+        site_tag: Option<&str>,
+        icao_hex: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<Uuid>> {
+        let min_seen = at - chrono::Duration::minutes(15);
+        let max_seen = at + chrono::Duration::minutes(15);
+        let by_key: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM sightings WHERE kind = 'flight' AND session_key = $1 \
+             AND last_seen_at BETWEEN $2 AND $3 \
+             ORDER BY last_seen_at DESC LIMIT 1",
+        )
+        .bind(sightings::flight_session_key(site_tag, icao_hex))
+        .bind(min_seen)
+        .bind(max_seen)
+        .fetch_optional(&self.pool)
+        .await?;
+        if by_key.is_some() || non_empty(site_tag).is_some() {
+            return Ok(by_key.map(|(id,)| id));
+        }
+        let fallback: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM sightings WHERE kind = 'flight' AND summary->>'icao_hex' = $1 \
+             AND last_seen_at BETWEEN $2 AND $3 \
+             ORDER BY last_seen_at DESC LIMIT 1",
+        )
+        .bind(sightings::normalize_icao(icao_hex))
+        .bind(min_seen)
+        .bind(max_seen)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(fallback.map(|(id,)| id))
+    }
+
+    async fn badge_flight(
+        &self,
+        flight_id: Uuid,
+        badge: Value,
+        member: Option<(DateTime<Utc>, Uuid)>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let (summary,): (Value,) =
+            sqlx::query_as("SELECT summary FROM sightings WHERE id = $1 FOR UPDATE")
+                .bind(flight_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        sqlx::query("UPDATE sightings SET summary = $2, updated_at = now() WHERE id = $1")
+            .bind(flight_id)
+            .bind(sightings::add_flight_anomaly(&summary, badge))
+            .execute(&mut *tx)
+            .await?;
+        if let Some((ts, obs_id)) = member {
+            sqlx::query(
+                "INSERT INTO sighting_members (sighting_id, observation_ts, observation_id, role) \
+                 VALUES ($1, $2, $3, 'anomaly') ON CONFLICT DO NOTHING",
+            )
+            .bind(flight_id)
+            .bind(ts)
+            .bind(obs_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn record_flight_sighting(&self, point: &AdsbTrackPoint) -> Result<Uuid> {
+        let site = non_empty(Some(&point.site_tag));
+        self.grow_sighting(
+            Grow {
+                kind: "flight",
+                session_key: sightings::flight_session_key(site, &point.icao_hex),
+                ts: point.ts,
+                force_stitch: false,
+                band: "adsb",
+                freq_hz: Some(1_090_000_000),
+                site_tag: site,
+                receiver_id: Some(&point.receiver_id),
+                reflex_bundle_id: None,
+                member: None,
+                skip_known_member: false,
+                count_without_member: true,
+                untrusted: point
+                    .callsign
+                    .iter()
+                    .map(|c| UntrustedRfContent::new("adsb_callsign", c.clone()))
+                    .collect(),
+            },
+            |prev| sightings::merge_flight_summary(prev, point),
+        )
+        .await
+    }
+
+    pub async fn record_voice_sighting(
+        &self,
+        obs: &ObservationRow,
+        duration_ms: i64,
+        mode: &str,
+        label: &str,
+    ) -> Result<Uuid> {
+        let freq = obs.freq_hz.unwrap_or_default();
+        let mut untrusted = Vec::new();
+        if let Some(text) = non_empty(obs.untrusted_rf_text.as_deref()) {
+            untrusted.extend(
+                sightings::extract_transcript_callsigns(text)
+                    .into_iter()
+                    .map(|c| UntrustedRfContent::new("transcript_callsign_mention", c)),
+            );
+            untrusted.push(UntrustedRfContent::new("voice_transcript", text));
+        }
+        let id = self
+            .grow_sighting(
+                Grow {
+                    kind: "conversation",
+                    session_key: sightings::conversation_session_key(
+                        obs.site_tag.as_deref(),
+                        &obs.band,
+                        freq,
+                    ),
+                    ts: obs.ts,
+                    force_stitch: false,
+                    band: &obs.band,
+                    freq_hz: Some(sightings::snap_freq_hz(freq)),
+                    site_tag: obs.site_tag.as_deref(),
+                    receiver_id: obs.receiver_id.as_deref(),
+                    reflex_bundle_id: obs.reflex_bundle_id,
+                    member: Some((obs.ts, obs.id, "turn")),
+                    skip_known_member: true,
+                    count_without_member: false,
+                    untrusted,
+                },
+                |prev| sightings::merge_conversation_summary(prev, obs, duration_ms, mode, label),
+            )
+            .await?;
+        if let Some(bundle) = obs.reflex_bundle_id
+            && let Some(episode) = self.episode_for_bundle(bundle).await?
+        {
+            self.link_sightings(episode, id, "radio_context").await?;
+            self.refresh_episode_counts(episode).await?;
+        }
+        Ok(id)
+    }
+
+    pub async fn record_telemetry_sighting(
+        &self,
+        obs: &ObservationRow,
+        decoder: &str,
+        device_hint: &str,
+    ) -> Result<Uuid> {
+        let freq = obs.freq_hz.unwrap_or_default();
+        let (_, untrusted) =
+            split_untrusted(&obs.kind, &obs.payload, obs.untrusted_rf_text.as_deref());
+        self.grow_sighting(
+            Grow {
+                kind: "telemetry",
+                session_key: sightings::telemetry_session_key(
+                    obs.site_tag.as_deref(),
+                    &obs.kind,
+                    freq,
+                    decoder,
+                    device_hint,
+                ),
+                ts: obs.ts,
+                force_stitch: false,
+                band: &obs.band,
+                freq_hz: obs.freq_hz,
+                site_tag: obs.site_tag.as_deref(),
+                receiver_id: obs.receiver_id.as_deref(),
+                reflex_bundle_id: obs.reflex_bundle_id,
+                member: Some((obs.ts, obs.id, "packet")),
+                skip_known_member: true,
+                count_without_member: false,
+                untrusted,
+            },
+            |prev| sightings::merge_telemetry_summary(prev, &obs.kind, decoder, obs.snr_db),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_triage_sighting_coarse(
+        &self,
+        capture_id: Uuid,
+        ts: DateTime<Utc>,
+        band: &str,
+        freq_hz: i64,
+        receiver_id: Option<&str>,
+        site_tag: Option<&str>,
+        bundle: Option<Uuid>,
+        features: &Value,
+    ) -> Result<Uuid> {
+        let id = self
+            .grow_sighting(
+                Grow {
+                    kind: "triage",
+                    session_key: sightings::triage_session_key(capture_id),
+                    ts,
+                    force_stitch: true,
+                    band,
+                    freq_hz: Some(freq_hz),
+                    site_tag,
+                    receiver_id,
+                    reflex_bundle_id: bundle,
+                    member: None,
+                    skip_known_member: false,
+                    count_without_member: false,
+                    untrusted: Vec::new(),
+                },
+                |prev| {
+                    sightings::merge_triage_summary(
+                        prev,
+                        capture_id,
+                        sightings::TriageFeatures::Coarse(features),
+                    )
+                },
+            )
+            .await?;
+        if let Some(b) = bundle {
+            self.link_triage_to_episode(b, id).await?;
+        }
+        Ok(id)
+    }
+
+    pub async fn record_triage_sighting_iq(
+        &self,
+        obs: &ObservationRow,
+        features: &Value,
+    ) -> Result<Uuid> {
+        let id = self
+            .grow_sighting(
+                Grow {
+                    kind: "triage",
+                    session_key: sightings::triage_session_key(obs.id),
+                    ts: obs.ts,
+                    force_stitch: true,
+                    band: &obs.band,
+                    freq_hz: obs.freq_hz,
+                    site_tag: obs.site_tag.as_deref(),
+                    receiver_id: obs.receiver_id.as_deref(),
+                    reflex_bundle_id: obs.reflex_bundle_id,
+                    member: Some((obs.ts, obs.id, "capture")),
+                    skip_known_member: false,
+                    count_without_member: false,
+                    untrusted: Vec::new(),
+                },
+                |prev| {
+                    sightings::merge_triage_summary(
+                        prev,
+                        obs.id,
+                        sightings::TriageFeatures::Iq(features),
+                    )
+                },
+            )
+            .await?;
+        if let Some(b) = obs.reflex_bundle_id {
+            self.link_triage_to_episode(b, id).await?;
+        }
+        Ok(id)
+    }
+
+    pub async fn record_episode_sighting(
+        &self,
+        bundle_id: Uuid,
+        anomaly_obs: &ObservationRow,
+        icao_hex: &str,
+        callsign: Option<&str>,
+        summary: Value,
+        member_obs_ids: &[Uuid],
+    ) -> Result<Uuid> {
+        let id = self
+            .grow_sighting(
+                Grow {
+                    kind: "episode",
+                    session_key: sightings::episode_session_key(bundle_id),
+                    ts: anomaly_obs.ts,
+                    force_stitch: true,
+                    band: &anomaly_obs.band,
+                    freq_hz: anomaly_obs.freq_hz,
+                    site_tag: anomaly_obs.site_tag.as_deref(),
+                    receiver_id: anomaly_obs.receiver_id.as_deref(),
+                    reflex_bundle_id: Some(bundle_id),
+                    member: Some((anomaly_obs.ts, anomaly_obs.id, "trigger")),
+                    skip_known_member: false,
+                    count_without_member: false,
+                    untrusted: callsign
+                        .map(|c| UntrustedRfContent::new("adsb_callsign", c))
+                        .into_iter()
+                        .collect(),
+                },
+                |prev| sightings::merge_episode_summary(prev, &summary, icao_hex, bundle_id),
+            )
+            .await?;
+
+        if !member_obs_ids.is_empty() {
+            sqlx::query(
+                "INSERT INTO sighting_members (sighting_id, observation_ts, observation_id, role) \
+                 SELECT $1, o.ts, o.id, 'context' FROM observations o \
+                 WHERE o.id = ANY($2) AND o.ts BETWEEN $3 - interval '1 day' AND $3 + interval '1 day' \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(member_obs_ids)
+            .bind(anomaly_obs.ts)
+            .execute(&self.pool)
+            .await?;
+            let conversations: Vec<(Uuid,)> = sqlx::query_as(
+                "SELECT DISTINCT m.sighting_id FROM sighting_members m JOIN sightings s ON s.id = m.sighting_id \
+                 WHERE m.observation_id = ANY($1) AND s.kind = 'conversation'",
+            )
+            .bind(member_obs_ids)
+            .fetch_all(&self.pool)
+            .await?;
+            for (conv,) in conversations {
+                self.link_sightings(id, conv, "radio_context").await?;
+            }
+        }
+        if let Some(flight) = self
+            .latest_flight_sighting(anomaly_obs.site_tag.as_deref(), icao_hex, anomaly_obs.ts)
+            .await?
+        {
+            self.link_sightings(id, flight, "aircraft").await?;
+            self.badge_flight(
+                flight,
+                sightings::anomaly_badge(&summary, Some(bundle_id), anomaly_obs.ts),
+                Some((anomaly_obs.ts, anomaly_obs.id)),
+            )
+            .await?;
+        }
+        let captures: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM sightings WHERE kind = 'triage' AND reflex_bundle_id = $1",
+        )
+        .bind(bundle_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for (cap,) in captures {
+            self.link_sightings(id, cap, "capture").await?;
+        }
+        self.refresh_episode_counts(id).await?;
+        Ok(id)
+    }
+
+    pub async fn record_flight_anomaly(
+        &self,
+        icao_hex: &str,
+        anomaly_obs: &ObservationRow,
+        metrics: &Value,
+    ) -> Result<Option<Uuid>> {
+        let Some(flight) = self
+            .latest_flight_sighting(anomaly_obs.site_tag.as_deref(), icao_hex, anomaly_obs.ts)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.badge_flight(
+            flight,
+            sightings::anomaly_badge(metrics, anomaly_obs.reflex_bundle_id, anomaly_obs.ts),
+            Some((anomaly_obs.ts, anomaly_obs.id)),
+        )
+        .await?;
+        Ok(Some(flight))
+    }
+
+    pub async fn query_sightings(&self, q: &SightingQuery) -> Result<Vec<SightingRow>> {
+        q.validate()?;
+        let status_expr = effective_status_sql("");
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {} FROM sightings WHERE TRUE",
+            sighting_select("")
+        ));
+        if let Some(kind) = q.kind.as_deref().filter(|k| !k.is_empty()) {
+            qb.push(" AND kind = ").push_bind(kind.to_string());
+        }
+        if let Some(band) = q.band.as_deref().filter(|b| !b.is_empty() && *b != "all") {
+            qb.push(" AND band = ").push_bind(band.to_string());
+        }
+        if let Some(status) = q.status.as_deref().filter(|s| !s.is_empty()) {
+            qb.push(format!(" AND {status_expr} = "))
+                .push_bind(status.to_string());
+        }
+        if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            qb.push(" AND rf_text_tsv @@ websearch_to_tsquery('english', ")
+                .push_bind(text.to_string())
+                .push(")");
+        }
+        if let Some(from) = q.from {
+            qb.push(" AND last_seen_at >= ").push_bind(from);
+        }
+        if let Some(to) = q.to {
+            qb.push(" AND started_at < ").push_bind(to);
+        }
+        if let Some(bundle) = q.reflex_bundle_id {
+            qb.push(" AND reflex_bundle_id = ").push_bind(bundle);
+        }
+        qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ")
+            .push_bind(q.limit.unwrap_or(100).clamp(1, 500));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    async fn track_points(
+        &self,
+        icao_hex: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<AdsbTrackPoint>> {
+        let mut points: Vec<AdsbTrackPoint> = sqlx::query_as(
+            "SELECT ts, icao_hex, callsign, receiver_id, site_tag, lat, lon, alt_baro_ft, track_deg, gs_kt, \
+             squawk, on_ground FROM adsb_tracks WHERE icao_hex = $1 AND ts >= $2 AND ts <= $3 \
+             ORDER BY ts DESC LIMIT 1000",
+        )
+        .bind(icao_hex.to_ascii_lowercase())
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        points.reverse();
+        Ok(points)
+    }
+
+    pub async fn get_sighting_detail(&self, id: Uuid) -> Result<Option<SightingDetail>> {
+        let row: Option<SightingRow> = sqlx::query_as(&format!(
+            "SELECT {} FROM sightings WHERE id = $1",
+            sighting_select("")
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(sighting) = row else {
+            return Ok(None);
+        };
+        let observations: Vec<ObservationRow> = sqlx::query_as(&format!(
+            "SELECT {OBSERVATION_COLUMNS} FROM sighting_members m \
+             JOIN observations o ON o.id = m.observation_id AND o.ts = m.observation_ts \
+             WHERE m.sighting_id = $1 ORDER BY m.observation_ts ASC LIMIT 200"
+        ))
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let child_sightings: Vec<SightingRow> = sqlx::query_as(&format!(
+            "SELECT {} FROM sighting_links l JOIN sightings s ON s.id = l.child_id \
+             WHERE l.parent_id = $1 ORDER BY s.started_at ASC",
+            sighting_select("s.")
+        ))
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let icao = sighting
+            .summary
+            .get("icao_hex")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let track_points = match (sighting.kind.as_str(), icao) {
+            ("flight", Some(icao)) => {
+                self.track_points(&icao, sighting.started_at, sighting.last_seen_at)
+                    .await?
+            }
+            ("episode", Some(icao)) => {
+                self.track_points(
+                    &icao,
+                    sighting.started_at - chrono::Duration::minutes(5),
+                    sighting.last_seen_at + chrono::Duration::minutes(1),
+                )
+                .await?
+            }
+            _ => Vec::new(),
+        };
+        let ids: Vec<Uuid> = observations.iter().map(|o| o.id).collect();
+        let mut judgments: Vec<JudgmentView> = self
+            .judgments_for(&ids)
+            .await?
+            .into_values()
+            .flatten()
+            .collect();
+        judgments.sort_by_key(|j| j.created_at);
+        Ok(Some(SightingDetail {
+            sighting,
+            observations,
+            track_points,
+            child_sightings,
+            judgments,
+        }))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionCadence {
     Daily,
@@ -1450,6 +2324,10 @@ impl PartitionMaintainer {
                         day = day + Days::new(1);
                     }
                     sqlx::query("DELETE FROM reflex_bundle_members WHERE observation_ts < $1")
+                        .bind(Utc.from_utc_datetime(&end.and_time(chrono::NaiveTime::MIN)))
+                        .execute(&self.pool)
+                        .await?;
+                    sqlx::query("DELETE FROM sighting_members WHERE observation_ts < $1")
                         .bind(Utc.from_utc_datetime(&end.and_time(chrono::NaiveTime::MIN)))
                         .execute(&self.pool)
                         .await?;
