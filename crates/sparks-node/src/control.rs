@@ -258,13 +258,30 @@ pub fn normalize_band(band: &str) -> String {
 }
 
 pub fn infer_allocation_band(spec: &pb::AllocationSpec, fallback: &str) -> String {
-    if !spec.band.trim().is_empty() {
+    let sample_freq = spec
+        .taps
+        .iter()
+        .map(|t| t.freq_hz)
+        .find(|&f| f > 0)
+        .unwrap_or(spec.center_freq_hz);
+    let inferred = (sample_freq > 0)
+        .then(|| band_for_freq(sample_freq))
+        .flatten()
+        .or_else(|| band_for_freq(spec.center_freq_hz));
+    let given = spec.band.trim();
+    if !given.is_empty() {
+        if let Some(inferred_band) = inferred {
+            let norm = normalize_band(given);
+            if let Some(&(_, lo, hi)) = CANONICAL_BANDS.iter().find(|(tag, _, _)| *tag == norm)
+                && sample_freq > 0
+                && !(lo..=hi).contains(&sample_freq)
+            {
+                return inferred_band.to_string();
+            }
+        }
         return spec.band.clone();
     }
-    if let Some(band) = spec.taps.iter().find_map(|t| band_for_freq(t.freq_hz)) {
-        return band.to_string();
-    }
-    if let Some(band) = band_for_freq(spec.center_freq_hz) {
+    if let Some(band) = inferred {
         return band.to_string();
     }
     fallback.to_string()
@@ -983,5 +1000,21 @@ pub mod tests {
                 .unwrap_err()
                 .contains("inverted")
         );
+    }
+
+    #[test]
+    fn infer_allocation_band_prefers_frequency_on_cross_band_conflict() {
+        let mut s = spec(146_730_000);
+        s.band = "airband".into();
+        s.taps.clear();
+        assert_eq!(infer_allocation_band(&s, ""), "2m");
+        s.band = "ham_2m".into();
+        assert_eq!(infer_allocation_band(&s, ""), "ham_2m");
+        let mut ism = spec(433_920_000);
+        ism.taps.clear();
+        ism.band = "70cm".into();
+        assert_eq!(infer_allocation_band(&ism, ""), "70cm");
+        ism.band = "ism433".into();
+        assert_eq!(infer_allocation_band(&ism, ""), "ism433");
     }
 }

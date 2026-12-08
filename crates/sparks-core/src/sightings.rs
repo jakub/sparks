@@ -94,6 +94,20 @@ pub fn conversation_session_key(site_tag: Option<&str>, band: &str, freq_hz: i64
     )
 }
 
+pub fn conversation_session_key_for(
+    site_tag: Option<&str>,
+    band: &str,
+    freq_hz: i64,
+    is_virtual: bool,
+) -> String {
+    let base = conversation_session_key(site_tag, band, freq_hz);
+    if is_virtual {
+        format!("{base}:sim")
+    } else {
+        base
+    }
+}
+
 pub fn normalize_icao(icao_hex: &str) -> String {
     icao_hex
         .trim()

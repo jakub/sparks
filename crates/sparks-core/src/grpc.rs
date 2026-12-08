@@ -292,8 +292,9 @@ impl NodeControl for NodeControlService {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let mut obs = NewObservation::new(observation_id, ts, "capture");
-        obs.band = record.as_ref().map(|r| r.band.clone()).unwrap_or_default();
+        let raw_band = record.as_ref().map(|r| r.band.as_str()).unwrap_or_default();
         obs.freq_hz = record.as_ref().map(|r| r.freq_hz as i64);
+        obs.band = crate::ingest::band_or_infer(raw_band, record.as_ref().map_or(0, |r| r.freq_hz));
         obs.bw_hz = record.as_ref().map(|r| r.bw_hz as i32);
         obs.receiver_id = Some(if first.receiver_id.is_empty() {
             record

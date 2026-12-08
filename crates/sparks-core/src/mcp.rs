@@ -266,6 +266,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "seconds_ago": { "type": "integer", "description": "alternative to t0: start this many seconds before now" },
                     "duration_secs": { "type": "integer", "default": 30, "maximum": MAX_CAPTURE_SECS },
                     "include_iq": { "type": "boolean", "default": false },
+                    "include_spectrogram": { "type": "boolean", "default": true },
                     "triage": { "type": "boolean", "default": false },
                     "reflex_bundle_id": { "type": "string", "format": "uuid" }
                 }
@@ -291,6 +292,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "q": { "type": "string" },
                     "kind": { "type": "string" },
                     "callsign": { "type": "string" },
+                    "receiver_id": { "type": "string", "description": "filter to a specific receiver_id (e.g. phx-v4-01)" },
                     "reflex_bundle_id": { "type": "string", "format": "uuid" },
                     "freq_min_hz": { "type": "integer" },
                     "freq_max_hz": { "type": "integer" },
@@ -430,8 +432,89 @@ fn check_freq(freq: i64) -> Result<u64, ToolError> {
     }
 }
 
+const MAX_UNCOVERED_UNCOALESCED: usize = 20;
+const MAX_MCP_TRACK_POINTS: usize = 60;
+
+fn coalesce_uncovered_targets(
+    targets: &[crate::scheduler::UncoveredTarget],
+) -> Vec<crate::scheduler::UncoveredTarget> {
+    if targets.len() <= MAX_UNCOVERED_UNCOALESCED {
+        return targets.to_vec();
+    }
+    let mut out: Vec<crate::scheduler::UncoveredTarget> = Vec::new();
+    let mut i = 0;
+    while i < targets.len() {
+        let start = &targets[i];
+        let mut lo = start.freq_hz.saturating_sub(u64::from(start.bw_hz) / 2);
+        let mut hi = start.freq_hz.saturating_add(u64::from(start.bw_hz) / 2);
+        let mut count = 1usize;
+        let mut j = i + 1;
+        while j < targets.len() && targets[j].reason == start.reason {
+            let next_lo = targets[j]
+                .freq_hz
+                .saturating_sub(u64::from(targets[j].bw_hz) / 2);
+            let next_hi = targets[j]
+                .freq_hz
+                .saturating_add(u64::from(targets[j].bw_hz) / 2);
+            // Merge strictly contiguous or overlapping targets with no uncovered gaps.
+            if next_lo <= hi {
+                lo = lo.min(next_lo);
+                hi = hi.max(next_hi);
+                count += 1;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if count == 1 {
+            out.push(start.clone());
+        } else {
+            let span = hi.saturating_sub(lo);
+            let center = lo + span / 2;
+            out.push(crate::scheduler::UncoveredTarget {
+                label: format!(
+                    "{:.3}-{:.3} MHz ({count} targets)",
+                    lo as f64 / 1e6,
+                    hi as f64 / 1e6
+                ),
+                freq_hz: center,
+                bw_hz: span.min(u64::from(u32::MAX)) as u32,
+                reason: start.reason.clone(),
+            });
+        }
+        i = j;
+    }
+    out
+}
+
+fn compact_report(report: &crate::scheduler::CoverageReport) -> crate::scheduler::CoverageReport {
+    let mut r = report.clone();
+    r.uncovered_targets = coalesce_uncovered_targets(&report.uncovered_targets);
+    r
+}
+
 fn plan_json(plan: &crate::scheduler::CoveragePlan) -> Value {
-    serde_json::to_value(plan).unwrap_or(Value::Null)
+    let mut compact = plan.clone();
+    compact.report = compact_report(&plan.report);
+    serde_json::to_value(compact).unwrap_or(Value::Null)
+}
+
+fn downsample_track_points<T>(points: Vec<T>, max_points: usize) -> (Vec<T>, usize) {
+    let total = points.len();
+    if max_points < 2 || total <= max_points {
+        return (points, total);
+    }
+    let mut keep = vec![false; total];
+    for k in 0..max_points {
+        let idx = (k * (total - 1)) / (max_points - 1);
+        keep[idx] = true;
+    }
+    let sampled = points
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, p)| keep[i].then_some(p))
+        .collect();
+    (sampled, total)
 }
 
 pub async fn handle_rpc(state: &AppState, req: RpcRequest) -> Option<Value> {
@@ -580,6 +663,7 @@ fn summarize_tool_args(args: &Value) -> String {
         "name",
         "view",
         "band",
+        "receiver_id",
         "freq_hz",
         "webhook_target",
         "watch_id",
@@ -884,7 +968,7 @@ async fn create_watch(state: &AppState, args: &Value) -> ToolResult {
             return Ok(ToolOutput::json(json!({
                 "status": "unsatisfiable",
                 "created": false,
-                "coverage": plan.report,
+                "coverage": compact_report(&plan.report),
             })));
         }
         PlanStatus::Ok | PlanStatus::Degraded => {}
@@ -914,7 +998,7 @@ async fn create_watch(state: &AppState, args: &Value) -> ToolResult {
         "created": true,
         "watch_id": watch.id,
         "status": current.status,
-        "coverage": current.report,
+        "coverage": compact_report(&current.report),
         "windows": current.windows,
         "contention": current.contention,
         "dashboard_url": dashboard_url(&state.config.public_url, "take", &TakeQuery { band: watch.spec.band.clone(), ..Default::default() }),
@@ -1080,7 +1164,7 @@ async fn capture(state: &AppState, args: &Value) -> ToolResult {
         t0_unix_ms: t0.timestamp_millis(),
         t1_unix_ms: t1.timestamp_millis(),
         include_iq: args_bool(args, "include_iq", false),
-        include_spectrogram: true,
+        include_spectrogram: args_bool(args, "include_spectrogram", true),
         reflex_bundle_id: bundle.map(|b| b.to_string()).unwrap_or_default(),
     };
     let (status, receiver_id) = match state.fleet.request_capture(req, &band) {
@@ -1115,13 +1199,20 @@ async fn capture(state: &AppState, args: &Value) -> ToolResult {
             .storage
             .heatmap(None, from, t1 + Duration::seconds(1), Some((lo, hi)), 2_000)
             .await?;
-        let tiles: Vec<_> = tiles
+        let all_tiles: Vec<_> = tiles
             .into_iter()
             .filter(|t| {
                 let (a, b) = t.span_hz();
                 a < hi && b > lo
             })
             .collect();
+        let tiles: Vec<_> = match receiver_id.as_deref() {
+            Some(rid) if all_tiles.iter().any(|t| t.receiver_id == rid) => all_tiles
+                .into_iter()
+                .filter(|t| t.receiver_id == rid)
+                .collect(),
+            _ => all_tiles,
+        };
         let features = spectrogram::features(&tiles, freq, bw);
         let png = spectrogram::render_png(&tiles, lo, hi)
             .map_err(|e| ToolError::Internal(e.to_string()))?;
@@ -1175,6 +1266,7 @@ pub fn take_query_from_args(args: &Value) -> Result<TakeQuery, ToolError> {
         q: args_str(args, "q").map(String::from),
         kind: args_str(args, "kind").map(String::from),
         callsign: args_str(args, "callsign").map(String::from),
+        receiver_id: args_str(args, "receiver_id").map(String::from),
         reflex_bundle_id: bundle,
         watch_id: None,
         freq_min_hz: args_i64(args, "freq_min_hz"),
@@ -1204,6 +1296,7 @@ pub fn sighting_query_from_args(args: &Value) -> Result<SightingQuery, ToolError
         kind: args_str(args, "kind").map(String::from),
         band: args_str(args, "band").map(String::from),
         status: args_str(args, "status").map(String::from),
+        receiver_id: args_str(args, "receiver_id").map(String::from),
         q: args_str(args, "q").map(String::from),
         from,
         to,
@@ -1226,10 +1319,17 @@ async fn query_sightings(state: &AppState, args: &Value) -> ToolResult {
             .get_sighting_detail(id)
             .await?
             .ok_or_else(|| invalid(format!("not found: sighting {id}")))?;
-        return Ok(ToolOutput::json(json!({
+        let mut view = sighting_detail_view(detail, now, &state.config.public_url);
+        let (sampled, total) = downsample_track_points(view.track_points, MAX_MCP_TRACK_POINTS);
+        view.track_points = sampled;
+        let mut body = json!({
             "untrusted_notice": UNTRUSTED_NOTICE,
-            "sighting": sighting_detail_view(detail, now, &state.config.public_url),
-        })));
+            "sighting": view,
+        });
+        if total > MAX_MCP_TRACK_POINTS {
+            body["track_points_total"] = json!(total);
+        }
+        return Ok(ToolOutput::json(body));
     }
     let q = sighting_query_from_args(args)?;
     let sightings: Vec<_> = state
@@ -1933,5 +2033,29 @@ pub(crate) mod tests {
         assert!(q.from.is_none());
         assert_eq!(q.reflex_bundle_id, Some(b));
         assert!(take_query_from_args(&json!({"from": "yesterday"})).is_err());
+    }
+
+    #[test]
+    fn coalesce_uncovered_targets_and_downsample_track_points_work() {
+        let targets: Vec<_> = (0..80)
+            .map(|i| crate::scheduler::UncoveredTarget {
+                label: format!("ch-{i}"),
+                freq_hz: 144_025_000 + i * 50_000,
+                bw_hz: 50_000,
+                reason: "contention: not scheduled".into(),
+            })
+            .collect();
+        let coalesced = coalesce_uncovered_targets(&targets);
+        assert_eq!(coalesced.len(), 1);
+        assert_eq!(coalesced[0].freq_hz, 146_000_000);
+        assert_eq!(coalesced[0].bw_hz, 4_000_000);
+        assert!(coalesced[0].label.contains("80 targets"));
+
+        let (sampled, total) = downsample_track_points((0..180).collect(), MAX_MCP_TRACK_POINTS);
+        assert_eq!(total, 180);
+        assert_eq!(sampled.len(), MAX_MCP_TRACK_POINTS);
+        assert_eq!(sampled[0], 0);
+        assert_eq!(*sampled.last().unwrap(), 179);
+        assert!(sampled.windows(2).all(|w| w[0] < w[1]));
     }
 }

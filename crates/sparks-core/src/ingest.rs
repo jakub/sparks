@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::asr::clip_audio;
 use crate::orbit::{AdsbEvent, EmergencySquawk, OrbitAnomaly, TriggerEvent};
-use crate::scheduler::{band_for_freq, dispatch};
+use crate::scheduler::{band_for_freq, dispatch, named_band};
 use crate::state::{AppState, TriggerContext};
 use crate::storage::{
     AdsbTrackPoint, NewObservation, SpectrumTile, StorageError, TakeQuery, ms_to_datetime,
@@ -52,12 +52,20 @@ fn opt_str(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-fn band_or_infer(band: &str, freq_hz: u64) -> String {
-    opt_str(band).unwrap_or_else(|| {
-        band_for_freq(freq_hz)
-            .map(|b| b.tag.to_string())
-            .unwrap_or_default()
-    })
+pub(crate) fn band_or_infer(band: &str, freq_hz: u64) -> String {
+    let inferred = (freq_hz > 0).then(|| band_for_freq(freq_hz)).flatten();
+    match opt_str(band) {
+        Some(given) => {
+            if let Some(nb) = inferred
+                && let Some(given_nb) = named_band(&given)
+                && !(given_nb.start_hz..=given_nb.end_hz).contains(&freq_hz)
+            {
+                return nb.tag.to_string();
+            }
+            given
+        }
+        None => inferred.map(|b| b.tag.to_string()).unwrap_or_default(),
+    }
 }
 
 pub fn device_hint(decoded: Option<&Value>) -> String {
@@ -236,18 +244,22 @@ impl Ingestor {
         let needs_whisper = clip.precomputed_transcript.trim().is_empty()
             && self.state.asr.enabled()
             && audio.is_some();
-        let callsigns: Vec<String> =
-            if needs_whisper && band.trim().eq_ignore_ascii_case(crate::asr::PROMPT_BAND) {
-                let location = self.state.fleet.receiver_location(&clip.receiver_id);
-                self.state
-                    .orbit()
-                    .active_flights(Utc::now(), location, crate::asr::MAX_PROMPT_CALLSIGNS)
-                    .into_iter()
-                    .map(|f| f.callsign)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let clip_is_virtual = self.state.fleet.is_virtual_receiver(&clip.receiver_id);
+        let callsigns: Vec<String> = if needs_whisper
+            && band.trim().eq_ignore_ascii_case(crate::asr::PROMPT_BAND)
+        {
+            let location = self.state.fleet.receiver_location(&clip.receiver_id);
+            self.state
+                .orbit()
+                .active_flights(Utc::now(), location, usize::MAX)
+                .into_iter()
+                .filter(|f| self.state.fleet.is_virtual_receiver(&f.receiver_id) == clip_is_virtual)
+                .take(crate::asr::MAX_PROMPT_CALLSIGNS)
+                .map(|f| f.callsign)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (transcript, asr_error) = match self
             .state
             .asr
@@ -311,6 +323,7 @@ impl Ingestor {
                 clip.end_unix_ms.saturating_sub(clip.start_unix_ms).max(0),
                 &mode,
                 &clip.label,
+                clip_is_virtual,
             )
             .await?;
         self.state
@@ -694,5 +707,16 @@ mod tests {
             select_reflex_target("phx-sim-01", 119_687_500, 2_400_000, &out_of_span),
             (119_687_500, 2_400_000)
         );
+    }
+
+    #[test]
+    fn band_or_infer_fixes_cross_band_mismatch_and_preserves_aliases() {
+        assert_eq!(band_or_infer("airband", 146_730_000), "2m");
+        assert_eq!(band_or_infer("ham_2m", 146_520_000), "ham_2m");
+        assert_eq!(band_or_infer("airband", 119_200_000), "airband");
+        assert_eq!(band_or_infer("ism433", 433_920_000), "ism433");
+        assert_eq!(band_or_infer("70cm", 433_920_000), "70cm");
+        assert_eq!(band_or_infer("", 433_920_000), "ism433");
+        assert_eq!(band_or_infer("", 146_940_000), "2m");
     }
 }

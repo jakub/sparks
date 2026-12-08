@@ -245,7 +245,8 @@ pub fn named_band(name: &str) -> Option<&'static NamedBand> {
 pub fn band_for_freq(freq_hz: u64) -> Option<&'static NamedBand> {
     NAMED_BANDS
         .iter()
-        .find(|b| (b.start_hz..=b.end_hz).contains(&freq_hz))
+        .filter(|b| (b.start_hz..=b.end_hz).contains(&freq_hz))
+        .min_by_key(|b| b.end_hz.saturating_sub(b.start_hz))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1567,6 +1568,35 @@ fn offline_deadline_ms(priority: Priority, cover: bool) -> i64 {
     Utc::now().timestamp_millis() + secs * 1_000
 }
 
+fn window_band(spec_band: Option<&str>, window: &WindowAlloc, targets: &[Target]) -> String {
+    let sample_freq = window
+        .targets
+        .iter()
+        .filter_map(|&i| targets.get(i))
+        .map(|t| t.freq_hz)
+        .find(|&f| f > 0)
+        .unwrap_or(window.center_freq_hz);
+    let inferred = (sample_freq > 0)
+        .then(|| band_for_freq(sample_freq))
+        .flatten()
+        .or_else(|| band_for_freq(window.center_freq_hz));
+    match (spec_band.filter(|s| !s.trim().is_empty()), inferred) {
+        (Some(given), Some(nb)) => {
+            if let Some(given_nb) = named_band(given)
+                && sample_freq > 0
+                && !(given_nb.start_hz..=given_nb.end_hz).contains(&sample_freq)
+            {
+                nb.tag.to_string()
+            } else {
+                given.to_string()
+            }
+        }
+        (Some(given), None) => given.to_string(),
+        (None, Some(nb)) => nb.tag.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
 impl FleetState {
     pub fn new(policy: BandPolicy) -> Self {
         Self::with_timing(policy, FleetTiming::default())
@@ -1854,21 +1884,11 @@ impl FleetState {
         } = lease;
         let r = inner.receivers.get(receiver_id)?;
         let ws = inner.watches.get(&watch_id)?;
-        let band = ws
-            .watch
-            .spec
-            .band
-            .clone()
-            .or_else(|| {
-                window
-                    .targets
-                    .iter()
-                    .filter_map(|&i| ws.watch.spec.targets.get(i))
-                    .find_map(|t| band_for_freq(t.freq_hz))
-                    .map(|b| b.tag.to_string())
-            })
-            .or_else(|| band_for_freq(window.center_freq_hz).map(|b| b.tag.to_string()))
-            .unwrap_or_default();
+        let band = window_band(
+            ws.watch.spec.band.as_deref(),
+            window,
+            &ws.watch.spec.targets,
+        );
         let taps = window
             .targets
             .iter()
@@ -2761,6 +2781,13 @@ impl FleetState {
         (r.caps.lat != 0.0 || r.caps.lon != 0.0).then_some((r.caps.lat, r.caps.lon))
     }
 
+    pub fn is_virtual_receiver(&self, receiver_id: &str) -> bool {
+        self.read()
+            .receivers
+            .get(receiver_id)
+            .is_some_and(|r| r.caps.is_virtual)
+    }
+
     pub fn request_capture(
         &self,
         mut req: pb::CaptureRequest,
@@ -2779,8 +2806,13 @@ impl FleetState {
                             && req.freq_hz <= s.center_freq_hz + half
                     })
                 })
-                .map(|r| r.caps.receiver_id.clone())
-                .min()?
+                .min_by(|a, b| {
+                    a.caps
+                        .is_virtual
+                        .cmp(&b.caps.is_virtual)
+                        .then_with(|| a.caps.receiver_id.cmp(&b.caps.receiver_id))
+                })
+                .map(|r| r.caps.receiver_id.clone())?
         } else {
             req.receiver_id.clone()
         };
@@ -2823,19 +2855,33 @@ impl FleetState {
 
     pub fn band_receivers(&self, band: &str) -> Vec<(String, u64, u32)> {
         let inner = self.read();
+        let wanted_nb = named_band(band);
+        let wanted_tag = wanted_nb.map_or(band, |nb| nb.tag);
         inner
             .receivers
             .values()
             .filter(|r| r.connected)
             .filter_map(|r| {
                 let s = r.status.as_ref()?;
-                let a_band = r
-                    .assignment
-                    .as_ref()
-                    .and_then(|a| inner.watches.get(&a.watch_id))
-                    .and_then(|w| w.watch.spec.band.clone())
-                    .or_else(|| band_for_freq(s.center_freq_hz).map(|b| b.tag.to_string()));
-                (a_band.as_deref() == Some(band)).then(|| {
+                let matches = if s.center_freq_hz > 0
+                    && let Some(nb) = wanted_nb
+                {
+                    (nb.start_hz..=nb.end_hz).contains(&s.center_freq_hz)
+                } else {
+                    let current_band = (s.center_freq_hz > 0)
+                        .then(|| band_for_freq(s.center_freq_hz))
+                        .flatten()
+                        .map(|b| b.tag)
+                        .or_else(|| {
+                            r.assignment
+                                .as_ref()
+                                .and_then(|a| inner.watches.get(&a.watch_id))
+                                .and_then(|w| w.watch.spec.band.as_deref())
+                                .map(|b| named_band(b).map_or(b, |nb| nb.tag))
+                        });
+                    current_band == Some(wanted_tag)
+                };
+                matches.then(|| {
                     (
                         r.caps.receiver_id.clone(),
                         s.center_freq_hz,
@@ -3889,5 +3935,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn multiband_pinned_watch_tags_each_window_and_prefers_physical_capture() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(32);
+        let hw = caps(
+            "phx-v4-01",
+            &["airband", "2m"],
+            500_000,
+            1_766_000_000,
+            10_000,
+        );
+        let mut sim = caps(
+            "phx-sim-01",
+            &["airband", "2m"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        sim.is_virtual = true;
+        fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-local".into(),
+                site_tag: "PHX".into(),
+                receivers: vec![hw, sim],
+                statuses: vec![
+                    pb::ReceiverStatus {
+                        receiver_id: "phx-v4-01".into(),
+                        center_freq_hz: 146_730_000,
+                        sample_rate_hz: 2_400_000,
+                        receiver_generation: 1,
+                        ..Default::default()
+                    },
+                    pb::ReceiverStatus {
+                        receiver_id: "phx-sim-01".into(),
+                        center_freq_hz: 118_950_000,
+                        sample_rate_hz: 2_400_000,
+                        receiver_generation: 1,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            tx,
+        );
+        assert!(!fleet.is_virtual_receiver("phx-v4-01"));
+        assert!(fleet.is_virtual_receiver("phx-sim-01"));
+
+        // Watch declares band="airband" with both airband and 2m targets; band_for_freq
+        // must tag the 146.73 MHz window as "2m" and keep phx-v4-01 out of band_receivers("airband")
+        // while tuned to 146.73 MHz.
+        let win_2m = WindowAlloc {
+            center_freq_hz: 146_730_000,
+            sample_rate_hz: 2_400_000,
+            targets: vec![1],
+        };
+        let targets = vec![
+            chan("Approach", 119.2),
+            chan("W7ARA", 146.94),
+            chan("ISM", 433.92),
+        ];
+        assert_eq!(window_band(Some("airband"), &win_2m, &targets), "2m");
+        assert_eq!(window_band(Some("ham_2m"), &win_2m, &targets), "ham_2m");
+        let win_ism = WindowAlloc {
+            center_freq_hz: 433_920_000,
+            sample_rate_hz: 2_400_000,
+            targets: vec![2],
+        };
+        assert_eq!(band_for_freq(433_920_000).unwrap().tag, "ism433");
+        assert_eq!(window_band(Some("ism433"), &win_ism, &targets), "ism433");
+        assert_eq!(window_band(Some("70cm"), &win_ism, &targets), "70cm");
+        assert_eq!(window_band(None, &win_ism, &targets), "ism433");
+        assert_eq!(
+            fleet
+                .band_receivers("airband")
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["phx-sim-01"]
+        );
+        assert_eq!(
+            fleet
+                .band_receivers("2m")
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["phx-v4-01"]
+        );
+
+        // When both physical and virtual receivers cover 119.2 MHz, request_capture prefers physical.
+        fleet.apply_status(
+            "node-local",
+            pb::ReceiverStatus {
+                receiver_id: "phx-v4-01".into(),
+                center_freq_hz: 118_950_000,
+                sample_rate_hz: 2_400_000,
+                receiver_generation: 2,
+                ..Default::default()
+            },
+        );
+        let (rec, _) = fleet
+            .request_capture(
+                pb::CaptureRequest {
+                    capture_id: sparks_proto::new_uuid_v7().to_string(),
+                    freq_hz: 119_200_000,
+                    bw_hz: 25_000,
+                    ..Default::default()
+                },
+                "airband",
+            )
+            .unwrap();
+        assert_eq!(rec.receiver_id, "phx-v4-01");
     }
 }

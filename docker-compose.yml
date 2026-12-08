@@ -55,7 +55,7 @@ services:
       SPARKS_BOOTSTRAP_PROFILE: "${SPARKS_BOOTSTRAP_PROFILE:-none}"
       SPARKS_HOP_DWELL_SECS: "${SPARKS_HOP_DWELL_SECS:-5}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
-      SPARKS_WEBHOOK_TARGETS: '{"local-sink":{"url":"http://127.0.0.1:8080/healthz","secret":"sparks-demo-hmac-secret"}}'
+      SPARKS_WEBHOOK_TARGETS: '{"local-sink":{"url":"http://127.0.0.1:8080/api/v1/webhooks/local-sink","secret":"sparks-demo-hmac-secret"}}'
     ports:
       - "${SPARKS_HTTP_BIND:-127.0.0.1}:8080:8080"
       - "${SPARKS_GRPC_BIND:-127.0.0.1}:50051:50051"

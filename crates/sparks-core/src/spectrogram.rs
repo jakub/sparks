@@ -183,10 +183,24 @@ pub fn features(tiles: &[SpectrumTile], freq_hz: u64, bw_hz: u32) -> RfFeatures 
     let in_lo = f - bw / 2;
     let in_hi = in_lo + bw;
     let half = bw / 2;
-    let mut peak: Option<i16> = None;
-    let mut floor_samples = Vec::new();
-    let mut occ = Vec::new();
-    let mut covering_tiles: Vec<(&SpectrumTile, i64, i64)> = Vec::new();
+
+    struct TileMeasure<'a> {
+        receiver_id: &'a str,
+        floor: i16,
+        peak: i16,
+        p95_snr: i16,
+        peak_snr: i16,
+        occupied_bw_hz: u64,
+        bin_width_hz: u32,
+    }
+
+    let mut occ_by_rx: BTreeMap<&str, Vec<i16>> = BTreeMap::new();
+    let mut occ_all = Vec::new();
+    let mut measures: Vec<TileMeasure<'_>> = Vec::new();
+    let mut fallback_floors: Vec<i16> = Vec::new();
+    let mut fallback_peaks: Vec<i16> = Vec::new();
+    let mut covering_widths: Vec<u32> = Vec::new();
+
     for t in tiles {
         if t.bin_width_hz <= 0 {
             continue;
@@ -194,49 +208,82 @@ pub fn features(tiles: &[SpectrumTile], freq_hz: u64, bw_hz: u32) -> RfFeatures 
         let w = i64::from(t.bin_width_hz);
         let near_half = (4 * half).max(20_000).max(6 * w);
         let (near_lo, near_hi) = (f - near_half, f + near_half);
+        let mut tile_floor_samples = Vec::new();
+        let mut tile_peak: Option<i16> = None;
         let mut overlaps_channel = false;
         for i in 0..t.p50_db_x10.len() {
             let bf = t.bin_freq_hz(i);
             if bf < near_lo || bf > near_hi {
                 continue;
             }
-            floor_samples.push(t.p50_db_x10[i]);
+            tile_floor_samples.push(t.p50_db_x10[i]);
             let edge_lo = bf - w / 2;
             if edge_lo < in_hi && edge_lo + w > in_lo {
                 overlaps_channel = true;
                 if let Some(m) = t.max_db_x10.get(i) {
-                    peak = Some(peak.map_or(*m, |p| p.max(*m)));
+                    tile_peak = Some(tile_peak.map_or(*m, |p| p.max(*m)));
                 }
                 if let Some(o) = t.occ_pct.get(i) {
-                    occ.push(*o);
+                    occ_by_rx
+                        .entry(t.receiver_id.as_str())
+                        .or_default()
+                        .push(*o);
+                    occ_all.push(*o);
                 }
             }
         }
-        if overlaps_channel {
-            covering_tiles.push((t, near_lo, near_hi));
+        let Some(tile_floor) = lower_median(tile_floor_samples) else {
+            continue;
+        };
+        fallback_floors.push(tile_floor);
+        if !overlaps_channel {
+            continue;
+        }
+        covering_widths.push(t.bin_width_hz as u32);
+        if let Some(pk) = tile_peak {
+            fallback_peaks.push(pk);
+        }
+        // Compute occupied bandwidth against THIS tile's own noise floor so mixing receivers
+        // with different noise floors (e.g., virtual stub vs physical dongle) cannot inflate BW/SNR.
+        let threshold = tile_floor.saturating_add(OCCUPANCY_MARGIN_DB_X10);
+        if let Some((p95, bw_occ)) =
+            tile_contiguous_occupied_hz(t, in_lo, in_hi, near_lo, near_hi, threshold)
+        {
+            let pk = tile_peak.unwrap_or(p95);
+            measures.push(TileMeasure {
+                receiver_id: t.receiver_id.as_str(),
+                floor: tile_floor,
+                peak: pk,
+                p95_snr: p95.saturating_sub(tile_floor),
+                peak_snr: pk.saturating_sub(tile_floor),
+                occupied_bw_hz: bw_occ,
+                bin_width_hz: t.bin_width_hz as u32,
+            });
         }
     }
-    let floor = lower_median(floor_samples);
-    let best_occ = floor.and_then(|fl| {
-        let threshold = fl.saturating_add(OCCUPANCY_MARGIN_DB_X10);
-        covering_tiles
-            .iter()
-            .filter_map(|&(t, near_lo, near_hi)| {
-                let (p95, bw_occ) =
-                    tile_contiguous_occupied_hz(t, in_lo, in_hi, near_lo, near_hi, threshold)?;
-                Some((p95, bw_occ, t.bin_width_hz as u32))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)))
+
+    let best = measures.into_iter().max_by(|a, b| {
+        a.p95_snr
+            .cmp(&b.p95_snr)
+            .then_with(|| a.peak_snr.cmp(&b.peak_snr))
+            .then_with(|| b.bin_width_hz.cmp(&a.bin_width_hz))
     });
-    let occupied = best_occ.map(|(_, bw_occ, _)| bw_occ);
-    let bin_width_hz = best_occ.map(|(_, _, w)| w).or_else(|| {
-        lower_median(
-            covering_tiles
-                .iter()
-                .map(|(t, _, _)| t.bin_width_hz as u32)
-                .collect(),
-        )
-    });
+    let (peak, floor, occupied, bin_width_hz, occ) = match best {
+        Some(m) => (
+            Some(m.peak),
+            Some(m.floor),
+            Some(m.occupied_bw_hz),
+            Some(m.bin_width_hz),
+            occ_by_rx.remove(m.receiver_id).unwrap_or(occ_all),
+        ),
+        None => (
+            fallback_peaks.into_iter().max(),
+            lower_median(fallback_floors),
+            None,
+            lower_median(covering_widths),
+            occ_all,
+        ),
+    };
     let span = match (
         tiles.iter().map(|t| t.ts).min(),
         tiles.iter().map(|t| t.ts).max(),
@@ -774,5 +821,41 @@ mod tests {
         );
         assert!(thin_bucket.baseline_mature);
         assert!(thin_bucket.anomalies.is_empty());
+    }
+
+    #[test]
+    fn mixed_receiver_noise_floors_do_not_inflate_occupied_bw_or_snr() {
+        // Virtual stub with quiet -83 dBFS floor and a real 2-bin narrowband AM signal at -55 dBFS.
+        let mut sim = coarse_tile(&[]);
+        sim.receiver_id = "phx-sim-01".into();
+        sim.p50_db_x10.fill(-830);
+        sim.p95_db_x10.fill(-810);
+        sim.max_db_x10.fill(-790);
+        for b in [127, 128] {
+            sim.p95_db_x10[b] = -550;
+            sim.max_db_x10[b] = -530;
+            sim.occ_pct[b] = 40;
+        }
+        // Physical dongle with 20 dB higher -63 dBFS floor and pure idle noise (no signal).
+        let mut hw = coarse_tile(&[]);
+        hw.receiver_id = "phx-v4-01".into();
+        hw.p50_db_x10.fill(-630);
+        hw.p95_db_x10.fill(-610);
+        hw.max_db_x10.fill(-590);
+
+        let solo = features(std::slice::from_ref(&sim), 119_200_000, 25_000);
+        let f = features(&[sim, hw], 119_200_000, 25_000);
+        assert_eq!(f.occupied_bw_hz, Some(18_750));
+        assert!(f.resolution_limited);
+        assert_eq!(
+            f.modulation_hint,
+            "narrowband (AM / NFM / CW — coarse PSD tile)"
+        );
+        assert_eq!(f.noise_floor_db, Some(-83.0));
+        assert_eq!(f.snr_db, Some(30.0));
+        assert_eq!(
+            f.duty_cycle, solo.duty_cycle,
+            "idle sibling receiver must not dilute winning receiver duty_cycle"
+        );
     }
 }

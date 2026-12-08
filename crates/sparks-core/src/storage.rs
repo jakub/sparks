@@ -323,6 +323,7 @@ pub struct TakeQuery {
     pub q: Option<String>,
     pub kind: Option<String>,
     pub callsign: Option<String>,
+    pub receiver_id: Option<String>,
     pub reflex_bundle_id: Option<Uuid>,
     pub watch_id: Option<Uuid>,
     pub freq_min_hz: Option<i64>,
@@ -889,6 +890,9 @@ impl Storage {
         }
         if let Some(kind) = q.kind.as_deref().filter(|k| !k.is_empty()) {
             qb.push(" AND o.kind = ").push_bind(kind.to_string());
+        }
+        if let Some(rx) = q.receiver_id.as_deref().filter(|r| !r.is_empty()) {
+            qb.push(" AND o.receiver_id = ").push_bind(rx.to_string());
         }
         if let Some(raw) = q.callsign.as_deref().filter(|c| !c.is_empty()) {
             let callsign = sparks_proto::sanitize_adsb_callsign(raw).ok_or_else(|| {
@@ -1502,6 +1506,7 @@ pub struct SightingQuery {
     pub kind: Option<String>,
     pub band: Option<String>,
     pub status: Option<String>,
+    pub receiver_id: Option<String>,
     pub q: Option<String>,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
@@ -1940,6 +1945,7 @@ impl Storage {
         duration_ms: i64,
         mode: &str,
         label: &str,
+        is_virtual: bool,
     ) -> Result<Uuid> {
         let freq = obs.freq_hz.unwrap_or_default();
         let mut untrusted = Vec::new();
@@ -1955,10 +1961,11 @@ impl Storage {
             .grow_sighting(
                 Grow {
                     kind: "conversation",
-                    session_key: sightings::conversation_session_key(
+                    session_key: sightings::conversation_session_key_for(
                         obs.site_tag.as_deref(),
                         &obs.band,
                         freq,
+                        is_virtual,
                     ),
                     ts: obs.ts,
                     force_stitch: false,
@@ -2219,6 +2226,9 @@ impl Storage {
         if let Some(status) = q.status.as_deref().filter(|s| !s.is_empty()) {
             qb.push(format!(" AND {status_expr} = "))
                 .push_bind(status.to_string());
+        }
+        if let Some(rx) = q.receiver_id.as_deref().filter(|r| !r.is_empty()) {
+            qb.push(" AND receiver_id = ").push_bind(rx.to_string());
         }
         if let Some(text) = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             qb.push(" AND rf_text_tsv @@ websearch_to_tsquery('english', ")

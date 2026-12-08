@@ -1041,29 +1041,29 @@ async fn sightings_lifecycle_against_postgres() {
         rows.push(obs.to_row());
     }
     let s1 = storage
-        .record_voice_sighting(&rows[0], 3_000, "NFM", "2m calling")
+        .record_voice_sighting(&rows[0], 3_000, "NFM", "2m calling", false)
         .await
         .unwrap();
     let s2 = storage
-        .record_voice_sighting(&rows[1], 2_000, "NFM", "2m calling")
+        .record_voice_sighting(&rows[1], 2_000, "NFM", "2m calling", false)
         .await
         .unwrap();
     assert_eq!(s1, s2, "turns within 5 min and 5 kHz raster stitch");
     assert_eq!(
         storage
-            .record_voice_sighting(&rows[1], 2_000, "NFM", "")
+            .record_voice_sighting(&rows[1], 2_000, "NFM", "", false)
             .await
             .unwrap(),
         s1,
         "replayed turn is idempotent"
     );
     let s3 = storage
-        .record_voice_sighting(&rows[2], 1_000, "NFM", "2m calling")
+        .record_voice_sighting(&rows[2], 1_000, "NFM", "2m calling", false)
         .await
         .unwrap();
     assert_ne!(s1, s3, "7 min of silence splits the conversation");
     let s4 = storage
-        .record_voice_sighting(&rows[3], 1_000, "NFM", "")
+        .record_voice_sighting(&rows[3], 1_000, "NFM", "", false)
         .await
         .unwrap();
     assert_ne!(s4, s3);
@@ -1112,6 +1112,39 @@ async fn sightings_lifecycle_against_postgres() {
         .await
         .unwrap();
     assert_eq!(hits.iter().map(|r| r.id).collect::<Vec<_>>(), vec![s1]);
+
+    // Virtual stub voice clips on the same frequency get an isolated `:sim` conversation and
+    // receiver_id filtering isolates sightings & observations cleanly.
+    let mut sim_obs = voice_obs(now - min(1), 146_550_000, Some("sim call"), 25.0);
+    sim_obs.receiver_id = Some("phx-sim-01".into());
+    assert!(storage.insert_observation(&sim_obs).await.unwrap());
+    let s_sim = storage
+        .record_voice_sighting(&sim_obs.to_row(), 2_000, "NFM", "sim calling", true)
+        .await
+        .unwrap();
+    assert_ne!(s_sim, s4);
+    let only_sim = storage
+        .query_sightings(&SightingQuery {
+            kind: Some("conversation".into()),
+            receiver_id: Some("phx-sim-01".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        only_sim.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![s_sim]
+    );
+    let only_sim_obs = storage
+        .query_take(&sparks_core::storage::TakeQuery {
+            receiver_id: Some("phx-sim-01".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(only_sim_obs.len(), 1);
+    assert_eq!(only_sim_obs[0].id, sim_obs.id);
+
     assert!(matches!(
         storage
             .query_sightings(&SightingQuery {

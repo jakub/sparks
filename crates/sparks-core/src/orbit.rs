@@ -118,6 +118,7 @@ struct TrackHistory {
 pub struct ActiveFlight {
     pub icao_hex: String,
     pub callsign: String,
+    pub receiver_id: String,
     pub distance_km: f64,
     pub last_seen: DateTime<Utc>,
 }
@@ -238,6 +239,7 @@ impl OrbitDetector {
                 Some(ActiveFlight {
                     icao_hex: last.icao_hex.clone(),
                     callsign,
+                    receiver_id: last.receiver_id.clone(),
                     distance_km: distance,
                     last_seen: last.ts,
                 })

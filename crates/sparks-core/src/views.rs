@@ -260,6 +260,9 @@ pub fn dashboard_url(public_url: &str, view: &str, q: &TakeQuery) -> String {
         if let Some(v) = &q.callsign {
             pairs.append_pair("callsign", v);
         }
+        if let Some(v) = &q.receiver_id {
+            pairs.append_pair("receiver_id", v);
+        }
         if let Some(v) = q.reflex_bundle_id {
             pairs.append_pair("reflex_bundle_id", &v.to_string());
         }

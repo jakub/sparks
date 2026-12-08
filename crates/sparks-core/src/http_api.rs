@@ -9,7 +9,7 @@ use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -104,6 +104,7 @@ pub struct TakeParams {
     pub q: Option<String>,
     pub kind: Option<String>,
     pub callsign: Option<String>,
+    pub receiver_id: Option<String>,
     pub reflex_bundle_id: Option<String>,
     pub limit: Option<i64>,
 }
@@ -113,6 +114,7 @@ pub struct SightingParams {
     pub kind: Option<String>,
     pub band: Option<String>,
     pub status: Option<String>,
+    pub receiver_id: Option<String>,
     pub q: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
@@ -160,6 +162,7 @@ pub fn sighting_query(p: SightingParams) -> ApiResult<SightingQuery> {
         kind: non_empty(p.kind),
         band: non_empty(p.band),
         status: non_empty(p.status),
+        receiver_id: non_empty(p.receiver_id),
         q: non_empty(p.q),
         from,
         to,
@@ -197,11 +200,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/adsb/tracks", get(adsb_tracks))
         .route("/api/v1/directory", get(directory))
         .route("/api/v1/artifacts/{*key}", get(artifact))
+        .route("/api/v1/webhooks/local-sink", post(local_webhook_sink))
         .route("/mcp", get(mcp::mcp_get).post(mcp::mcp_post))
         .route("/", get(index))
         .route("/assets/{*path}", get(asset))
         .fallback(fallback)
         .with_state(state)
+}
+
+async fn local_webhook_sink() -> Json<Value> {
+    Json(json!({ "status": "received" }))
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
@@ -391,6 +399,7 @@ async fn take(
         q: p.q,
         kind: p.kind,
         callsign: p.callsign,
+        receiver_id: non_empty(p.receiver_id),
         reflex_bundle_id: bundle,
         limit: Some(p.limit.unwrap_or(500).clamp(1, 1_000)),
         ..Default::default()
