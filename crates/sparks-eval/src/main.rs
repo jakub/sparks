@@ -1,5 +1,6 @@
 mod agent_eval;
 mod asr_eval;
+mod corpus;
 mod fleet;
 mod live;
 mod offline;
@@ -19,6 +20,7 @@ use report::Scorecard;
 enum Suite {
     All,
     Offline,
+    Corpus,
     Live,
     Asr,
     Agent,
@@ -78,6 +80,9 @@ struct Args {
     /// Grade an externally recorded agent run instead of driving one.
     #[arg(long)]
     grade_trace: Option<std::path::PathBuf>,
+    /// Directory containing manifest.json, truth.json, and .cu8 captures for --suite corpus.
+    #[arg(long, default_value = "data/corpus")]
+    corpus_dir: std::path::PathBuf,
     #[arg(long)]
     json_out: Option<std::path::PathBuf>,
 }
@@ -158,6 +163,9 @@ async fn run() -> Result<bool> {
     let mut agent_report = None;
     if matches!(suite, Suite::All | Suite::Offline) {
         offline::run(&mut sc);
+    }
+    if matches!(suite, Suite::Corpus) {
+        corpus::run(&mut sc, &args.corpus_dir);
     }
     if matches!(suite, Suite::All | Suite::Live)
         && let Some(url) = core_url

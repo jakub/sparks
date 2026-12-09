@@ -1,8 +1,9 @@
 use anyhow::{Context, bail};
 use sparks_dsp::{
     ChannelSpec, ChannelizerConfig, Complex32, CtcssDetection, EnergyPeak, NcoFirChannelizer,
-    NfmDemodulator, OverlapSaveChannelizer, SquelchConfig, SquelchGate, SsbCwDemodulator, SsbMode,
-    am_demod, detect_energy_peaks_where, encode_wav_16k,
+    NfmDemodulator, OverlapSaveChannelizer, PsdSummary, SquelchConfig, SquelchGate, SquelchMode,
+    SsbCwDemodulator, SsbMode, am_demod, detect_energy_peaks_with_floor, encode_wav_16k,
+    is_dc_bin_freq,
 };
 use sparks_proto::pb;
 
@@ -174,8 +175,13 @@ impl ClipCutter {
             DEFAULT_PRE_ROLL_MS
         };
         let mut gate = SquelchGate::new(config, BASEBAND_RATE_HZ);
-        if mode == pb::DemodMode::Nfm {
-            gate.enable_nfm_quieting(channel_spec(&spec, 0).bw_hz);
+        match mode {
+            pb::DemodMode::Nfm => gate.enable_nfm_quieting(channel_spec(&spec, 0).bw_hz),
+            pb::DemodMode::Am => gate.enable_am_modulation(),
+            pb::DemodMode::Usb | pb::DemodMode::Lsb | pb::DemodMode::Cw => {
+                gate.set_mode(SquelchMode::SsbCw)
+            }
+            _ => {}
         }
         Ok(Self {
             pre_roll_samples: u64::from(pre_roll_ms) * u64::from(BASEBAND_RATE_HZ) / 1000,
@@ -500,6 +506,84 @@ impl VoiceTaps {
         }
     }
 
+    /// Seeds each active voice tap from the local per-bin OS-CFAR floor at its own channel
+    /// frequency rather than a single wideband scalar floor.
+    pub fn seed_floor_spectrum(&mut self, floor_dbfs: &[f32]) {
+        if floor_dbfs.is_empty() || self.sample_rate_hz == 0 {
+            return;
+        }
+        let n = floor_dbfs.len();
+        let bin_hz = f64::from(self.sample_rate_hz) / n as f64;
+        let bin_enbw = 1.5 * bin_hz;
+        let center = self.center_freq_hz;
+        let seed = |c: &mut ClipCutter| {
+            let offset = c.spec.freq_hz as f64 - center as f64;
+            let bin = ((n / 2) as f64 + offset / bin_hz)
+                .round()
+                .clamp(0.0, (n - 1) as f64) as usize;
+            let bw = channel_spec(&c.spec, center).bw_hz;
+            c.gate
+                .seed_noise_floor(floor_dbfs[bin] + (10.0 * (bw / bin_enbw).log10()) as f32);
+        };
+        match self.path.as_mut() {
+            Some(VoicePath::Single(tap)) => seed(&mut tap.cutter),
+            Some(VoicePath::Bank(bank)) => bank.cutters.iter_mut().for_each(seed),
+            None => {}
+        }
+    }
+
+    /// Rewinds pre-roll IQ from the current tune epoch into newly spawned dynamic taps only,
+    /// recovering the start of a burst that triggered tap creation without double-feeding older
+    /// channels.
+    pub fn feed_preroll_for(
+        &mut self,
+        tap_ids: &[String],
+        cu8: &[u8],
+        now_ms: i64,
+    ) -> Vec<FinishedClip> {
+        if tap_ids.is_empty() || cu8.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let sample_rate_hz = self.sample_rate_hz;
+        let center_freq_hz = self.center_freq_hz;
+        let feed_one = |cutter: &mut ClipCutter| -> Vec<FinishedClip> {
+            let offset_hz = cutter.spec.freq_hz as f64 - center_freq_hz as f64;
+            let cfg = ChannelizerConfig {
+                cutoff_hz: channel_spec(&cutter.spec, center_freq_hz).bw_hz / 2.0,
+                ..ChannelizerConfig::new(sample_rate_hz, offset_hz)
+            };
+            let Ok(mut ch) = NcoFirChannelizer::new(cfg) else {
+                return Vec::new();
+            };
+            let mut bb = Vec::new();
+            channelize(cu8, &mut ch, &mut bb);
+            let clips = cutter.push(&bb);
+            clips.into_iter().map(|c| cutter.finished(c)).collect()
+        };
+        match self.path.as_mut() {
+            Some(VoicePath::Single(tap))
+                if tap_ids.iter().any(|id| id == &tap.cutter.spec.tap_id) =>
+            {
+                out.extend(feed_one(&mut tap.cutter));
+            }
+            Some(VoicePath::Bank(bank)) => {
+                for cutter in &mut bank.cutters {
+                    if tap_ids.iter().any(|id| id == &cutter.spec.tap_id) {
+                        out.extend(feed_one(cutter));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for d in &mut self.dynamic {
+            if out.iter().any(|c| c.spec.tap_id == d.spec.tap_id) {
+                d.last_active_ms = now_ms;
+            }
+        }
+        out
+    }
+
     pub fn wants_spectrum(&self) -> bool {
         !self.templates.is_empty()
     }
@@ -588,8 +672,129 @@ impl VoiceTaps {
         }
     }
 
+    /// Spawns temporary taps from a full [`PsdSummary`] (using per-bin OS-CFAR floor, DC masking,
+    /// static-spur rejection, and short burst hits) and returns the newly spawned tap specs so the
+    /// caller can rewind pre-roll IQ into them.
+    pub fn observe_psd(&mut self, summary: &PsdSummary, now_ms: i64) -> Vec<pb::TapSpec> {
+        if self.templates.is_empty() {
+            return Vec::new();
+        }
+        let before = self.dynamic.len();
+        self.dynamic
+            .retain(|d| now_ms - d.last_active_ms < DYNAMIC_IDLE_PRUNE_MS);
+        let mut changed = self.dynamic.len() != before;
+        let mut spawned = Vec::new();
+
+        let spur_freqs: Vec<u64> = summary
+            .rf_hits
+            .iter()
+            .filter(|h| h.is_static_spur)
+            .map(|h| h.freq_hz)
+            .collect();
+        let is_spur = |f: u64| spur_freqs.iter().any(|&sf| sf.abs_diff(f) <= 3_000);
+        let span = usable_half_span_hz(self.sample_rate_hz);
+        let (lo_edge, hi_edge) = (
+            self.center_freq_hz.saturating_sub(span),
+            self.center_freq_hz + span,
+        );
+        for template in self.templates.clone() {
+            let spacing = if template.bw_hz > 0 {
+                u64::from(template.bw_hz)
+            } else {
+                DYNAMIC_DEFAULT_SPACING_HZ
+            };
+            let (lo, hi) = if template.subband_end_hz > template.subband_start_hz {
+                (template.subband_start_hz, template.subband_end_hz)
+            } else {
+                (lo_edge, hi_edge)
+            };
+            let range = lo.max(lo_edge)..=hi.min(hi_edge);
+            let eligible = |f: u64| {
+                range.contains(&f)
+                    && !self.is_birdie(f)
+                    && !is_spur(f)
+                    && !is_dc_bin_freq(
+                        f,
+                        self.center_freq_hz,
+                        self.sample_rate_hz,
+                        summary.spectrum_dbfs.len(),
+                    )
+            };
+            let mut peaks: Vec<EnergyPeak> = detect_energy_peaks_with_floor(
+                &summary.spectrum_dbfs,
+                &summary.floor_dbfs,
+                self.sample_rate_hz,
+                self.center_freq_hz,
+                DYNAMIC_THRESHOLD_DB,
+                spacing as f64,
+                |f| eligible(f) && eligible(snap_to_raster(f)),
+            );
+            // Include non-spur short burst hits that Welch averaging may have flattened.
+            for hit in &summary.rf_hits {
+                if !hit.is_static_spur
+                    && hit.snr_db >= DYNAMIC_THRESHOLD_DB
+                    && eligible(hit.freq_hz)
+                    && eligible(snap_to_raster(hit.freq_hz))
+                    && !peaks
+                        .iter()
+                        .any(|p| p.freq_hz.abs_diff(hit.freq_hz) < spacing)
+                {
+                    peaks.push(EnergyPeak {
+                        freq_hz: hit.freq_hz,
+                        power_dbfs: hit.peak_power_dbfs,
+                        snr_db: hit.snr_db,
+                    });
+                }
+            }
+            peaks.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
+            for peak in peaks {
+                let freq = snap_to_raster(peak.freq_hz);
+                let near = |f: u64| f.abs_diff(freq) < spacing / 2 + DYNAMIC_RASTER_HZ;
+                if self.statics.iter().any(|t| near(t.freq_hz)) {
+                    continue;
+                }
+                if let Some(existing) = self.dynamic.iter_mut().find(|d| near(d.spec.freq_hz)) {
+                    existing.last_active_ms = now_ms;
+                    continue;
+                }
+                if self.dynamic.len() >= MAX_DYNAMIC_TAPS {
+                    break;
+                }
+                let spec = pb::TapSpec {
+                    tap_id: format!("{}:dyn:{freq}", template.tap_id),
+                    freq_hz: freq,
+                    bw_hz: if template.mode() == pb::DemodMode::Am {
+                        12_500
+                    } else {
+                        25_000
+                    },
+                    dynamic_energy: false,
+                    subband_start_hz: 0,
+                    subband_end_hz: 0,
+                    label: if template.label.is_empty() {
+                        format!("{:.4} MHz", freq as f64 / 1e6)
+                    } else {
+                        format!("{} {:.4} MHz", template.label, freq as f64 / 1e6)
+                    },
+                    ..template.clone()
+                };
+                spawned.push(spec.clone());
+                self.dynamic.push(DynamicTap {
+                    spec,
+                    last_active_ms: now_ms,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild();
+        }
+        spawned
+    }
+
     /// Spawns temporary taps on energy peaks inside each dynamic template's sub-band and prunes
     /// taps idle for [`DYNAMIC_IDLE_PRUNE_MS`]. Returns whether the channel set changed.
+    #[cfg(test)]
     pub fn observe_spectrum(
         &mut self,
         spectrum_dbfs: &[f32],
@@ -622,7 +827,7 @@ impl VoiceTaps {
             };
             let range = lo.max(lo_edge)..=hi.min(hi_edge);
             let eligible = |f: u64| range.contains(&f) && !self.is_birdie(f);
-            let mut peaks: Vec<EnergyPeak> = detect_energy_peaks_where(
+            let mut peaks: Vec<EnergyPeak> = sparks_dsp::detect_energy_peaks_where(
                 spectrum_dbfs,
                 self.sample_rate_hz,
                 self.center_freq_hz,
@@ -745,15 +950,15 @@ mod tests {
     #[test]
     fn dynamic_mask_precedes_spacing_and_sets_voice_bandwidth() {
         let mut t = template();
-        t.subband_start_hz = CENTER;
+        t.subband_start_hz = CENTER + 10_000;
         t.bw_hz = 50_000;
         let mut voice = VoiceTaps::new(&[t], CENTER, RATE);
         let mut spectrum = vec![-80.0; 960];
-        spectrum[479] = -10.0;
-        spectrum[485] = -40.0;
+        spectrum[489] = -10.0; // CENTER + 9 kHz (outside subband, must not suppress neighbor)
+        spectrum[495] = -40.0; // CENTER + 15 kHz (inside subband)
         assert!(voice.observe_spectrum(&spectrum, -80.0, 0));
         let tap = voice.dynamic_specs().next().unwrap();
-        assert_eq!((tap.freq_hz, tap.bw_hz), (CENTER + 5_000, 25_000));
+        assert_eq!((tap.freq_hz, tap.bw_hz), (CENTER + 15_000, 25_000));
     }
 
     #[test]

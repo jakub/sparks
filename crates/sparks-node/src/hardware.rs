@@ -4,9 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use sparks_dsp::{
-    CtcssDetection, IqChunk, PsdSummary, TuneEpochRing, TuneParams, compute_psd_tile,
-};
+use sparks_dsp::{CtcssDetection, IqChunk, PsdSummary, PsdTileBuilder, TuneEpochRing, TuneParams};
 use sparks_proto::{BandPolicy, pb};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
@@ -36,6 +34,7 @@ use crate::weak_signal::{WeakSignalPipe, weak_signal_targets};
 
 pub const RING_SECONDS: usize = 30;
 pub const DEFAULT_CENTER_HZ: u64 = 162_475_000;
+#[cfg(test)]
 pub const NOAA_CHANNEL_HZ: u64 = 162_550_000;
 const RETUNE_SETTLE_MS: usize = 300;
 const PSD_PERIOD_TICKS: u64 = 5;
@@ -46,7 +45,6 @@ const PERIODIC_CLIP_MS: i64 = 8_000;
 const SQUELCH_MAX_HOLD_MS: i64 = 15_000;
 const REOPEN_EVERY: Duration = Duration::from_secs(10);
 const READER_STOP_WAIT: Duration = Duration::from_secs(2);
-const DEFAULT_TAP_ID: &str = "default-noaa";
 
 #[derive(Debug, Clone)]
 pub struct HardwareOptions {
@@ -182,17 +180,6 @@ fn capabilities(
         lon,
         is_virtual: false,
     })
-}
-
-fn default_tap() -> pb::TapSpec {
-    pb::TapSpec {
-        tap_id: DEFAULT_TAP_ID.into(),
-        freq_hz: NOAA_CHANNEL_HZ,
-        bw_hz: 12_500,
-        mode: pb::DemodMode::Nfm as i32,
-        label: "NOAA WX 162.550".into(),
-        ..Default::default()
-    }
 }
 
 struct PeriodicTap {
@@ -476,11 +463,7 @@ impl HardwareNode {
                 "RTL-SDR in pool"
             );
             let (lat, lon) = (caps.lat, caps.lon);
-            let default_band = if center_freq_hz == DEFAULT_CENTER_HZ {
-                "noaa"
-            } else {
-                band_for_freq(center_freq_hz).unwrap_or("")
-            };
+            let default_band = band_for_freq(center_freq_hz).unwrap_or("");
             let mut rx_state = ReceiverState::new(caps, initial, default_band);
             rx_state.hardware_failed = sdr.is_none();
             receivers.push(rx_state);
@@ -704,12 +687,11 @@ impl Dongle {
                             >= (window.sample_rate_hz as usize / 2)
                                 .max(sparks_dsp::PSD_FFT_LEN) =>
                 {
-                    let summary = compute_psd_tile(
-                        &window.samples_cu8,
-                        window.sample_rate_hz,
-                        center,
-                        window.gain_db,
-                    );
+                    let mut builder =
+                        PsdTileBuilder::new(window.sample_rate_hz, center, window.gain_db)
+                            .with_tune_epoch(window.epoch_id);
+                    builder.push_cu8(&window.samples_cu8);
+                    let summary = builder.finish();
                     let mut tile = summary.tile.clone();
                     tile.event_id = event_id();
                     tile.ts_unix_ms = now;
@@ -724,6 +706,41 @@ impl Dongle {
                     out.push(Emission::Telemetry(Box::new(
                         pb::telemetry_item::Item::PsdTile(tile),
                     )));
+                    let watch_id = state
+                        .allocation
+                        .as_ref()
+                        .and_then(|a| a.taps.first())
+                        .map(|t| t.watch_id.clone())
+                        .unwrap_or_default();
+                    for hit in &summary.rf_hits {
+                        if hit.is_static_spur {
+                            continue;
+                        }
+                        let hit_band = band_for_freq(hit.freq_hz)
+                            .unwrap_or(state.band.as_str())
+                            .to_string();
+                        out.push(Emission::Telemetry(Box::new(
+                            pb::telemetry_item::Item::RfHit(pb::RfHitEvent {
+                                event_id: event_id(),
+                                ts_unix_ms: now
+                                    .saturating_sub(PSD_WINDOW_MS)
+                                    .saturating_add(i64::from(hit.start_offset_ms)),
+                                receiver_id: self.receiver_id.clone(),
+                                site_tag: self.site_tag.clone(),
+                                watch_id: watch_id.clone(),
+                                band: hit_band,
+                                freq_hz: hit.freq_hz,
+                                bw_hz: hit.bw_hz,
+                                peak_power_dbfs: hit.peak_power_dbfs,
+                                snr_db: hit.snr_db,
+                                duration_ms: hit.duration_ms,
+                                tune_epoch_id: window.epoch_id,
+                                modulation_hint: String::new(),
+                                confidence: 0.0,
+                                is_burst: hit.is_burst,
+                            }),
+                        )));
+                    }
                     psd = Some(summary);
                 }
                 Ok(_) => {}
@@ -755,15 +772,35 @@ impl Dongle {
         }
 
         if let (Some(voice), Some(psd)) = (taps.voice.as_mut(), psd) {
-            if voice.wants_spectrum()
-                && voice.observe_spectrum(&psd.spectrum_dbfs, psd.noise_floor_dbfs, now)
-            {
+            let spawned = if voice.wants_spectrum() {
+                voice.observe_psd(psd, now)
+            } else {
+                Vec::new()
+            };
+            voice.seed_floor_spectrum(&psd.floor_dbfs);
+            if !spawned.is_empty() {
                 debug!(
                     dynamic = voice.dynamic_specs().count(),
-                    "dynamic energy taps changed"
+                    spawned = spawned.len(),
+                    "dynamic energy taps spawned; rewinding pre-roll from tune epoch"
                 );
+                let new_ids: Vec<String> = spawned.iter().map(|s| s.tap_id.clone()).collect();
+                if let Ok(window) = lock(&self.ring).rewind(now - PSD_WINDOW_MS, now, center)
+                    && window.epoch_id == state.tune_epoch_id
+                    && !window.samples_cu8.is_empty()
+                {
+                    let end_ms = window
+                        .start_unix_ms
+                        .map(|s| {
+                            s.round() as i64
+                                + ((window.samples_cu8.len() / 2) as i64 * 1000
+                                    / i64::from(window.sample_rate_hz.max(1)))
+                        })
+                        .unwrap_or(now);
+                    let clips = voice.feed_preroll_for(&new_ids, &window.samples_cu8, end_ms);
+                    self.emit_clips(clips, state, end_ms, &mut out);
+                }
             }
-            voice.seed_floor(psd.noise_floor_dbfs);
         }
         self.drain_samples(&mut taps, state, &mut out);
         self.update_hold(&mut taps, state, now, &mut out);
@@ -1017,14 +1054,7 @@ impl Dongle {
             last_clip_ms: None,
         };
         let Some(allocation) = &state.allocation else {
-            let mut plan = TapSupervisor {
-                periodic: if center == DEFAULT_CENTER_HZ {
-                    vec![periodic(default_tap())]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            };
+            let mut plan = TapSupervisor::default();
             self.attach_contract_decoders(&mut plan, state, &[]);
             return plan;
         };
@@ -1927,13 +1957,6 @@ mod tests {
     }
 
     #[test]
-    fn default_tap_sits_75khz_above_the_default_center() {
-        let tap = default_tap();
-        assert_eq!(tap.freq_hz - DEFAULT_CENTER_HZ, 75_000);
-        assert_eq!(tap.mode(), pb::DemodMode::Nfm);
-    }
-
-    #[test]
     fn ring_budget_matches_thirty_seconds_of_cu8() {
         assert_eq!(
             RING_SECONDS * SUPPORTED_SAMPLE_RATE_HZ as usize * 2,
@@ -2746,6 +2769,23 @@ mod tests {
     fn partial_noaa_clip_stamps_retained_samples() {
         let mut rx = crate::control::tests::state();
         rx.tuning.sample_rate_hz = 240_000;
+        rx.allocation = Some(pb::AllocationSpec {
+            allocation_id: "alloc-noaa".into(),
+            receiver_id: rx.caps.receiver_id.clone(),
+            receiver_generation: rx.generation,
+            center_freq_hz: DEFAULT_CENTER_HZ,
+            sample_rate_hz: 240_000,
+            fixed_gain_db: 29.7,
+            band: "noaa".into(),
+            taps: vec![pb::TapSpec {
+                tap_id: "noaa-162550".into(),
+                freq_hz: NOAA_CHANNEL_HZ,
+                bw_hz: 25_000,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
         let d = test_dongle(&rx);
         lock(&d.ring)
             .begin_epoch(

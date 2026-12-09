@@ -8,8 +8,10 @@ use tracing::warn;
 
 use crate::control::{is_valid_rtl_sample_rate, supports_band};
 
-pub const DEFAULT_SITE_LAT: f64 = 33.4484;
-pub const DEFAULT_SITE_LON: f64 = -112.0740;
+/// Unconfigured receiver location sentinel `(0.0, 0.0)` — no hardcoded site coordinates.
+/// Real receivers learn their location from ADS-B global fixes or operator config.
+pub const DEFAULT_SITE_LAT: f64 = 0.0;
+pub const DEFAULT_SITE_LON: f64 = 0.0;
 const DEFAULT_KEY: &str = "default";
 pub const MAX_PPM: i32 = 250;
 /// Lowest RF the RTL2832 ADC reaches with direct sampling on the I or Q branch.
@@ -279,7 +281,7 @@ mod tests {
         assert_eq!(caps.antenna_band_gain_db["2m"], 3.0);
         assert_eq!(caps.antenna_band_gain_db["noaa"], 2.5);
         assert_eq!(caps.antenna_band_gain_db["adsb"], -2.0);
-        assert_eq!((caps.lat, caps.lon), (33.4484, -112.0740));
+        assert_eq!((caps.lat, caps.lon), (0.0, 0.0));
     }
 
     #[test]

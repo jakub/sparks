@@ -931,6 +931,7 @@ mod session_tests {
                         seen.3 += 1;
                     }
                     Item::Gap(_) => seen.4 += 1,
+                    Item::RfHit(_) => {}
                 }
             }
         }

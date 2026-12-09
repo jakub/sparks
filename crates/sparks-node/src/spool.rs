@@ -18,6 +18,7 @@ pub fn item_event_id(item: &pb::TelemetryItem) -> &str {
         Some(Item::AdsbFrame(v)) => &v.event_id,
         Some(Item::DecodedPacket(v)) => &v.event_id,
         Some(Item::Gap(v)) => &v.event_id,
+        Some(Item::RfHit(v)) => &v.event_id,
         None => "",
     }
 }
@@ -103,6 +104,7 @@ impl Spool {
                 v.end_unix_ms,
                 v.dropped_events.max(1),
             ),
+            Some(Item::RfHit(v)) => (&v.receiver_id, v.ts_unix_ms, v.ts_unix_ms, 1),
             None => return,
         };
         let start = if start > 0 {

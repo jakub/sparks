@@ -4,13 +4,13 @@ use anyhow::ensure;
 
 use crate::ctcss::{CtcssDetection, CtcssDetector};
 use crate::demod::{
-    AUDIO_RATE_HZ, BASEBAND_RATE_HZ, CIC_ORDER, FirDecimator, NFM_DEVIATION_HZ, audio_filter,
-    cic_taps, windowed_sinc_lowpass,
+    AUDIO_RATE_HZ, BASEBAND_RATE_HZ, CIC_ORDER, FirDecimator, NFM_DEVIATION_HZ, SquelchConfig,
+    SquelchGate, SquelchMode, audio_filter, cic_taps, windowed_sinc_lowpass,
 };
-use crate::psd::{HannFft, NOISE_FLOOR_PERCENTILE, noise_floor_dbfs};
+use crate::psd::{HannFft, NOISE_FLOOR_PERCENTILE, os_cfar_floor_dbfs};
 use crate::ssb::{SsbCwDemodulator, SsbMode, ssb_bw_hz, ssb_passband_hz};
 use crate::wfm::{IF_PASSBAND_HZ, WfmMonoAudioDemodulator};
-use crate::{Complex32, cu8_to_complex};
+use crate::{Complex32, DcBlocker, cu8_to_complex};
 
 /// 40 ms of [`AUDIO_RATE_HZ`] audio per emitted frame.
 pub const LIVE_FRAME_SAMPLES: usize = 640;
@@ -28,7 +28,8 @@ const DEFAULT_WFM_BW_HZ: u32 = 200_000;
 /// Channelizer room beyond the SSB/CW passband edge; the product detector does the real selection.
 const SSB_CHANNEL_MARGIN_HZ: f64 = 600.0;
 const CTCSS_REFRESH_SECS: f64 = 1.0;
-const SQUELCH_HYSTERESIS_DB: f32 = 3.0;
+const SQUELCH_HANG_MS: u32 = 200;
+#[cfg(test)]
 const SQUELCH_HANG_FRAMES: u32 = 5;
 const METER_SNAPSHOTS_PER_FRAME: usize = 4;
 const METER_TARGET_BIN_HZ: f64 = 600.0;
@@ -311,10 +312,19 @@ impl PowerMeter {
             .iter()
             .map(|&p| (10.0 * (p / count + 1e-20).log10()) as f32)
             .collect();
-        let floor_per_bin = 10f64.powf(f64::from(noise_floor_dbfs(&spectrum_db)) / 10.0)
-            / mean_of_exponentials_quantile(self.count, NOISE_FLOOR_PERCENTILE);
+        let n = spectrum_db.len();
+        let guard = (n / 128).clamp(2, 8);
+        let ref_bins = (n / 16).clamp(16, 96);
+        let local_floor = os_cfar_floor_dbfs(&spectrum_db, guard, ref_bins, NOISE_FLOOR_PERCENTILE);
         let bins = self.channel_bins.clone();
         let num_bins = bins.clone().count() as f64;
+        let ch_floor_db = {
+            let mut f: Vec<f32> = local_floor[bins.clone()].to_vec();
+            f.sort_by(f32::total_cmp);
+            f[f.len() / 2]
+        };
+        let floor_per_bin = 10f64.powf(f64::from(ch_floor_db) / 10.0)
+            / mean_of_exponentials_quantile(self.count, NOISE_FLOOR_PERCENTILE);
         let level = self.acc[bins].iter().sum::<f64>() / count / HANN_ENBW_BINS;
         let noise = floor_per_bin * num_bins / HANN_ENBW_BINS;
         self.acc.iter_mut().for_each(|a| *a = 0.0);
@@ -380,11 +390,13 @@ fn to_db(power: f64) -> f32 {
 #[derive(Debug)]
 pub struct LiveDemodulator {
     cfg: LiveDemodConfig,
+    dc_blocker: DcBlocker,
     path: AudioPath,
     meter: PowerMeter,
     frame_input: usize,
     pending_byte: Option<u8>,
     baseband: Vec<Complex32>,
+    gate_baseband: Vec<Complex32>,
     detected: Vec<f32>,
     audio: Vec<f32>,
     pending: Vec<f32>,
@@ -397,8 +409,7 @@ pub struct LiveDemodulator {
     highpass_state: f32,
     level: Option<f32>,
     noise: Option<f32>,
-    gate_open: bool,
-    hang: u32,
+    gate: SquelchGate,
     ctcss: Option<CtcssDetector>,
     ctcss_current: Option<CtcssDetection>,
 }
@@ -443,12 +454,31 @@ impl LiveDemodulator {
         };
         let audio_rate = f64::from(AUDIO_RATE_HZ);
         let deemph_corner = TAU * DEEMPHASIS_REFERENCE_HZ * NFM_DEEMPHASIS_TAU_S;
+        let mut gate = SquelchGate::new(
+            SquelchConfig {
+                open_snr_db: cfg.squelch_snr_db,
+                hang_ms: SQUELCH_HANG_MS,
+                min_clip_ms: 0,
+                max_clip_ms: u32::MAX,
+            },
+            BASEBAND_RATE_HZ,
+        );
+        match cfg.mode {
+            LiveMode::Am => gate.set_mode(SquelchMode::AmModulation),
+            LiveMode::Nfm => gate.set_mode(SquelchMode::NfmQuieting {
+                channel_bw_hz: 2.0 * cutoff,
+            }),
+            LiveMode::Usb | LiveMode::Lsb | LiveMode::Cw => gate.set_mode(SquelchMode::SsbCw),
+            LiveMode::WfmMono => gate.set_mode(SquelchMode::Energy),
+        }
         Ok(Self {
+            dc_blocker: DcBlocker::default(),
             meter: PowerMeter::new(cfg.sample_rate_hz, meter_center, meter_bw),
             frame_input: (cfg.sample_rate_hz / FRAMES_PER_SEC).max(1) as usize,
             pending_byte: None,
             path,
             baseband: Vec::new(),
+            gate_baseband: Vec::new(),
             detected: Vec::new(),
             audio: Vec::new(),
             pending: Vec::new(),
@@ -460,8 +490,7 @@ impl LiveDemodulator {
             highpass_state: 0.0,
             level: None,
             noise: None,
-            gate_open: false,
-            hang: 0,
+            gate,
             ctcss: (cfg.mode == LiveMode::Nfm).then(|| CtcssDetector::new(AUDIO_RATE_HZ)),
             ctcss_current: None,
             cfg,
@@ -475,6 +504,7 @@ impl LiveDemodulator {
     pub fn set_squelch(&mut self, snr_db: f32, force_open: bool) {
         self.cfg.squelch_snr_db = snr_db;
         self.cfg.squelch_open = force_open;
+        self.gate.set_open_snr_db(snr_db);
     }
 
     pub fn set_deemphasis(&mut self, on: bool) {
@@ -498,8 +528,10 @@ impl LiveDemodulator {
     }
 
     pub fn push_complex(&mut self, input: &[Complex32]) -> Vec<LiveFrame> {
+        let mut clean = input.to_vec();
+        self.dc_blocker.process_in_place(&mut clean);
         let mut frames = Vec::new();
-        for block in input.chunks(self.frame_input) {
+        for block in clean.chunks(self.frame_input) {
             self.meter.feed(block);
             self.demodulate(block);
             while self.pending.len() >= LIVE_FRAME_SAMPLES {
@@ -520,6 +552,7 @@ impl LiveDemodulator {
             } => {
                 self.baseband.clear();
                 channelizer.process(block, &mut self.baseband);
+                self.gate_baseband.extend_from_slice(&self.baseband);
                 self.detected.clear();
                 for z in &self.baseband {
                     let mag = z.norm();
@@ -537,6 +570,7 @@ impl LiveDemodulator {
             } => {
                 self.baseband.clear();
                 channelizer.process(block, &mut self.baseband);
+                self.gate_baseband.extend_from_slice(&self.baseband);
                 let gain = (f64::from(BASEBAND_RATE_HZ) / (TAU * NFM_DEVIATION_HZ)) as f32;
                 self.detected.clear();
                 for &z in &self.baseband {
@@ -584,20 +618,11 @@ impl LiveDemodulator {
         let noise_floor_dbfs = self.noise.unwrap_or(SILENT_DBFS);
         let snr_db = level_dbfs - noise_floor_dbfs;
 
-        let threshold = if self.gate_open {
-            self.cfg.squelch_snr_db - SQUELCH_HYSTERESIS_DB
-        } else {
-            self.cfg.squelch_snr_db
-        };
-        if snr_db >= threshold {
-            self.hang = SQUELCH_HANG_FRAMES;
-            self.gate_open = true;
-        } else if self.hang > 0 {
-            self.hang -= 1;
-        } else {
-            self.gate_open = false;
-        }
-        let squelch_open = self.cfg.squelch_open || self.gate_open;
+        let bb_take = (LIVE_FRAME_SAMPLES * (BASEBAND_RATE_HZ / AUDIO_RATE_HZ) as usize)
+            .min(self.gate_baseband.len());
+        let bb_slice: Vec<Complex32> = self.gate_baseband.drain(..bb_take).collect();
+        let gate_open = self.gate.step_streaming_frame(snr_db, &bb_slice);
+        let squelch_open = self.cfg.squelch_open || gate_open;
 
         let audio: Vec<f32> = self.pending.drain(..LIVE_FRAME_SAMPLES).collect();
         let raw_len = LIVE_FRAME_SAMPLES.min(self.pending_raw.len());

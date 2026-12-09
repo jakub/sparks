@@ -234,6 +234,27 @@ message PsdTile {
   repeated sint32 max_db_x10 = 11;
   repeated uint32 occ_pct = 12;
   string band = 13;
+  // Per-bin OS-CFAR local noise floor packed across the 256 tile bins (dBFS * 10).
+  repeated sint32 floor_db_x10 = 14;
+  uint64 tune_epoch_id = 15;
+}
+
+message RfHitEvent {
+  string event_id = 1;
+  int64 ts_unix_ms = 2;
+  string receiver_id = 3;
+  string site_tag = 4;
+  string watch_id = 5;
+  string band = 6;
+  uint64 freq_hz = 7;
+  uint32 bw_hz = 8;
+  float peak_power_dbfs = 9;
+  float snr_db = 10;
+  uint32 duration_ms = 11;
+  uint64 tune_epoch_id = 12;
+  string modulation_hint = 13;
+  float confidence = 14;
+  bool is_burst = 15;
 }
 
 message VoiceClipEvent {
@@ -314,6 +335,7 @@ message TelemetryItem {
     AdsbFrameEvent adsb_frame = 3;
     DecodedPacketEvent decoded_packet = 4;
     GapEvent gap = 5;
+    RfHitEvent rf_hit = 6;
   }
 }
 

@@ -19,17 +19,19 @@ pub use ctcss::{CTCSS_TONES_HZ, CtcssDetection, CtcssDetector, MAINS_HUM_HZ};
 pub use demod::{
     AUDIO_RATE_HZ, BASEBAND_RATE_HZ, ChannelizerConfig, ClipSegment,
     FM_DISCRIMINATOR_FULL_SCALE_HZ, FmDiscriminator, MAX_WAV_BYTES, ModulationHint,
-    NcoFirChannelizer, NfmDemodulator, RfFeatures, SquelchConfig, SquelchGate, am_demod,
-    decode_wav_pcm_mono, encode_wav_16k, extract_channel_rf_features, extract_rf_features,
-    nfm_demod, upsample_8k_to_16k,
+    NcoFirChannelizer, NfmDemodulator, RfFeatures, SquelchConfig, SquelchGate, SquelchMode,
+    am_demod, decode_wav_pcm_mono, encode_wav_16k, extract_channel_rf_features,
+    extract_rf_features, nfm_demod, upsample_8k_to_16k,
 };
 pub use live::{
     LIVE_FRAME_SAMPLES, LiveDemodConfig, LiveDemodulator, LiveFrame, LiveMode, LiveTelemetry,
     live_channel_cutoff_hz,
 };
 pub use psd::{
-    EnergyPeak, PSD_FFT_LEN, PSD_TILE_BINS, PsdSummary, PsdTileBuilder, compute_psd_tile,
-    detect_energy_peaks, detect_energy_peaks_where, noise_floor_dbfs, welch_psd_dbfs,
+    DC_MASK_HALF_HZ, EnergyPeak, PSD_FFT_LEN, PSD_TILE_BINS, PsdSummary, PsdTileBuilder, RfHit,
+    compute_psd_tile, dc_mask_half_hz, detect_burst_hits, detect_energy_peaks,
+    detect_energy_peaks_where, detect_energy_peaks_with_floor, is_dc_bin_freq, noise_floor_dbfs,
+    os_cfar_floor_dbfs, welch_psd_dbfs,
 };
 pub use ring::{DrainWindow, PreRoll, RewindResult, RingError, TuneEpochHeader, TuneEpochRing};
 pub use rustfft::num_complex::Complex32;
@@ -93,6 +95,73 @@ pub fn complex_to_cu8(samples: &[Complex32]) -> Vec<u8> {
         .iter()
         .flat_map(|s| [quantize(s.re), quantize(s.im)])
         .collect()
+}
+
+/// Streaming complex IQ DC blocker. Seeds from the first block's complex mean so there is no
+/// startup transient, then tracks slow ADC bias drift with a gentle single-pole EMA.
+#[derive(Debug, Clone)]
+pub struct DcBlocker {
+    alpha: f32,
+    mean: Complex32,
+    seeded: bool,
+}
+
+impl Default for DcBlocker {
+    fn default() -> Self {
+        Self::new(1.0 / 512.0)
+    }
+}
+
+impl DcBlocker {
+    pub fn new(alpha: f32) -> Self {
+        Self {
+            alpha: alpha.clamp(1e-5, 0.5),
+            mean: Complex32::default(),
+            seeded: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.mean = Complex32::default();
+        self.seeded = false;
+    }
+
+    pub fn process_in_place(&mut self, samples: &mut [Complex32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let a = self.alpha;
+        self.seeded = true;
+        for s in samples.iter_mut() {
+            self.mean.re += a * (s.re - self.mean.re);
+            self.mean.im += a * (s.im - self.mean.im);
+            s.re -= self.mean.re;
+            s.im -= self.mean.im;
+        }
+    }
+
+    pub fn process_cu8(&mut self, cu8: &[u8]) -> Vec<Complex32> {
+        let mut samples = cu8_to_complex(cu8);
+        self.process_in_place(&mut samples);
+        samples
+    }
+}
+
+/// Removes the mean complex DC offset from a block of IQ samples in place.
+pub fn remove_dc(samples: &mut [Complex32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let (mut sum_re, mut sum_im) = (0.0f64, 0.0f64);
+    for s in samples.iter() {
+        sum_re += f64::from(s.re);
+        sum_im += f64::from(s.im);
+    }
+    let n = samples.len() as f64;
+    let mean = Complex32::new((sum_re / n) as f32, (sum_im / n) as f32);
+    for s in samples.iter_mut() {
+        *s -= mean;
+    }
 }
 
 /// Percentage of bytes pinned at either ADC rail.

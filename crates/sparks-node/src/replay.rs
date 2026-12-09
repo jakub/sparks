@@ -380,6 +380,7 @@ fn kind(item: &pb::telemetry_item::Item) -> &'static str {
         Item::AdsbFrame(_) => "adsb",
         Item::DecodedPacket(_) => "packet",
         Item::Gap(_) => "gap",
+        Item::RfHit(_) => "rf_hit",
     }
 }
 
@@ -562,16 +563,18 @@ mod tests {
     }
 
     #[test]
-    fn later_and_centered_peaks_are_candidates() {
+    fn later_off_center_peaks_are_candidates_and_dc_is_masked() {
         let mut first = sparks_dsp::compute_psd_tile(&[128; 8192], 960_000, 146_000_000, 0.0);
         first.spectrum_dbfs.fill(-80.0);
         first.noise_floor_dbfs = -80.0;
         let mut later = first.clone();
         let center = later.spectrum_dbfs.len() / 2;
-        later.spectrum_dbfs[center] = -30.0;
+        later.spectrum_dbfs[center] = -20.0; // DC spike must be masked
+        let off_bin = center + (later.spectrum_dbfs.len() / 16); // +60 kHz
+        later.spectrum_dbfs[off_bin] = -30.0;
         let taps = voice_channels(&[first, later], "2m", pb::DemodMode::Nfm, 146_000_000);
         assert_eq!(taps.len(), 1);
-        assert_eq!(taps[0].freq_hz, 146_000_000);
+        assert_eq!(taps[0].freq_hz, 146_060_000);
     }
 
     fn ctx() -> ReplayContext {

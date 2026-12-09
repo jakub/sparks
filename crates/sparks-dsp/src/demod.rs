@@ -690,6 +690,113 @@ impl NfmQuieting {
     }
 }
 
+/// Mode-specific squelch gating behavior shared by taps, replay, and Listen Live.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SquelchMode {
+    /// Pure SNR gate (e.g., WFM broadcast or generic energy).
+    Energy,
+    /// AM voice: requires SNR plus voice-band (300–3000 Hz) modulation evidence over high-band
+    /// noise (4000–7500 Hz) so unmodulated birdies and broadband noise never open the gate.
+    AmModulation,
+    /// NFM voice: amplitude-invariant discriminator ultrasonic noise-quieting gate.
+    NfmQuieting { channel_bw_hz: f64 },
+    /// Suppressed-carrier SSB or narrow CW: energy/SNR gate without AM carrier assumptions.
+    SsbCw,
+}
+
+const AM_MOD_OPEN_VOICE_RMS: f64 = 0.055;
+const AM_MOD_HOLD_VOICE_RMS: f64 = 0.035;
+const AM_MOD_OPEN_RATIO_DB: f32 = 4.5;
+const AM_MOD_HOLD_RATIO_DB: f32 = 2.0;
+
+#[derive(Debug, Clone)]
+struct AmModulationMeter {
+    carrier_alpha: f64,
+    carrier: Option<f64>,
+    hp_voice_alpha: f64,
+    hp_voice_prev_x: f64,
+    hp_voice_prev_y: f64,
+    lp_voice_alpha: f64,
+    lp_voice_y: f64,
+    hp_high_alpha: f64,
+    hp_high_prev_x: f64,
+    hp_high_prev_y: f64,
+    lp_high_alpha: f64,
+    lp_high_y: f64,
+    voice_energy: f64,
+    high_energy: f64,
+    count: u64,
+}
+
+impl AmModulationMeter {
+    fn new(sample_rate_hz: u32) -> Self {
+        let fs = f64::from(sample_rate_hz.max(1));
+        let lp = |fc: f64| 1.0 - (-TAU * fc / fs).exp();
+        let hp = |fc: f64| 1.0 / (1.0 + TAU * fc / fs);
+        Self {
+            carrier_alpha: 1.0 - (-1.0 / (fs * 0.05)).exp(),
+            carrier: None,
+            hp_voice_alpha: hp(300.0),
+            hp_voice_prev_x: 0.0,
+            hp_voice_prev_y: 0.0,
+            lp_voice_alpha: lp(3_000.0),
+            lp_voice_y: 0.0,
+            hp_high_alpha: hp(4_000.0),
+            hp_high_prev_x: 0.0,
+            hp_high_prev_y: 0.0,
+            lp_high_alpha: lp(7_500.0),
+            lp_high_y: 0.0,
+            voice_energy: 0.0,
+            high_energy: 0.0,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, s: Complex32) {
+        let mag = f64::from(s.norm());
+        let c = self.carrier.get_or_insert(mag);
+        *c += self.carrier_alpha * (mag - *c);
+        let ac = (mag - *c) / c.max(1e-9);
+
+        // Voice band: 300..3000 Hz
+        let v_hp = self.hp_voice_alpha * (self.hp_voice_prev_y + ac - self.hp_voice_prev_x);
+        self.hp_voice_prev_x = ac;
+        self.hp_voice_prev_y = v_hp;
+        self.lp_voice_y += self.lp_voice_alpha * (v_hp - self.lp_voice_y);
+
+        // High-band noise: 4000..7500 Hz
+        let h_hp = self.hp_high_alpha * (self.hp_high_prev_y + ac - self.hp_high_prev_x);
+        self.hp_high_prev_x = ac;
+        self.hp_high_prev_y = h_hp;
+        self.lp_high_y += self.lp_high_alpha * (h_hp - self.lp_high_y);
+
+        self.voice_energy += self.lp_voice_y * self.lp_voice_y;
+        self.high_energy += self.lp_high_y * self.lp_high_y;
+        self.count += 1;
+    }
+
+    /// Returns `(voice_rms, voice_to_high_density_db)` over the completed frame.
+    fn finish_frame(&mut self) -> (f64, f32) {
+        let count = self.count;
+        let v_e = self.voice_energy;
+        let h_e = self.high_energy;
+        self.voice_energy = 0.0;
+        self.high_energy = 0.0;
+        self.count = 0;
+        if count == 0 {
+            return (0.0, -30.0);
+        }
+        let v_pow = v_e / count as f64;
+        let h_pow = h_e / count as f64;
+        let voice_rms = v_pow.sqrt();
+        // Normalize by approximate passband widths (2700 Hz voice vs 3500 Hz high-band).
+        let v_density = v_pow / 2_700.0;
+        let h_density = h_pow / 3_500.0;
+        let ratio_db = (10.0 * ((v_density + 1e-12) / (h_density + 1e-12)).log10()) as f32;
+        (voice_rms, ratio_db)
+    }
+}
+
 /// SNR-relative squelch over channelized baseband. The noise reference is frozen while open so a
 /// long transmission cannot raise its own floor.
 #[derive(Debug, Clone)]
@@ -708,6 +815,8 @@ pub struct SquelchGate {
     noise_db: Option<f32>,
     initial_floor_cap_db: Option<f32>,
     nfm_quieting: Option<NfmQuieting>,
+    am_mod: Option<AmModulationMeter>,
+    mode: SquelchMode,
     open: Option<OpenClip>,
 }
 
@@ -729,15 +838,41 @@ impl SquelchGate {
             noise_db: None,
             initial_floor_cap_db: None,
             nfm_quieting: None,
+            am_mod: None,
+            mode: SquelchMode::Energy,
             open: None,
         }
+    }
+
+    pub fn set_mode(&mut self, mode: SquelchMode) {
+        self.mode = mode;
+        self.nfm_quieting = match mode {
+            SquelchMode::NfmQuieting { channel_bw_hz } => {
+                Some(NfmQuieting::new(self.sample_rate_hz, channel_bw_hz))
+            }
+            _ => None,
+        };
+        self.am_mod = match mode {
+            SquelchMode::AmModulation => Some(AmModulationMeter::new(self.sample_rate_hz)),
+            _ => None,
+        };
+    }
+
+    pub fn set_open_snr_db(&mut self, open_snr_db: f32) {
+        self.cfg.open_snr_db = open_snr_db;
     }
 
     /// Enables amplitude-invariant FM discriminator ultrasonic noise-quieting squelch for NFM
     /// channels of width `channel_bw_hz`. Prevents false static opens across band hops or noise
     /// floor jumps while opening immediately when landing cold on an already-keyed FM carrier.
     pub fn enable_nfm_quieting(&mut self, channel_bw_hz: f64) {
-        self.nfm_quieting = Some(NfmQuieting::new(self.sample_rate_hz, channel_bw_hz));
+        self.set_mode(SquelchMode::NfmQuieting { channel_bw_hz });
+    }
+
+    /// Enables AM voice-band modulation gating so unmodulated birdies and broadband noise cannot
+    /// open or hold an AM squelch gate.
+    pub fn enable_am_modulation(&mut self) {
+        self.set_mode(SquelchMode::AmModulation);
     }
 
     pub fn seed_noise_floor(&mut self, db: f32) {
@@ -758,6 +893,46 @@ impl SquelchGate {
         self.noise_db
     }
 
+    /// Advances the gate by one streaming monitor frame (used by `LiveDemodulator` so Listen Live
+    /// shares the exact hysteresis, hang, and mode-gating state machine with taps and replay).
+    pub fn step_streaming_frame(&mut self, snr_db: f32, baseband: &[Complex32]) -> bool {
+        let mut quieting_db = None;
+        let mut am_metrics = None;
+        if let Some(q) = &mut self.nfm_quieting {
+            for &s in baseband {
+                q.push(s);
+            }
+            quieting_db = Some(q.finish_frame(0.0));
+        }
+        if let Some(am) = &mut self.am_mod {
+            for &s in baseband {
+                am.push(s);
+            }
+            am_metrics = Some(am.finish_frame());
+        }
+        let step_samples = baseband.len().max(self.frame_len as usize) as u64;
+        self.position += step_samples;
+        let frame_end = self.position;
+        let frame_start = frame_end - step_samples;
+        let (should_open, should_hold, effective_snr) =
+            self.decide(snr_db, quieting_db, am_metrics);
+        if let Some(clip) = self.open.as_mut() {
+            if should_hold {
+                clip.last_active_end = frame_end;
+                clip.peak_snr_db = clip.peak_snr_db.max(effective_snr);
+            } else if frame_end - clip.last_active_end >= self.hang {
+                self.open = None;
+            }
+        } else if should_open {
+            self.open = Some(OpenClip {
+                start: frame_start,
+                last_active_end: frame_end,
+                peak_snr_db: effective_snr,
+            });
+        }
+        self.open.is_some()
+    }
+
     pub fn process(&mut self, baseband: &[Complex32]) -> Vec<ClipSegment> {
         let mut clips = Vec::new();
         for s in baseband {
@@ -769,12 +944,16 @@ impl SquelchGate {
             if let Some(q) = &mut self.nfm_quieting {
                 q.push(*s);
             }
+            if let Some(am) = &mut self.am_mod {
+                am.push(*s);
+            }
             self.frame_fill += 1;
             self.position += 1;
             if self.frame_fill == self.frame_len {
                 let power_db =
                     (10.0 * (self.frame_energy / self.frame_len as f64 + 1e-20).log10()) as f32;
                 let quieting_db = self.nfm_quieting.as_mut().map(|q| q.finish_frame(power_db));
+                let am_metrics = self.am_mod.as_mut().map(|am| am.finish_frame());
                 if self.noise_db.is_none()
                     && let Some(cap) = self.initial_floor_cap_db
                 {
@@ -787,7 +966,7 @@ impl SquelchGate {
                 }
                 self.frame_energy = 0.0;
                 self.frame_fill = 0;
-                self.on_frame(power_db, quieting_db, &mut clips);
+                self.on_frame(power_db, quieting_db, am_metrics, &mut clips);
             }
         }
         clips
@@ -803,34 +982,62 @@ impl SquelchGate {
         })
     }
 
-    fn on_frame(&mut self, power_db: f32, quieting_db: Option<f32>, clips: &mut Vec<ClipSegment>) {
+    fn decide(
+        &self,
+        snr: f32,
+        quieting_db: Option<f32>,
+        am_metrics: Option<(f64, f32)>,
+    ) -> (bool, bool, f32) {
+        // Explicit <= 0 dB squelch (e.g., Listen Live slider dragged below noise) acts as pure SNR.
+        if self.cfg.open_snr_db <= 0.0 {
+            return (
+                snr >= self.cfg.open_snr_db,
+                snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB,
+                snr,
+            );
+        }
+        if let Some(q_db) = quieting_db {
+            // On NFM, require discriminator quieting so broadband noise jumps never open or
+            // hold the gate; strong quieting also opens when landing cold on a keyed carrier.
+            let open = (snr >= self.cfg.open_snr_db && q_db >= NFM_QUIETING_OPEN_DB)
+                || q_db >= NFM_QUIETING_COLD_OPEN_DB;
+            let hold = q_db >= NFM_QUIETING_HOLD_DB
+                && (snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB
+                    || q_db >= NFM_QUIETING_COLD_HOLD_DB);
+            let eff = if snr >= self.cfg.open_snr_db {
+                snr
+            } else {
+                snr.max(q_db)
+            };
+            return (open, hold, eff);
+        }
+        if let Some((voice_rms, ratio_db)) = am_metrics {
+            let mod_open = voice_rms >= AM_MOD_OPEN_VOICE_RMS && ratio_db >= AM_MOD_OPEN_RATIO_DB;
+            let mod_hold = voice_rms >= AM_MOD_HOLD_VOICE_RMS && ratio_db >= AM_MOD_HOLD_RATIO_DB;
+            let open = snr >= self.cfg.open_snr_db && mod_open;
+            let hold = snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB && mod_hold;
+            return (open, hold, snr);
+        }
+        (
+            snr >= self.cfg.open_snr_db,
+            snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB,
+            snr,
+        )
+    }
+
+    fn on_frame(
+        &mut self,
+        power_db: f32,
+        quieting_db: Option<f32>,
+        am_metrics: Option<(f64, f32)>,
+        clips: &mut Vec<ClipSegment>,
+    ) {
         let frame_end = self.position;
         let frame_start = frame_end - self.frame_len;
         let noise = *self.noise_db.get_or_insert(power_db);
         let snr = power_db - noise;
 
-        let (should_open, should_hold, effective_snr) = match quieting_db {
-            None => (
-                snr >= self.cfg.open_snr_db,
-                snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB,
-                snr,
-            ),
-            Some(q_db) => {
-                // On NFM, require discriminator quieting so broadband noise jumps never open or
-                // hold the gate; strong quieting also opens when landing cold on a keyed carrier.
-                let open = (snr >= self.cfg.open_snr_db && q_db >= NFM_QUIETING_OPEN_DB)
-                    || q_db >= NFM_QUIETING_COLD_OPEN_DB;
-                let hold = q_db >= NFM_QUIETING_HOLD_DB
-                    && (snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB
-                        || q_db >= NFM_QUIETING_COLD_HOLD_DB);
-                let eff = if snr >= self.cfg.open_snr_db {
-                    snr
-                } else {
-                    snr.max(q_db)
-                };
-                (open, hold, eff)
-            }
-        };
+        let (should_open, should_hold, effective_snr) = self.decide(snr, quieting_db, am_metrics);
 
         let Some(clip) = self.open.as_mut() else {
             if should_open {
@@ -894,6 +1101,8 @@ pub enum ModulationHint {
     Fsk,
     #[serde(rename = "Wideband/Noise")]
     WidebandNoise,
+    #[serde(rename = "Unknown")]
+    Unknown,
 }
 
 impl ModulationHint {
@@ -905,6 +1114,7 @@ impl ModulationHint {
             Self::Fm => "FM",
             Self::Fsk => "FSK",
             Self::WidebandNoise => "Wideband/Noise",
+            Self::Unknown => "Unknown",
         }
     }
 }
@@ -931,6 +1141,9 @@ pub struct RfFeatures {
     /// Standard deviation of instantaneous frequency over envelope-gated baseband samples.
     pub inst_freq_std_hz: f32,
     pub modulation_hint: ModulationHint,
+    /// Classification confidence in `0.0..=1.0`.
+    #[serde(default)]
+    pub confidence: f32,
 }
 
 const FEATURE_MAX_SAMPLES: usize = 1 << 20;
@@ -1182,36 +1395,106 @@ fn baseband_stats(z: &[Complex32], fs_bb: f64) -> BasebandStats {
 }
 
 /// Spectral width decides CW before the discriminator statistics because their noise grows fast at
-/// low in-channel SNR; a strong discrete carrier keeps noisy AM out of the FM branch.
-fn classify(stats: &BasebandStats, span: &PowerSpan, bin_hz: f64) -> ModulationHint {
+/// low in-channel SNR; a strong discrete carrier keeps noisy AM out of the FM branch. Ambiguous
+/// signals return [`ModulationHint::Unknown`] with low confidence instead of forcing AM or FM.
+fn classify(
+    stats: &BasebandStats,
+    span: &PowerSpan,
+    bin_hz: f64,
+    peak_snr_db: f32,
+) -> (ModulationHint, f32) {
     let strong_carrier = span.carrier_fraction >= AM_MIN_CARRIER_FRACTION;
     let cw_bw_limit = CW_MAX_BW_HZ.max(CW_MIN_BINS * bin_hz);
+    let snr_factor = ((peak_snr_db - FEATURE_MIN_SNR_DB) / 20.0).clamp(0.25, 1.0);
     if stats.off_fraction >= OOK_MIN_OFF_FRACTION
         && stats.envelope_cv >= OOK_MIN_ENVELOPE_CV
         && stats.dc_carrier_share < OOK_MAX_DC_CARRIER_SHARE
     {
-        ModulationHint::OokAsk
+        (ModulationHint::OokAsk, (0.85 * snr_factor).clamp(0.4, 0.95))
     } else if span.bw_hz <= cw_bw_limit && stats.envelope_cv < AM_MIN_ENVELOPE_CV {
-        ModulationHint::CwCarrier
+        (
+            ModulationHint::CwCarrier,
+            (0.9 * snr_factor).clamp(0.45, 0.95),
+        )
     } else if stats.envelope_cv >= AM_MIN_ENVELOPE_CV
         && (stats.inst_freq_std_hz < AM_MAX_INST_FREQ_STD_HZ || strong_carrier)
     {
-        ModulationHint::Am
+        let conf = if strong_carrier { 0.88 } else { 0.72 };
+        (ModulationHint::Am, (conf * snr_factor).clamp(0.35, 0.95))
     } else if stats.inst_freq_std_hz >= FM_MIN_INST_FREQ_STD_HZ {
         if stats.center_fraction < FSK_MAX_CENTER_FRACTION
             && stats.inst_freq_kurtosis < FSK_MAX_KURTOSIS
         {
-            ModulationHint::Fsk
+            (ModulationHint::Fsk, (0.85 * snr_factor).clamp(0.4, 0.95))
         } else {
-            ModulationHint::Fm
+            (ModulationHint::Fm, (0.85 * snr_factor).clamp(0.4, 0.95))
         }
     } else if span.bw_hz <= cw_bw_limit {
-        ModulationHint::CwCarrier
-    } else if strong_carrier {
-        ModulationHint::Am
+        (
+            ModulationHint::CwCarrier,
+            (0.65 * snr_factor).clamp(0.3, 0.8),
+        )
     } else {
-        ModulationHint::Fm
+        (ModulationHint::Unknown, (0.3 * snr_factor).clamp(0.1, 0.45))
     }
+}
+
+/// Isolates the active in-channel portion of `baseband`: if the channel is mostly silent with an
+/// intermittent burst, selects the highest-energy window of up to `burst_window_samples`; if the
+/// channel is steady (active across most of the capture, like continuous FM voice), keeps up to
+/// `steady_max_samples` so brief speech pauses do not mask modulation.
+fn active_baseband_window(
+    baseband: &[Complex32],
+    burst_window_samples: usize,
+    steady_max_samples: usize,
+) -> &[Complex32] {
+    if baseband.is_empty() {
+        return baseband;
+    }
+    let burst_w = burst_window_samples.max(1);
+    let steady_w = steady_max_samples.max(burst_w);
+    if baseband.len() <= burst_w {
+        return baseband;
+    }
+    // Check whether the capture is bursty vs steady by comparing median block energy to peak block energy.
+    let probe_len = (burst_w / 4).clamp(64, 4_096);
+    let mut energies: Vec<f64> = baseband
+        .chunks(probe_len)
+        .filter(|c| c.len() == probe_len)
+        .map(|c| c.iter().step_by(4).map(|z| f64::from(z.norm_sqr())).sum())
+        .collect();
+    let is_steady = if energies.len() >= 4 {
+        energies.sort_by(f64::total_cmp);
+        let p50 = energies[energies.len() / 2];
+        let p95 = energies[(energies.len() - 1) * 95 / 100];
+        p95 > 0.0 && p50 >= 0.25 * p95
+    } else {
+        true
+    };
+    let target_len = if is_steady {
+        steady_w.min(baseband.len())
+    } else {
+        burst_w.min(baseband.len())
+    };
+    if baseband.len() <= target_len {
+        return baseband;
+    }
+    let step = (target_len / 2).max(1);
+    let mut best = (0usize, 0.0f64);
+    for start in (0..baseband.len() - target_len)
+        .step_by(step)
+        .chain(std::iter::once(baseband.len() - target_len))
+    {
+        let energy: f64 = baseband[start..start + target_len]
+            .iter()
+            .step_by(4)
+            .map(|z| f64::from(z.norm_sqr()))
+            .sum();
+        if energy > best.1 {
+            best = (start, energy);
+        }
+    }
+    &baseband[best.0..best.0 + target_len]
 }
 
 fn papr_db(samples: &[Complex32]) -> f32 {
@@ -1286,10 +1569,10 @@ pub fn extract_channel_rf_features(
         envelope_cv: 0.0,
         inst_freq_std_hz: 0.0,
         modulation_hint: ModulationHint::WidebandNoise,
+        confidence: 0.0,
     };
-    let analysed = active_feature_window(cu8);
-    let samples = cu8_to_complex(analysed);
-    if samples.len() < FEATURE_MIN_SAMPLES || sample_rate_hz == 0 {
+    let num_samples = cu8.len() / 2;
+    if num_samples < FEATURE_MIN_SAMPLES || sample_rate_hz == 0 {
         return quiet(target_freq_hz.unwrap_or(center_freq_hz));
     }
     let rate = f64::from(sample_rate_hz);
@@ -1300,11 +1583,28 @@ pub fn extract_channel_rf_features(
         return quiet(tf);
     }
 
+    // For targeted captures, channelize across the full capture first (up to 4 s) and window on
+    // in-channel energy so bursts are never hidden by louder wideband signals elsewhere in span.
+    // Skip DC subtraction only when the caller explicitly targets a carrier right at DC (0 Hz),
+    // where subtracting the complex mean would strip an AM carrier placed at offset 0.
+    let strip_dc = !target_offset_hz.is_some_and(|off| off.abs() < 1_000.0);
+    let spectrum_slice = active_feature_window(cu8);
+    let mut samples = cu8_to_complex(spectrum_slice);
+    if strip_dc {
+        crate::remove_dc(&mut samples);
+    }
+
     let fft_len = feature_fft_len(sample_rate_hz, samples.len());
     let spectrum = welch_psd_dbfs(&samples, fft_len);
     let bin_hz = rate / fft_len as f64;
     let dc_bin = (fft_len / 2) as f64;
-    let floor = noise_floor_dbfs(&spectrum);
+    let cfar_floor = crate::psd::os_cfar_floor_dbfs(
+        &spectrum,
+        (fft_len / 512).max(4),
+        (fft_len / 42).clamp(16, 128),
+        0.25,
+    );
+    let global_floor = noise_floor_dbfs(&spectrum);
 
     let (win_lo, win_hi) = match target_offset_hz {
         Some(off) => {
@@ -1323,12 +1623,28 @@ pub fn extract_channel_rf_features(
         None => (0, fft_len - 1),
     };
     let window = &spectrum[win_lo..=win_hi];
-    let (peak, peak_db) = window
+    let mask_dc = target_offset_hz.is_none();
+    let (peak, peak_db, floor) = window
         .iter()
         .copied()
         .enumerate()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .unwrap_or((0, floor));
+        .filter(|&(idx, _)| {
+            if !mask_dc {
+                return true;
+            }
+            let abs_bin = win_lo + idx;
+            let f = (center_freq_hz as f64 + (abs_bin as f64 - dc_bin) * bin_hz)
+                .round()
+                .max(0.0) as u64;
+            !crate::psd::is_dc_bin_freq(f, center_freq_hz, sample_rate_hz, fft_len)
+        })
+        .max_by(|(a_i, a_v), (b_i, b_v)| {
+            let a_snr = *a_v - cfar_floor[win_lo + *a_i];
+            let b_snr = *b_v - cfar_floor[win_lo + *b_i];
+            a_snr.total_cmp(&b_snr)
+        })
+        .map(|(i, v)| (i, v, cfar_floor[win_lo + i].min(global_floor + 18.0)))
+        .unwrap_or((0, global_floor, global_floor));
     let peak_snr_db = peak_db - floor;
 
     let gap = ((FEATURE_GAP_HZ / bin_hz).round() as usize).max(2);
@@ -1348,36 +1664,56 @@ pub fn extract_channel_rf_features(
     let center = (center_freq_hz as f64 + offset_hz).round().max(0.0) as u64;
 
     let too_wide = target_offset_hz.is_none() && bw6 > FEATURE_WIDEBAND_FRACTION * rate;
-    let (stats, modulation_hint, channel_papr) = if peak_snr_db < FEATURE_MIN_SNR_DB || too_wide {
-        (
-            BasebandStats::default(),
-            ModulationHint::WidebandNoise,
-            papr_db(&samples),
-        )
-    } else {
-        let limit = match channel_bw_hz {
-            Some(ch_bw) => f64::from(ch_bw),
-            None => (span.bw_hz * FEATURE_FILTER_MARGIN).clamp(
-                FEATURE_DEFAULT_FILTER_LIMIT_HZ,
-                FEATURE_MAX_UNTARGETED_FILTER_HZ,
-            ),
-        };
-        let filter_bw = (span.bw_hz * FEATURE_FILTER_MARGIN)
-            .max(FEATURE_MIN_FILTER_HZ)
-            .min(limit.max(FEATURE_MIN_FILTER_HZ / 2.0));
-        match channelize_for_features(&samples, sample_rate_hz, offset_hz, filter_bw) {
-            Some((baseband, fs_bb)) => {
-                let stats = baseband_stats(&baseband, fs_bb);
-                let hint = classify(&stats, &span, bin_hz);
-                (stats, hint, papr_db(&baseband))
-            }
-            None => (
+    let (stats, modulation_hint, confidence, channel_papr) =
+        if peak_snr_db < FEATURE_MIN_SNR_DB || too_wide {
+            (
                 BasebandStats::default(),
                 ModulationHint::WidebandNoise,
+                0.0,
                 papr_db(&samples),
-            ),
-        }
-    };
+            )
+        } else {
+            let limit = match channel_bw_hz {
+                Some(ch_bw) => f64::from(ch_bw),
+                None => (span.bw_hz * FEATURE_FILTER_MARGIN).clamp(
+                    FEATURE_DEFAULT_FILTER_LIMIT_HZ,
+                    FEATURE_MAX_UNTARGETED_FILTER_HZ,
+                ),
+            };
+            let filter_bw = (span.bw_hz * FEATURE_FILTER_MARGIN)
+                .max(FEATURE_MIN_FILTER_HZ)
+                .min(limit.max(FEATURE_MIN_FILTER_HZ / 2.0));
+            // Channelize across up to 4x FEATURE_MAX_SAMPLES (if targeted) so intermittent
+            // in-channel bursts are found before slicing the active baseband window.
+            let chan_input = if target_offset_hz.is_some() && cu8.len() > spectrum_slice.len() {
+                let cap_bytes = (FEATURE_MAX_SAMPLES * 4 * 2).min(cu8.len() & !1);
+                let mut full = cu8_to_complex(&cu8[..cap_bytes]);
+                if strip_dc {
+                    crate::remove_dc(&mut full);
+                }
+                full
+            } else {
+                samples.clone()
+            };
+            match channelize_for_features(&chan_input, sample_rate_hz, offset_hz, filter_bw) {
+                Some((baseband, fs_bb)) => {
+                    let window_secs = FEATURE_MAX_SAMPLES as f64 / f64::from(sample_rate_hz);
+                    let burst_bb =
+                        ((fs_bb * window_secs).round() as usize).max(FEATURE_MIN_BASEBAND_SAMPLES);
+                    let steady_bb = ((fs_bb * 4.0).round() as usize).max(burst_bb);
+                    let active_bb = active_baseband_window(&baseband, burst_bb, steady_bb);
+                    let stats = baseband_stats(active_bb, fs_bb);
+                    let (hint, conf) = classify(&stats, &span, bin_hz, peak_snr_db);
+                    (stats, hint, conf, papr_db(active_bb))
+                }
+                None => (
+                    BasebandStats::default(),
+                    ModulationHint::WidebandNoise,
+                    0.0,
+                    papr_db(&samples),
+                ),
+            }
+        };
 
     RfFeatures {
         center_freq_hz: center,
@@ -1390,6 +1726,7 @@ pub fn extract_channel_rf_features(
         envelope_cv: stats.envelope_cv as f32,
         inst_freq_std_hz: stats.inst_freq_std_hz as f32,
         modulation_hint,
+        confidence,
     }
 }
 
@@ -2331,5 +2668,39 @@ mod tests {
             assert!(decode_wav_pcm_mono(&bytes).is_err(), "{name} accepted");
         }
         assert!(decode_wav_pcm_mono(&good).is_ok());
+    }
+
+    #[test]
+    fn am_modulation_squelch_rejects_unmodulated_birdie_and_opens_on_am_voice() {
+        let rate = 960_000;
+        let offset = 100_000.0;
+        let birdie_iq = VirtualIq::new(rate, 41)
+            .noise_floor_dbfs(-55.0)
+            .tone(offset, -20.0)
+            .next_cu8(rate as usize);
+        let mut ch = NcoFirChannelizer::new(ChannelizerConfig::new(rate, offset)).unwrap();
+        let bb_birdie = ch.process_cu8(&birdie_iq);
+        let mut gate = SquelchGate::new(SquelchConfig::default(), BASEBAND_RATE_HZ);
+        gate.enable_am_modulation();
+        gate.seed_noise_floor(-65.0);
+        let mut clips = gate.process(&bb_birdie);
+        clips.extend(gate.flush());
+        assert!(
+            clips.is_empty(),
+            "unmodulated birdie must not open AM squelch: {clips:?}"
+        );
+
+        let voice_iq = VirtualIq::new(rate, 42)
+            .noise_floor_dbfs(-55.0)
+            .am(offset, -20.0, 0.7, AudioSource::VoiceLike)
+            .next_cu8(rate as usize);
+        let mut ch2 = NcoFirChannelizer::new(ChannelizerConfig::new(rate, offset)).unwrap();
+        let bb_voice = ch2.process_cu8(&voice_iq);
+        let mut gate2 = SquelchGate::new(SquelchConfig::default(), BASEBAND_RATE_HZ);
+        gate2.enable_am_modulation();
+        gate2.seed_noise_floor(-65.0);
+        let mut clips2 = gate2.process(&bb_voice);
+        clips2.extend(gate2.flush());
+        assert!(!clips2.is_empty(), "AM voice must open AM squelch");
     }
 }

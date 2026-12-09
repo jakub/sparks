@@ -379,6 +379,7 @@ async fn full_pipeline_against_postgres() {
                         max_db_x10: (0..400).map(|i| if i == 200 { -350 } else { -860 }).collect(),
                         occ_pct: vec![3; 400],
                         band: String::new(),
+                        ..Default::default()
                     })),
                 },
                 pb::TelemetryItem {

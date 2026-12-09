@@ -803,7 +803,7 @@ function qthOf(ov, cfg) {
   const pick = rxs.find(r => !r.is_virtual && liveReceiverState(r).online) || rxs.find(r => !r.is_virtual) || rxs[0];
   if (pick) return { lat: pick.lat, lon: pick.lon, label: pick.site_tag || pick.receiver_id };
   const c = cfg?.site_center;
-  if (c && Number.isFinite(Number(c.lat)) && Number.isFinite(Number(c.lon))) return { lat: Number(c.lat), lon: Number(c.lon), label: 'site' };
+  if (c && c.lat != null && c.lon != null && Number.isFinite(Number(c.lat)) && Number.isFinite(Number(c.lon))) return { lat: Number(c.lat), lon: Number(c.lon), label: 'site' };
   return { ...DEFAULT_CENTER, label: 'site' };
 }
 

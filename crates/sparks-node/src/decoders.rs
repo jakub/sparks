@@ -90,11 +90,21 @@ pub struct AdsbPipeline {
 
 impl AdsbPipeline {
     pub fn new(lat: f64, lon: f64, receiver_id: &str, site_tag: &str) -> Self {
+        let decoder = if lat == 0.0 && lon == 0.0 {
+            AdsbDecoder::unlocated()
+        } else {
+            AdsbDecoder::new(lat, lon)
+        };
         Self {
-            decoder: AdsbDecoder::new(lat, lon),
+            decoder,
             receiver_id: receiver_id.to_string(),
             site_tag: site_tag.to_string(),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn inferred_position(&self) -> Option<(f64, f64)> {
+        self.decoder.inferred_receiver_position()
     }
 
     pub fn feed(

@@ -1313,9 +1313,9 @@ fn site_center(state: &AppState) -> Value {
     };
     if pool.is_empty() {
         return json!({
-            "lat": DEFAULT_SITE_CENTER.0,
-            "lon": DEFAULT_SITE_CENTER.1,
-            "origin": "default",
+            "lat": Value::Null,
+            "lon": Value::Null,
+            "origin": "unknown",
             "receiver_count": 0,
         });
     }
@@ -2956,8 +2956,8 @@ mod tests {
         assert_eq!(cfg["sprites_url"], "/api/v1/map/assets/sprites/sprite");
         assert_eq!(cfg["manifest"]["region"], "central-az");
         assert_eq!(cfg["style_mode"], "pmtiles");
-        assert_eq!(cfg["site_center"]["origin"], "default");
-        assert_eq!(cfg["site_center"]["lat"], DEFAULT_SITE_CENTER.0);
+        assert_eq!(cfg["site_center"]["origin"], "unknown");
+        assert!(cfg["site_center"]["lat"].is_null());
         assert_eq!(cfg["default_zoom"], DEFAULT_MAP_ZOOM);
 
         let (aviation, files) = aviation_overlays(&state).await;

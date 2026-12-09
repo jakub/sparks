@@ -633,6 +633,35 @@ impl AdsbDecoder {
         }
     }
 
+    /// Creates a decoder with no assumed receiver coordinates (decodes global CPR pairs anywhere
+    /// on Earth without range-clipping against a default site).
+    pub fn unlocated() -> Self {
+        Self::new(f64::NAN, f64::NAN)
+    }
+
+    /// Median position of all globally-anchored aircraft fixes currently tracked, used to infer
+    /// receiver location when no site coordinates were configured.
+    pub fn inferred_receiver_position(&self) -> Option<(f64, f64)> {
+        let mut lats = Vec::new();
+        let mut lons = Vec::new();
+        for track in self.tracks.values() {
+            if let Some(fix) = track.position
+                && fix.anchored
+                && fix.lat.is_finite()
+                && fix.lon.is_finite()
+            {
+                lats.push(fix.lat);
+                lons.push(fix.lon);
+            }
+        }
+        if lats.is_empty() {
+            return None;
+        }
+        lats.sort_by(f64::total_cmp);
+        lons.sort_by(f64::total_cmp);
+        Some((lats[lats.len() / 2], lons[lons.len() / 2]))
+    }
+
     pub fn track_count(&self) -> usize {
         self.tracks.len()
     }

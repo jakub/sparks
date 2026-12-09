@@ -284,6 +284,7 @@ fn item_event_id(item: &pb::TelemetryItem) -> String {
         Some(Item::AdsbFrame(a)) => a.event_id.clone(),
         Some(Item::DecodedPacket(p)) => p.event_id.clone(),
         Some(Item::Gap(g)) => g.event_id.clone(),
+        Some(Item::RfHit(h)) => h.event_id.clone(),
         None => String::new(),
     }
 }
@@ -487,6 +488,7 @@ impl Ingestor {
             Some(Item::AdsbFrame(a)) => self.adsb(a).await,
             Some(Item::DecodedPacket(p)) => self.packet(p).await,
             Some(Item::Gap(g)) => self.gap(g).await,
+            Some(Item::RfHit(h)) => self.rf_hit(h).await,
             None => Err(IngestError::Invalid("empty telemetry item".into())),
         }
     }
@@ -1199,6 +1201,29 @@ impl Ingestor {
             "reason": g.reason,
             "dropped_events": g.dropped_events,
             "end_ts": ms_to_datetime(g.end_unix_ms),
+        });
+        self.state.storage.insert_observation(&obs).await?;
+        Ok(())
+    }
+
+    async fn rf_hit(&self, h: pb::RfHitEvent) -> Result<(), IngestError> {
+        let id = event_uuid(&h.event_id)?;
+        let mut obs = NewObservation::new(id, validate_event_ts(h.ts_unix_ms)?, "rf_hit");
+        obs.receiver_id = opt_str(&h.receiver_id);
+        obs.source = self.source_of(obs.receiver_id.as_deref()).as_str().into();
+        obs.site_tag = opt_str(&h.site_tag);
+        obs.watch_id = opt_uuid(&h.watch_id);
+        obs.band = band_or_infer(&h.band, h.freq_hz);
+        obs.freq_hz = (h.freq_hz > 0).then_some(h.freq_hz as i64);
+        obs.bw_hz = (h.bw_hz > 0).then_some(h.bw_hz as i32);
+        obs.snr_db = h.snr_db.is_finite().then_some(h.snr_db);
+        obs.payload = json!({
+            "peak_power_dbfs": h.peak_power_dbfs,
+            "duration_ms": h.duration_ms,
+            "tune_epoch_id": h.tune_epoch_id,
+            "modulation_hint": h.modulation_hint,
+            "confidence": h.confidence,
+            "is_burst": h.is_burst,
         });
         self.state.storage.insert_observation(&obs).await?;
         Ok(())
