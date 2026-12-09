@@ -344,7 +344,7 @@ fn fixed_gain_for(caps: &pb::ReceiverCapabilities, band: &str) -> f32 {
     gains[gains.len() / 2]
 }
 
-fn fixed_gain_for_freq(caps: &pb::ReceiverCapabilities, freq_hz: u64, band: &str) -> f32 {
+pub fn fixed_gain_for_freq(caps: &pb::ReceiverCapabilities, freq_hz: u64, band: &str) -> f32 {
     if freq_hz > 0
         && let Some(entry) =
             sparks_proto::BandPlan::lookup_freq_range(&caps.freq_gain_table, freq_hz)
@@ -391,7 +391,9 @@ pub fn span_targets(prefix: &str, start_hz: u64, end_hz: u64, mode: TapMode) -> 
         return Vec::new();
     }
     let span = end_hz - start_hz;
-    let slice = span.div_ceil(96).div_ceil(25_000) * 25_000;
+    // Cap each slice to <= 900 kHz so every slice fits inside a single 2.0-2.4 MS/s receiver's
+    // usable half-span even with a DC notch (removing the old 96-slice wide-span cliff).
+    let slice = (span.div_ceil(96).div_ceil(25_000) * 25_000).clamp(25_000, 900_000);
     let mut out = Vec::new();
     let mut lo = start_hz;
     while lo < end_hz {
@@ -444,6 +446,9 @@ pub struct ReceiverView {
     pub connected: bool,
     pub generation: u64,
     pub busy: Option<BusyInfo>,
+    /// Currently tuned `(center_freq_hz, sample_rate_hz)` when continuously assigned to one
+    /// window without an active hold/cover, allowing compatible watches to share this receiver.
+    pub active_window: Option<(u64, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,6 +616,8 @@ pub struct PlannedWindow {
     pub dwell_fraction: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preempts_watch_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_with_watch_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1101,6 +1108,7 @@ impl<'a> Planner<'a> {
             target_labels: labels,
             dwell_fraction: dwell,
             preempts_watch_id: preempts,
+            shared_with_watch_id: None,
         }
     }
 
@@ -1308,9 +1316,205 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Greedy wideband sweep planner for spans with more than `MAX_TARGETS` slices (such as
+    /// full-spectrum 24..1766 MHz surveys), ensuring no in-range span ever returns `Unsatisfiable`.
+    fn wide_sweep_plan(&self) -> CoveragePlan {
+        let mut eligible: Vec<usize> = self
+            .receivers
+            .iter()
+            .enumerate()
+            .filter(|(ri, _)| {
+                self.geoms[*ri].is_some()
+                    && (self.is_free(*ri)
+                        || (self.req.on_contention == ContentionPolicy::PreemptLower
+                            && self.is_preemptible(*ri)))
+            })
+            .map(|(ri, _)| ri)
+            .collect();
+        if eligible.is_empty() {
+            let mut plan = CoveragePlan::empty(PlanStatus::Contention);
+            plan.report = self.report(&[], false, Vec::new());
+            return plan;
+        }
+        // Sort all targets by frequency and pack greedily into legal windows.
+        let mut indices: Vec<usize> = (0..self.req.targets.len()).collect();
+        indices.sort_by_key(|&i| self.req.targets[i].freq_hz);
+
+        // Prefer the widest-range capable receiver(s).
+        eligible.sort_by_key(|&ri| {
+            let g = self.geoms[ri].unwrap();
+            std::cmp::Reverse(g.width)
+        });
+
+        struct PackedWindow {
+            center_hz: u64,
+            rate_hz: u32,
+            targets: Vec<usize>,
+            labels: Vec<String>,
+        }
+        let mut uncovered = Vec::new();
+        let mut per_rx: HashMap<usize, Vec<PackedWindow>> = HashMap::new();
+        let mut idx = 0usize;
+        let mut rr = 0usize;
+        while idx < indices.len() {
+            let ti = indices[idx];
+            let t = &self.req.targets[ti];
+            // Pick a receiver that can legally cover target `ti`.
+            let chosen = (0..eligible.len()).find_map(|offset| {
+                let ri = eligible[(rr + offset) % eligible.len()];
+                let g = self.geoms[ri]?;
+                let left = t
+                    .lo()
+                    .clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2);
+                let center = (left + g.width / 2) as u64;
+                if g.covers(left, t) && self.span_allowed(&g, left) {
+                    Some((ri, g, left, center))
+                } else {
+                    // Try centering right on target.
+                    let left2 = (t.freq_hz as i64 - g.width / 2)
+                        .clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2);
+                    let center2 = (left2 + g.width / 2) as u64;
+                    if g.covers(left2, t) && self.span_allowed(&g, left2) {
+                        Some((ri, g, left2, center2))
+                    } else {
+                        None
+                    }
+                }
+            });
+            let Some((ri, g, left, center)) = chosen else {
+                uncovered.push(UncoveredTarget {
+                    label: t.label.clone(),
+                    freq_hz: t.freq_hz,
+                    bw_hz: t.bw_hz,
+                    reason: self.hardware_reason(),
+                });
+                idx += 1;
+                continue;
+            };
+            let mut win_targets = vec![ti];
+            let mut win_labels = vec![t.label.clone()];
+            idx += 1;
+            while idx < indices.len() {
+                let nti = indices[idx];
+                let nt = &self.req.targets[nti];
+                if g.covers(left, nt) {
+                    win_targets.push(nti);
+                    win_labels.push(nt.label.clone());
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            per_rx.entry(ri).or_default().push(PackedWindow {
+                center_hz: center,
+                rate_hz: g.sample_rate_hz(),
+                targets: win_targets,
+                labels: win_labels,
+            });
+            rr = rr.wrapping_add(1);
+        }
+
+        if per_rx.is_empty() {
+            let mut plan = CoveragePlan::empty(PlanStatus::Unsatisfiable);
+            plan.report = self.report(&[], false, uncovered);
+            return plan;
+        }
+
+        let mut windows = Vec::new();
+        let mut ris: Vec<usize> = per_rx.keys().copied().collect();
+        ris.sort_unstable();
+        for ri in ris {
+            let group = &per_rx[&ri];
+            let dwell = 1.0 / group.len() as f64;
+            let preempts = self.receivers[ri]
+                .busy
+                .as_ref()
+                .filter(|b| b.watch_id != self.req.watch_id)
+                .map(|b| b.watch_id);
+            for pw in group {
+                windows.push(PlannedWindow {
+                    receiver_id: self.receivers[ri].caps.receiver_id.clone(),
+                    center_freq_hz: pw.center_hz,
+                    sample_rate_hz: pw.rate_hz,
+                    targets: pw.targets.clone(),
+                    target_labels: pw.labels.clone(),
+                    dwell_fraction: dwell,
+                    preempts_watch_id: preempts,
+                    shared_with_watch_id: None,
+                });
+            }
+        }
+        let report = self.report(&windows, false, uncovered);
+        let status = if report.continuous_pct >= 100.0 - 1e-9 && report.uncovered_targets.is_empty()
+        {
+            PlanStatus::Ok
+        } else {
+            PlanStatus::Degraded
+        };
+        CoveragePlan {
+            status,
+            windows,
+            report,
+            contention: None,
+        }
+    }
+
+    /// Checks whether all coverable targets in `universe` fit inside one or more receivers'
+    /// already-tuned continuous windows, allowing multi-watch receiver sharing without retuning.
+    fn shared_window_plan(&self, universe: u128) -> Option<Vec<PlannedWindow>> {
+        let mut remaining = universe;
+        let mut windows = Vec::new();
+        // Consider free receivers first, then busy receivers with an active single continuous window.
+        for (ri, r) in self.receivers.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let Some(g) = self.geoms[ri] else {
+                continue;
+            };
+            let Some((center, rate)) = r.active_window else {
+                continue;
+            };
+            let Some(busy) = r.busy.as_ref() else {
+                continue;
+            };
+            if busy.watch_id == self.req.watch_id {
+                continue;
+            }
+            let left = center as i64 - g.width / 2;
+            let mask = self.mask_for(ri, &g, left) & remaining;
+            if mask == 0 || !self.span_allowed(&g, left) {
+                continue;
+            }
+            let mut targets = Vec::new();
+            let mut labels = Vec::new();
+            for bit in 0..self.order.len() {
+                if mask & (1 << bit) != 0 {
+                    targets.push(self.order[bit]);
+                    labels.push(self.target(bit).label.clone());
+                }
+            }
+            windows.push(PlannedWindow {
+                receiver_id: r.caps.receiver_id.clone(),
+                center_freq_hz: center,
+                sample_rate_hz: rate,
+                targets,
+                target_labels: labels,
+                dwell_fraction: 1.0,
+                preempts_watch_id: None,
+                shared_with_watch_id: Some(busy.watch_id),
+            });
+            remaining &= !mask;
+        }
+        (remaining == 0 && !windows.is_empty()).then_some(windows)
+    }
+
     fn plan(&self) -> CoveragePlan {
         if self.req.targets.is_empty() {
             return CoveragePlan::empty(PlanStatus::Unsatisfiable);
+        }
+        if self.req.targets.len() > MAX_TARGETS {
+            return self.wide_sweep_plan();
         }
         let universe = self.universe();
         let mut hw_uncovered = self.uncovered(universe, &self.hardware_reason());
@@ -1335,6 +1539,17 @@ impl<'a> Planner<'a> {
             return CoveragePlan {
                 status: degrade(&hw_uncovered),
                 report: self.report(&windows, exact, hw_uncovered.clone()),
+                windows,
+                contention: None,
+            };
+        }
+
+        // Multi-watch sharing: if every target fits inside an already-tuned continuous receiver's
+        // passband, share that receiver without retuning or contending.
+        if let Some(windows) = self.shared_window_plan(universe) {
+            return CoveragePlan {
+                status: degrade(&hw_uncovered),
+                report: self.report(&windows, true, hw_uncovered.clone()),
                 windows,
                 contention: None,
             };
@@ -1547,6 +1762,8 @@ struct ReceiverEntry {
     hardware_failed: bool,
     status: Option<pb::ReceiverStatus>,
     assignment: Option<Assignment>,
+    /// Additional co-habiting watches sharing this receiver's currently tuned passband.
+    shared_assignments: Vec<Assignment>,
     cover: Option<CoverAssignment>,
     hold_id: Option<String>,
     last_change: Option<Instant>,
@@ -1624,6 +1841,7 @@ struct FleetInner {
     pending_command_order: VecDeque<String>,
     birdie_masks: HashMap<String, Vec<pb::BirdieMask>>,
     merit: crate::merit::MeritStore,
+    activity: crate::activity::ActivityMap,
 }
 
 /// Masks of `receiver_id` overlapping the tuned span `center +/- rate/2`, sorted by frequency.
@@ -1973,6 +2191,7 @@ impl FleetState {
                     hardware_failed: false,
                     status: None,
                     assignment: None,
+                    shared_assignments: Vec::new(),
                     cover: None,
                     hold_id: None,
                     last_change: None,
@@ -2217,7 +2436,7 @@ impl FleetState {
             window,
             &ws.watch.spec.targets,
         );
-        let taps = window
+        let mut taps: Vec<pb::TapSpec> = window
             .targets
             .iter()
             .filter_map(|&i| ws.watch.spec.targets.get(i).map(|t| (i, t)))
@@ -2244,6 +2463,74 @@ impl FleetState {
                 hang_time_ms: 1_200,
             })
             .collect();
+        // Merge taps from any co-habiting shared watches whose targets sit inside this exact span.
+        for shared in &r.shared_assignments {
+            let Some(sws) = inner.watches.get(&shared.watch_id) else {
+                continue;
+            };
+            let Some(sw) = shared.windows.first() else {
+                continue;
+            };
+            if sw.center_freq_hz != window.center_freq_hz
+                || sw.sample_rate_hz != window.sample_rate_hz
+            {
+                continue;
+            }
+            for &i in &sw.targets {
+                let Some(t) = sws.watch.spec.targets.get(i) else {
+                    continue;
+                };
+                taps.push(pb::TapSpec {
+                    tap_id: format!("{}:{i}", shared.watch_id),
+                    watch_id: shared.watch_id.to_string(),
+                    freq_hz: t.freq_hz,
+                    bw_hz: t.bw_hz,
+                    mode: t.mode.to_pb() as i32,
+                    label: t.label.clone(),
+                    dynamic_energy: t.dynamic_energy,
+                    subband_start_hz: if t.dynamic_energy {
+                        t.lo().max(0) as u64
+                    } else {
+                        0
+                    },
+                    subband_end_hz: if t.dynamic_energy {
+                        t.hi().max(0) as u64
+                    } else {
+                        0
+                    },
+                    squelch_snr_db: 7.0,
+                    pre_roll_ms: 500,
+                    hang_time_ms: 1_200,
+                });
+            }
+        }
+        // Attach a node-local sweep schedule for wide multi-window sweeps (>8 windows) so the
+        // node hops locally without per-hop Core RPC round-trips.
+        let sweep_cells = r
+            .assignment
+            .as_ref()
+            .filter(|a| a.watch_id == watch_id && a.windows.len() > 8)
+            .map(|a| {
+                a.windows
+                    .iter()
+                    .map(|w| {
+                        let cell_band =
+                            window_band(ws.watch.spec.band.as_deref(), w, &ws.watch.spec.targets);
+                        pb::SweepCellSpec {
+                            center_freq_hz: w.center_freq_hz,
+                            sample_rate_hz: w.sample_rate_hz,
+                            fixed_gain_db: fixed_gain_for_freq(
+                                &r.caps,
+                                w.center_freq_hz,
+                                &cell_band,
+                            ),
+                            dwell_ms: crate::activity::FAST_SWEEP_DWELL_MS,
+                            band: cell_band,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(pb::AllocationSpec {
             allocation_id: allocation_id.to_string(),
             receiver_id: receiver_id.to_string(),
@@ -2262,6 +2549,7 @@ impl FleetState {
                 window.center_freq_hz,
                 window.sample_rate_hz,
             ),
+            sweep_cells,
         })
     }
 
@@ -2544,6 +2832,15 @@ impl FleetState {
                             priority: a.priority,
                         })
                     }),
+                active_window: if r.cover.is_none() && r.hold_id.is_none() {
+                    r.assignment
+                        .as_ref()
+                        .filter(|a| a.windows.len() == 1)
+                        .and_then(|a| a.windows.first())
+                        .map(|w| (w.center_freq_hz, w.sample_rate_hz))
+                } else {
+                    None
+                },
             })
             .collect();
         let specialization = |r: &ReceiverView| {
@@ -2594,21 +2891,49 @@ impl FleetState {
             .receivers
             .iter()
             .filter(|(id, r)| {
-                r.assignment
+                (r.assignment
                     .as_ref()
                     .is_some_and(|a| a.watch_id == watch_id)
+                    || r.shared_assignments.iter().any(|a| a.watch_id == watch_id))
                     && !keep.contains(*id)
             })
             .map(|(id, _)| id.clone())
             .collect();
         let mut out = Vec::new();
         for id in ids {
-            let alloc_id = inner
-                .receivers
-                .get_mut(&id)
-                .and_then(|r| r.assignment.take())
-                .map(|a| a.allocation_id);
-            if let Some(alloc_id) = alloc_id
+            let mut needs_reapply = false;
+            let mut release_alloc = None;
+            if let Some(r) = inner.receivers.get_mut(&id) {
+                let before_shared = r.shared_assignments.len();
+                r.shared_assignments.retain(|a| a.watch_id != watch_id);
+                if r.shared_assignments.len() != before_shared && r.assignment.is_some() {
+                    needs_reapply = true;
+                }
+                if r.assignment
+                    .as_ref()
+                    .is_some_and(|a| a.watch_id == watch_id)
+                {
+                    let old = r.assignment.take();
+                    if !r.shared_assignments.is_empty() {
+                        // Promote the first co-habiting watch so the receiver keeps running seamlessly.
+                        let mut promoted = r.shared_assignments.remove(0);
+                        promoted.allocation_id = command_id();
+                        r.assignment = Some(promoted);
+                        needs_reapply = true;
+                    } else {
+                        release_alloc = old.map(|a| a.allocation_id);
+                        needs_reapply = false;
+                    }
+                }
+            }
+            if needs_reapply {
+                if let Some(r) = inner.receivers.get_mut(&id)
+                    && let Some(a) = r.assignment.as_mut()
+                {
+                    a.allocation_id = command_id();
+                }
+                out.extend(self.current_apply(inner, &id));
+            } else if let Some(alloc_id) = release_alloc
                 && inner.receivers.get(&id).is_some_and(|r| r.cover.is_none())
             {
                 out.extend(self.release_command(inner, &id, &alloc_id));
@@ -2629,12 +2954,16 @@ impl FleetState {
         };
         let mut grouped: HashMap<String, Vec<WindowAlloc>> = HashMap::new();
         let mut may_preempt: HashMap<String, HashSet<Uuid>> = HashMap::new();
+        let mut shared_rids: HashSet<String> = HashSet::new();
         for w in &plan.windows {
             if let Some(victim) = w.preempts_watch_id {
                 may_preempt
                     .entry(w.receiver_id.clone())
                     .or_default()
                     .insert(victim);
+            }
+            if w.shared_with_watch_id.is_some() {
+                shared_rids.insert(w.receiver_id.clone());
             }
             grouped
                 .entry(w.receiver_id.clone())
@@ -2646,21 +2975,22 @@ impl FleetState {
                 });
         }
         // Never displace another watch unless the plan declared a preemption of a strictly
-        // lower-priority holder; a stale plan must not steal a receiver from a peer.
+        // lower-priority holder or a valid same-window multi-watch share.
         let blocked: Vec<String> = grouped
             .keys()
             .filter(|rid| {
-                inner
-                    .receivers
-                    .get(*rid)
-                    .and_then(|r| r.assignment.as_ref())
-                    .is_some_and(|a| {
-                        a.watch_id != watch_id
-                            && !(a.priority < priority
-                                && may_preempt
-                                    .get(*rid)
-                                    .is_some_and(|v| v.contains(&a.watch_id)))
-                    })
+                !shared_rids.contains(*rid)
+                    && inner
+                        .receivers
+                        .get(*rid)
+                        .and_then(|r| r.assignment.as_ref())
+                        .is_some_and(|a| {
+                            a.watch_id != watch_id
+                                && !(a.priority < priority
+                                    && may_preempt
+                                        .get(*rid)
+                                        .is_some_and(|v| v.contains(&a.watch_id)))
+                        })
             })
             .cloned()
             .collect();
@@ -2686,6 +3016,30 @@ impl FleetState {
             let Some(r) = inner.receivers.get_mut(&id) else {
                 continue;
             };
+            if shared_rids.contains(&id)
+                && r.assignment
+                    .as_ref()
+                    .is_some_and(|a| a.watch_id != watch_id)
+            {
+                r.shared_assignments.retain(|a| a.watch_id != watch_id);
+                r.shared_assignments.push(Assignment {
+                    watch_id,
+                    priority,
+                    windows,
+                    current: 0,
+                    allocation_id: command_id(),
+                    dwell_started: Instant::now(),
+                });
+                if let Some(a) = r.assignment.as_mut() {
+                    a.allocation_id = command_id();
+                }
+                r.last_change = Some(Instant::now());
+                r.last_reconcile = Some(Instant::now());
+                if r.cover.is_none() && r.hold_id.is_none() {
+                    out.extend(self.current_apply(inner, &id));
+                }
+                continue;
+            }
             let unchanged = r.assignment.as_ref().is_some_and(|a| {
                 a.watch_id == watch_id
                     && a.priority == priority
@@ -2701,6 +3055,7 @@ impl FleetState {
                 && prev.watch_id != watch_id
             {
                 preempted.insert(prev.watch_id);
+                r.shared_assignments.clear();
             }
             r.assignment = Some(Assignment {
                 watch_id,
@@ -3281,6 +3636,125 @@ impl FleetState {
         self.read().merit.adsb_pattern(receiver_id).cloned()
     }
 
+    /// Records a detected signal into the fleet's frequency × hour activity map.
+    pub fn record_detection(&self, freq_hz: u64, snr_db: f32, burst_ms: f32, ts: DateTime<Utc>) {
+        self.write()
+            .activity
+            .record_detection(freq_hz, snr_db, burst_ms, ts);
+    }
+
+    /// Summarizes the frequency × hour activity map for operators and agents.
+    pub fn activity_summary(&self, limit: usize) -> crate::activity::ActivitySummary {
+        self.read().activity.summary(limit)
+    }
+
+    /// Plans a value-weighted node-local sweep for a free receiver covering its full legal range.
+    pub fn plan_free_sweep(
+        &self,
+        receiver_id: &str,
+        max_cycle_secs: f64,
+    ) -> Option<crate::activity::FreeSweepPlan> {
+        let inner = self.read();
+        let r = inner.receivers.get(receiver_id)?;
+        Some(
+            inner
+                .activity
+                .plan_free_sweep(&r.caps, &self.policy, Utc::now(), max_cycle_secs),
+        )
+    }
+
+    /// Cues the highest-merit free receiver to dwell on a detected signal (`freq_hz`, `bw_hz`)
+    /// under `hold_id`, following the HOLD/COVER lifecycle without disturbing tasked watches.
+    pub fn cue_detection(
+        &self,
+        freq_hz: u64,
+        bw_hz: u32,
+        site_tag: Option<&str>,
+        hold_id: &str,
+    ) -> Option<(String, Outbound)> {
+        let mut inner = self.write();
+        let band = active_band_plan()
+            .band_for_freq(freq_hz)
+            .map(|b| b.tag.to_string())
+            .unwrap_or_default();
+        let band_opt = (!band.is_empty()).then_some(band.as_str());
+        let mode = active_band_plan()
+            .band_for_freq(freq_hz)
+            .map(|b| b.default_mode)
+            .unwrap_or(pb::DemodMode::Nfm);
+
+        // Pick the best free receiver by measured merit.
+        let mut candidates: Vec<(String, i32, u32)> = inner
+            .receivers
+            .iter()
+            .filter_map(|(id, r)| {
+                if !r.is_available()
+                    || r.assignment.is_some()
+                    || r.cover.is_some()
+                    || r.hold_id.is_some()
+                {
+                    return None;
+                }
+                if !site_matches(&r.caps, site_tag) || !band_compatible(&r.caps, band_opt) {
+                    return None;
+                }
+                if !(r.caps.freq_min_hz..=r.caps.freq_max_hz).contains(&freq_hz) {
+                    return None;
+                }
+                let rate = r
+                    .caps
+                    .supported_sample_rates_hz
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(2_400_000);
+                if self.policy.check_span(freq_hz, rate).is_err() {
+                    return None;
+                }
+                let merit = antenna_merit_for_freqs(&r.caps, &[freq_hz], band_opt.as_slice());
+                Some((id.clone(), (-merit * 100.0).round() as i32, rate))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        let (rx_id, _, sample_rate_hz) = candidates.into_iter().next()?;
+
+        let alloc = {
+            let r = inner.receivers.get_mut(&rx_id)?;
+            r.hold_id = Some(hold_id.to_string());
+            let alloc_id = command_id();
+            pb::AllocationSpec {
+                allocation_id: alloc_id,
+                receiver_id: rx_id.clone(),
+                receiver_generation: r.generation(),
+                center_freq_hz: freq_hz,
+                sample_rate_hz,
+                fixed_gain_db: fixed_gain_for_freq(&r.caps, freq_hz, &band),
+                priority: pb::Priority::P3Active as i32,
+                offline_deadline_unix_ms: offline_deadline_ms(Priority::P3, true),
+                hold_id: hold_id.to_string(),
+                taps: vec![pb::TapSpec {
+                    tap_id: format!("cue:{hold_id}"),
+                    watch_id: format!("cue:{hold_id}"),
+                    freq_hz,
+                    bw_hz: bw_hz.max(12_500),
+                    mode: mode as i32,
+                    label: format!("Cue {:.4} MHz", freq_hz as f64 / 1e6),
+                    dynamic_energy: false,
+                    subband_start_hz: 0,
+                    subband_end_hz: 0,
+                    squelch_snr_db: 7.0,
+                    pre_roll_ms: 500,
+                    hang_time_ms: 1_500,
+                }],
+                band,
+                birdie_masks: masks_in_span(&inner.birdie_masks, &rx_id, freq_hz, sample_rate_hz),
+                sweep_cells: Vec::new(),
+            }
+        };
+        let outbound = self.apply_command(&mut inner, &rx_id, alloc)?;
+        Some((rx_id, outbound))
+    }
+
     pub fn snapshot(&self) -> (Vec<NodeInfo>, Vec<ReceiverInfo>) {
         let inner = self.read();
         let mut nodes: Vec<NodeInfo> = inner
@@ -3612,6 +4086,7 @@ mod tests {
             connected: true,
             generation: 1,
             busy: busy.map(|(watch_id, priority)| BusyInfo { watch_id, priority }),
+            active_window: None,
         }
     }
 
@@ -5327,7 +5802,7 @@ mod tests {
             ContentionPolicy::Fail,
         );
         let b = watch(
-            vec![chan("Tower", 118.7)],
+            vec![chan("Tower", 125.0)],
             "airband",
             Priority::P3,
             ContentionPolicy::Fail,
@@ -5641,5 +6116,115 @@ mod tests {
         );
         let plan_2m = fleet.plan_watch(&w_2m);
         assert_eq!(plan_2m.windows[0].receiver_id, "rx-whip");
+    }
+
+    #[test]
+    fn wide_spans_inside_receiver_range_never_return_unsatisfiable() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let c = caps("rtl1", &["*"], 24_000_000, 1_766_000_000, 100_000);
+        fleet.connect_node(&snapshot(vec![c]), tx);
+
+        for (start_hz, end_hz) in [
+            (24_000_000, 1_766_000_000),
+            (108_000_000, 512_000_000),
+            (144_000_000, 450_000_000),
+        ] {
+            let targets = span_targets("survey", start_hz, end_hz, TapMode::Nfm);
+            assert!(!targets.is_empty());
+            let w = watch(targets, "*", Priority::P1, ContentionPolicy::Hop);
+            let plan = fleet.plan_watch(&w);
+            assert_ne!(
+                plan.status,
+                PlanStatus::Unsatisfiable,
+                "span {start_hz}..{end_hz} must be satisfiable"
+            );
+            assert!(!plan.windows.is_empty());
+        }
+    }
+
+    #[test]
+    fn two_watches_inside_one_window_share_a_single_receiver() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let c = caps("rx-only", &["2m"], 24_000_000, 1_766_000_000, 0);
+        fleet.connect_node(&snapshot(vec![c]), tx);
+
+        let w1 = watch(
+            vec![chan("RPT-A", 146.52)],
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let w1_id = w1.id;
+        let p1 = fleet.plan_watch(&w1);
+        assert_eq!(p1.status, PlanStatus::Ok);
+        fleet.activate_watch(w1, p1);
+
+        // Second watch 420 kHz away fits inside the same 2 MHz passband on the only dongle.
+        let w2 = watch(
+            vec![chan("RPT-B", 146.94)],
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let w2_id = w2.id;
+        let p2 = fleet.plan_watch(&w2);
+        assert_eq!(
+            p2.status,
+            PlanStatus::Ok,
+            "compatible watch shares passband"
+        );
+        assert_eq!(p2.windows[0].receiver_id, "rx-only");
+        assert_eq!(p2.windows[0].shared_with_watch_id, Some(w1_id));
+        let out = fleet.activate_watch(w2, p2);
+        let alloc = payloads(&out)
+            .into_iter()
+            .find_map(|p| match p {
+                pb::control_command::Payload::ApplyAllocation(a) => a.allocation.clone(),
+                _ => None,
+            })
+            .expect("merged allocation sent");
+        assert_eq!(
+            alloc.taps.len(),
+            2,
+            "both watches' taps merged onto one allocation"
+        );
+
+        // Removing the primary watch promotes the shared watch seamlessly.
+        let rem = fleet.deactivate_watch(w1_id, WatchStatus::Stopped);
+        let promoted = payloads(&rem)
+            .into_iter()
+            .find_map(|p| match p {
+                pb::control_command::Payload::ApplyAllocation(a) => a.allocation.clone(),
+                _ => None,
+            })
+            .expect("remaining shared watch stays active");
+        assert_eq!(promoted.taps.len(), 1);
+        assert_eq!(promoted.taps[0].watch_id, w2_id.to_string());
+    }
+
+    #[test]
+    fn cue_detection_assigns_highest_merit_free_receiver_with_hold() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let mut r1 = caps("rx-weak", &["2m"], 24_000_000, 1_766_000_000, 0);
+        r1.antenna_band_gain_db.insert("2m".into(), -2.0);
+        let mut r2 = caps("rx-strong", &["2m"], 24_000_000, 1_766_000_000, 0);
+        r2.antenna_band_gain_db.insert("2m".into(), 6.0);
+        fleet.connect_node(&snapshot(vec![r1, r2]), tx);
+
+        let (chosen, outbound) = fleet
+            .cue_detection(146_940_000, 15_000, None, "hold-cue-1")
+            .expect("cues best free receiver");
+        assert_eq!(chosen, "rx-strong");
+        let pb::control_command::Payload::ApplyAllocation(apply) =
+            outbound.command.payload.unwrap()
+        else {
+            panic!("expected ApplyAllocation");
+        };
+        let alloc = apply.allocation.unwrap();
+        assert_eq!(alloc.hold_id, "hold-cue-1");
+        assert_eq!(alloc.center_freq_hz, 146_940_000);
     }
 }

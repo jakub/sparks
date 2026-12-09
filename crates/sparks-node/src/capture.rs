@@ -36,12 +36,48 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: CapturedIq) -> anyhow::Result<
         !iq.samples_cu8.is_empty(),
         "capture window holds no IQ samples"
     );
+    let span_lo = iq
+        .center_freq_hz
+        .saturating_sub(u64::from(iq.sample_rate_hz) / 2);
+    let span_hi = iq
+        .center_freq_hz
+        .saturating_add(u64::from(iq.sample_rate_hz) / 2);
+    let mut bw_clipped_to_span = false;
+    let mut effective_bw_hz = req.bw_hz;
+    if req.bw_hz > 0 {
+        ensure!(
+            req.bw_hz <= iq.sample_rate_hz,
+            "requested capture bandwidth {} Hz exceeds sampled span {} Hz",
+            req.bw_hz,
+            iq.sample_rate_hz
+        );
+        if req.freq_hz > 0 {
+            let half = u64::from(req.bw_hz) / 2;
+            let req_lo = req.freq_hz.saturating_sub(half);
+            let req_hi = req.freq_hz.saturating_add(half);
+            ensure!(
+                req_hi > span_lo && req_lo < span_hi,
+                "requested capture {} Hz (±{} Hz) lies outside sampled span {}..{} Hz",
+                req.freq_hz,
+                half,
+                span_lo,
+                span_hi
+            );
+            let clipped_lo = req_lo.max(span_lo);
+            let clipped_hi = req_hi.min(span_hi);
+            let avail = clipped_hi.saturating_sub(clipped_lo) as u32;
+            if avail < req.bw_hz {
+                bw_clipped_to_span = true;
+                effective_bw_hz = avail;
+            }
+        }
+    }
     let features = extract_channel_rf_features(
         &iq.samples_cu8,
         iq.sample_rate_hz,
         iq.center_freq_hz,
         (req.freq_hz > 0).then_some(req.freq_hz),
-        (req.bw_hz > 0).then_some(req.bw_hz),
+        (effective_bw_hz > 0).then_some(effective_bw_hz),
     );
     let metadata = json!({
         "capture_id": req.capture_id,
@@ -49,12 +85,14 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: CapturedIq) -> anyhow::Result<
         "reflex_bundle_id": req.reflex_bundle_id,
         "requested_freq_hz": req.freq_hz,
         "requested_bw_hz": req.bw_hz,
+        "effective_bw_hz": effective_bw_hz,
+        "bw_clipped_to_span": bw_clipped_to_span,
         "center_freq_hz": iq.center_freq_hz,
         "sample_rate_hz": iq.sample_rate_hz,
         "gain_db": iq.gain_db,
         "start_unix_ms": iq.start_unix_ms,
         "duration_ms": iq.samples_cu8.len() as u64 / 2 * 1000 / u64::from(iq.sample_rate_hz.max(1)),
-        "partial_coverage": iq.partial_coverage,
+        "partial_coverage": iq.partial_coverage || bw_clipped_to_span,
         "features": features,
     });
 
@@ -251,5 +289,29 @@ mod tests {
                 .iter()
                 .all(|c| c.site_tag == "PHX" && c.capture_id == "cap-1")
         );
+    }
+
+    #[test]
+    fn rejects_capture_bw_wider_than_sampled_span_or_out_of_span() {
+        let mut too_wide = request(false, false);
+        too_wide.bw_hz = 500_000; // iq() is 240 kHz
+        let err = build_bundle(&too_wide, iq()).unwrap_err().to_string();
+        assert!(err.contains("exceeds sampled span"), "{err}");
+
+        let mut out_of_span = request(false, false);
+        out_of_span.freq_hz = 148_000_000;
+        out_of_span.bw_hz = 15_000;
+        let err = build_bundle(&out_of_span, iq()).unwrap_err().to_string();
+        assert!(err.contains("outside sampled span"), "{err}");
+
+        // Partially overhanging the upper band edge is accepted and flagged.
+        let mut edge = request(false, false);
+        edge.freq_hz = 147_050_000; // center 146.94 MHz + 110 kHz, span hi = 147.06 MHz
+        edge.bw_hz = 40_000; // requests 147.03..147.07 MHz -> clipped by 10 kHz
+        let bundle = build_bundle(&edge, iq()).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&bundle.metadata_json).unwrap();
+        assert_eq!(meta["bw_clipped_to_span"], true);
+        assert_eq!(meta["partial_coverage"], true);
+        assert_eq!(meta["effective_bw_hz"], 30_000);
     }
 }

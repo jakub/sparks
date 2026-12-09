@@ -580,6 +580,32 @@ pub fn validate_allocation(
             ));
         }
     }
+    for (idx, cell) in spec.sweep_cells.iter().enumerate() {
+        let rate = if cell.sample_rate_hz == 0 {
+            spec.sample_rate_hz
+        } else {
+            cell.sample_rate_hz
+        };
+        if !is_valid_rtl_sample_rate(rate) || !supported_rates(caps).contains(&rate) {
+            return Err(format!(
+                "sweep cell {idx} sample rate {rate} Hz unsupported"
+            ));
+        }
+        if !cell.fixed_gain_db.is_finite() || !(0.0..=50.0).contains(&cell.fixed_gain_db) {
+            return Err(format!(
+                "sweep cell {idx} gain {} dB outside 0..=50 dB",
+                cell.fixed_gain_db
+            ));
+        }
+        policy.check_span(cell.center_freq_hz, rate)?;
+        if !(caps.freq_min_hz..=caps.freq_max_hz).contains(&cell.center_freq_hz) {
+            return Err(format!(
+                "sweep cell {idx} center {} Hz outside receiver range {}..={} Hz",
+                cell.center_freq_hz, caps.freq_min_hz, caps.freq_max_hz
+            ));
+        }
+        resolve_caps_tuning(caps, cell.center_freq_hz).map_err(|e| format!("{e:#}"))?;
+    }
     Ok(())
 }
 

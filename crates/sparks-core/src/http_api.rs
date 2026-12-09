@@ -284,6 +284,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/bandplan", get(bandplan))
         .route("/api/v1/health/findings", get(health_findings))
+        .route("/api/v1/activity", get(activity_map))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/live-audio", get(live_audio))
         .route("/api/v1/audit", get(audit))
@@ -460,6 +461,12 @@ async fn bandplan() -> Json<Value> {
 async fn health_findings(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "findings": state.fleet.health_findings(),
+    }))
+}
+
+async fn activity_map(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "activity": state.fleet.activity_summary(100),
     }))
 }
 

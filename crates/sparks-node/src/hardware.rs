@@ -253,6 +253,66 @@ impl Reopen {
 }
 
 /// One physical RTL-SDR: its reader thread, IQ ring and tap/decoder supervisor.
+#[derive(Default, Debug, Clone)]
+struct LocalSweepState {
+    allocation_id: String,
+    cell_index: usize,
+    cell_started_ms: i64,
+}
+
+impl LocalSweepState {
+    /// Advances a node-local `AllocationSpec.sweep_cells` schedule when `dwell_ms` has elapsed
+    /// and no squelch hold is active, returning the next `(Tuning, band)` to apply locally with
+    /// zero Core RPCs.
+    fn maybe_next(
+        &mut self,
+        alloc: &pb::AllocationSpec,
+        now_ms: i64,
+        hold_active: bool,
+    ) -> Option<(Tuning, String)> {
+        if alloc.sweep_cells.len() <= 1 || hold_active {
+            return None;
+        }
+        if self.allocation_id != alloc.allocation_id {
+            self.allocation_id = alloc.allocation_id.clone();
+            self.cell_index = 0;
+            self.cell_started_ms = now_ms;
+            return None;
+        }
+        let cur = &alloc.sweep_cells[self.cell_index % alloc.sweep_cells.len()];
+        let dwell_ms = i64::from(cur.dwell_ms.max(100));
+        if now_ms.saturating_sub(self.cell_started_ms) < dwell_ms {
+            return None;
+        }
+        self.cell_index = (self.cell_index + 1) % alloc.sweep_cells.len();
+        self.cell_started_ms = now_ms;
+        let next = &alloc.sweep_cells[self.cell_index];
+        let sample_rate_hz = if next.sample_rate_hz == 0 {
+            alloc.sample_rate_hz
+        } else {
+            next.sample_rate_hz
+        };
+        let gain_db = if next.fixed_gain_db > 0.0 {
+            next.fixed_gain_db
+        } else {
+            alloc.fixed_gain_db
+        };
+        let band = if next.band.is_empty() {
+            band_for_freq(next.center_freq_hz).unwrap_or("").to_string()
+        } else {
+            next.band.clone()
+        };
+        Some((
+            Tuning {
+                center_freq_hz: next.center_freq_hz,
+                sample_rate_hz,
+                gain_db,
+            },
+            band,
+        ))
+    }
+}
+
 struct Dongle {
     receiver_id: String,
     site_tag: String,
@@ -266,6 +326,7 @@ struct Dongle {
     reader_stopped: Mutex<Option<Receiver<()>>>,
     taps: Mutex<TapSupervisor>,
     rds_history: Mutex<std::collections::HashMap<u64, crate::decoders::RdsAssembler>>,
+    sweep: Mutex<LocalSweepState>,
 }
 
 pub struct HardwareNode {
@@ -723,6 +784,7 @@ impl Dongle {
             reader_stopped: Mutex::new(Some(stopped_rx)),
             taps: Mutex::new(TapSupervisor::default()),
             rds_history: Default::default(),
+            sweep: Mutex::new(LocalSweepState::default()),
         }))
     }
 
@@ -740,9 +802,10 @@ impl Dongle {
 
     fn sync_live(&self, state: &mut ReceiverState) -> bool {
         let failed = self.live.failed.load(Ordering::Acquire);
-        let transitioned = state.hardware_failed != failed;
+        let settled = !failed && self.live.settled.load(Ordering::Acquire);
+        let transitioned = state.hardware_failed != failed || state.settled != settled;
         state.hardware_failed = failed;
-        state.settled = !failed && self.live.settled.load(Ordering::Acquire);
+        state.settled = settled;
         let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
         let epoch_changed = state.tune_epoch_id != new_epoch;
         state.tune_epoch_id = new_epoch;
@@ -872,6 +935,21 @@ impl Dongle {
         }
 
         out.extend(self.run_taps(&state, now, psd.as_ref()));
+        // Step any node-local sweep allocation locally without Core RPC round-trips.
+        let hold_active = lock(&self.taps).hold.is_some() || !state.hold_id.is_empty();
+        if let Some(alloc) = state.allocation.as_ref()
+            && let Some((next_tuning, next_band)) =
+                lock(&self.sweep).maybe_next(alloc, now, hold_active)
+            && self.realize(&next_tuning).is_ok()
+        {
+            let mut plane_guard = lock(plane);
+            if let Some(rx) = plane_guard.receiver_mut(&self.receiver_id) {
+                rx.tuning = next_tuning;
+                rx.band = next_band;
+                rx.settled = false;
+                out.push(Emission::Status(rx.status()));
+            }
+        }
         out
     }
 
@@ -2685,6 +2763,7 @@ mod tests {
             .unwrap();
         d.live.settled.store(true, Ordering::Release);
         d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        rx.settled = true;
         rx.tune_epoch_id = epoch.epoch_id;
         let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
         assert!(d.tick(&plane, 5).is_empty());
@@ -2711,6 +2790,7 @@ mod tests {
             reader_stopped: Mutex::new(None),
             taps: Default::default(),
             rds_history: Default::default(),
+            sweep: Mutex::new(LocalSweepState::default()),
         }
     }
 
@@ -3198,5 +3278,96 @@ mod tests {
                 .all(|e| !matches!(e, Emission::HoldChange(h) if h.active)),
             "static must not assert a physical squelch hold"
         );
+    }
+
+    #[test]
+    fn settled_transition_emits_status_immediately() {
+        let rx = crate::control::tests::state();
+        let d = test_dongle(&rx);
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rx.tuning.sample_rate_hz,
+                    gain_db: rx.tuning.gain_db,
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        // First tick sees false -> true transition and emits ReceiverStatus immediately.
+        let out = d.tick(&plane, 1);
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, Emission::Status(s) if s.settled)),
+            "false -> true settled transition must emit status immediately"
+        );
+        // Steady settled tick does NOT spam status.
+        let steady = d.tick(&plane, 2);
+        assert!(
+            steady.iter().all(|e| !matches!(e, Emission::Status(_))),
+            "steady settled state emits no redundant status"
+        );
+        // Dropping settled (retune) emits unsettled status immediately.
+        d.live.settled.store(false, Ordering::Release);
+        let drop_out = d.tick(&plane, 3);
+        assert!(
+            drop_out
+                .iter()
+                .any(|e| matches!(e, Emission::Status(s) if !s.settled)),
+            "true -> false settled transition must emit status immediately"
+        );
+    }
+
+    #[test]
+    fn local_sweep_advances_cells_without_core_rpcs_and_respects_holds() {
+        let mut sweep = LocalSweepState::default();
+        let alloc = pb::AllocationSpec {
+            allocation_id: "sweep-1".into(),
+            receiver_id: "rx-1".into(),
+            center_freq_hz: 118_000_000,
+            sample_rate_hz: 2_400_000,
+            fixed_gain_db: 29.7,
+            sweep_cells: vec![
+                pb::SweepCellSpec {
+                    center_freq_hz: 118_000_000,
+                    sample_rate_hz: 2_400_000,
+                    fixed_gain_db: 29.7,
+                    dwell_ms: 150,
+                    band: "airband".into(),
+                },
+                pb::SweepCellSpec {
+                    center_freq_hz: 120_000_000,
+                    sample_rate_hz: 2_400_000,
+                    fixed_gain_db: 29.7,
+                    dwell_ms: 150,
+                    band: "airband".into(),
+                },
+                pb::SweepCellSpec {
+                    center_freq_hz: 122_000_000,
+                    sample_rate_hz: 2_400_000,
+                    fixed_gain_db: 29.7,
+                    dwell_ms: 150,
+                    band: "airband".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(sweep.maybe_next(&alloc, 1_000, false).is_none());
+        assert!(sweep.maybe_next(&alloc, 1_100, false).is_none());
+        // Hold pauses local hopping even past dwell.
+        assert!(sweep.maybe_next(&alloc, 1_200, true).is_none());
+        // Releasing hold advances to cell 1 locally.
+        let (t1, band1) = sweep.maybe_next(&alloc, 1_200, false).unwrap();
+        assert_eq!(t1.center_freq_hz, 120_000_000);
+        assert_eq!(band1, "airband");
+        let (t2, _) = sweep.maybe_next(&alloc, 1_400, false).unwrap();
+        assert_eq!(t2.center_freq_hz, 122_000_000);
+        // Wraps cleanly back to cell 0.
+        let (t0, _) = sweep.maybe_next(&alloc, 1_600, false).unwrap();
+        assert_eq!(t0.center_freq_hz, 118_000_000);
     }
 }

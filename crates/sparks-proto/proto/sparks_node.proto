@@ -107,6 +107,14 @@ message BirdieMask {
   uint32 half_bw_hz = 2;
 }
 
+message SweepCellSpec {
+  uint64 center_freq_hz = 1;
+  uint32 sample_rate_hz = 2;
+  float fixed_gain_db = 3;
+  uint32 dwell_ms = 4;
+  string band = 5;
+}
+
 message AllocationSpec {
   string allocation_id = 1;
   string receiver_id = 2;
@@ -120,6 +128,9 @@ message AllocationSpec {
   repeated TapSpec taps = 10;
   string band = 11;
   repeated BirdieMask birdie_masks = 12;
+  // Optional node-local sweep schedule: when non-empty, the node hops these cells locally
+  // without per-hop Core RPC round-trips.
+  repeated SweepCellSpec sweep_cells = 13;
 }
 
 message ReceiverStatus {

@@ -1269,6 +1269,14 @@ impl Ingestor {
             "is_burst": h.is_burst,
         });
         self.state.storage.insert_observation(&obs).await?;
+        if h.freq_hz > 0 {
+            self.state.fleet.record_detection(
+                h.freq_hz,
+                h.snr_db,
+                h.duration_ms.max(20) as f32,
+                obs.ts,
+            );
+        }
         Ok(())
     }
 

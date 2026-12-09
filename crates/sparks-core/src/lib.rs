@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod aprs;
 pub mod asr;
 pub mod bootstrap;
