@@ -4,10 +4,14 @@ use std::path::Path;
 use anyhow::Context;
 use serde::Deserialize;
 use sparks_proto::pb;
+use tracing::warn;
+
+use crate::control::is_valid_rtl_sample_rate;
 
 pub const DEFAULT_SITE_LAT: f64 = 33.4484;
 pub const DEFAULT_SITE_LON: f64 = -112.0740;
 const DEFAULT_KEY: &str = "default";
+pub const MAX_PPM: i32 = 250;
 
 /// Operator metadata for one physical dongle. Every field is optional; absent fields keep the
 /// board profile's value.
@@ -23,6 +27,23 @@ pub struct ReceiverOverride {
     pub fixed_gain_table: Option<HashMap<String, f32>>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    pub ppm: Option<i32>,
+    pub bias_t_allowed: Option<bool>,
+    pub bias_t_enabled: Option<bool>,
+    pub tuner_bw_hz: Option<u32>,
+    pub rtl_agc_enabled: Option<bool>,
+    pub direct_sampling_mode: Option<u32>,
+    pub supported_sample_rates_hz: Option<Vec<u32>>,
+}
+
+/// librtlsdr front-end settings applied on every device open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtlSettings {
+    pub ppm: i32,
+    pub bias_t: bool,
+    pub tuner_bw_hz: u32,
+    pub rtl_agc: bool,
+    pub direct_sampling_mode: u32,
 }
 
 impl ReceiverOverride {
@@ -43,8 +64,59 @@ impl ReceiverOverride {
             antenna_band_gain_db,
             fixed_gain_table,
             lat,
-            lon
+            lon,
+            ppm,
+            bias_t_allowed,
+            bias_t_enabled,
+            tuner_bw_hz,
+            rtl_agc_enabled,
+            direct_sampling_mode,
+            supported_sample_rates_hz
         );
+    }
+
+    /// Bias-T is energized only when the operator sets both `bias_t_allowed` and
+    /// `bias_t_enabled` for this receiver; the board profile alone never powers the SMA.
+    pub fn bias_t_requested(&self, receiver_id: &str) -> bool {
+        let enabled = self.bias_t_enabled == Some(true);
+        let allowed = self.bias_t_allowed == Some(true);
+        if enabled && !allowed {
+            warn!(
+                receiver_id,
+                "REFUSING bias-T: bias_t_enabled=true but bias_t_allowed is not true in receiver config; bias-T stays OFF"
+            );
+        }
+        enabled && allowed
+    }
+
+    fn valid_ppm(&self) -> Option<i32> {
+        self.ppm.filter(|p| {
+            let ok = (-MAX_PPM..=MAX_PPM).contains(p);
+            if !ok {
+                warn!("ignoring ppm {p}: outside -{MAX_PPM}..={MAX_PPM}");
+            }
+            ok
+        })
+    }
+
+    fn valid_direct_sampling(&self) -> Option<u32> {
+        self.direct_sampling_mode.filter(|m| {
+            let ok = *m <= 2;
+            if !ok {
+                warn!("ignoring direct_sampling_mode {m}: expected 0 (off), 1 (I) or 2 (Q)");
+            }
+            ok
+        })
+    }
+
+    pub fn rtl_settings(&self, receiver_id: &str) -> RtlSettings {
+        RtlSettings {
+            ppm: self.valid_ppm().unwrap_or(0),
+            bias_t: self.bias_t_requested(receiver_id),
+            tuner_bw_hz: self.tuner_bw_hz.unwrap_or(0),
+            rtl_agc: self.rtl_agc_enabled.unwrap_or(false),
+            direct_sampling_mode: self.valid_direct_sampling().unwrap_or(0),
+        }
     }
 
     /// Applies everything except `receiver_id`, which the caller resolves before building caps.
@@ -70,6 +142,37 @@ impl ReceiverOverride {
         }
         if let Some(lon) = self.lon.filter(|v| v.is_finite() && v.abs() <= 180.0) {
             caps.lon = lon;
+        }
+        if let Some(ppm) = self.valid_ppm() {
+            caps.ppm = ppm;
+        }
+        if let Some(allowed) = self.bias_t_allowed {
+            caps.bias_t_allowed = allowed;
+        }
+        if let Some(bw) = self.tuner_bw_hz {
+            caps.tuner_bw_hz = bw;
+        }
+        if let Some(agc) = self.rtl_agc_enabled {
+            caps.rtl_agc_enabled = agc;
+        }
+        if let Some(mode) = self.valid_direct_sampling() {
+            caps.direct_sampling_mode = mode;
+        }
+        if let Some(rates) = &self.supported_sample_rates_hz {
+            let mut valid: Vec<u32> = rates
+                .iter()
+                .copied()
+                .filter(|&r| is_valid_rtl_sample_rate(r))
+                .collect();
+            valid.sort_unstable();
+            valid.dedup();
+            if valid.len() != rates.len() {
+                warn!("dropping invalid or duplicate RTL-SDR sample rates from {rates:?}");
+            }
+            if let Some(&max_rate) = valid.last() {
+                caps.usable_bw_hz = max_rate / 6 * 5;
+                caps.supported_sample_rates_hz = valid;
+            }
         }
     }
 }
@@ -116,7 +219,9 @@ impl ReceiverConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{PROFILE_BLOG_V4, ReceiverIdentity};
+    use crate::control::{
+        DEFAULT_SAMPLE_RATES_HZ, PROFILE_BLOG_V4, ReceiverIdentity, effective_sample_rate,
+    };
 
     fn identity() -> ReceiverIdentity {
         ReceiverIdentity {
@@ -228,11 +333,93 @@ mod tests {
         let pi_cfg = ReceiverConfig::load(pi.to_str()).expect("pi config valid");
         let pi = pi_cfg.resolve("unknown", "roof");
         assert_eq!((pi.lat, pi.lon, v4.lat, v4.lon), (None, None, None, None));
-        let gains = pi.fixed_gain_table.unwrap();
+        let gains = pi.fixed_gain_table.clone().unwrap();
         assert_eq!((gains["70cm"], gains["ism915"]), (36.4, 32.8));
         let roof = pi_cfg.resolve("PHXROOF01", "phx-rtl-PHXROOF01");
         assert_eq!(roof.receiver_id.as_deref(), Some("phx-roof-01"));
         assert_eq!(roof.antenna_band_gain_db.as_ref().unwrap()["adsb"], 8.0);
+        for (o, id) in [(&v4, "phx-v4-01"), (&pi, "pi"), (&roof, "phx-roof-01")] {
+            assert_eq!(o.bias_t_enabled, Some(false), "{id}");
+            assert!(!o.rtl_settings(id).bias_t, "{id}");
+            assert_eq!(o.rtl_settings(id).ppm, 0);
+        }
+        assert_eq!(
+            v4.supported_sample_rates_hz.as_deref(),
+            Some(&DEFAULT_SAMPLE_RATES_HZ[..])
+        );
+    }
+
+    #[test]
+    fn bias_t_needs_both_allowed_and_enabled() {
+        let parse = |json: &str| ReceiverConfig::from_json(json).unwrap().resolve("S", "rx");
+        let refused = parse(r#"{"S": {"bias_t_enabled": true, "bias_t_allowed": false}}"#);
+        assert!(!refused.bias_t_requested("rx"));
+        assert!(!refused.rtl_settings("rx").bias_t);
+        let implicit = parse(r#"{"S": {"bias_t_enabled": true}}"#);
+        assert!(
+            !implicit.rtl_settings("rx").bias_t,
+            "V4 profile alone never powers the SMA"
+        );
+        let allowed_only = parse(r#"{"S": {"bias_t_allowed": true}}"#);
+        assert!(!allowed_only.rtl_settings("rx").bias_t);
+        let both = parse(r#"{"default": {"bias_t_allowed": true}, "S": {"bias_t_enabled": true}}"#);
+        assert!(both.rtl_settings("rx").bias_t);
+        assert_eq!(RtlSettings::default(), parse("{}").rtl_settings("rx"));
+    }
+
+    #[test]
+    fn calibration_fields_validate_and_advertise() {
+        let o = ReceiverConfig::from_json(
+            r#"{"S": {"ppm": -3, "tuner_bw_hz": 1500000, "rtl_agc_enabled": true,
+                      "direct_sampling_mode": 2, "bias_t_allowed": true,
+                      "supported_sample_rates_hz": [2400000, 500000, 1024000, 240000, 240000]}}"#,
+        )
+        .unwrap()
+        .resolve("S", "rx");
+        assert_eq!(
+            o.rtl_settings("rx"),
+            RtlSettings {
+                ppm: -3,
+                bias_t: false,
+                tuner_bw_hz: 1_500_000,
+                rtl_agc: true,
+                direct_sampling_mode: 2,
+            }
+        );
+        let mut caps = PROFILE_BLOG_V4.capabilities(&identity());
+        assert_eq!(caps.supported_sample_rates_hz, DEFAULT_SAMPLE_RATES_HZ);
+        assert!(!caps.bias_t_enabled && !caps.rtl_agc_enabled && caps.tuner_bw_hz == 0);
+        o.apply(&mut caps);
+        assert_eq!((caps.ppm, caps.tuner_bw_hz), (-3, 1_500_000));
+        assert!(caps.rtl_agc_enabled && caps.bias_t_allowed && !caps.bias_t_enabled);
+        assert_eq!(caps.direct_sampling_mode, 2);
+        assert_eq!(caps.supported_sample_rates_hz, [240_000, 2_400_000]);
+        assert_eq!(caps.usable_bw_hz, 2_000_000);
+
+        let slow = ReceiverOverride {
+            supported_sample_rates_hz: Some(vec![960_000, 240_000]),
+            ..Default::default()
+        };
+        let mut caps = PROFILE_BLOG_V4.capabilities(&identity());
+        slow.apply(&mut caps);
+        assert_eq!(caps.supported_sample_rates_hz, [240_000, 960_000]);
+        assert_eq!(caps.usable_bw_hz, 800_000);
+        assert_eq!(effective_sample_rate(&caps, 0), 960_000);
+        assert_eq!(effective_sample_rate(&caps, 2_400_000), 960_000);
+        assert_eq!(effective_sample_rate(&caps, 240_000), 240_000);
+
+        let bad = ReceiverOverride {
+            ppm: Some(900),
+            direct_sampling_mode: Some(3),
+            supported_sample_rates_hz: Some(vec![500_000]),
+            ..Default::default()
+        };
+        assert_eq!(bad.rtl_settings("rx"), RtlSettings::default());
+        let mut caps = PROFILE_BLOG_V4.capabilities(&identity());
+        bad.apply(&mut caps);
+        assert_eq!((caps.ppm, caps.direct_sampling_mode), (0, 0));
+        assert_eq!(caps.supported_sample_rates_hz, DEFAULT_SAMPLE_RATES_HZ);
+        assert_eq!(caps.usable_bw_hz, 2_000_000);
     }
 
     #[test]

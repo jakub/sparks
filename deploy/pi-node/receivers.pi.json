@@ -1,6 +1,13 @@
 {
   "default": {
     "antenna_desc": "Roof antenna (Raspberry Pi node)",
+    "ppm": 0,
+    "bias_t_allowed": false,
+    "bias_t_enabled": false,
+    "tuner_bw_hz": 0,
+    "rtl_agc_enabled": false,
+    "direct_sampling_mode": 0,
+    "supported_sample_rates_hz": [240000, 960000, 2400000],
     "supported_bands": ["airband", "2m", "noaa", "fm", "70cm", "ism433", "ism915", "adsb"],
     "antenna_band_gain_db": {
       "adsb": 8.0,
@@ -25,6 +32,8 @@
   "PHXROOF01": {
     "receiver_id": "phx-roof-01",
     "antenna_desc": "Roof 1090 MHz Collinear + SAW Filter",
+    "bias_t_allowed": false,
+    "bias_t_enabled": false,
     "filters": ["saw_1090"],
     "supported_bands": ["adsb"],
     "antenna_band_gain_db": {

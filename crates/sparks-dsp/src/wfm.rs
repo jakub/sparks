@@ -13,7 +13,9 @@ pub const WFM_MPX_RATE_HZ: u32 = 240_000;
 pub const WFM_MPX_SCALE: f32 = 12_000.0 / std::f32::consts::PI;
 
 const IF_PASSBAND_HZ: f64 = 90_000.0;
-const IF_STOPBAND_HZ: f64 = 125_000.0;
+/// One-sided IF stopband edge: a WFM tap needs this much room inside the capture's Nyquist span.
+pub const WFM_CHANNEL_HALF_WIDTH_HZ: u32 = 125_000;
+const IF_STOPBAND_HZ: f64 = WFM_CHANNEL_HALF_WIDTH_HZ as f64;
 const IF_STOPBAND_DB: f64 = 70.0;
 const NCO_RESYNC: u64 = 256;
 const PILOT_HZ: f64 = 19_000.0;

@@ -4,17 +4,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use sparks_dsp::{IqChunk, PsdSummary, TuneEpochRing, TuneParams, compute_psd_tile};
+use sparks_dsp::{
+    CtcssDetection, IqChunk, PsdSummary, TuneEpochRing, TuneParams, compute_psd_tile,
+};
 use sparks_proto::{BandPolicy, pb};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
 
 use crate::capture::CapturedIq;
-use crate::config::ReceiverConfig;
+use crate::config::{ReceiverConfig, RtlSettings};
 use crate::control::{
     ControlPlane, Driver, PROFILE_BLOG_V4, PROFILE_GENERIC_R820T2, ReceiverIdentity, ReceiverState,
-    SUPPORTED_SAMPLE_RATE_HZ, Tuning, band_for_freq, infer_allocation_band, is_ism_band,
-    normalize_band,
+    SUPPORTED_SAMPLE_RATE_HZ, Tuning, band_for_freq, effective_sample_rate, infer_allocation_band,
+    is_ism_band, normalize_band,
 };
 use crate::decoders::{
     AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
@@ -39,6 +41,7 @@ const PERIODIC_EVERY_MS: i64 = 60_000;
 const PERIODIC_CLIP_MS: i64 = 8_000;
 const SQUELCH_MAX_HOLD_MS: i64 = 15_000;
 const REOPEN_EVERY: Duration = Duration::from_secs(10);
+const READER_STOP_WAIT: Duration = Duration::from_secs(2);
 const DEFAULT_TAP_ID: &str = "default-noaa";
 
 #[derive(Debug, Clone)]
@@ -80,6 +83,7 @@ enum ReaderCommand {
 
 trait SdrIo {
     fn nearest_gain(&self, tenths: i32) -> i32;
+    fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()>;
     fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()>;
     fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32>;
     fn reset_buffer(&mut self) -> anyhow::Result<()>;
@@ -88,6 +92,9 @@ trait SdrIo {
 impl SdrIo for RtlSdr {
     fn nearest_gain(&self, tenths: i32) -> i32 {
         RtlSdr::nearest_gain(self, tenths)
+    }
+    fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()> {
+        RtlSdr::set_sample_rate(self, rate_hz)
     }
     fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
         RtlSdr::set_center_freq(self, freq_hz)
@@ -249,6 +256,8 @@ struct Dongle {
     ring: SharedRing,
     live: Arc<Live>,
     commands: Mutex<Sender<ReaderCommand>>,
+    /// Disconnects when the reader thread has dropped its device handle.
+    reader_stopped: Mutex<Option<Receiver<()>>>,
     taps: Mutex<TapSupervisor>,
     rds_history: Mutex<std::collections::HashMap<u64, crate::decoders::RdsAssembler>>,
 }
@@ -259,16 +268,38 @@ pub struct HardwareNode {
     stubs: Vec<Arc<Stub>>,
 }
 
-fn configure(sdr: &mut RtlSdr, tuning: &mut Tuning) -> anyhow::Result<()> {
+fn configure(sdr: &mut RtlSdr, tuning: &mut Tuning, settings: &RtlSettings) -> anyhow::Result<()> {
     sdr.set_sample_rate(tuning.sample_rate_hz)?;
+    if settings.direct_sampling_mode != 0 {
+        sdr.set_direct_sampling(settings.direct_sampling_mode)?;
+    }
+    sdr.set_freq_correction(settings.ppm)?;
     sdr.set_center_freq(tuning.center_freq_hz as u32)?;
+    if settings.tuner_bw_hz > 0
+        && let Err(error) = sdr.set_tuner_bandwidth(settings.tuner_bw_hz)
+    {
+        warn!("tuner bandwidth unsupported; keeping automatic IF bandwidth: {error:#}");
+    }
     tuning.gain_db = sdr.set_gain_manual(gain_tenth_db(tuning.gain_db))? as f32 / 10.0;
+    if let Err(error) = sdr.set_agc_mode(settings.rtl_agc) {
+        warn!("RTL2832 AGC mode not applied: {error:#}");
+    }
+    // Always drive the bias-T line explicitly so a crashed previous run cannot leave DC on.
+    if settings.bias_t {
+        sdr.set_bias_tee(true)?;
+    } else if let Err(error) = sdr.set_bias_tee(false) {
+        warn!("could not force bias-T OFF: {error:#}");
+    }
     sdr.reset_buffer()
 }
 
-fn open_configured(id: DeviceId<'_>, tuning: &mut Tuning) -> anyhow::Result<RtlSdr> {
+fn open_configured(
+    id: DeviceId<'_>,
+    tuning: &mut Tuning,
+    settings: &RtlSettings,
+) -> anyhow::Result<RtlSdr> {
     let mut sdr = RtlSdr::open(id)?;
-    configure(&mut sdr, tuning)?;
+    configure(&mut sdr, tuning, settings)?;
     Ok(sdr)
 }
 
@@ -302,11 +333,6 @@ impl HardwareNode {
             warn!("no RTL-SDR devices found; running virtual stubs only");
         }
         let ids = receiver_ids(&options.site_tag, &devices);
-        let initial = Tuning {
-            center_freq_hz: DEFAULT_CENTER_HZ,
-            sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
-            gain_db: options.gain_db,
-        };
 
         let mut receivers = Vec::new();
         let mut dongles = Vec::new();
@@ -340,27 +366,12 @@ impl HardwareNode {
             } else {
                 Reopen::Serial(descriptor.serial.clone())
             };
-            let mut initial = initial;
-            let sdr = match open_configured(DeviceId::Index(descriptor.index), &mut initial) {
-                Ok(sdr) => Some(sdr),
-                Err(error) => {
-                    error!(receiver_id, "open failed; will retry: {error:#}");
-                    None
-                }
-            };
-            let info = DeviceInfo {
+            let settings = overrides.rtl_settings(&receiver_id);
+            let mut info = DeviceInfo {
                 serial: descriptor.serial.clone(),
                 board: descriptor.board_variant,
-                tuner: sdr.as_ref().map_or(TunerType::Unknown, RtlSdr::tuner_type),
+                tuner: TunerType::Unknown,
             };
-            info!(
-                receiver_id,
-                board = ?info.board,
-                tuner = ?info.tuner,
-                serial = info.serial,
-                index = descriptor.index,
-                "RTL-SDR in pool"
-            );
             let mut caps = capabilities(
                 &info,
                 &receiver_id,
@@ -370,13 +381,36 @@ impl HardwareNode {
                 options.lon,
             );
             overrides.apply(&mut caps);
+            caps.bias_t_enabled = settings.bias_t;
+            let mut initial = Tuning {
+                center_freq_hz: DEFAULT_CENTER_HZ,
+                sample_rate_hz: effective_sample_rate(&caps, 0),
+                gain_db: options.gain_db,
+            };
+            let sdr =
+                match open_configured(DeviceId::Index(descriptor.index), &mut initial, &settings) {
+                    Ok(sdr) => Some(sdr),
+                    Err(error) => {
+                        error!(receiver_id, "open failed; will retry: {error:#}");
+                        None
+                    }
+                };
+            info.tuner = sdr.as_ref().map_or(TunerType::Unknown, RtlSdr::tuner_type);
+            info!(
+                receiver_id,
+                board = ?info.board,
+                tuner = ?info.tuner,
+                serial = info.serial,
+                index = descriptor.index,
+                "RTL-SDR in pool"
+            );
             let (lat, lon) = (caps.lat, caps.lon);
             let mut rx_state = ReceiverState::new(caps, initial, "noaa");
             rx_state.hardware_failed = sdr.is_none();
             receivers.push(rx_state);
             dongles.push(Dongle::spawn(
                 sdr,
-                reopen,
+                (reopen, settings),
                 info,
                 receiver_id,
                 &options.site_tag,
@@ -416,6 +450,8 @@ impl HardwareNode {
             }
             overrides.apply(&mut st.caps);
             st.caps.receiver_id = unique_id(&mut used_ids, st.caps.receiver_id.clone());
+            st.default_tuning.sample_rate_hz = effective_sample_rate(&st.caps, 0);
+            st.tuning = st.default_tuning;
             if st.caps.supported_bands.len() == 1 && st.caps.supported_bands[0] == "adsb" {
                 st.default_band = "adsb".into();
                 st.band = "adsb".into();
@@ -452,7 +488,7 @@ impl HardwareNode {
 impl Dongle {
     fn spawn(
         sdr: Option<RtlSdr>,
-        reopen: Reopen,
+        (reopen, settings): (Reopen, RtlSettings),
         info: DeviceInfo,
         receiver_id: String,
         site_tag: &str,
@@ -466,6 +502,7 @@ impl Dongle {
         let live = Arc::new(Live::default());
         live.failed.store(sdr.is_none(), Ordering::Release);
         let (commands, command_rx) = channel();
+        let (stopped_tx, stopped_rx) = channel::<()>();
         std::thread::Builder::new()
             .name(format!("sparks-iq-{receiver_id}"))
             .spawn({
@@ -474,6 +511,7 @@ impl Dongle {
                     Reader {
                         sdr,
                         reopen,
+                        settings,
                         receiver_id: id,
                         ring,
                         live,
@@ -482,6 +520,7 @@ impl Dongle {
                         disconnected_at_ms: None,
                     }
                     .run(&command_rx);
+                    drop(stopped_tx);
                 }
             })
             .context("spawn IQ reader")?;
@@ -494,6 +533,7 @@ impl Dongle {
             ring,
             live,
             commands: Mutex::new(commands),
+            reader_stopped: Mutex::new(Some(stopped_rx)),
             taps: Mutex::new(TapSupervisor::default()),
             rds_history: Default::default(),
         }))
@@ -529,7 +569,8 @@ impl Dongle {
                 && let Some(epoch) = epoch
             {
                 epoch_mismatch = epoch.epoch_id != rx.tune_epoch_id
-                    || epoch.center_freq_hz != rx.tuning.center_freq_hz;
+                    || epoch.center_freq_hz != rx.tuning.center_freq_hz
+                    || epoch.sample_rate_hz != rx.tuning.sample_rate_hz;
                 if !epoch_mismatch {
                     rx.tuning.gain_db = epoch.gain_db;
                 }
@@ -661,13 +702,15 @@ impl Dongle {
             let start_ms = window.start_unix_ms.expect("nonempty rewind").round() as i64;
             let snr = periodic_snr_db(cu8, rate, offset_hz);
             match channel_wav(cu8, rate, offset_hz, mode) {
-                Ok(wav) => out.push(self.clip_emission(
+                Ok(audio) => out.push(self.clip_emission(
                     state,
                     &tap.spec,
-                    start_ms,
-                    start_ms + ((cu8.len() / 2) as i64 * 1000 / i64::from(rate)),
+                    (
+                        start_ms,
+                        start_ms + ((cu8.len() / 2) as i64 * 1000 / i64::from(rate)),
+                    ),
                     snr,
-                    wav,
+                    audio,
                 )),
                 Err(error) => warn!("periodic clip failed: {error:#}"),
             }
@@ -737,10 +780,9 @@ impl Dongle {
                 Ok(wav) => out.push(self.clip_emission(
                     state,
                     &finished.spec,
-                    start,
-                    end,
+                    (start, end),
                     finished.clip.peak_snr_db,
-                    wav,
+                    (wav, finished.clip.ctcss),
                 )),
                 Err(error) => warn!("clip encode failed: {error:#}"),
             }
@@ -848,7 +890,10 @@ impl Dongle {
                 .map(periodic)
                 .collect();
         } else {
-            plan.voice = Some(VoiceTaps::new(&allocation.taps, center, rate));
+            plan.voice = Some(
+                VoiceTaps::new(&allocation.taps, center, rate)
+                    .with_birdie_masks(&allocation.birdie_masks),
+            );
         }
         let ctx = |tap: &pb::TapSpec| DecoderContext {
             receiver_id: self.receiver_id.clone(),
@@ -911,10 +956,9 @@ impl Dongle {
         &self,
         state: &ReceiverState,
         tap: &pb::TapSpec,
-        start_ms: i64,
-        end_ms: i64,
+        (start_ms, end_ms): (i64, i64),
         snr_db: f32,
-        wav: Vec<u8>,
+        (wav, ctcss): (Vec<u8>, Option<CtcssDetection>),
     ) -> Emission {
         Emission::Telemetry(Box::new(pb::telemetry_item::Item::VoiceClip(
             pb::VoiceClipEvent {
@@ -936,6 +980,8 @@ impl Dongle {
                 label: tap.label.clone(),
                 precomputed_transcript: String::new(),
                 reflex_bundle_id: String::new(),
+                ctcss_hz: ctcss.map(|c| c.hz),
+                ctcss_confidence: ctcss.map(|c| c.confidence),
             },
         )))
     }
@@ -1009,7 +1055,16 @@ impl Dongle {
         if self.live.failed.load(Ordering::Acquire) {
             bail!("IQ stream is down");
         }
-        self.live.settled.store(false, Ordering::Release);
+        // An allocation update that keeps center, rate and gain (e.g. birdie masks only) is a
+        // hardware no-op; clearing `settled` would drop squelch holds for nothing.
+        let unchanged = lock(&self.ring).current_epoch().is_some_and(|e| {
+            e.center_freq_hz == tuning.center_freq_hz
+                && e.sample_rate_hz == tuning.sample_rate_hz
+                && gain_tenth_db(e.gain_db) == gain_tenth_db(tuning.gain_db)
+        });
+        if !unchanged {
+            self.live.settled.store(false, Ordering::Release);
+        }
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(RETUNE_PENDING));
         lock(&self.commands)
@@ -1102,8 +1157,19 @@ impl Dongle {
 }
 
 impl Drop for Dongle {
+    /// Waits (bounded) for the reader to drop its `RtlSdr`, whose own `Drop` switches bias-T off,
+    /// so a clean shutdown never exits with DC still on the SMA.
     fn drop(&mut self) {
         let _ = lock(&self.commands).send(ReaderCommand::Shutdown);
+        if let Some(stopped) = lock(&self.reader_stopped).take()
+            && let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(READER_STOP_WAIT)
+        {
+            warn!(
+                receiver_id = self.receiver_id,
+                "IQ reader did not stop within {}s",
+                READER_STOP_WAIT.as_secs()
+            );
+        }
     }
 }
 
@@ -1122,11 +1188,20 @@ fn periodic_snr_db(cu8: &[u8], sample_rate_hz: u32, offset_hz: f64) -> f32 {
     (peak - floor).max(0.0)
 }
 
+/// Hardware writes a retune has already made, so a failure can undo exactly those.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Writes {
+    rate: bool,
+    freq: bool,
+    gain: bool,
+}
+
 /// Reader thread state for one dongle. A USB failure drops the handle, marks the dongle failed
 /// and retries the open every [`REOPEN_EVERY`] without touching any other receiver.
 struct Reader<S: SdrIo = RtlSdr> {
     sdr: Option<S>,
     reopen: Reopen,
+    settings: RtlSettings,
     receiver_id: String,
     ring: SharedRing,
     live: Arc<Live>,
@@ -1140,14 +1215,14 @@ impl<S: SdrIo> Reader<S> {
         &mut self,
         prev: Tuning,
         next: &mut Tuning,
-        freq_changed: &mut bool,
-        gain_changed: &mut bool,
+        writes: &mut Writes,
     ) -> anyhow::Result<()> {
         let Some(sdr) = self.sdr.as_mut() else {
             bail!("IQ stream is down");
         };
         next.gain_db = sdr.nearest_gain(gain_tenth_db(next.gain_db)) as f32 / 10.0;
         if next.center_freq_hz == prev.center_freq_hz
+            && next.sample_rate_hz == prev.sample_rate_hz
             && gain_tenth_db(next.gain_db) == gain_tenth_db(prev.gain_db)
         {
             next.gain_db = prev.gain_db;
@@ -1158,17 +1233,22 @@ impl<S: SdrIo> Reader<S> {
         self.live.settled.store(false, Ordering::Release);
         // Reset RTL2832U USB FIFO before I2C writes to avoid EP0 stall (-9) after bulk reads on Blog V4.
         let _ = sdr.reset_buffer();
+        if next.sample_rate_hz != prev.sample_rate_hz {
+            sdr.set_sample_rate(next.sample_rate_hz)
+                .map_err(|e| anyhow!("sample rate change failed: {e}"))?;
+            writes.rate = true;
+        }
         if next.center_freq_hz != prev.center_freq_hz {
             sdr.set_center_freq(next.center_freq_hz as u32)
                 .map_err(|e| anyhow!("retune failed: {e}"))?;
-            *freq_changed = true;
+            writes.freq = true;
         }
         if gain_tenth_db(next.gain_db) != gain_tenth_db(prev.gain_db) {
             next.gain_db = sdr
                 .set_gain_manual(gain_tenth_db(next.gain_db))
                 .map_err(|e| anyhow!("gain change failed: {e}"))? as f32
                 / 10.0;
-            *gain_changed = true;
+            writes.gain = true;
         }
         sdr.reset_buffer()
             .map_err(|e| anyhow!("reset buffer failed: {e}"))?;
@@ -1183,17 +1263,21 @@ impl<S: SdrIo> Reader<S> {
         self.live.settled.store(false, Ordering::Release);
     }
 
-    fn rollback_or_reset(&mut self, prev: Tuning, freq_changed: bool, gain_changed: bool) {
-        if !freq_changed && !gain_changed {
+    fn rollback_or_reset(&mut self, prev: Tuning, writes: Writes) {
+        if writes == Writes::default() {
+            self.discard_bytes = settle_bytes(prev.sample_rate_hz);
             return;
         }
         lock(&self.ring).end_epoch();
         let rolled_back = self.sdr.as_mut().is_some_and(|sdr| {
             let _ = sdr.reset_buffer();
-            if freq_changed && sdr.set_center_freq(prev.center_freq_hz as u32).is_err() {
+            if writes.rate && sdr.set_sample_rate(prev.sample_rate_hz).is_err() {
                 return false;
             }
-            if gain_changed && sdr.set_gain_manual(gain_tenth_db(prev.gain_db)).is_err() {
+            if writes.freq && sdr.set_center_freq(prev.center_freq_hz as u32).is_err() {
+                return false;
+            }
+            if writes.gain && sdr.set_gain_manual(gain_tenth_db(prev.gain_db)).is_err() {
                 return false;
             }
             sdr.reset_buffer().is_ok()
@@ -1225,9 +1309,7 @@ impl<S: SdrIo> Reader<S> {
                     return true;
                 }
                 let prev = self.tuning;
-                let mut freq_changed = false;
-                let mut gain_changed = false;
-                match self.apply_tuning_io(prev, &mut next, &mut freq_changed, &mut gain_changed) {
+                match self.apply_tuning_io(prev, &mut next, &mut Writes::default()) {
                     Ok(()) => {
                         self.tuning = next;
                         self.live
@@ -1257,9 +1339,8 @@ impl<S: SdrIo> Reader<S> {
             return true;
         }
         let prev = self.tuning;
-        let mut freq_changed = false;
-        let mut gain_changed = false;
-        let result = self.apply_tuning_io(prev, &mut next, &mut freq_changed, &mut gain_changed);
+        let mut writes = Writes::default();
+        let result = self.apply_tuning_io(prev, &mut next, &mut writes);
         match result {
             Ok(()) => {
                 if state
@@ -1275,7 +1356,7 @@ impl<S: SdrIo> Reader<S> {
                         receiver_id = self.receiver_id,
                         "retune timed out while USB writes were in flight; rolling hardware back"
                     );
-                    self.rollback_or_reset(prev, freq_changed, gain_changed);
+                    self.rollback_or_reset(prev, writes);
                     return true;
                 }
                 self.tuning = next;
@@ -1287,7 +1368,7 @@ impl<S: SdrIo> Reader<S> {
             Err(err) => {
                 // Roll back any frequency/gain writes that already took effect; if rollback also
                 // fails, drop the USB handle so IQ is never stamped under the wrong tuning.
-                self.rollback_or_reset(prev, freq_changed, gain_changed);
+                self.rollback_or_reset(prev, writes);
                 error!(receiver_id = self.receiver_id, "{err:#}");
                 let _ = ack.send(Err(err));
             }
@@ -1298,7 +1379,7 @@ impl<S: SdrIo> Reader<S> {
 
 impl Reader<RtlSdr> {
     fn try_reopen(&mut self) {
-        match open_configured(self.reopen.id(), &mut self.tuning) {
+        match open_configured(self.reopen.id(), &mut self.tuning, &self.settings) {
             Ok(sdr) => {
                 info!(receiver_id = self.receiver_id, "RTL-SDR reopened");
                 self.sdr = Some(sdr);
@@ -1614,6 +1695,21 @@ mod tests {
     }
 
     #[test]
+    fn default_tuning_uses_the_fastest_configured_rate() {
+        let mut opts = options(1);
+        opts.receiver_config = ReceiverConfig::from_json(
+            r#"{"default": {"supported_sample_rates_hz": [240000, 960000]}}"#,
+        )
+        .unwrap();
+        let node = HardwareNode::assemble(&opts, Vec::new(), Vec::new());
+        let plane = lock(node.plane());
+        let rx = plane.receiver("phx-sim-01").unwrap();
+        assert_eq!(rx.default_tuning.sample_rate_hz, 960_000);
+        assert_eq!(rx.tuning.sample_rate_hz, 960_000);
+        assert_eq!(rx.caps.usable_bw_hz, 800_000);
+    }
+
+    #[test]
     fn stubs_join_the_pool_plane() {
         let node = stub_node();
         let snapshot = lock(node.plane()).snapshot(0);
@@ -1734,8 +1830,10 @@ mod tests {
     }
 
     struct MockSdr {
+        rate_hz: u32,
         freq_hz: u32,
         gain_tenth_db: i32,
+        rate_outcomes: std::collections::VecDeque<anyhow::Result<()>>,
         reset_outcomes: std::collections::VecDeque<anyhow::Result<()>>,
         freq_outcomes: std::collections::VecDeque<anyhow::Result<()>>,
         gain_outcomes: std::collections::VecDeque<anyhow::Result<()>>,
@@ -1745,8 +1843,10 @@ mod tests {
     impl MockSdr {
         fn new(tuning: Tuning) -> Self {
             Self {
+                rate_hz: tuning.sample_rate_hz,
                 freq_hz: tuning.center_freq_hz as u32,
                 gain_tenth_db: gain_tenth_db(tuning.gain_db),
+                rate_outcomes: std::collections::VecDeque::new(),
                 reset_outcomes: std::collections::VecDeque::new(),
                 freq_outcomes: std::collections::VecDeque::new(),
                 gain_outcomes: std::collections::VecDeque::new(),
@@ -1758,6 +1858,13 @@ mod tests {
     impl SdrIo for MockSdr {
         fn nearest_gain(&self, tenths: i32) -> i32 {
             if tenths == 300 { 297 } else { tenths }
+        }
+        fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()> {
+            if let Some(res) = self.rate_outcomes.pop_front() {
+                res?;
+            }
+            self.rate_hz = rate_hz;
+            Ok(())
         }
         fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
             if let Some(res) = self.freq_outcomes.pop_front() {
@@ -1793,6 +1900,7 @@ mod tests {
         Reader {
             sdr,
             reopen: Reopen::Index(0),
+            settings: RtlSettings::default(),
             receiver_id: "phx-v4-test".into(),
             ring: Arc::new(Mutex::new(TuneEpochRing::new(
                 BandPolicy::default_rx_only(),
@@ -1835,6 +1943,150 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sample_rate_change_ends_epoch_and_unchanged_tuning_stays_a_no_op() {
+        let prev = crate::control::tests::state().tuning;
+        let mut reader = mock_reader(Some(MockSdr::new(prev)), prev);
+        reader.ingest(&[128; 10]);
+        let epoch = lock(&reader.ring).current_epoch().unwrap().epoch_id;
+
+        let (ack, rx) = std::sync::mpsc::sync_channel(1);
+        reader.handle(ReaderCommand::ApplyOrStage { tuning: prev, ack });
+        rx.recv().unwrap().unwrap();
+        assert_eq!(reader.discard_bytes, 0);
+        assert_eq!(lock(&reader.ring).current_epoch().unwrap().epoch_id, epoch);
+
+        let slow = Tuning {
+            sample_rate_hz: 240_000,
+            ..prev
+        };
+        let (ack, rx) = std::sync::mpsc::sync_channel(1);
+        let state = Arc::new(AtomicU8::new(RETUNE_PENDING));
+        reader.handle(ReaderCommand::Retune {
+            tuning: slow,
+            ack,
+            state,
+        });
+        rx.recv().unwrap().unwrap();
+        assert_eq!(reader.sdr.as_ref().unwrap().rate_hz, 240_000);
+        assert_eq!(reader.tuning, slow);
+        assert_eq!(reader.discard_bytes, settle_bytes(240_000));
+        assert!(lock(&reader.ring).current_epoch().is_none());
+        reader.discard_bytes = 0;
+        reader.ingest(&[128; 10]);
+        let next = lock(&reader.ring).current_epoch().cloned().unwrap();
+        assert!(next.epoch_id > epoch);
+        assert_eq!(next.sample_rate_hz, 240_000);
+
+        let mut failing = MockSdr::new(slow);
+        failing
+            .reset_outcomes
+            .extend([Ok(()), Err(anyhow!("ep0 stall")), Ok(()), Ok(())]);
+        let mut reader = mock_reader(Some(failing), slow);
+        let (ack, rx) = std::sync::mpsc::sync_channel(1);
+        let state = Arc::new(AtomicU8::new(RETUNE_PENDING));
+        reader.handle(ReaderCommand::Retune {
+            tuning: prev,
+            ack,
+            state,
+        });
+        assert!(rx.recv().unwrap().is_err());
+        assert_eq!(reader.tuning, slow);
+        assert_eq!(
+            reader.sdr.as_ref().unwrap().rate_hz,
+            240_000,
+            "rate rolled back"
+        );
+    }
+
+    #[test]
+    fn failed_first_write_restores_settle_window_at_the_old_rate() {
+        let prev = crate::control::tests::state().tuning;
+        let mut failing = MockSdr::new(prev);
+        failing.rate_outcomes.push_back(Err(anyhow!("ep0 stall")));
+        let mut reader = mock_reader(Some(failing), prev);
+        let (ack, rx) = std::sync::mpsc::sync_channel(1);
+        reader.handle(ReaderCommand::Retune {
+            tuning: Tuning {
+                sample_rate_hz: 240_000,
+                ..prev
+            },
+            ack,
+            state: Arc::new(AtomicU8::new(RETUNE_PENDING)),
+        });
+        assert!(rx.recv().unwrap().is_err());
+        assert!(reader.sdr.is_some(), "no write landed, so no USB reset");
+        assert_eq!(reader.tuning, prev);
+        assert_eq!(reader.sdr.as_ref().unwrap().rate_hz, prev.sample_rate_hz);
+        assert_eq!(reader.discard_bytes, settle_bytes(prev.sample_rate_hz));
+        assert_ne!(reader.discard_bytes, settle_bytes(240_000));
+    }
+
+    #[test]
+    fn sample_rate_epoch_rebuilds_voice_taps_at_the_new_rate() {
+        let mut rx = crate::control::tests::state();
+        let center = 146_730_000;
+        rx.band = "2m".into();
+        rx.allocation = Some(pb::AllocationSpec {
+            center_freq_hz: center,
+            band: rx.band.clone(),
+            birdie_masks: vec![pb::BirdieMask {
+                freq_hz: center + 50_000,
+                half_bw_hz: 10_000,
+            }],
+            taps: vec![pb::TapSpec {
+                tap_id: "w7ara".into(),
+                freq_hz: center + 30_000,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let d = test_dongle(&rx);
+        for (epoch_id, rate) in [(1, 2_400_000), (2, 960_000), (3, 240_000)] {
+            rx.tuning = Tuning {
+                center_freq_hz: center,
+                sample_rate_hz: rate,
+                gain_db: 32.8,
+            };
+            rx.tune_epoch_id = epoch_id;
+            d.run_taps(&rx, 1_000 * epoch_id as i64, None);
+            let taps = lock(&d.taps);
+            let voice = taps.voice.as_ref().unwrap();
+            assert_eq!(voice.sample_rate_hz(), rate);
+            assert_eq!(voice.channel_count(), 1);
+            assert_eq!(voice.birdie_masks()[0].freq_hz, center + 50_000);
+            assert_eq!(rx.status().sample_rate_hz, rate);
+        }
+    }
+
+    #[test]
+    fn ring_epoch_at_a_stale_rate_is_a_mismatch() {
+        let mut rx = crate::control::tests::state();
+        rx.tuning.sample_rate_hz = 240_000;
+        let d = test_dongle(&rx);
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
+                    gain_db: rx.tuning.gain_db,
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        d.live.settled.store(true, Ordering::Release);
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        rx.tune_epoch_id = epoch.epoch_id;
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        assert!(d.tick(&plane, 5).is_empty());
+        assert!(
+            lock(&d.taps).key.is_none(),
+            "no taps planned on a stale-rate epoch"
+        );
+    }
+
     fn test_dongle(state: &ReceiverState) -> Dongle {
         let (tx, _) = channel();
         Dongle {
@@ -1849,9 +2101,42 @@ mod tests {
             ))),
             live: Default::default(),
             commands: Mutex::new(tx),
+            reader_stopped: Mutex::new(None),
             taps: Default::default(),
             rds_history: Default::default(),
         }
+    }
+
+    #[test]
+    fn hardware_no_op_retune_keeps_settled() {
+        let rx = crate::control::tests::state();
+        let (tx, commands) = channel();
+        let d = test_dongle(&rx);
+        *lock(&d.commands) = tx;
+        let acker = std::thread::spawn(move || {
+            while let Ok(ReaderCommand::Retune { ack, .. }) = commands.recv() {
+                let _ = ack.send(Ok(()));
+            }
+        });
+        let current = TuneParams {
+            center_freq_hz: rx.tuning.center_freq_hz,
+            sample_rate_hz: rx.tuning.sample_rate_hz,
+            gain_db: rx.tuning.gain_db,
+        };
+        lock(&d.ring).begin_epoch(current, 0, 0).unwrap();
+        d.live.settled.store(true, Ordering::Release);
+
+        d.realize(&rx.tuning).unwrap();
+        assert!(d.live.settled.load(Ordering::Acquire), "no-op retune");
+
+        d.realize(&Tuning {
+            gain_db: rx.tuning.gain_db + 3.0,
+            ..rx.tuning
+        })
+        .unwrap();
+        assert!(!d.live.settled.load(Ordering::Acquire), "gain change");
+        drop(d);
+        acker.join().unwrap();
     }
 
     #[test]

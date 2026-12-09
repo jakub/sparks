@@ -6,6 +6,7 @@ use std::ops::{Add, Mul};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
+use crate::ctcss::{CtcssDetection, CtcssDetector};
 use crate::psd::{noise_floor_dbfs, welch_psd_dbfs};
 use crate::{Complex32, adc_clip_pct, cu8_to_complex};
 
@@ -270,6 +271,7 @@ pub struct NfmDemodulator {
     filter: FirDecimator<f32>,
     deemphasis: f32,
     dc_estimate: f32,
+    ctcss: Option<CtcssDetector>,
 }
 
 impl Default for NfmDemodulator {
@@ -279,11 +281,31 @@ impl Default for NfmDemodulator {
             filter: audio_filter(),
             deemphasis: 0.0,
             dc_estimate: 0.0,
+            ctcss: None,
         }
     }
 }
 
 impl NfmDemodulator {
+    /// Also measures CTCSS on the discriminator audio ahead of de-emphasis and the 275 Hz
+    /// high-pass, so 750 µs de-emphasis never tilts high PL tones down against mains hum.
+    pub fn with_ctcss() -> Self {
+        Self {
+            ctcss: Some(CtcssDetector::new(AUDIO_RATE_HZ)),
+            ..Self::default()
+        }
+    }
+
+    pub fn ctcss(&self) -> Option<CtcssDetection> {
+        self.ctcss.as_ref().and_then(CtcssDetector::detect)
+    }
+
+    pub fn reset_ctcss(&mut self) {
+        if let Some(detector) = &mut self.ctcss {
+            detector.reset();
+        }
+    }
+
     pub fn process(&mut self, baseband: &[Complex32]) -> Vec<f32> {
         let gain = (f64::from(BASEBAND_RATE_HZ) / (TAU * NFM_DEVIATION_HZ)) as f32;
         let discriminated: Vec<f32> = baseband
@@ -299,6 +321,9 @@ impl NfmDemodulator {
         let alpha = 1.0 - (-1.0 / (AUDIO_RATE_HZ as f32 * 0.000750)).exp();
         let dc_alpha = 1.0 - (-std::f32::consts::TAU * 275.0 / AUDIO_RATE_HZ as f32).exp();
         for x in &mut audio {
+            if let Some(detector) = &mut self.ctcss {
+                detector.push(*x);
+            }
             self.deemphasis += alpha * (*x - self.deemphasis);
             let high = self.deemphasis - self.dc_estimate;
             self.dc_estimate += dc_alpha * high;
@@ -1363,6 +1388,61 @@ mod tests {
                 "{hz} Hz gain {high_pass_gain}"
             );
         }
+    }
+
+    #[test]
+    fn nfm_ctcss_is_measured_before_the_voice_high_pass() {
+        let keyed = |audio: AudioSource, seed: u64| {
+            VirtualIq::new(BASEBAND_RATE_HZ, seed)
+                .noise_floor_dbfs(-60.0)
+                .nfm(800.0, -10.0, NFM_DEVIATION_HZ, audio)
+                .next_complex(BASEBAND_RATE_HZ as usize * 3 / 2)
+        };
+        for hz in [67.0, 100.0, 162.2, 250.3] {
+            let baseband = keyed(AudioSource::VoiceWithCtcss { ctcss_hz: hz }, 21);
+            let mut demod = NfmDemodulator::with_ctcss();
+            let audio: Vec<f32> = baseband
+                .chunks(4_801)
+                .flat_map(|b| demod.process(b))
+                .collect();
+            let hit = demod.ctcss().unwrap_or_else(|| panic!("{hz} Hz missed"));
+            assert_eq!(hit.hz, hz as f32);
+            assert!(hit.confidence > 0.8, "{hit:?}");
+            assert_eq!(audio, NfmDemodulator::default().process(&baseband));
+            demod.reset_ctcss();
+            assert_eq!(demod.ctcss(), None);
+        }
+        let voice: Vec<_> = (30..34)
+            .flat_map(|seed| keyed(AudioSource::VoiceLike, seed))
+            .collect();
+        for secs in [0.5, 0.6, 1.0, 3.0] {
+            let n = (f64::from(BASEBAND_RATE_HZ) * secs) as usize;
+            for start in (0..voice.len() - n).step_by(4_919) {
+                let mut voice_only = NfmDemodulator::with_ctcss();
+                voice_only.process(&voice[start..start + n]);
+                assert_eq!(voice_only.ctcss(), None, "{secs}s window at {start}");
+            }
+        }
+        assert_eq!(NfmDemodulator::default().ctcss(), None);
+    }
+
+    #[test]
+    fn nfm_ctcss_is_measured_before_de_emphasis() {
+        // 750 µs de-emphasis would sink 254.1 Hz ~3.5 dB against 60 Hz and leave only ~12.5 dB.
+        let hum = 10f64.powf(-16.0 / 20.0);
+        let fs = f64::from(BASEBAND_RATE_HZ);
+        let mut phase = 0.0f64;
+        let baseband: Vec<Complex32> = (0..BASEBAND_RATE_HZ as usize * 2)
+            .map(|i| {
+                let t = i as f64 / fs;
+                let audio = 0.15 * ((TAU * 254.1 * t).sin() + hum * (TAU * 60.0 * t).sin());
+                phase += TAU * NFM_DEVIATION_HZ * audio / fs;
+                Complex32::from_polar(1.0, phase as f32)
+            })
+            .collect();
+        let mut demod = NfmDemodulator::with_ctcss();
+        demod.process(&baseband);
+        assert_eq!(demod.ctcss().map(|d| d.hz), Some(254.1));
     }
 
     #[test]

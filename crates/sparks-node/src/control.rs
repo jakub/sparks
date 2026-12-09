@@ -6,9 +6,25 @@ use crate::capture::CapturedIq;
 use crate::uplink::Uplink;
 use crate::util::{lock, now_unix_ms};
 
+/// Default and fallback capture rate.
 pub const SUPPORTED_SAMPLE_RATE_HZ: u32 = 2_400_000;
+/// 960 kHz rather than 1.024 MHz: every voice, WFM and squelch channelizer decimates by an
+/// integer ratio to 48 kHz (and 240 kHz for WFM), which 1.024/2.048 MHz cannot do.
+pub const DEFAULT_SAMPLE_RATES_HZ: [u32; 3] = [240_000, 960_000, SUPPORTED_SAMPLE_RATE_HZ];
 pub const MAX_GAIN_DB: f32 = 49.6;
-const TAP_EDGE_MARGIN_HZ: u64 = 100_000;
+/// Mode S needs 2 MS/s to resolve its 1 µs chips.
+const MIN_ADSB_SAMPLE_RATE_HZ: u32 = 2_000_000;
+
+/// Guard band kept clear of the capture's anti-alias roll-off: 1/12 of the rate, capped at
+/// 100 kHz (20 kHz at 240 kS/s, 80 kHz at 960 kS/s, 100 kHz at 2.4 MS/s).
+pub fn edge_margin_hz(sample_rate_hz: u32) -> u64 {
+    (u64::from(sample_rate_hz) / 12).min(100_000)
+}
+
+/// Largest tap offset from center that stays clear of [`edge_margin_hz`].
+pub fn usable_half_span_hz(sample_rate_hz: u32) -> u64 {
+    (u64::from(sample_rate_hz) / 2).saturating_sub(edge_margin_hz(sample_rate_hz))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
@@ -163,6 +179,15 @@ impl ReceiverProfile {
                 .map(|(k, v)| ((*k).into(), *v))
                 .collect(),
             is_virtual: id.is_virtual,
+            bias_t_enabled: false,
+            tuner_bw_hz: 0,
+            rtl_agc_enabled: false,
+            direct_sampling_mode: 0,
+            supported_sample_rates_hz: if id.is_virtual {
+                vec![SUPPORTED_SAMPLE_RATE_HZ]
+            } else {
+                DEFAULT_SAMPLE_RATES_HZ.to_vec()
+            },
             antenna_band_gain_db: self
                 .band_merits
                 .iter()
@@ -319,15 +344,54 @@ pub struct Applied {
     pub hold_changes: Vec<pb::HoldStateChange>,
 }
 
+/// Inside the RTL2832U resampler range (the chip rejects the 300_001..=900_000 Hz gap) and an
+/// integer multiple of the 48 kHz voice baseband.
+pub fn is_valid_rtl_sample_rate(rate_hz: u32) -> bool {
+    ((225_001..=300_000).contains(&rate_hz) || (900_001..=3_200_000).contains(&rate_hz))
+        && rate_hz.is_multiple_of(sparks_dsp::BASEBAND_RATE_HZ)
+}
+
+fn supported_rates(caps: &pb::ReceiverCapabilities) -> &[u32] {
+    if caps.supported_sample_rates_hz.is_empty() {
+        &DEFAULT_SAMPLE_RATES_HZ
+    } else {
+        &caps.supported_sample_rates_hz
+    }
+}
+
+/// The requested rate when this receiver supports it, otherwise its fastest supported rate.
+pub fn effective_sample_rate(caps: &pb::ReceiverCapabilities, requested_hz: u32) -> u32 {
+    let rates = supported_rates(caps);
+    if is_valid_rtl_sample_rate(requested_hz) && rates.contains(&requested_hz) {
+        return requested_hz;
+    }
+    let fallback = rates
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(SUPPORTED_SAMPLE_RATE_HZ);
+    if requested_hz != 0 {
+        tracing::warn!(
+            receiver_id = caps.receiver_id,
+            "sample rate {requested_hz} Hz unsupported (rates {rates:?}); using {fallback} Hz"
+        );
+    }
+    fallback
+}
+
 pub fn validate_allocation(
     policy: &BandPolicy,
     caps: &pb::ReceiverCapabilities,
     spec: &pb::AllocationSpec,
 ) -> Result<(), String> {
-    if spec.sample_rate_hz != SUPPORTED_SAMPLE_RATE_HZ {
+    if !is_valid_rtl_sample_rate(spec.sample_rate_hz)
+        || !supported_rates(caps).contains(&spec.sample_rate_hz)
+    {
         return Err(format!(
-            "unsupported sample rate {} Hz; receivers run at {SUPPORTED_SAMPLE_RATE_HZ} Hz",
-            spec.sample_rate_hz
+            "unsupported sample rate {} Hz; receiver '{}' runs at {:?} Hz",
+            spec.sample_rate_hz,
+            caps.receiver_id,
+            supported_rates(caps)
         ));
     }
     if !spec.fixed_gain_db.is_finite() || !(0.0..=MAX_GAIN_DB).contains(&spec.fixed_gain_db) {
@@ -349,7 +413,15 @@ pub fn validate_allocation(
             caps.receiver_id, spec.band
         ));
     }
-    let half_span = u64::from(spec.sample_rate_hz / 2).saturating_sub(TAP_EDGE_MARGIN_HZ);
+    let needs_adsb =
+        spec.band == "adsb" || spec.taps.iter().any(|t| t.mode() == pb::DemodMode::RawAdsb);
+    if needs_adsb && spec.sample_rate_hz < MIN_ADSB_SAMPLE_RATE_HZ {
+        return Err(format!(
+            "ADS-B needs at least {MIN_ADSB_SAMPLE_RATE_HZ} Hz sampling; allocation runs at {} Hz",
+            spec.sample_rate_hz
+        ));
+    }
+    let half_span = usable_half_span_hz(spec.sample_rate_hz);
     for tap in &spec.taps {
         if tap.freq_hz.abs_diff(spec.center_freq_hz) > half_span {
             return Err(format!(
@@ -367,6 +439,23 @@ pub fn validate_allocation(
                 mode.as_str_name(),
                 tap.freq_hz
             ));
+        }
+        if mode == pb::DemodMode::WfmMpx {
+            let offset = tap.freq_hz.abs_diff(spec.center_freq_hz);
+            let wfm_rate = sparks_dsp::WFM_MPX_RATE_HZ;
+            if !spec.sample_rate_hz.is_multiple_of(wfm_rate)
+                || offset + u64::from(sparks_dsp::WFM_CHANNEL_HALF_WIDTH_HZ)
+                    > u64::from(spec.sample_rate_hz) / 2
+            {
+                return Err(format!(
+                    "tap '{}' needs a multiple of {wfm_rate} Hz with ±{} Hz of room; \
+                     {} Hz offset at {} Hz sampling has neither",
+                    tap.tap_id,
+                    sparks_dsp::WFM_CHANNEL_HALF_WIDTH_HZ,
+                    offset,
+                    spec.sample_rate_hz
+                ));
+            }
         }
         if tap.dynamic_energy && tap.subband_end_hz < tap.subband_start_hz {
             return Err(format!(
@@ -475,17 +564,25 @@ impl ControlPlane {
         let policy = self.policy.clone();
         let rx = self.target(&spec.receiver_id)?;
         check_generation(rx, cmd.expected_generation)?;
+        let spec = &pb::AllocationSpec {
+            sample_rate_hz: effective_sample_rate(&rx.caps, spec.sample_rate_hz),
+            ..spec.clone()
+        };
         validate_allocation(&policy, &rx.caps, spec)?;
 
         let mut hold_changes = Vec::new();
         if !rx.hold_id.is_empty() && rx.hold_id != spec.hold_id {
             hold_changes.push(rx.hold_change(&rx.hold_id.clone(), false));
         }
-        rx.tuning = Tuning {
+        let tuning = Tuning {
             center_freq_hz: spec.center_freq_hz,
             sample_rate_hz: spec.sample_rate_hz,
             gain_db: spec.fixed_gain_db,
         };
+        if tuning != rx.tuning {
+            rx.settled = false;
+        }
+        rx.tuning = tuning;
         rx.band = infer_allocation_band(spec, &rx.default_band);
         rx.offline_lease_ms = spec
             .offline_deadline_unix_ms
@@ -494,7 +591,6 @@ impl ControlPlane {
         rx.allocation = Some(spec.clone());
         rx.hold_id = spec.hold_id.clone();
         rx.generation += 1;
-        rx.settled = false;
         if !rx.hold_id.is_empty() {
             hold_changes.push(rx.hold_change(&rx.hold_id.clone(), true));
         }
@@ -809,12 +905,17 @@ pub mod tests {
     fn rejects_bad_rate_gain_band_range_and_taps() {
         let policy = BandPolicy::default_rx_only();
         let mut a = spec(119_500_000);
-        a.sample_rate_hz = 1_024_000;
-        assert!(
-            validate_allocation(&policy, &caps(), &a)
-                .unwrap_err()
-                .contains("sample rate")
-        );
+        a.sample_rate_hz = 960_000;
+        assert!(validate_allocation(&policy, &caps(), &a).is_ok());
+        for bad in [0, 500_000, 1_024_000, 2_048_000, 3_500_000] {
+            a.sample_rate_hz = bad;
+            assert!(
+                validate_allocation(&policy, &caps(), &a)
+                    .unwrap_err()
+                    .contains("sample rate"),
+                "{bad}"
+            );
+        }
 
         let mut a = spec(119_500_000);
         a.fixed_gain_db = 60.0;
@@ -877,6 +978,168 @@ pub mod tests {
         assert_eq!(rx.band, "airband");
         assert!(!rx.settled);
         assert_eq!(rx.status().active_allocation_id, "alloc-1");
+    }
+
+    #[test]
+    fn allocation_sample_rate_is_honored_or_falls_back_to_default() {
+        let mut plane = ControlPlane::new("n", "PHX", vec![state()]);
+        let mut generation = 1;
+        for (requested, actual) in [
+            (240_000, 240_000),
+            (960_000, 960_000),
+            (0, SUPPORTED_SAMPLE_RATE_HZ),
+            (500_000, SUPPORTED_SAMPLE_RATE_HZ),
+            (1_024_000, SUPPORTED_SAMPLE_RATE_HZ),
+            (1_920_000, SUPPORTED_SAMPLE_RATE_HZ),
+            (2_400_000, 2_400_000),
+        ] {
+            let mut s = spec(119_500_000);
+            s.sample_rate_hz = requested;
+            let applied = plane.apply(&apply(s, generation)).unwrap();
+            generation = applied.generation;
+            assert_eq!(applied.tuning.sample_rate_hz, actual, "{requested}");
+            let rx = plane.receiver(RX).unwrap();
+            assert_eq!(rx.status().sample_rate_hz, actual);
+            assert_eq!(rx.allocation.as_ref().unwrap().sample_rate_hz, actual);
+        }
+
+        let mut wide = state();
+        wide.caps.supported_sample_rates_hz = vec![1_920_000, 2_400_000];
+        let mut plane = ControlPlane::new("n", "PHX", vec![wide]);
+        let mut s = spec(119_500_000);
+        s.sample_rate_hz = 1_920_000;
+        assert_eq!(
+            plane.apply(&apply(s, 1)).unwrap().tuning.sample_rate_hz,
+            1_920_000
+        );
+
+        let mut narrow = spec(146_520_000);
+        narrow.band = "ham_2m".into();
+        narrow.sample_rate_hz = 240_000;
+        narrow.taps = vec![pb::TapSpec {
+            tap_id: "far".into(),
+            freq_hz: 146_640_000,
+            mode: pb::DemodMode::Nfm as i32,
+            ..Default::default()
+        }];
+        let mut plane = ControlPlane::new("n", "PHX", vec![state()]);
+        let err = plane.apply(&apply(narrow, 1)).unwrap_err();
+        assert!(err.contains("usable span"), "{err}");
+    }
+
+    #[test]
+    fn edge_margin_scales_with_sample_rate() {
+        for (rate, margin, half_span) in [
+            (240_000, 20_000, 100_000),
+            (960_000, 80_000, 400_000),
+            (2_400_000, 100_000, 1_100_000),
+        ] {
+            assert_eq!(edge_margin_hz(rate), margin, "{rate}");
+            assert_eq!(usable_half_span_hz(rate), half_span, "{rate}");
+        }
+
+        let policy = BandPolicy::default_rx_only();
+        let mut narrow = spec(146_520_000);
+        narrow.band = "ham_2m".into();
+        narrow.sample_rate_hz = 240_000;
+        for (offset, ok) in [(60_000, true), (100_000, true), (100_001, false)] {
+            narrow.taps = vec![pb::TapSpec {
+                tap_id: "t".into(),
+                freq_hz: 146_520_000 + offset,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            }];
+            assert_eq!(
+                validate_allocation(&policy, &caps(), &narrow).is_ok(),
+                ok,
+                "{offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn adsb_and_wfm_need_compatible_sample_rates() {
+        let policy = BandPolicy::default_rx_only();
+        let mut adsb_caps = caps();
+        adsb_caps.supported_bands.push("adsb".into());
+        let mut adsb = spec(1_090_000_000);
+        adsb.band = "adsb".into();
+        for (rate, ok) in [(240_000, false), (960_000, false), (2_400_000, true)] {
+            adsb.sample_rate_hz = rate;
+            let res = validate_allocation(&policy, &adsb_caps, &adsb);
+            assert_eq!(res.is_ok(), ok, "{rate}: {res:?}");
+        }
+        let mut raw = spec(1_090_000_000);
+        raw.band = String::new();
+        raw.sample_rate_hz = 960_000;
+        raw.taps = vec![pb::TapSpec {
+            tap_id: "es".into(),
+            freq_hz: 1_090_000_000,
+            mode: pb::DemodMode::RawAdsb as i32,
+            ..Default::default()
+        }];
+        assert!(
+            validate_allocation(&policy, &caps(), &raw)
+                .unwrap_err()
+                .contains("ADS-B")
+        );
+
+        let mut fm_caps = caps();
+        fm_caps.supported_bands.push("fm".into());
+        let mut fm = spec(98_000_000);
+        fm.band = "fm".into();
+        let wfm = |offset: i64| pb::TapSpec {
+            tap_id: "kjzz".into(),
+            freq_hz: (98_000_000 + offset) as u64,
+            mode: pb::DemodMode::WfmMpx as i32,
+            ..Default::default()
+        };
+        for (rate, offset, ok) in [
+            (2_400_000, 0, true),
+            (2_400_000, 1_000_000, true),
+            (2_400_000, 1_075_001, false),
+            (960_000, 355_000, true),
+            (960_000, -355_001, false),
+            (240_000, 0, false),
+        ] {
+            fm.sample_rate_hz = rate;
+            fm.taps = vec![wfm(offset)];
+            let res = validate_allocation(&policy, &fm_caps, &fm);
+            assert_eq!(res.is_ok(), ok, "{rate} {offset}: {res:?}");
+        }
+        let mut odd_caps = fm_caps.clone();
+        odd_caps.supported_sample_rates_hz = vec![1_200_000, 1_920_000];
+        fm.sample_rate_hz = 1_920_000;
+        fm.taps = vec![wfm(0)];
+        assert!(validate_allocation(&policy, &odd_caps, &fm).is_ok());
+        odd_caps.supported_sample_rates_hz = vec![1_008_000];
+        fm.sample_rate_hz = 1_008_000;
+        assert!(
+            validate_allocation(&policy, &odd_caps, &fm)
+                .unwrap_err()
+                .contains("multiple of 240000")
+        );
+    }
+
+    #[test]
+    fn tuning_preserving_update_keeps_settled() {
+        let mut plane = ControlPlane::new("n", "PHX", vec![state()]);
+        let first = plane.apply(&apply(spec(119_500_000), 1)).unwrap();
+        plane.receiver_mut(RX).unwrap().settled = true;
+        let mut masked = spec(119_500_000);
+        masked.birdie_masks = vec![pb::BirdieMask {
+            freq_hz: 119_600_000,
+            half_bw_hz: 5_000,
+        }];
+        let second = plane.apply(&apply(masked, first.generation)).unwrap();
+        assert_eq!(second.generation, first.generation + 1);
+        assert!(plane.receiver(RX).unwrap().settled);
+
+        let moved = plane
+            .apply(&apply(spec(119_600_000), second.generation))
+            .unwrap();
+        assert_eq!(moved.tuning.center_freq_hz, 119_600_000);
+        assert!(!plane.receiver(RX).unwrap().settled);
     }
 
     #[test]

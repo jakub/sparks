@@ -1,5 +1,6 @@
 pub mod adsb;
 pub mod channelizer;
+pub mod ctcss;
 pub mod demod;
 pub mod psd;
 pub mod ring;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub use adsb::{AdsbDecoder, DecodedAdsbFrame, encode_modes_cu8, parse_modes_hex};
 pub use channelizer::{ChannelSpec, OverlapSaveChannelizer};
+pub use ctcss::{CTCSS_TONES_HZ, CtcssDetection, CtcssDetector, MAINS_HUM_HZ};
 
 pub use demod::{
     AUDIO_RATE_HZ, BASEBAND_RATE_HZ, ChannelizerConfig, ClipSegment, ModulationHint,
@@ -19,14 +21,15 @@ pub use demod::{
 };
 pub use psd::{
     EnergyPeak, PSD_FFT_LEN, PSD_TILE_BINS, PsdSummary, PsdTileBuilder, compute_psd_tile,
-    detect_energy_peaks, noise_floor_dbfs, welch_psd_dbfs,
+    detect_energy_peaks, detect_energy_peaks_where, noise_floor_dbfs, welch_psd_dbfs,
 };
 pub use ring::{DrainWindow, PreRoll, RewindResult, RingError, TuneEpochHeader, TuneEpochRing};
 pub use rustfft::num_complex::Complex32;
 pub use spectrogram::render_spectrogram_png;
 pub use virtual_iq::{AudioSource, VirtualIq};
 pub use wfm::{
-    WFM_MPX_RATE_HZ, WFM_MPX_SCALE, WfmMpxDemodulator, mpx_to_s16le, pilot_19khz_snr_db,
+    WFM_CHANNEL_HALF_WIDTH_HZ, WFM_MPX_RATE_HZ, WFM_MPX_SCALE, WfmMpxDemodulator, mpx_to_s16le,
+    pilot_19khz_snr_db,
 };
 
 /// Hardware tuning state; any change to it starts a new tune epoch.

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
-use sparks_dsp::{PsdSummary, PsdTileBuilder, detect_energy_peaks};
+use sparks_dsp::{CtcssDetection, PsdSummary, PsdTileBuilder, detect_energy_peaks};
 use sparks_proto::pb::{self, node_control_client::NodeControlClient};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -150,7 +150,7 @@ fn voice_event(
     tap: &pb::TapSpec,
     (start, end): (i64, i64),
     snr_db: f32,
-    wav: Vec<u8>,
+    (wav, ctcss): (Vec<u8>, Option<CtcssDetection>),
 ) -> pb::telemetry_item::Item {
     pb::telemetry_item::Item::VoiceClip(pb::VoiceClipEvent {
         event_id: event_id(),
@@ -171,6 +171,8 @@ fn voice_event(
         label: tap.label.clone(),
         precomputed_transcript: String::new(),
         reflex_bundle_id: String::new(),
+        ctcss_hz: ctcss.map(|c| c.hz),
+        ctcss_confidence: ctcss.map(|c| c.confidence),
     })
 }
 
@@ -321,14 +323,14 @@ pub fn replay_capture(
                     .fold(f32::NEG_INFINITY, f32::max)
                     - first.noise_floor_dbfs;
                 match channel_wav(&window, rate, offset, mode) {
-                    Ok(wav) => out.push(voice_event(
+                    Ok(audio) => out.push(voice_event(
                         entry,
                         ctx,
                         &band,
                         tap,
                         (wall(0), wall(n)),
                         snr.max(0.0),
-                        wav,
+                        audio,
                     )),
                     Err(error) => warn!("noaa clip failed: {error:#}"),
                 }
@@ -351,7 +353,7 @@ pub fn replay_capture(
                         &clip.spec,
                         clip.wall_span_ms(newest),
                         clip.clip.peak_snr_db,
-                        wav,
+                        (wav, clip.clip.ctcss),
                     )),
                     Err(error) => warn!("clip encode failed: {error:#}"),
                 }

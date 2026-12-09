@@ -1,10 +1,12 @@
 use anyhow::{Context, bail};
 use sparks_dsp::{
-    ChannelSpec, ChannelizerConfig, Complex32, EnergyPeak, NcoFirChannelizer,
-    OverlapSaveChannelizer, SquelchConfig, SquelchGate, am_demod, detect_energy_peaks,
-    encode_wav_16k, nfm_demod,
+    ChannelSpec, ChannelizerConfig, Complex32, CtcssDetection, EnergyPeak, NcoFirChannelizer,
+    NfmDemodulator, OverlapSaveChannelizer, SquelchConfig, SquelchGate, am_demod,
+    detect_energy_peaks_where, encode_wav_16k,
 };
 use sparks_proto::pb;
+
+use crate::control::usable_half_span_hz;
 
 const BASEBAND_RATE_HZ: u32 = sparks_dsp::BASEBAND_RATE_HZ;
 const CHANNELIZE_BLOCK_BYTES: usize = 1 << 20;
@@ -19,14 +21,37 @@ pub const DYNAMIC_IDLE_PRUNE_MS: i64 = 60_000;
 const DYNAMIC_THRESHOLD_DB: f32 = 12.0;
 const DYNAMIC_RASTER_HZ: u64 = 2_500;
 const DYNAMIC_DEFAULT_SPACING_HZ: u64 = 12_500;
-const EDGE_MARGIN_HZ: u64 = 100_000;
 
-pub fn demodulate(baseband: &[Complex32], mode: pb::DemodMode) -> anyhow::Result<Vec<f32>> {
+/// Voice audio at 16 kHz plus, for NFM, the CTCSS tone measured over the whole input.
+pub fn demodulate(
+    baseband: &[Complex32],
+    mode: pb::DemodMode,
+) -> anyhow::Result<(Vec<f32>, Option<CtcssDetection>)> {
+    demodulate_keyed(baseband, mode, 0)
+}
+
+/// Like [`demodulate`], but CTCSS ignores the first `keyed_at` samples (squelch pre-roll).
+fn demodulate_keyed(
+    baseband: &[Complex32],
+    mode: pb::DemodMode,
+    keyed_at: usize,
+) -> anyhow::Result<(Vec<f32>, Option<CtcssDetection>)> {
     match mode {
-        pb::DemodMode::Am => Ok(am_demod(baseband)),
-        pb::DemodMode::Nfm => Ok(nfm_demod(baseband, &mut Complex32::default())),
+        pb::DemodMode::Am => Ok((am_demod(baseband), None)),
+        pb::DemodMode::Nfm => {
+            let (pre_roll, keyed) = baseband.split_at(keyed_at.min(baseband.len()));
+            let mut demod = NfmDemodulator::with_ctcss();
+            let mut audio = demod.process(pre_roll);
+            demod.reset_ctcss();
+            audio.extend(demod.process(keyed));
+            Ok((audio, demod.ctcss()))
+        }
         other => bail!("demod mode {} has no voice path", other.as_str_name()),
     }
+}
+
+fn snap_to_raster(freq_hz: u64) -> u64 {
+    (freq_hz + DYNAMIC_RASTER_HZ / 2) / DYNAMIC_RASTER_HZ * DYNAMIC_RASTER_HZ
 }
 
 pub fn is_voice(mode: pb::DemodMode) -> bool {
@@ -39,19 +64,21 @@ fn channelize(cu8: &[u8], channelizer: &mut NcoFirChannelizer, out: &mut Vec<Com
     }
 }
 
-/// Mixes a channel at `offset_hz` to baseband, demodulates it, and returns a 16 kHz WAV.
+/// Mixes a channel at `offset_hz` to baseband, demodulates it, and returns a 16 kHz WAV plus any
+/// CTCSS tone.
 pub fn channel_wav(
     cu8: &[u8],
     sample_rate_hz: u32,
     offset_hz: f64,
     mode: pb::DemodMode,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<(Vec<u8>, Option<CtcssDetection>)> {
     let mut channelizer = NcoFirChannelizer::new(ChannelizerConfig::new(sample_rate_hz, offset_hz))
         .context("build channelizer")?;
     let mut baseband =
         Vec::with_capacity(cu8.len() / 2 / (sample_rate_hz / BASEBAND_RATE_HZ) as usize + 1);
     channelize(cu8, &mut channelizer, &mut baseband);
-    encode_wav_16k(&demodulate(&baseband, mode)?)
+    let (audio, ctcss) = demodulate(&baseband, mode)?;
+    Ok((encode_wav_16k(&audio)?, ctcss))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +87,7 @@ pub struct TapClip {
     pub end_sample: u64,
     pub peak_snr_db: f32,
     pub audio: Vec<f32>,
+    pub ctcss: Option<CtcssDetection>,
 }
 
 /// A clip cut by a voice tap, plus how far (in baseband samples) its end lies behind the newest
@@ -149,12 +177,14 @@ impl ClipCutter {
             return None;
         }
         let slice = &self.baseband[(start - self.origin) as usize..(end - self.origin) as usize];
-        let audio = demodulate(slice, self.mode).ok()?;
+        let keyed_at = segment.start_sample.saturating_sub(start) as usize;
+        let (audio, ctcss) = demodulate_keyed(slice, self.mode, keyed_at).ok()?;
         Some(TapClip {
             start_sample: start,
             end_sample: end,
             peak_snr_db: segment.peak_snr_db,
             audio,
+            ctcss,
         })
     }
 
@@ -368,6 +398,7 @@ pub struct VoiceTaps {
     sample_rate_hz: u32,
     statics: Vec<pb::TapSpec>,
     templates: Vec<pb::TapSpec>,
+    birdies: Vec<pb::BirdieMask>,
     dynamic: Vec<DynamicTap>,
     path: Option<VoicePath>,
 }
@@ -384,11 +415,34 @@ impl VoiceTaps {
             sample_rate_hz,
             statics,
             templates,
+            birdies: Vec::new(),
             dynamic: Vec::new(),
             path: None,
         };
         out.rebuild();
         out
+    }
+
+    /// Spans where dynamic energy discovery never spawns a tap. Pinned taps are unaffected.
+    pub fn with_birdie_masks(mut self, masks: &[pb::BirdieMask]) -> Self {
+        self.birdies = masks.iter().filter(|m| m.freq_hz > 0).copied().collect();
+        self
+    }
+
+    fn is_birdie(&self, freq_hz: u64) -> bool {
+        self.birdies
+            .iter()
+            .any(|m| freq_hz.abs_diff(m.freq_hz) <= u64::from(m.half_bw_hz))
+    }
+
+    #[cfg(test)]
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    #[cfg(test)]
+    pub fn birdie_masks(&self) -> &[pb::BirdieMask] {
+        &self.birdies
     }
 
     pub fn is_empty(&self) -> bool {
@@ -443,7 +497,7 @@ impl VoiceTaps {
     }
 
     fn active_specs(&self) -> Vec<pb::TapSpec> {
-        let span = u64::from(self.sample_rate_hz / 2).saturating_sub(EDGE_MARGIN_HZ / 2);
+        let span = usable_half_span_hz(self.sample_rate_hz);
         self.statics
             .iter()
             .chain(self.dynamic.iter().map(|d| &d.spec))
@@ -524,7 +578,7 @@ impl VoiceTaps {
             .retain(|d| now_ms - d.last_active_ms < DYNAMIC_IDLE_PRUNE_MS);
         let mut changed = self.dynamic.len() != before;
 
-        let span = u64::from(self.sample_rate_hz / 2).saturating_sub(EDGE_MARGIN_HZ);
+        let span = usable_half_span_hz(self.sample_rate_hz);
         let (lo_edge, hi_edge) = (
             self.center_freq_hz.saturating_sub(span),
             self.center_freq_hz + span,
@@ -541,39 +595,19 @@ impl VoiceTaps {
                 (lo_edge, hi_edge)
             };
             let range = lo.max(lo_edge)..=hi.min(hi_edge);
-            let masked: Vec<_> = spectrum_dbfs
-                .iter()
-                .enumerate()
-                .map(|(i, &power)| {
-                    let offset = (i as f64 - (spectrum_dbfs.len() / 2) as f64)
-                        * f64::from(self.sample_rate_hz)
-                        / spectrum_dbfs.len() as f64;
-                    if range.contains(&((self.center_freq_hz as f64 + offset).round() as u64)) {
-                        power
-                    } else {
-                        f32::NEG_INFINITY
-                    }
-                })
-                .collect();
-            let peaks: Vec<EnergyPeak> = detect_energy_peaks(
-                &masked,
+            let eligible = |f: u64| range.contains(&f) && !self.is_birdie(f);
+            let mut peaks: Vec<EnergyPeak> = detect_energy_peaks_where(
+                spectrum_dbfs,
                 self.sample_rate_hz,
                 self.center_freq_hz,
                 noise_floor_dbfs,
                 DYNAMIC_THRESHOLD_DB,
                 spacing as f64,
+                |f| eligible(f) && eligible(snap_to_raster(f)),
             );
-            let mut ranked: Vec<&EnergyPeak> = peaks
-                .iter()
-                .filter(|p| (lo.max(lo_edge)..=hi.min(hi_edge)).contains(&p.freq_hz))
-                .collect();
-            ranked.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
-            for peak in ranked {
-                let freq =
-                    (peak.freq_hz + DYNAMIC_RASTER_HZ / 2) / DYNAMIC_RASTER_HZ * DYNAMIC_RASTER_HZ;
-                if !range.contains(&freq) {
-                    continue;
-                }
+            peaks.sort_by(|a, b| b.snr_db.total_cmp(&a.snr_db));
+            for peak in peaks {
+                let freq = snap_to_raster(peak.freq_hz);
                 let near = |f: u64| f.abs_diff(freq) < spacing / 2 + DYNAMIC_RASTER_HZ;
                 if self.statics.iter().any(|t| near(t.freq_hz)) {
                     continue;
@@ -749,7 +783,8 @@ mod tests {
                 AudioSource::Tone { freq_hz: 1_000.0 },
             )
             .next_cu8(RATE as usize / 2);
-        let wav = channel_wav(&cu8, RATE, -150_000.0, pb::DemodMode::Am).unwrap();
+        let (wav, ctcss) = channel_wav(&cu8, RATE, -150_000.0, pb::DemodMode::Am).unwrap();
+        assert_eq!(ctcss, None);
         let reader = hound::WavReader::new(std::io::Cursor::new(wav)).unwrap();
         assert_eq!(reader.spec().sample_rate, 16_000);
         let samples: Vec<i16> = reader.into_samples().map(Result::unwrap).collect();
@@ -913,6 +948,180 @@ mod tests {
         assert!(!voice.observe_spectrum(&quiet_db, quiet_floor, 55_000));
         let freqs: Vec<_> = voice.dynamic_specs().map(|d| d.freq_hz).collect();
         assert_eq!(freqs.len(), 1, "clip activity refreshed the tap: {freqs:?}");
+    }
+
+    fn birdie(freq_hz: u64) -> pb::BirdieMask {
+        pb::BirdieMask {
+            freq_hz,
+            half_bw_hz: 15_000,
+        }
+    }
+
+    fn with_birdie(iq: VirtualIq) -> VirtualIq {
+        iq.noise_floor_dbfs(-55.0).tone(100_000.0, -20.0)
+    }
+
+    #[test]
+    fn birdie_mask_suppresses_dynamic_tap_while_neighbor_still_cuts_a_clip() {
+        let neighbor = |seed, secs: f64| {
+            with_birdie(VirtualIq::new(RATE, seed))
+                .nfm(150_000.0, -25.0, 3_000.0, AudioSource::VoiceLike)
+                .next_cu8((f64::from(RATE) * secs) as usize)
+        };
+        let carrier_only = |seed, secs: f64| {
+            with_birdie(VirtualIq::new(RATE, seed)).next_cu8((f64::from(RATE) * secs) as usize)
+        };
+        let (spec_db, floor) = spectrum(&neighbor(40, 0.5));
+
+        let mut unmasked = VoiceTaps::new(&[template()], CENTER, RATE);
+        assert!(unmasked.observe_spectrum(&spec_db, floor, 0));
+        let near = |f: u64, target: u64| f.abs_diff(target) <= 5_000;
+        assert!(
+            unmasked
+                .dynamic_specs()
+                .any(|d| near(d.freq_hz, CENTER + 100_000)),
+            "without a mask the birdie opens a tap"
+        );
+
+        let mut voice = VoiceTaps::new(&[template()], CENTER, RATE)
+            .with_birdie_masks(&[birdie(CENTER + 100_000)]);
+        assert!(voice.observe_spectrum(&spec_db, floor, 0));
+        let freqs: Vec<u64> = voice.dynamic_specs().map(|d| d.freq_hz).collect();
+        assert_eq!(freqs.len(), 1, "{freqs:?}");
+        assert!(near(freqs[0], CENTER + 150_000), "{freqs:?}");
+
+        let mut clips = voice.feed(&carrier_only(41, 1.0), 1_000);
+        clips.extend(voice.feed(&neighbor(42, 0.8), 1_800));
+        clips.extend(voice.feed(&carrier_only(43, 2.0), 3_800));
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        assert!(near(clips[0].spec.freq_hz, CENTER + 150_000));
+        assert!(clips[0].spec.tap_id.contains(":dyn:"));
+        assert!(clips[0].clip.audio.iter().any(|s| s.abs() > 0.05));
+
+        assert!(!voice.observe_spectrum(&spec_db, floor, 10_000));
+        assert_eq!(
+            voice.dynamic_specs().count(),
+            1,
+            "re-scan never adds the birdie"
+        );
+    }
+
+    #[test]
+    fn wide_birdie_skirt_spawns_no_shoulder_tap_and_spares_its_neighbor() {
+        let spur = 146_101_250u64;
+        let neighbor = spur + 15_000;
+        let mask = pb::BirdieMask {
+            freq_hz: spur,
+            half_bw_hz: 5_000,
+        };
+        let n = sparks_dsp::PSD_FFT_LEN;
+        let floor = -90.0f64;
+        let spec_db: Vec<f32> = (0..n)
+            .map(|i| {
+                let f = CENTER as f64 + (i as f64 - (n / 2) as f64) * f64::from(RATE) / n as f64;
+                let skirt = -10.0 - 3.0 * (f - spur as f64).abs() / 1_000.0;
+                let channel = -35.0 - 12.0 * ((f - neighbor as f64) / 4_000.0).powi(2);
+                let power: f64 = [floor, skirt, channel]
+                    .iter()
+                    .map(|db| 10f64.powf(db / 10.0))
+                    .sum();
+                (10.0 * power.log10()) as f32
+            })
+            .collect();
+        let shoulder =
+            |f: u64| f.abs_diff(spur) > u64::from(mask.half_bw_hz) && f.abs_diff(spur) <= 10_000;
+
+        let bin_hz = f64::from(RATE) / n as f64;
+        let cliff: Vec<f32> = spec_db
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let f = CENTER as f64 + (i as f64 - (n / 2) as f64) * bin_hz;
+                if (f - spur as f64).abs() <= f64::from(mask.half_bw_hz) {
+                    f32::NEG_INFINITY
+                } else {
+                    p
+                }
+            })
+            .collect();
+        let blanked =
+            sparks_dsp::detect_energy_peaks(&cliff, RATE, CENTER, floor as f32, 12.0, 12_500.0);
+        assert!(
+            blanked.iter().any(|p| shoulder(p.freq_hz)),
+            "blanking the mask leaves cliff-edge maxima: {blanked:?}"
+        );
+
+        let mut voice = VoiceTaps::new(&[template()], CENTER, RATE).with_birdie_masks(&[mask]);
+        assert!(voice.observe_spectrum(&spec_db, floor as f32, 0));
+        let freqs: Vec<u64> = voice.dynamic_specs().map(|d| d.freq_hz).collect();
+        assert!(!freqs.iter().any(|&f| shoulder(f)), "phantom: {freqs:?}");
+        assert_eq!(freqs.len(), 1, "{freqs:?}");
+        assert!(freqs[0].abs_diff(neighbor) <= 2_500, "{freqs:?}");
+
+        let air = |seed, secs: f64, keyed: bool| {
+            let mut iq = VirtualIq::new(RATE, seed)
+                .noise_floor_dbfs(-55.0)
+                .tone(spur as f64 - CENTER as f64, -30.0);
+            if keyed {
+                iq = iq.nfm(
+                    neighbor as f64 - CENTER as f64,
+                    -25.0,
+                    3_000.0,
+                    AudioSource::VoiceLike,
+                );
+            }
+            iq.next_cu8((f64::from(RATE) * secs) as usize)
+        };
+        let mut clips = voice.feed(&air(91, 1.0, false), 1_000);
+        clips.extend(voice.feed(&air(92, 0.8, true), 1_800));
+        clips.extend(voice.feed(&air(93, 2.0, false), 3_800));
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        assert_eq!(clips[0].spec.freq_hz, freqs[0]);
+    }
+
+    #[test]
+    fn pinned_tap_inside_a_birdie_mask_still_cuts_clips() {
+        let pinned = tap("pinned", CENTER + 100_000);
+        let mut voice = VoiceTaps::new(&[pinned, template()], CENTER, RATE)
+            .with_birdie_masks(&[birdie(CENTER + 100_000)]);
+        assert_eq!(voice.channel_count(), 1);
+        let (spec_db, floor) = spectrum(&burst(50, 0.5));
+        assert!(!voice.observe_spectrum(&spec_db, floor, 0));
+        let mut clips = voice.feed(&silence(51, 1.0), 1_000);
+        clips.extend(voice.feed(&burst(52, 0.8), 1_800));
+        clips.extend(voice.feed(&silence(53, 2.0), 3_800));
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        assert_eq!(clips[0].spec.tap_id, "pinned");
+    }
+
+    #[test]
+    fn nfm_clip_carries_ctcss_measured_over_the_whole_clip() {
+        let keyed = VirtualIq::new(RATE, 60)
+            .noise_floor_dbfs(-55.0)
+            .nfm(
+                100_000.0,
+                -25.0,
+                3_000.0,
+                AudioSource::VoiceWithCtcss { ctcss_hz: 162.2 },
+            )
+            .next_cu8(RATE as usize * 3 / 2);
+        let mut tap =
+            SquelchTap::new(spec(CENTER + 100_000, pb::DemodMode::Nfm), CENTER, RATE).unwrap();
+        let mut clips = tap.feed(&silence(61, 1.0));
+        clips.extend(tap.feed(&keyed));
+        clips.extend(tap.feed(&silence(62, 2.0)));
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        let pl = clips[0].ctcss.expect("PL 162.2 detected");
+        assert_eq!(pl.hz, 162.2);
+        assert!(pl.confidence > 0.7, "{pl:?}");
+
+        let mut plain =
+            SquelchTap::new(spec(CENTER + 100_000, pb::DemodMode::Nfm), CENTER, RATE).unwrap();
+        let mut clips = plain.feed(&silence(63, 1.0));
+        clips.extend(plain.feed(&burst(64, 1.5)));
+        clips.extend(plain.feed(&silence(65, 2.0)));
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].ctcss, None);
     }
 
     #[test]

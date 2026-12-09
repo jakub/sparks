@@ -326,6 +326,8 @@ impl Stub {
             label: format!("{} (sim)", script.label),
             precomputed_transcript: script.transcript.into(),
             reflex_bundle_id: String::new(),
+            ctcss_hz: clip.ctcss.map(|c| c.hz),
+            ctcss_confidence: clip.ctcss.map(|c| c.confidence),
         }
     }
 
@@ -506,7 +508,16 @@ mod tests {
         let clip = SynthClip {
             script,
             wav: vec![],
+            ctcss: Some(sparks_dsp::CtcssDetection {
+                hz: 162.2,
+                confidence: 0.9,
+            }),
         };
+        let event = stub.voice_event(&rx, &clip);
+        assert_eq!(
+            (event.ctcss_hz, event.ctcss_confidence),
+            (Some(162.2), Some(0.9))
+        );
         assert_eq!(stub.voice_event(&rx, &clip).watch_id, "target");
         let plane = Mutex::new(ControlPlane::new("n", "site", vec![rx.clone()]));
         let up = Uplink::new();

@@ -10,6 +10,10 @@ pub enum AudioSource {
     },
     /// Harmonic-rich glottal pulse train shaped by three formants and a ~4 Hz syllabic envelope.
     VoiceLike,
+    /// [`Self::VoiceLike`] at 85% plus a continuous CTCSS tone at 15% of peak deviation.
+    VoiceWithCtcss {
+        ctcss_hz: f64,
+    },
 }
 
 const VOICE_FORMANTS_HZ: [(f64, f64); 3] = [(700.0, 130.0), (1_220.0, 180.0), (2_600.0, 250.0)];
@@ -53,6 +57,9 @@ impl AudioSource {
                 }
                 let syllable = (0.5 - 0.5 * (TAU * 3.7 * t).cos()).powf(0.7);
                 (syllable * sum).clamp(-1.0, 1.0)
+            }
+            Self::VoiceWithCtcss { ctcss_hz } => {
+                0.85 * Self::VoiceLike.sample(t) + 0.15 * (TAU * ctcss_hz * t).sin()
             }
         }
     }

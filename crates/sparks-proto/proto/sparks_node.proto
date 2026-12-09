@@ -53,6 +53,11 @@ message ReceiverCapabilities {
   // Relative per-band antenna merit in dB (e.g. {"2m": 6.0, "airband": 1.0}).
   // Higher values bias the scheduler to assign matching band workloads here first.
   map<string, float> antenna_band_gain_db = 19;
+  bool bias_t_enabled = 20;
+  uint32 tuner_bw_hz = 21;
+  bool rtl_agc_enabled = 22;
+  uint32 direct_sampling_mode = 23;
+  repeated uint32 supported_sample_rates_hz = 24;
 }
 
 message TapSpec {
@@ -70,6 +75,11 @@ message TapSpec {
   uint32 hang_time_ms = 12;
 }
 
+message BirdieMask {
+  uint64 freq_hz = 1;
+  uint32 half_bw_hz = 2;
+}
+
 message AllocationSpec {
   string allocation_id = 1;
   string receiver_id = 2;
@@ -82,6 +92,7 @@ message AllocationSpec {
   string hold_id = 9;
   repeated TapSpec taps = 10;
   string band = 11;
+  repeated BirdieMask birdie_masks = 12;
 }
 
 message ReceiverStatus {
@@ -208,6 +219,8 @@ message VoiceClipEvent {
   string label = 16;
   string precomputed_transcript = 17;
   string reflex_bundle_id = 18;
+  optional float ctcss_hz = 19;
+  optional float ctcss_confidence = 20;
 }
 
 message AdsbFrameEvent {

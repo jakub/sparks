@@ -2,6 +2,13 @@
   "00000001": {
     "receiver_id": "phx-v4-01",
     "antenna_desc": "Indoor vertical dipole (HAM/VHF length)",
+    "ppm": 0,
+    "bias_t_allowed": false,
+    "bias_t_enabled": false,
+    "tuner_bw_hz": 0,
+    "rtl_agc_enabled": false,
+    "direct_sampling_mode": 0,
+    "supported_sample_rates_hz": [240000, 960000, 2400000],
     "filters": ["am_notch", "fm_notch", "dab_notch"],
     "supported_bands": ["airband", "2m", "noaa", "fm", "ism433", "70cm", "adsb", "hf"],
     "antenna_band_gain_db": {
@@ -16,6 +23,8 @@
   "PHXNOO01": {
     "receiver_id": "phx-noo-01",
     "antenna_desc": "Wideband Discone (25-1300 MHz)",
+    "bias_t_allowed": false,
+    "bias_t_enabled": false,
     "supported_bands": ["airband", "2m", "noaa", "fm", "70cm", "ism433", "ism915"],
     "antenna_band_gain_db": {
       "airband": 2.5,
@@ -30,6 +39,8 @@
   "PHXNOO02": {
     "receiver_id": "phx-noo-02",
     "antenna_desc": "1090 MHz Collinear + SAW Filter",
+    "bias_t_allowed": false,
+    "bias_t_enabled": false,
     "filters": ["saw_1090"],
     "supported_bands": ["adsb"],
     "antenna_band_gain_db": {

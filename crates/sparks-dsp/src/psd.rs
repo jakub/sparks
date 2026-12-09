@@ -295,6 +295,29 @@ pub fn detect_energy_peaks(
     threshold_db: f32,
     min_spacing_hz: f64,
 ) -> Vec<EnergyPeak> {
+    detect_energy_peaks_where(
+        spectrum_dbfs,
+        sample_rate_hz,
+        center_freq_hz,
+        noise_floor_dbfs,
+        threshold_db,
+        min_spacing_hz,
+        |_| true,
+    )
+}
+
+/// [`detect_energy_peaks`] keeping only maxima whose frequency passes `keep`. Maxima are found on
+/// the unmasked spectrum and filtered before suppression, so an excluded span neither leaves
+/// cliff-edge phantoms on its skirts nor suppresses genuine neighbors.
+pub fn detect_energy_peaks_where(
+    spectrum_dbfs: &[f32],
+    sample_rate_hz: u32,
+    center_freq_hz: u64,
+    noise_floor_dbfs: f32,
+    threshold_db: f32,
+    min_spacing_hz: f64,
+    keep: impl Fn(u64) -> bool,
+) -> Vec<EnergyPeak> {
     let n = spectrum_dbfs.len();
     if n < 3 || sample_rate_hz == 0 {
         return Vec::new();
@@ -303,6 +326,7 @@ pub fn detect_energy_peaks(
     let threshold = noise_floor_dbfs + threshold_db;
     let mut candidates: Vec<usize> = (1..n - 1)
         .filter(|&i| s[i] >= threshold && s[i] >= s[i - 1] && s[i] > s[i + 1])
+        .filter(|&i| keep(bin_freq_hz(center_freq_hz, i, n, sample_rate_hz)))
         .collect();
     candidates.sort_by(|&a, &b| s[b].total_cmp(&s[a]));
 
