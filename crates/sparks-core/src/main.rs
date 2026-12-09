@@ -170,6 +170,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(workers = workers.len(), requeued, "asr worker pool started");
     }
     let restored = state.restore_watches().await?;
+    state
+        .reload_birdie_masks()
+        .await
+        .context("loading birdie masks")?;
     let seeded = apply_bootstrap_profile(&state, &args.bootstrap_profile).await?;
     tracing::info!(
         restored,

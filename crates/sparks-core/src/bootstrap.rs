@@ -36,6 +36,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     source_uri: Some("faa:kphx".into()),
                     lat: Some(KPHX_SKY_HARBOR.0),
                     lon: Some(KPHX_SKY_HARBOR.1),
+                    ..Default::default()
                 },
                 DirectoryChannelInput {
                     freq_hz: 119_200_000,
@@ -45,6 +46,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     source_uri: Some("faa:kphx".into()),
                     lat: Some(KPHX_SKY_HARBOR.0),
                     lon: Some(KPHX_SKY_HARBOR.1),
+                    ..Default::default()
                 },
                 DirectoryChannelInput {
                     freq_hz: 120_900_000,
@@ -54,6 +56,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     source_uri: Some("faa:kphx".into()),
                     lat: Some(KPHX_SKY_HARBOR.0),
                     lon: Some(KPHX_SKY_HARBOR.1),
+                    ..Default::default()
                 },
             ],
         },
@@ -69,6 +72,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                 source_uri: Some("noaa:kec94".into()),
                 lat: Some(SOUTH_MOUNTAIN.0),
                 lon: Some(SOUTH_MOUNTAIN.1),
+                ..Default::default()
             }],
         },
         DirectoryProfileInput {
@@ -84,6 +88,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     source_uri: Some("arrl:2m".into()),
                     lat: None,
                     lon: None,
+                    ..Default::default()
                 },
                 DirectoryChannelInput {
                     freq_hz: 146_940_000,
@@ -93,6 +98,12 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     source_uri: Some("repeaterbook:phx".into()),
                     lat: Some(SOUTH_MOUNTAIN.0),
                     lon: Some(SOUTH_MOUNTAIN.1),
+                    offset_hz: Some(-600_000),
+                    tone_mode: Some("tone".into()),
+                    tx_ctcss_hz: Some(162.2),
+                    callsign: Some("W7ARA".into()),
+                    sponsor: Some("Arizona Repeater Association".into()),
+                    ..Default::default()
                 },
             ],
         },
@@ -109,6 +120,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     source_uri: Some("fcc:phx-fm".into()),
                     lat: Some(SOUTH_MOUNTAIN.0),
                     lon: Some(SOUTH_MOUNTAIN.1),
+                    ..Default::default()
                 },
                 DirectoryChannelInput {
                     freq_hz: 98_700_000,
@@ -118,6 +130,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     source_uri: Some("fcc:phx-fm".into()),
                     lat: Some(SOUTH_MOUNTAIN.0),
                     lon: Some(SOUTH_MOUNTAIN.1),
+                    ..Default::default()
                 },
             ],
         },
@@ -133,6 +146,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                 source_uri: Some("ism:433".into()),
                 lat: None,
                 lon: None,
+                ..Default::default()
             }],
         },
         DirectoryProfileInput {
@@ -147,6 +161,7 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                 source_uri: Some("icao:adsb".into()),
                 lat: None,
                 lon: None,
+                ..Default::default()
             }],
         },
     ]

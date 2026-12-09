@@ -417,6 +417,27 @@ pub fn merge_conversation_summary(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     m.insert("has_transcripts".into(), json!(had || heard));
+    if let Some(hz) = obs
+        .payload
+        .get("ctcss_hz")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        m.insert("ctcss_hz".into(), json!(hz));
+        match obs.payload.get("ctcss_confidence").and_then(Value::as_f64) {
+            Some(c) => m.insert("ctcss_confidence".into(), json!(c)),
+            None => m.remove("ctcss_confidence"),
+        };
+        let mut tones: Vec<f64> = m
+            .get("ctcss_tones_hz")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_f64).collect())
+            .unwrap_or_default();
+        if !tones.iter().any(|t| (t - hz).abs() < 0.05) && tones.len() < 8 {
+            tones.push(hz);
+        }
+        m.insert("ctcss_tones_hz".into(), json!(tones));
+    }
     Value::Object(m)
 }
 
@@ -1090,6 +1111,29 @@ mod tests {
         let long = "é".repeat(5_000);
         let (p, _) = append_untrusted(&json!([]), vec![UntrustedRfContent::new("k", long)], 4, "");
         assert!(untrusted_envelopes(&p)[0].text.len() <= MAX_UNTRUSTED_TEXT_BYTES);
+    }
+
+    #[test]
+    fn ctcss_update_without_confidence_drops_stale_confidence() {
+        let mut a = voice(None, 146_940_000, 20.0);
+        a.payload = json!({ "ctcss_hz": 162.2, "ctcss_confidence": 0.93 });
+        let s = merge_conversation_summary(&json!({}), &a, 1_000, "NFM", "");
+        assert_eq!(
+            (s["ctcss_hz"].as_f64(), s["ctcss_confidence"].as_f64()),
+            (Some(162.2), Some(0.93))
+        );
+        let mut b = voice(None, 146_940_000, 20.0);
+        b.payload = json!({ "ctcss_hz": 100.0 });
+        let s = merge_conversation_summary(&s, &b, 1_000, "NFM", "");
+        assert_eq!(s["ctcss_hz"].as_f64(), Some(100.0));
+        assert!(s.get("ctcss_confidence").is_none(), "{s}");
+        assert_eq!(s["ctcss_tones_hz"], json!([162.2, 100.0]));
+        let s = merge_conversation_summary(&s, &voice(None, 146_940_000, 20.0), 1_000, "NFM", "");
+        assert_eq!(
+            s["ctcss_hz"].as_f64(),
+            Some(100.0),
+            "no tone keeps the last one"
+        );
     }
 
     #[test]

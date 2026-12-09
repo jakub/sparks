@@ -609,6 +609,28 @@ impl AppState {
         Ok(n)
     }
 
+    /// Loads every persisted birdie mask into the fleet and re-dispatches allocations whose
+    /// in-span masks changed. Returns how many receivers were re-dispatched.
+    pub async fn reload_birdie_masks(&self) -> Result<usize, StorageError> {
+        let mut by_rx: HashMap<String, Vec<sparks_proto::pb::BirdieMask>> = HashMap::new();
+        for m in self.storage.list_birdie_masks(None).await? {
+            by_rx
+                .entry(m.receiver_id)
+                .or_default()
+                .push(sparks_proto::pb::BirdieMask {
+                    freq_hz: m.freq_hz.max(0) as u64,
+                    half_bw_hz: m.half_bw_hz.max(0) as u32,
+                });
+        }
+        let outbound = self.fleet.set_birdie_masks(by_rx);
+        let dispatched = outbound.len();
+        crate::scheduler::dispatch(outbound).await;
+        if dispatched > 0 {
+            self.notify_fleet_changed("birdie_masks");
+        }
+        Ok(dispatched)
+    }
+
     /// Persists the in-memory coverage plan of an active watch. The SQL only touches rows still
     /// `active`, so a racing gRPC refresh can never resurrect a paused or stopped watch.
     pub async fn persist_watch_plan(&self, watch_id: Uuid) {
@@ -767,6 +789,7 @@ mod tests {
             lat: 0.0,
             lon: 0.0,
             tuner_model: String::new(),
+            ppm: 0,
             antenna_desc: String::new(),
             antenna_band_gain_db: Default::default(),
             supported_bands: vec![],
@@ -776,6 +799,11 @@ mod tests {
             usable_bw_hz: 2_000_000,
             dc_notch_hz: 0,
             bias_t_allowed: false,
+            bias_t_enabled: false,
+            tuner_bw_hz: 0,
+            rtl_agc_enabled: false,
+            direct_sampling_mode: 0,
+            supported_sample_rates_hz: vec![],
             is_virtual: false,
             connected,
             state: "dwell",

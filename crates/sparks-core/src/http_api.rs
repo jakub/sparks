@@ -17,13 +17,16 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use uuid::Uuid;
 
 use crate::mcp;
 use crate::state::{AppState, StreamEvent};
 use crate::storage::{
-    AdsbPointQuery, AdsbTrackPoint, CoverageQuery, SightingQuery, StorageError, TakeQuery,
-    source_filter, validate_blob_key,
+    AdsbPointQuery, AdsbTrackPoint, CoverageQuery, DirectoryChannel, FccSearch, RfiSpurQuery,
+    SightingQuery, SpectrumTile, StorageError, TakeQuery, fcc_status_filter, source_filter,
+    validate_blob_key,
 };
 use crate::views::{
     ObservationView, UNTRUSTED_NOTICE, destination_point, haversine_km, initial_bearing_deg,
@@ -288,6 +291,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/map/assets/{*path}", get(map_asset))
         .route("/api/v1/map/overlays", get(map_overlays))
         .route("/api/v1/directory", get(directory))
+        .route(
+            "/api/v1/directory/export.chirp.csv",
+            get(directory_chirp_csv),
+        )
+        .route("/api/v1/rfi/spurs", get(rfi_spurs))
+        .route("/api/v1/rfi/birdies", get(rfi_birdies))
+        .route("/api/v1/fcc/search", get(fcc_search))
+        .route("/api/v1/fcc/callsign/{callsign}", get(fcc_callsign))
+        .route("/api/v1/stations/dossier", get(station_dossier))
         .route("/api/v1/artifacts/{*key}", get(artifact))
         .route("/api/v1/webhooks/local-sink", post(local_webhook_sink))
         .route("/mcp", get(mcp::mcp_get).post(mcp::mcp_post))
@@ -300,7 +312,24 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             reject_untrusted_host,
         ))
+        .layer(
+            CompressionLayer::new()
+                .gzip(true)
+                .compress_when(compression_predicate()),
+        )
         .with_state(state)
+}
+
+/// Gzip for JSON, HTML, JS, CSS, GeoJSON and CSV. SSE must stream unbuffered; PNG, PMTiles,
+/// protobuf glyphs, WOFF2 fonts and audio are already compressed (and audio needs byte ranges
+/// for seeking).
+pub fn compression_predicate() -> impl Predicate {
+    DefaultPredicate::new()
+        .and(NotForContentType::const_new("application/octet-stream"))
+        .and(NotForContentType::const_new("font/woff2"))
+        .and(NotForContentType::const_new("application/x-protobuf"))
+        .and(NotForContentType::const_new("audio/"))
+        .and(NotForContentType::const_new("video/"))
 }
 
 async fn local_webhook_sink() -> Json<Value> {
@@ -494,9 +523,86 @@ async fn baseline_diff(
     Ok(Json(body))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct HeatmapParams {
+    pub band: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub max_tiles: Option<usize>,
+}
+
+pub const HEATMAP_RAW_TILE_LIMIT: usize = 20_000;
+
+/// Uniform time-stride down to at most `max` tiles. Each `(receiver_id, center_freq_hz)` row of
+/// the waterfall keeps its earliest and latest tile and a share of the budget proportional to its
+/// size; with more rows than `max / 2` the whole set is strided chronologically instead.
+pub fn stride_tiles(tiles: Vec<SpectrumTile>, max: usize) -> Vec<SpectrumTile> {
+    let raw = tiles.len();
+    if raw <= max || max < 2 {
+        return tiles;
+    }
+    let mut groups: BTreeMap<(String, i64), Vec<SpectrumTile>> = BTreeMap::new();
+    for t in tiles {
+        groups
+            .entry((t.receiver_id.clone(), t.center_freq_hz))
+            .or_default()
+            .push(t);
+    }
+    let mut out: Vec<SpectrumTile> = if groups.len() * 2 > max {
+        let mut all: Vec<SpectrumTile> = groups.into_values().flatten().collect();
+        all.sort_by(|a, b| {
+            a.ts.cmp(&b.ts)
+                .then(a.center_freq_hz.cmp(&b.center_freq_hz))
+        });
+        stride_evenly(all, max)
+    } else {
+        let groups: Vec<Vec<SpectrumTile>> = groups.into_values().collect();
+        let base: usize = groups.iter().map(|g| g.len().min(2)).sum();
+        let spare = max - base;
+        let rest = raw - base;
+        // Largest-remainder apportionment, so the strided set fills the budget exactly.
+        let mut budgets: Vec<(usize, usize, usize)> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let extra = (g.len() - g.len().min(2)) * spare;
+                (i, g.len().min(2) + extra / rest, extra % rest)
+            })
+            .collect();
+        let mut left = max - budgets.iter().map(|b| b.1).sum::<usize>();
+        budgets.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        for b in &mut budgets {
+            if left == 0 {
+                break;
+            }
+            if b.1 < groups[b.0].len() {
+                b.1 += 1;
+                left -= 1;
+            }
+        }
+        budgets.sort_by_key(|b| b.0);
+        groups
+            .into_iter()
+            .zip(budgets)
+            .flat_map(|(mut g, (_, budget, _))| {
+                g.sort_by_key(|t| t.ts);
+                stride_evenly(g, budget)
+            })
+            .collect()
+    };
+    out.sort_by(|a, b| {
+        a.ts.cmp(&b.ts)
+            .then(a.center_freq_hz.cmp(&b.center_freq_hz))
+            .then(a.receiver_id.cmp(&b.receiver_id))
+    });
+    out
+}
+
 async fn heatmap(
     State(state): State<AppState>,
-    Query(p): Query<WindowParams>,
+    Query(p): Query<HeatmapParams>,
 ) -> ApiResult<Json<Value>> {
     let (from, to) = window(
         p.from.as_deref(),
@@ -505,13 +611,37 @@ async fn heatmap(
         Duration::days(7),
     )?;
     let source = source_param(p.source.as_deref())?;
+    let receiver_id = non_empty(p.receiver_id);
+    let max_tiles = p
+        .max_tiles
+        .unwrap_or(HEATMAP_RAW_TILE_LIMIT)
+        .clamp(100, HEATMAP_RAW_TILE_LIMIT);
     let tiles = state
         .storage
-        .heatmap(p.band.as_deref(), source.as_deref(), from, to, None, 20_000)
+        .heatmap(
+            p.band.as_deref(),
+            source.as_deref(),
+            receiver_id.as_deref(),
+            from,
+            to,
+            None,
+            HEATMAP_RAW_TILE_LIMIT as i64,
+        )
         .await?;
-    Ok(Json(
-        json!({ "from": from, "to": to, "band": p.band, "source": source.as_deref().unwrap_or("all"), "tiles": tiles }),
-    ))
+    let raw_tiles = tiles.len();
+    let tiles = stride_tiles(tiles, max_tiles);
+    Ok(Json(json!({
+        "from": from,
+        "to": to,
+        "band": p.band,
+        "source": source.as_deref().unwrap_or("all"),
+        "receiver_id": receiver_id,
+        "max_tiles": max_tiles,
+        "raw_tiles": raw_tiles,
+        "returned_tiles": tiles.len(),
+        "strided": tiles.len() < raw_tiles,
+        "tiles": tiles,
+    })))
 }
 
 async fn observation_views(state: &AppState, q: &TakeQuery) -> ApiResult<Vec<ObservationView>> {
@@ -1311,12 +1441,18 @@ async fn map_overlays(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "lon": located.then_some(r.lon),
                 "maidenhead": located.then(|| lat_lon_to_maidenhead(r.lat, r.lon)).flatten(),
                 "antenna_desc": r.antenna_desc,
+                "ppm": r.ppm,
                 "is_virtual": r.is_virtual,
                 "source": crate::ingest::classify_source(&state.fleet, Some(&r.receiver_id)).as_str(),
                 "connected": r.connected,
                 "state": r.state,
                 "supported_bands": r.supported_bands,
                 "status": r.status,
+                "bias_t_enabled": r.bias_t_enabled,
+                "tuner_bw_hz": r.tuner_bw_hz,
+                "rtl_agc_enabled": r.rtl_agc_enabled,
+                "direct_sampling_mode": r.direct_sampling_mode,
+                "supported_sample_rates_hz": r.supported_sample_rates_hz,
             })
         })
         .collect();
@@ -1342,6 +1478,13 @@ async fn map_overlays(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                     "maidenhead": c.maidenhead,
                     "verified_at": c.verified_at,
                     "last_heard_snr_db": c.last_heard_snr_db,
+                    "offset_hz": c.offset_hz,
+                    "tone_mode": c.tone_mode,
+                    "tx_ctcss_hz": c.tx_ctcss_hz,
+                    "rx_ctcss_hz": c.rx_ctcss_hz,
+                    "dcs_code": c.dcs_code,
+                    "callsign": c.callsign,
+                    "sponsor": c.sponsor,
                 }))
             })
         })
@@ -1372,6 +1515,408 @@ async fn directory(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(
         json!({ "profiles": state.storage.directory_list().await? }),
     ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ChirpExportParams {
+    pub profile: Option<String>,
+    pub band: Option<String>,
+}
+
+async fn directory_chirp_csv(
+    State(state): State<AppState>,
+    Query(p): Query<ChirpExportParams>,
+) -> ApiResult<Response> {
+    let band = match non_empty(p.band) {
+        Some(b) => Some(
+            crate::scheduler::named_band(&b)
+                .ok_or_else(|| bad_request(format!("unknown band '{b}'")))?,
+        ),
+        None => None,
+    };
+    let profiles = match non_empty(p.profile) {
+        Some(name) => vec![state.storage.directory_get(&name).await?.ok_or_else(|| {
+            ApiError(StatusCode::NOT_FOUND, format!("profile '{name}' not found"))
+        })?],
+        None => state.storage.directory_list().await?,
+    };
+    let mut channels: Vec<DirectoryChannel> = profiles
+        .into_iter()
+        .flat_map(|p| p.channels)
+        .filter(|c| {
+            band.is_none_or(|nb| (nb.start_hz..=nb.end_hz).contains(&(c.freq_hz.max(0) as u64)))
+        })
+        .collect();
+    channels.sort_by(|a, b| {
+        a.freq_hz
+            .cmp(&b.freq_hz)
+            .then(a.profile_name.cmp(&b.profile_name))
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"sparks-chirp.csv\"",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        crate::ham::chirp_csv(&channels),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RfiParams {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub band: Option<String>,
+    pub min_occ_pct: Option<f32>,
+    pub limit: Option<usize>,
+}
+
+/// `source` for station/RFI reads: physical unless the caller asks otherwise (`all` widens).
+fn physical_default_source(raw: Option<&str>) -> ApiResult<Option<String>> {
+    let raw = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("physical");
+    source_param(Some(raw))
+}
+
+async fn rfi_spurs(
+    State(state): State<AppState>,
+    Query(p): Query<RfiParams>,
+) -> ApiResult<Json<Value>> {
+    let (from, to) = window(
+        p.from.as_deref(),
+        p.to.as_deref(),
+        Duration::hours(6),
+        Duration::days(7),
+    )?;
+    let source = physical_default_source(p.source.as_deref())?;
+    let band = match non_empty(p.band) {
+        Some(b) => Some(
+            crate::scheduler::canonicalize_band(&b)
+                .ok_or_else(|| bad_request(format!("unknown band '{b}'")))?
+                .to_string(),
+        ),
+        None => None,
+    };
+    let min_occ_pct = p.min_occ_pct.unwrap_or(80.0);
+    if !min_occ_pct.is_finite() || !(1.0..=100.0).contains(&min_occ_pct) {
+        return Err(bad_request("min_occ_pct must be within 1..100"));
+    }
+    let scan = state
+        .storage
+        .detect_rfi_spurs(&RfiSpurQuery {
+            from,
+            to,
+            source: source.clone(),
+            receiver_id: non_empty(p.receiver_id),
+            band: band.clone(),
+            min_occ_pct,
+            limit: p.limit.unwrap_or(50).clamp(1, 200),
+        })
+        .await?;
+    Ok(Json(json!({
+        "from": from,
+        "to": to,
+        "source": source.as_deref().unwrap_or("all"),
+        "band": band,
+        "min_occ_pct": min_occ_pct,
+        "tiles_total": scan.tiles_total,
+        "tiles_scanned": scan.tiles_scanned,
+        "count": scan.spurs.len(),
+        "spurs": scan.spurs,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BirdieParams {
+    pub receiver_id: Option<String>,
+}
+
+async fn rfi_birdies(
+    State(state): State<AppState>,
+    Query(p): Query<BirdieParams>,
+) -> ApiResult<Json<Value>> {
+    let birdies = state
+        .storage
+        .list_birdie_masks(non_empty(p.receiver_id).as_deref())
+        .await?;
+    Ok(Json(json!({ "count": birdies.len(), "birdies": birdies })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FccSearchParams {
+    pub q: Option<String>,
+    pub state: Option<String>,
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+}
+
+async fn fcc_search(
+    State(state): State<AppState>,
+    Query(p): Query<FccSearchParams>,
+) -> ApiResult<Json<Value>> {
+    let total_records = state.storage.fcc_total().await?;
+    let search = FccSearch {
+        q: non_empty(p.q),
+        state: non_empty(p.state),
+        status: fcc_status_filter(p.status.as_deref())?,
+        limit: p.limit.unwrap_or(25).clamp(1, 100),
+    };
+    let results = if search.validated()?.is_none() {
+        Vec::new()
+    } else if total_records > 0 {
+        state.storage.fcc_search(&search).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({
+        "available": total_records > 0,
+        "total_records": total_records,
+        "count": results.len(),
+        "results": results,
+    })))
+}
+
+async fn fcc_callsign(
+    State(state): State<AppState>,
+    AxPath(callsign): AxPath<String>,
+) -> ApiResult<Json<Value>> {
+    let cs = crate::ham::sanitize_callsign(&callsign)
+        .ok_or_else(|| bad_request("callsign must be an amateur or GMRS callsign"))?;
+    let total_records = state.storage.fcc_total().await?;
+    let license = state.storage.fcc_get(&cs).await?.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("{cs} not in offline FCC ULS"),
+        )
+    })?;
+    Ok(Json(json!({
+        "available": total_records > 0,
+        "license": license,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DossierParams {
+    pub callsign: Option<String>,
+    pub freq_hz: Option<i64>,
+    pub emitter_id: Option<String>,
+    pub source: Option<String>,
+}
+
+pub const DOSSIER_FREQ_TOL_HZ: i64 = 12_500;
+const DOSSIER_LOOKBACK_DAYS: i64 = 30;
+const DOSSIER_OBS_LIMIT: i64 = 25;
+const FM_BROADCAST_HZ: (i64, i64) = (87_500_000, 108_000_000);
+
+async fn station_dossier(
+    State(state): State<AppState>,
+    Query(p): Query<DossierParams>,
+) -> ApiResult<Json<Value>> {
+    let raw_callsign = non_empty(p.callsign);
+    let callsign = raw_callsign
+        .as_deref()
+        .and_then(crate::ham::sanitize_callsign);
+    if let Some(f) = p.freq_hz
+        && !(100_000..=6_000_000_000).contains(&f)
+    {
+        return Err(bad_request("freq_hz outside 100 kHz..6 GHz"));
+    }
+    let emitter_id = non_empty(p.emitter_id)
+        .map(|s| Uuid::parse_str(&s).map_err(|_| bad_request("emitter_id must be a UUID")))
+        .transpose()?;
+    if p.freq_hz.is_none() && emitter_id.is_none() {
+        match (&raw_callsign, &callsign) {
+            (None, _) => return Err(bad_request("give callsign, freq_hz or emitter_id")),
+            (Some(_), None) => {
+                return Err(bad_request(
+                    "callsign must be an amateur or GMRS callsign (give freq_hz or emitter_id for broadcast stations)",
+                ));
+            }
+            (Some(_), Some(_)) => {}
+        }
+    }
+    let callsign_note = (raw_callsign.is_some() && callsign.is_none())
+        .then_some("callsign is not an amateur or GMRS callsign; FCC amateur lookup skipped");
+    let source = physical_default_source(p.source.as_deref())?;
+    let storage = &state.storage;
+
+    let fcc_license = match &callsign {
+        Some(cs) => storage.fcc_get(cs).await?,
+        None => None,
+    };
+    let emitter =
+        match emitter_id {
+            Some(id) => Some(storage.get_emitter(id).await?.ok_or_else(|| {
+                ApiError(StatusCode::NOT_FOUND, format!("emitter {id} not found"))
+            })?),
+            None => None,
+        };
+    let directory_channels = storage
+        .directory_channels_matching(callsign.as_deref(), p.freq_hz, DOSSIER_FREQ_TOL_HZ)
+        .await?;
+    let mut freqs: Vec<i64> = p.freq_hz.into_iter().collect();
+    for c in &directory_channels {
+        if freqs.len() >= 4 {
+            break;
+        }
+        if !freqs
+            .iter()
+            .any(|f| (f - c.freq_hz).abs() <= DOSSIER_FREQ_TOL_HZ)
+        {
+            freqs.push(c.freq_hz);
+        }
+    }
+
+    let now = Utc::now();
+    let since = now - Duration::days(DOSSIER_LOOKBACK_DAYS);
+    let mut rows = Vec::new();
+    let base = TakeQuery {
+        from: Some(since),
+        to: Some(now),
+        source: source.clone(),
+        limit: Some(DOSSIER_OBS_LIMIT),
+        ..Default::default()
+    };
+    for f in &freqs {
+        rows.extend(
+            storage
+                .query_take(&TakeQuery {
+                    freq_min_hz: Some(f - DOSSIER_FREQ_TOL_HZ),
+                    freq_max_hz: Some(f + DOSSIER_FREQ_TOL_HZ),
+                    ..base.clone()
+                })
+                .await?,
+        );
+    }
+    let emitter_judgments = match emitter_id {
+        Some(id) => storage.query_judgments(Some(id), None, 50).await?,
+        None => Vec::new(),
+    };
+    for j in emitter_judgments.iter().take(DOSSIER_OBS_LIMIT as usize) {
+        if rows.iter().any(|r| r.id == j.observation_id) {
+            continue;
+        }
+        if let Some(ts) = storage.locate_observation(j.observation_id).await?
+            && let Some(row) = storage.get_observation(ts, j.observation_id).await?
+            && source.as_deref().is_none_or(|s| s == row.source)
+        {
+            rows.push(row);
+        }
+    }
+    rows.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.id.cmp(&a.id)));
+    rows.dedup_by_key(|r| r.id);
+    rows.truncate(DOSSIER_OBS_LIMIT as usize * 2);
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut by_obs = storage.judgments_for(&ids).await?;
+    let mut judgments: Vec<crate::storage::JudgmentView> = emitter_judgments;
+    for list in by_obs.values() {
+        for j in list {
+            if !judgments.iter().any(|x| x.id == j.id) {
+                judgments.push(j.clone());
+            }
+        }
+    }
+    judgments.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+    let recent_observations: Vec<ObservationView> = rows
+        .into_iter()
+        .map(|r| observation_view(r, &mut by_obs, ""))
+        .collect();
+
+    let mut sightings = Vec::new();
+    for f in &freqs {
+        for row in storage
+            .sightings_near_freq(
+                f - DOSSIER_FREQ_TOL_HZ,
+                f + DOSSIER_FREQ_TOL_HZ,
+                source.as_deref(),
+                10,
+            )
+            .await?
+        {
+            if !sightings
+                .iter()
+                .any(|s: &crate::views::SightingView| s.id == row.id)
+            {
+                sightings.push(sighting_view(row, now));
+            }
+        }
+    }
+
+    let fm: Vec<i64> = freqs
+        .iter()
+        .copied()
+        .filter(|f| (FM_BROADCAST_HZ.0..=FM_BROADCAST_HZ.1).contains(f))
+        .collect();
+    let rbds_summary = if fm.is_empty() {
+        Value::Null
+    } else {
+        let mut rds = Vec::new();
+        for f in &fm {
+            rds.extend(
+                storage
+                    .query_take(&TakeQuery {
+                        kind: Some("rds".into()),
+                        freq_min_hz: Some(f - 100_000),
+                        freq_max_hz: Some(f + 100_000),
+                        limit: Some(100),
+                        ..base.clone()
+                    })
+                    .await?,
+            );
+        }
+        rds.sort_by(|a, b| b.ts.cmp(&a.ts).then(b.id.cmp(&a.id)));
+        rds.dedup_by_key(|r| r.id);
+        let first_seen = rds.iter().map(|r| r.ts).min();
+        let last_seen = rds.iter().map(|r| r.ts).max();
+        let mut envelopes: Vec<UntrustedRfContent> = Vec::new();
+        for r in rds.iter() {
+            let (_, env) =
+                crate::views::split_untrusted(&r.kind, &r.payload, r.untrusted_rf_text.as_deref());
+            for e in env {
+                if envelopes.len() < 12 && !envelopes.iter().any(|x| x.text == e.text) {
+                    envelopes.push(e);
+                }
+            }
+        }
+        if rds.is_empty() {
+            Value::Null
+        } else {
+            json!({
+                "observations": rds.len(),
+                "first_seen": first_seen,
+                "last_seen": last_seen,
+                "untrusted_rf_content": envelopes,
+            })
+        }
+    };
+
+    Ok(Json(json!({
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "query": {
+            "callsign": callsign,
+            "callsign_note": callsign_note,
+            "freq_hz": p.freq_hz,
+            "emitter_id": emitter_id,
+            "source": source.as_deref().unwrap_or("all"),
+        },
+        "resolved_freqs_hz": freqs,
+        "fcc_license": fcc_license,
+        "emitter": emitter,
+        "directory_channels": directory_channels,
+        "sightings": sightings,
+        "recent_observations": recent_observations,
+        "judgments": judgments,
+        "rbds_summary": rbds_summary,
+    })))
 }
 
 pub fn content_type_for(path: &str) -> &'static str {
@@ -2284,5 +2829,155 @@ mod tests {
         ] {
             assert!(!host_allowed(bad, pub_url), "{bad} should be rejected");
         }
+    }
+
+    fn heat_tile(rx: &str, center: i64, minute: i64) -> SpectrumTile {
+        SpectrumTile {
+            ts: Utc.timestamp_opt(1_765_000_000 + minute * 60, 0).unwrap(),
+            receiver_id: rx.into(),
+            site_tag: "PHX".into(),
+            band: "2m".into(),
+            center_freq_hz: center,
+            bin_width_hz: 25_000,
+            observed_secs: 5,
+            gain_db: 29.7,
+            p50_db_x10: vec![-800; 4],
+            p95_db_x10: vec![-790; 4],
+            max_db_x10: vec![-780; 4],
+            occ_pct: vec![0; 4],
+            source: "physical".into(),
+        }
+    }
+
+    #[test]
+    fn heatmap_stride_keeps_each_rows_span_and_budget() {
+        let mut tiles = Vec::new();
+        for m in 0..100 {
+            tiles.push(heat_tile("phx-v4-01", 146_000_000, m));
+            tiles.push(heat_tile("phx-v4-01", 148_000_000, m));
+            tiles.push(heat_tile("pi-01", 146_000_000, m));
+        }
+        tiles.extend((0..10).map(|m| heat_tile("pi-02", 433_000_000, m * 10)));
+        let raw = tiles.len();
+        let out = stride_tiles(tiles.clone(), 100);
+        assert_eq!(out.len(), 100);
+        assert!(out.windows(2).all(|w| w[0].ts <= w[1].ts), "chronological");
+        for (rx, center, first, last) in [
+            ("phx-v4-01", 146_000_000, 0, 99),
+            ("phx-v4-01", 148_000_000, 0, 99),
+            ("pi-01", 146_000_000, 0, 99),
+            ("pi-02", 433_000_000, 0, 90),
+        ] {
+            let row: Vec<&SpectrumTile> = out
+                .iter()
+                .filter(|t| t.receiver_id == rx && t.center_freq_hz == center)
+                .collect();
+            assert!(row.len() >= 2, "{rx}@{center}");
+            assert_eq!(row.first().unwrap().ts, heat_tile(rx, center, first).ts);
+            assert_eq!(row.last().unwrap().ts, heat_tile(rx, center, last).ts);
+        }
+        assert_eq!(stride_tiles(tiles.clone(), raw).len(), raw);
+
+        let many: Vec<SpectrumTile> = (0..60)
+            .flat_map(|g| (0..5).map(move |m| heat_tile("rx", 100_000_000 + g * 2_000_000, m)))
+            .collect();
+        let out = stride_tiles(many, 100);
+        assert_eq!(out.len(), 100);
+        assert_eq!(out.first().unwrap().ts, heat_tile("rx", 0, 0).ts);
+        assert_eq!(out.last().unwrap().ts, heat_tile("rx", 0, 4).ts);
+    }
+
+    #[tokio::test]
+    async fn gzip_compresses_text_but_not_sse_or_binaries() {
+        let (root, state) = static_fixture();
+        let big_js = format!(
+            "export const rows = [{}];",
+            "\"W7ARA 146.940\",".repeat(400)
+        );
+        std::fs::write(state.config.web_dir.join("big.js"), &big_js).unwrap();
+        let state_web_dir = state.config.web_dir.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+        let http = reqwest::Client::new();
+        let url = |p: &str| format!("http://{addr}{p}");
+        let gz = |p: &str| http.get(url(p)).header("accept-encoding", "gzip");
+
+        let js = gz("/big.js").send().await.unwrap();
+        assert_eq!(js.status(), 200);
+        assert_eq!(js.headers()["content-encoding"], "gzip");
+        assert!(
+            js.headers()["vary"]
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("accept-encoding")
+        );
+        let body = js.bytes().await.unwrap();
+        assert_eq!(&body[..2], &[0x1f, 0x8b]);
+        assert!(
+            body.len() < big_js.len() / 4,
+            "{} vs {}",
+            body.len(),
+            big_js.len()
+        );
+
+        let plain = http.get(url("/big.js")).send().await.unwrap();
+        assert!(plain.headers().get("content-encoding").is_none());
+        assert_eq!(plain.text().await.unwrap(), big_js);
+
+        let geo = gz("/data/aviation-phx.geojson").send().await.unwrap();
+        assert_eq!(geo.headers()["content-encoding"], "gzip");
+
+        let pm = gz("/api/v1/map/assets/basemap.pmtiles")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pm.status(), 200);
+        assert!(
+            pm.headers().get("content-encoding").is_none(),
+            "pmtiles stays raw"
+        );
+        assert_eq!(pm.bytes().await.unwrap().len(), 1024);
+
+        let ranged = gz("/api/v1/map/assets/basemap.pmtiles")
+            .header("range", "bytes=0-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranged.status(), 206);
+        assert!(
+            ranged.headers().get("content-encoding").is_none(),
+            "a byte range must never be gzipped"
+        );
+        assert_eq!(ranged.headers()["content-range"], "bytes 0-9/1024");
+        assert_eq!(
+            ranged.bytes().await.unwrap().as_ref(),
+            &(0u8..10).collect::<Vec<_>>()[..]
+        );
+
+        std::fs::write(state_web_dir.join("font.woff2"), vec![b'w'; 4096]).unwrap();
+        let font = gz("/font.woff2").send().await.unwrap();
+        assert_eq!(font.status(), 200);
+        assert_eq!(font.headers()["content-type"], "font/woff2");
+        assert!(
+            font.headers().get("content-encoding").is_none(),
+            "woff2 is already brotli-compressed"
+        );
+        assert_eq!(font.bytes().await.unwrap().len(), 4096);
+
+        let sse = gz("/api/v1/stream").send().await.unwrap();
+        assert!(
+            sse.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        assert!(
+            sse.headers().get("content-encoding").is_none(),
+            "SSE is never buffered by gzip"
+        );
+        drop(sse);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

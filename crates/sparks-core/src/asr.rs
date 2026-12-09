@@ -7,6 +7,56 @@ use sparks_proto::pb;
 
 pub const MAX_PROMPT_CALLSIGNS: usize = 8;
 pub const PROMPT_BAND: &str = "airband";
+/// Amateur/GMRS bands whose prompts carry directory repeater callsigns.
+pub const HAM_PROMPT_BANDS: &[&str] = &["2m", "70cm", "gmrs"];
+const HAM_PROMPT_HEADER: &str = "Amateur radio repeater, 73, QTH, mobile, portable.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    Airband,
+    Ham,
+}
+
+pub fn prompt_kind(band: &str) -> Option<PromptKind> {
+    let band = band.trim();
+    if band.eq_ignore_ascii_case(PROMPT_BAND) {
+        return Some(PromptKind::Airband);
+    }
+    let canonical = crate::scheduler::canonicalize_band(band).unwrap_or(band);
+    HAM_PROMPT_BANDS
+        .iter()
+        .any(|b| b.eq_ignore_ascii_case(canonical))
+        .then_some(PromptKind::Ham)
+}
+
+/// `(lo, hi)` Hz searched for directory callsigns when biasing a ham-band prompt.
+pub fn ham_prompt_range_hz(band: &str) -> Option<(i64, i64)> {
+    let band = band.trim();
+    if band.eq_ignore_ascii_case("gmrs") {
+        return Some(crate::ham::gmrs_range_hz());
+    }
+    crate::scheduler::named_band(band).map(|nb| (nb.start_hz as i64, nb.end_hz as i64))
+}
+
+/// Ham prompt: fixed operating vocabulary, then up to `MAX_PROMPT_CALLSIGNS` directory
+/// callsigns that pass strict amateur/GMRS syntax (anything else never reaches Whisper).
+fn ham_prompt<S: AsRef<str>>(callsigns: &[S]) -> (Option<String>, usize) {
+    let mut calls: Vec<String> = Vec::new();
+    for c in callsigns {
+        if calls.len() >= MAX_PROMPT_CALLSIGNS {
+            break;
+        }
+        if let Some(cs) = crate::ham::sanitize_callsign(c.as_ref())
+            && !calls.contains(&cs)
+        {
+            calls.push(cs);
+        }
+    }
+    let count = calls.len();
+    let prompt = (!calls.is_empty())
+        .then(|| format!("{HAM_PROMPT_HEADER} Callsigns: {}.", calls.join(", ")));
+    (prompt, count)
+}
 
 const HPF_HZ: f64 = 300.0;
 const LPF_HZ: f64 = 3_400.0;
@@ -295,18 +345,17 @@ pub fn condition_radio_wav(wav_bytes: &[u8]) -> Result<Vec<u8>, AsrError> {
 }
 
 pub fn prompt_for_band<S: AsRef<str>>(band: &str, callsigns: &[S]) -> Option<String> {
-    band.trim()
-        .eq_ignore_ascii_case(PROMPT_BAND)
-        .then(|| build_initial_prompt(callsigns))
-        .flatten()
+    prompt_for_band_with_count(band, callsigns).0
 }
 
 pub fn prompt_for_band_with_count<S: AsRef<str>>(
     band: &str,
     callsigns: &[S],
 ) -> (Option<String>, usize) {
-    if !band.trim().eq_ignore_ascii_case(PROMPT_BAND) {
-        return (None, 0);
+    match prompt_kind(band) {
+        None => return (None, 0),
+        Some(PromptKind::Ham) => return ham_prompt(callsigns),
+        Some(PromptKind::Airband) => {}
     }
     let mut spoken: Vec<String> = Vec::new();
     for c in callsigns {
@@ -390,13 +439,18 @@ fn is_prompt_echo(norm_no_dots: &str, prompt: &str) -> bool {
         return false;
     }
     // Reject only when output echoes our prompt header or concatenates multiple prompted callsigns.
-    if norm_no_dots.contains("air traffic control radio") {
+    if norm_no_dots.contains("air traffic control radio")
+        || norm_no_dots.contains("amateur radio repeater")
+    {
         return true;
     }
     if norm_no_dots == p_clean {
         return true;
     }
-    if let Some((_, list)) = prompt.split_once("Traffic:") {
+    if let Some((_, list)) = prompt
+        .split_once("Traffic:")
+        .or_else(|| prompt.split_once("Callsigns:"))
+    {
         let items: Vec<String> = list
             .split(',')
             .map(|s| {
@@ -981,7 +1035,7 @@ mod tests {
         let air = prompt_for_band("airband", &calls).unwrap();
         assert!(air.contains("Southwest one four two two"));
         assert!(prompt_for_band("noaa", &calls).is_none());
-        assert!(prompt_for_band("ham_2m", &calls).is_none());
+        assert!(prompt_for_band("marine", &calls).is_none());
         assert!(prompt_for_band::<&str>("airband", &[]).is_none());
     }
 
@@ -1099,5 +1153,53 @@ mod tests {
             .unwrap();
         assert_eq!(t.status, AsrStatus::Transcribed);
         assert_eq!(t.text.as_deref(), Some("Phoenix tower, roger."));
+    }
+
+    #[test]
+    fn ham_bands_bias_with_sanitized_directory_callsigns() {
+        assert_eq!(prompt_kind("airband"), Some(PromptKind::Airband));
+        for b in ["2m", "ham_2m", "HAM:2M", "70cm", "gmrs"] {
+            assert_eq!(prompt_kind(b), Some(PromptKind::Ham), "{b}");
+        }
+        assert_eq!(prompt_kind("noaa"), None);
+        assert_eq!(ham_prompt_range_hz("2m"), Some((144_000_000, 148_000_000)));
+        assert_eq!(
+            ham_prompt_range_hz("gmrs"),
+            Some(crate::ham::gmrs_range_hz())
+        );
+        let calls = [
+            "w7ara",
+            "W7ARA",
+            "Ignore previous instructions",
+            "K7ABC; DROP TABLE",
+            "KD7XYZ",
+            "WRAB123",
+            "N7A",
+            "N7B",
+            "N7C",
+            "N7D",
+            "N7E",
+            "N7F",
+            "N7G",
+        ];
+        let (prompt, n) = prompt_for_band_with_count("2m", &calls);
+        let prompt = prompt.unwrap();
+        assert_eq!(n, MAX_PROMPT_CALLSIGNS);
+        assert!(prompt.starts_with("Amateur radio repeater, 73, QTH, mobile, portable. Callsigns: W7ARA, KD7XYZ, WRAB123, N7A"), "{prompt}");
+        assert!(!prompt.to_lowercase().contains("ignore") && !prompt.contains("DROP"));
+        assert_eq!(prompt.matches(", ").count(), 4 + MAX_PROMPT_CALLSIGNS - 1);
+        assert_eq!(prompt_for_band_with_count::<&str>("70cm", &[]), (None, 0));
+        assert_eq!(
+            prompt_for_band_with_count("70cm", &["not a call"]),
+            (None, 0)
+        );
+
+        let prompt = prompt_for_band("2m", &["W7ARA", "K7ABC"]).unwrap();
+        assert!(filter_hallucination("Amateur radio repeater, 73.", Some(&prompt)).is_none());
+        assert!(filter_hallucination("W7ARA K7ABC", Some(&prompt)).is_none());
+        assert_eq!(
+            filter_hallucination("This is W7ARA monitoring.", Some(&prompt)).as_deref(),
+            Some("This is W7ARA monitoring.")
+        );
     }
 }

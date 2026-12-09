@@ -1533,6 +1533,35 @@ struct FleetInner {
     captures: HashMap<String, CaptureRecord>,
     pending_commands: HashMap<String, PendingCommand>,
     pending_command_order: VecDeque<String>,
+    birdie_masks: HashMap<String, Vec<pb::BirdieMask>>,
+}
+
+/// Masks of `receiver_id` overlapping the tuned span `center +/- rate/2`, sorted by frequency.
+fn masks_in_span(
+    masks: &HashMap<String, Vec<pb::BirdieMask>>,
+    receiver_id: &str,
+    center_freq_hz: u64,
+    sample_rate_hz: u32,
+) -> Vec<pb::BirdieMask> {
+    let half_span = u64::from(sample_rate_hz / 2);
+    let (lo, hi) = (
+        center_freq_hz.saturating_sub(half_span),
+        center_freq_hz.saturating_add(half_span),
+    );
+    let mut out: Vec<pb::BirdieMask> = masks
+        .get(receiver_id)
+        .map(|v| {
+            v.iter()
+                .filter(|m| {
+                    let half = u64::from(m.half_bw_hz);
+                    m.freq_hz.saturating_add(half) >= lo && m.freq_hz.saturating_sub(half) <= hi
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by_key(|m| (m.freq_hz, m.half_bw_hz));
+    out
 }
 
 impl FleetInner {
@@ -1641,6 +1670,7 @@ pub struct ReceiverInfo {
     pub lat: f64,
     pub lon: f64,
     pub tuner_model: String,
+    pub ppm: i32,
     pub antenna_desc: String,
     pub antenna_band_gain_db: BTreeMap<String, f32>,
     pub supported_bands: Vec<String>,
@@ -1650,6 +1680,11 @@ pub struct ReceiverInfo {
     pub usable_bw_hz: u32,
     pub dc_notch_hz: u32,
     pub bias_t_allowed: bool,
+    pub bias_t_enabled: bool,
+    pub tuner_bw_hz: u32,
+    pub rtl_agc_enabled: bool,
+    pub direct_sampling_mode: u32,
+    pub supported_sample_rates_hz: Vec<u32>,
     pub is_virtual: bool,
     pub connected: bool,
     pub state: &'static str,
@@ -2106,7 +2141,60 @@ impl FleetState {
             hold_id: hold_id.unwrap_or_default().to_string(),
             taps,
             band,
+            birdie_masks: masks_in_span(
+                &inner.birdie_masks,
+                receiver_id,
+                window.center_freq_hz,
+                window.sample_rate_hz,
+            ),
         })
+    }
+
+    /// Replaces the fleet's birdie masks (`receiver_id -> masks`) and re-dispatches the current
+    /// allocation, under a fresh allocation id, to every assigned receiver whose in-span mask
+    /// set changed.
+    pub fn set_birdie_masks(&self, masks: HashMap<String, Vec<pb::BirdieMask>>) -> Vec<Outbound> {
+        let mut inner = self.write();
+        let now = Instant::now();
+        let span_of = |inner: &FleetInner, id: &str| -> Option<(u64, u32)> {
+            let r = inner.receivers.get(id)?;
+            if !r.is_available() || r.cover.is_some() || r.hold_id.is_some() {
+                return None;
+            }
+            let a = r.assignment.as_ref()?;
+            let w = a.windows.get(a.current)?;
+            Some((w.center_freq_hz, w.sample_rate_hz))
+        };
+        let ids: Vec<String> = inner.receivers.keys().cloned().collect();
+        let before: HashMap<String, Vec<pb::BirdieMask>> = ids
+            .iter()
+            .filter_map(|id| {
+                let (c, r) = span_of(&inner, id)?;
+                Some((id.clone(), masks_in_span(&inner.birdie_masks, id, c, r)))
+            })
+            .collect();
+        inner.birdie_masks = masks;
+        let mut out = Vec::new();
+        for (id, old) in before {
+            let Some((c, r)) = span_of(&inner, &id) else {
+                continue;
+            };
+            if masks_in_span(&inner.birdie_masks, &id, c, r) == old {
+                continue;
+            }
+            if let Some(a) = inner
+                .receivers
+                .get_mut(&id)
+                .and_then(|r| r.assignment.as_mut())
+            {
+                a.allocation_id = command_id();
+            }
+            if let Some(r) = inner.receivers.get_mut(&id) {
+                r.last_reconcile = Some(now);
+            }
+            out.extend(self.current_apply(&mut inner, &id));
+        }
+        out
     }
 
     fn current_apply(&self, inner: &mut FleetInner, receiver_id: &str) -> Option<Outbound> {
@@ -3060,6 +3148,7 @@ impl FleetState {
                     lat: r.caps.lat,
                     lon: r.caps.lon,
                     tuner_model: r.caps.tuner_model.clone(),
+                    ppm: r.caps.ppm,
                     antenna_desc: r.caps.antenna_desc.clone(),
                     antenna_band_gain_db: r
                         .caps
@@ -3074,6 +3163,11 @@ impl FleetState {
                     usable_bw_hz: r.caps.usable_bw_hz,
                     dc_notch_hz: r.caps.dc_notch_hz,
                     bias_t_allowed: r.caps.bias_t_allowed,
+                    bias_t_enabled: r.caps.bias_t_enabled,
+                    tuner_bw_hz: r.caps.tuner_bw_hz,
+                    rtl_agc_enabled: r.caps.rtl_agc_enabled,
+                    direct_sampling_mode: r.caps.direct_sampling_mode,
+                    supported_sample_rates_hz: r.caps.supported_sample_rates_hz.clone(),
                     is_virtual: r.caps.is_virtual,
                     connected: r.connected,
                     state,
@@ -4993,5 +5087,78 @@ mod tests {
         assert!(fleet.capture(&capture_id).is_none());
         fleet.cancel_capture(&capture_id);
         assert!(!fleet.read().captures.contains_key(&capture_id));
+    }
+
+    #[test]
+    fn birdie_masks_ride_allocations_and_redispatch_only_on_change() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let mut c = caps("noo1", &["2m"], 24_000_000, 1_700_000_000, 0);
+        c.bias_t_enabled = true;
+        c.tuner_bw_hz = 1_500_000;
+        c.rtl_agc_enabled = false;
+        c.direct_sampling_mode = 2;
+        c.supported_sample_rates_hz = vec![240_000, 1_024_000, 2_400_000];
+        fleet.connect_node(&snapshot(vec![c]), tx);
+        let allocs = |out: &[Outbound]| -> Vec<pb::AllocationSpec> {
+            payloads(out)
+                .into_iter()
+                .filter_map(|p| match p {
+                    pb::control_command::Payload::ApplyAllocation(a) => a.allocation.clone(),
+                    _ => None,
+                })
+                .collect()
+        };
+        let w = watch(
+            vec![chan("W7ARA", 146.94)],
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let plan = fleet.plan_watch(&w);
+        let first = allocs(&fleet.activate_watch(w, plan));
+        assert_eq!(first.len(), 1);
+        assert!(first[0].birdie_masks.is_empty());
+
+        let mask = |f: u64| pb::BirdieMask {
+            freq_hz: f,
+            half_bw_hz: 15_000,
+        };
+        let mut masks: HashMap<String, Vec<pb::BirdieMask>> = HashMap::new();
+        masks.insert("noo1".into(), vec![mask(440_000_000), mask(147_040_000)]);
+        masks.insert("other-rx".into(), vec![mask(146_960_000)]);
+        let re = allocs(&fleet.set_birdie_masks(masks.clone()));
+        assert_eq!(re.len(), 1, "in-span mask change re-dispatches");
+        assert_eq!(re[0].birdie_masks, vec![mask(147_040_000)]);
+        assert_ne!(re[0].allocation_id, first[0].allocation_id);
+        assert_eq!(re[0].center_freq_hz, first[0].center_freq_hz);
+
+        masks.get_mut("noo1").unwrap().push(mask(900_000_000));
+        assert!(
+            fleet.set_birdie_masks(masks).is_empty(),
+            "out-of-span masks never retune"
+        );
+        assert!(
+            allocs(&fleet.set_birdie_masks(HashMap::new()))[0]
+                .birdie_masks
+                .is_empty()
+        );
+
+        let (_, rx) = fleet.snapshot();
+        assert!(rx[0].bias_t_enabled);
+        assert_eq!(
+            (
+                rx[0].tuner_bw_hz,
+                rx[0].rtl_agc_enabled,
+                rx[0].direct_sampling_mode
+            ),
+            (1_500_000, false, 2)
+        );
+        assert_eq!(
+            rx[0].supported_sample_rates_hz,
+            vec![240_000, 1_024_000, 2_400_000]
+        );
+        let v = serde_json::to_value(&rx[0]).unwrap();
+        assert_eq!(v["bias_t_enabled"], true);
     }
 }

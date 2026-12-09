@@ -1,6 +1,7 @@
 pub mod asr;
 pub mod bootstrap;
 pub mod grpc;
+pub mod ham;
 pub mod http_api;
 pub mod ingest;
 pub mod mcp;

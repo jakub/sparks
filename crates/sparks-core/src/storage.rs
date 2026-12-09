@@ -733,7 +733,15 @@ impl AdsbTrackPoint {
 
 pub const DIRECTORY_MODES: &[&str] = &["am", "nfm", "wfm", "wfm_mpx", "raw_adsb", "raw_iq"];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+const DIRECTORY_CHANNEL_COLUMNS: &str = "id, profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by, \
+     verified_at, last_heard_snr_db, lat, lon, offset_hz, tone_mode, \
+     round(tx_ctcss_hz::numeric, 1)::float8 AS tx_ctcss_hz, round(rx_ctcss_hz::numeric, 1)::float8 AS rx_ctcss_hz, \
+     dcs_code, callsign, sponsor";
+
+/// Repeater fields are optional on upsert: an omitted field keeps the stored value. The tone
+/// group (`tone_mode`, `tx_ctcss_hz`, `rx_ctcss_hz`, `dcs_code`) is written as one unit whenever
+/// any of it is given.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DirectoryChannelInput {
     pub freq_hz: i64,
     #[serde(default = "default_channel_bw")]
@@ -747,6 +755,166 @@ pub struct DirectoryChannelInput {
     pub lat: Option<f64>,
     #[serde(default)]
     pub lon: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_hz: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_ctcss_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_ctcss_hz: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dcs_code: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callsign: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor: Option<String>,
+}
+
+impl DirectoryChannelInput {
+    pub fn validate(&self) -> Result<()> {
+        self.clone().normalize().map(|_| ())
+    }
+
+    /// Validates the channel and returns its canonical form: uppercase callsign, tones rounded
+    /// to 0.1 Hz, and `tone_mode` inferred when only tone values were given.
+    pub fn normalize(mut self) -> Result<Self> {
+        if !(100_000..=6_000_000_000).contains(&self.freq_hz) {
+            return Err(StorageError::Invalid(format!(
+                "channel freq_hz {} outside 100 kHz..6 GHz",
+                self.freq_hz
+            )));
+        }
+        if !(1..=10_000_000).contains(&self.bw_hz) {
+            return Err(StorageError::Invalid(format!(
+                "channel bw_hz {} outside 1 Hz..10 MHz",
+                self.bw_hz
+            )));
+        }
+        if !DIRECTORY_MODES.contains(&self.mode.as_str()) {
+            return Err(StorageError::Invalid(format!(
+                "channel mode '{}' not one of {DIRECTORY_MODES:?}",
+                self.mode
+            )));
+        }
+        if self.label.len() > 128 || self.source_uri.as_ref().is_some_and(|s| s.len() > 512) {
+            return Err(StorageError::Invalid(
+                "channel label/source_uri too long".into(),
+            ));
+        }
+        validate_lat_lon(self.lat, self.lon)?;
+        if let Some(off) = self.offset_hz
+            && (off.unsigned_abs() > 1_000_000_000
+                || self.freq_hz.checked_add(off).is_none_or(|tx| tx <= 0))
+        {
+            return Err(StorageError::Invalid(format!(
+                "offset_hz {off} must be within +/-1 GHz and keep the input frequency positive"
+            )));
+        }
+        for (name, tone) in [
+            ("tx_ctcss_hz", &mut self.tx_ctcss_hz),
+            ("rx_ctcss_hz", &mut self.rx_ctcss_hz),
+        ] {
+            if let Some(hz) = *tone {
+                if !crate::ham::valid_ctcss(hz) {
+                    return Err(StorageError::Invalid(format!(
+                        "{name} {hz} outside {}..{} Hz",
+                        crate::ham::CTCSS_MIN_HZ,
+                        crate::ham::CTCSS_MAX_HZ
+                    )));
+                }
+                *tone = Some(crate::ham::round_tone(hz));
+            }
+        }
+        if let Some(code) = self.dcs_code
+            && !crate::ham::valid_dcs(code)
+        {
+            return Err(StorageError::Invalid(format!(
+                "dcs_code {code} must be three octal digits (000..777, e.g. 23 for D023)"
+            )));
+        }
+        let (tx, rx, dcs) = (self.tx_ctcss_hz, self.rx_ctcss_hz, self.dcs_code);
+        let mode = match self
+            .tone_mode
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+        {
+            Some(m) => Some(m),
+            None if dcs.is_some() && tx.is_none() && rx.is_none() => Some("dcs".into()),
+            None if crate::ham::is_split_pl(tx, rx) => Some("cross".into()),
+            None if tx.is_some() && rx.is_some() => Some("tsql".into()),
+            None if tx.is_some() => Some("tone".into()),
+            None if rx.is_some() || dcs.is_some() => Some("cross".into()),
+            None => None,
+        };
+        if let Some(m) = mode.as_deref() {
+            let ok = match m {
+                "none" => tx.is_none() && rx.is_none() && dcs.is_none(),
+                "tone" => tx.is_some() && rx.is_none() && dcs.is_none(),
+                "tsql" => tx.or(rx).is_some() && dcs.is_none(),
+                "dcs" => dcs.is_some() && tx.is_none() && rx.is_none(),
+                "cross" => tx.is_some() || rx.is_some() || dcs.is_some(),
+                _ => {
+                    return Err(StorageError::Invalid(format!(
+                        "tone_mode '{m}' not one of {:?}",
+                        crate::ham::TONE_MODES
+                    )));
+                }
+            };
+            if !ok {
+                return Err(StorageError::Invalid(format!(
+                    "tone_mode '{m}' does not match the given tones (none: no tones; tone: tx_ctcss_hz; \
+                     tsql: tx/rx_ctcss_hz; dcs: dcs_code only; cross: any)"
+                )));
+            }
+            if m == "tsql" {
+                self.tx_ctcss_hz = tx.or(rx);
+                self.rx_ctcss_hz = rx.or(tx);
+            }
+        }
+        self.tone_mode = mode;
+        if let Some(cs) = self.callsign.as_deref().map(str::trim) {
+            self.callsign = Some(if cs.is_empty() {
+                String::new()
+            } else {
+                crate::ham::sanitize_callsign(cs).ok_or_else(|| {
+                    StorageError::Invalid(format!(
+                        "callsign '{}' is not an amateur or GMRS callsign",
+                        crate::ham::clean_text(cs, 16)
+                    ))
+                })?
+            });
+        }
+        if let Some(sp) = self.sponsor.as_deref() {
+            if sp.len() > 128 {
+                return Err(StorageError::Invalid("sponsor exceeds 128 bytes".into()));
+            }
+            self.sponsor = Some(crate::ham::clean_text(sp, 128));
+        }
+        Ok(self)
+    }
+}
+
+impl From<&DirectoryChannel> for DirectoryChannelInput {
+    fn from(c: &DirectoryChannel) -> Self {
+        Self {
+            freq_hz: c.freq_hz,
+            bw_hz: c.bw_hz,
+            mode: c.mode.clone(),
+            label: c.label.clone(),
+            source_uri: c.source_uri.clone(),
+            lat: c.lat,
+            lon: c.lon,
+            offset_hz: c.offset_hz,
+            tone_mode: Some(c.tone_mode.clone()),
+            tx_ctcss_hz: c.tx_ctcss_hz.map(|v| v as f32),
+            rx_ctcss_hz: c.rx_ctcss_hz.map(|v| v as f32),
+            dcs_code: c.dcs_code,
+            callsign: Some(c.callsign.clone()),
+            sponsor: Some(c.sponsor.clone()),
+        }
+    }
 }
 
 fn default_channel_bw() -> i32 {
@@ -789,30 +957,7 @@ impl DirectoryProfileInput {
         }
         let mut seen = std::collections::HashSet::new();
         for ch in &self.channels {
-            if !(100_000..=6_000_000_000).contains(&ch.freq_hz) {
-                return Err(StorageError::Invalid(format!(
-                    "channel freq_hz {} outside 100 kHz..6 GHz",
-                    ch.freq_hz
-                )));
-            }
-            if !(1..=10_000_000).contains(&ch.bw_hz) {
-                return Err(StorageError::Invalid(format!(
-                    "channel bw_hz {} outside 1 Hz..10 MHz",
-                    ch.bw_hz
-                )));
-            }
-            if !DIRECTORY_MODES.contains(&ch.mode.as_str()) {
-                return Err(StorageError::Invalid(format!(
-                    "channel mode '{}' not one of {DIRECTORY_MODES:?}",
-                    ch.mode
-                )));
-            }
-            if ch.label.len() > 128 || ch.source_uri.as_ref().is_some_and(|s| s.len() > 512) {
-                return Err(StorageError::Invalid(
-                    "channel label/source_uri too long".into(),
-                ));
-            }
-            validate_lat_lon(ch.lat, ch.lon)?;
+            ch.validate()?;
             if !seen.insert((ch.freq_hz, ch.mode.clone())) {
                 return Err(StorageError::Invalid(format!(
                     "duplicate channel {} Hz / {}",
@@ -863,6 +1008,14 @@ pub struct DirectoryChannel {
     pub lon: Option<f64>,
     #[sqlx(skip)]
     pub maidenhead: Option<String>,
+    pub offset_hz: Option<i64>,
+    pub tone_mode: String,
+    /// REAL in Postgres, read back rounded to 0.1 Hz so JSON shows `162.2`, not `162.1999969`.
+    pub tx_ctcss_hz: Option<f64>,
+    pub rx_ctcss_hz: Option<f64>,
+    pub dcs_code: Option<i16>,
+    pub callsign: String,
+    pub sponsor: String,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -1456,10 +1609,12 @@ impl Storage {
         unreachable!()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn heatmap(
         &self,
         band: Option<&str>,
         source: Option<&str>,
+        receiver_id: Option<&str>,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         freq_range: Option<(i64, i64)>,
@@ -1478,6 +1633,7 @@ impl Storage {
         TileFilter {
             band,
             source,
+            receiver_id,
             freq_min_hz: freq_range.map(|r| r.0),
             freq_max_hz: freq_range.map(|r| r.1),
             ..Default::default()
@@ -1827,11 +1983,10 @@ impl Storage {
         let channels: Vec<DirectoryChannel> = if names.is_empty() {
             Vec::new()
         } else {
-            sqlx::query_as(
-                "SELECT id, profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by, verified_at, \
-                 last_heard_snr_db, lat, lon FROM directory_channels WHERE profile_name = ANY($1) \
-                 ORDER BY profile_name, freq_hz",
-            )
+            sqlx::query_as(&format!(
+                "SELECT {DIRECTORY_CHANNEL_COLUMNS} FROM directory_channels \
+                     WHERE profile_name = ANY($1) ORDER BY profile_name, freq_hz"
+            ))
             .bind(&names)
             .fetch_all(&self.pool)
             .await?
@@ -1866,6 +2021,12 @@ impl Storage {
         updated_by: &str,
     ) -> Result<DirectoryProfile> {
         input.validate()?;
+        let channels = input
+            .channels
+            .iter()
+            .cloned()
+            .map(DirectoryChannelInput::normalize)
+            .collect::<Result<Vec<_>>>()?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO directory_profiles (name, site_tag, description, updated_by, updated_at) \
@@ -1878,8 +2039,8 @@ impl Storage {
         .bind(updated_by)
         .execute(&mut *tx)
         .await?;
-        let freqs: Vec<i64> = input.channels.iter().map(|c| c.freq_hz).collect();
-        let modes: Vec<String> = input.channels.iter().map(|c| c.mode.clone()).collect();
+        let freqs: Vec<i64> = channels.iter().map(|c| c.freq_hz).collect();
+        let modes: Vec<String> = channels.iter().map(|c| c.mode.clone()).collect();
         sqlx::query(
             "DELETE FROM directory_channels d WHERE d.profile_name = $1 AND NOT EXISTS ( \
              SELECT 1 FROM UNNEST($2::bigint[], $3::text[]) AS k(f, m) WHERE k.f = d.freq_hz AND k.m = d.mode)",
@@ -1889,15 +2050,24 @@ impl Storage {
         .bind(&modes)
         .execute(&mut *tx)
         .await?;
-        for ch in &input.channels {
+        for ch in &channels {
             sqlx::query(
                 "INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by, \
-                 lat, lon) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 lat, lon, offset_hz, tone_mode, tx_ctcss_hz, rx_ctcss_hz, dcs_code, callsign, sponsor) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, 'none'), $12, $13, $14, \
+                         COALESCE($15, ''), COALESCE($16, '')) \
                  ON CONFLICT (profile_name, freq_hz, mode) DO UPDATE SET \
                  bw_hz = EXCLUDED.bw_hz, label = EXCLUDED.label, source_uri = EXCLUDED.source_uri, \
                  updated_by = EXCLUDED.updated_by, \
                  lat = COALESCE(EXCLUDED.lat, directory_channels.lat), \
-                 lon = COALESCE(EXCLUDED.lon, directory_channels.lon)",
+                 lon = COALESCE(EXCLUDED.lon, directory_channels.lon), \
+                 offset_hz = COALESCE(EXCLUDED.offset_hz, directory_channels.offset_hz), \
+                 tone_mode = CASE WHEN $11::text IS NULL THEN directory_channels.tone_mode ELSE EXCLUDED.tone_mode END, \
+                 tx_ctcss_hz = CASE WHEN $11::text IS NULL THEN directory_channels.tx_ctcss_hz ELSE EXCLUDED.tx_ctcss_hz END, \
+                 rx_ctcss_hz = CASE WHEN $11::text IS NULL THEN directory_channels.rx_ctcss_hz ELSE EXCLUDED.rx_ctcss_hz END, \
+                 dcs_code = CASE WHEN $11::text IS NULL THEN directory_channels.dcs_code ELSE EXCLUDED.dcs_code END, \
+                 callsign = CASE WHEN $15::text IS NULL THEN directory_channels.callsign ELSE EXCLUDED.callsign END, \
+                 sponsor = CASE WHEN $16::text IS NULL THEN directory_channels.sponsor ELSE EXCLUDED.sponsor END",
             )
             .bind(&input.name)
             .bind(ch.freq_hz)
@@ -1908,6 +2078,13 @@ impl Storage {
             .bind(updated_by)
             .bind(ch.lat)
             .bind(ch.lon)
+            .bind(ch.offset_hz)
+            .bind(&ch.tone_mode)
+            .bind(ch.tx_ctcss_hz)
+            .bind(ch.rx_ctcss_hz)
+            .bind(ch.dcs_code)
+            .bind(&ch.callsign)
+            .bind(&ch.sponsor)
             .execute(&mut *tx)
             .await?;
         }
@@ -2319,9 +2496,10 @@ impl Storage {
         } else {
             Vec::new()
         };
+        let masks = self.birdie_bin_masks().await?;
         // Rank everything, drop out-of-range bins, then limit: a stronger carrier just outside
         // the requested range must never push the requested one out of the result.
-        let mut report = crate::spectrogram::compute_baseline_diff_report(
+        let mut report = crate::spectrogram::compute_baseline_diff_report_masked(
             &recent,
             &baseline,
             Some(total_baseline_usize),
@@ -2332,6 +2510,7 @@ impl Storage {
             q.min_baseline_tiles,
             q.require_mature,
             usize::MAX,
+            &masks,
         );
         report.anomalies.retain(|a| {
             q.freq_min_hz.is_none_or(|lo| a.freq_hz >= lo)
@@ -5676,9 +5855,593 @@ impl PartitionMaintainer {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Birdie masks, RFI spur scans, offline FCC ULS and station dossier lookups
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct BirdieMask {
+    pub id: i64,
+    pub receiver_id: String,
+    pub freq_hz: i64,
+    pub half_bw_hz: i32,
+    pub band: Option<String>,
+    pub reason: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+pub const DEFAULT_BIRDIE_HALF_BW_HZ: i32 = 15_000;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BirdieMaskInput {
+    pub receiver_id: String,
+    pub freq_hz: i64,
+    #[serde(default)]
+    pub half_bw_hz: Option<i32>,
+    #[serde(default)]
+    pub band: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub created_by: Option<String>,
+}
+
+impl BirdieMaskInput {
+    fn validate(&self) -> Result<()> {
+        let rx = self.receiver_id.trim();
+        if rx.is_empty() || rx.len() > 128 || rx.chars().any(char::is_control) {
+            return Err(StorageError::Invalid(
+                "receiver_id must be 1..128 printable characters".into(),
+            ));
+        }
+        if !(100_000..=6_000_000_000).contains(&self.freq_hz) {
+            return Err(StorageError::Invalid(format!(
+                "freq_hz {} outside 100 kHz..6 GHz",
+                self.freq_hz
+            )));
+        }
+        let half = self.half_bw_hz.unwrap_or(DEFAULT_BIRDIE_HALF_BW_HZ);
+        if !(500..=250_000).contains(&half) {
+            return Err(StorageError::Invalid(format!(
+                "half_bw_hz {half} outside 500..250000"
+            )));
+        }
+        if self.reason.len() > 512 {
+            return Err(StorageError::Invalid("reason exceeds 512 bytes".into()));
+        }
+        if self.created_by.as_deref().is_some_and(|c| c.len() > 64) {
+            return Err(StorageError::Invalid("created_by exceeds 64 bytes".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BirdieMaskKey {
+    Id(i64),
+    ReceiverFreq(String, i64),
+}
+
+#[derive(Debug, Clone)]
+pub struct RfiSpurQuery {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub band: Option<String>,
+    pub min_occ_pct: f32,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RfiSpurScan {
+    pub spurs: Vec<crate::spectrogram::RfiSpur>,
+    pub tiles_total: i64,
+    pub tiles_scanned: usize,
+}
+
+pub const RFI_SCAN_TILE_LIMIT: i64 = 5_000;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, FromRow)]
+pub struct FccLicense {
+    pub callsign: String,
+    pub frn: String,
+    pub entity_name: String,
+    pub city: String,
+    pub state: String,
+    pub zip: String,
+    pub operator_class: String,
+    pub license_status: String,
+    pub grant_date: Option<NaiveDate>,
+    pub expired_date: Option<NaiveDate>,
+    pub previous_callsign: String,
+    pub imported_at: DateTime<Utc>,
+}
+
+const FCC_COLUMNS: &str = "callsign, frn, entity_name, city, state, zip, operator_class, license_status, \
+     grant_date, expired_date, previous_callsign, imported_at";
+
+#[derive(Debug, Clone, Default)]
+pub struct FccSearch {
+    pub q: Option<String>,
+    pub state: Option<String>,
+    /// `None` searches every status.
+    pub status: Option<String>,
+    pub limit: i64,
+}
+
+impl FccSearch {
+    /// Trimmed `(q, uppercase state)`, or `None` when neither is given (a status probe).
+    /// Validates independently of whether the ULS table holds any rows.
+    pub fn validated(&self) -> Result<Option<(Option<String>, Option<String>)>> {
+        let text = self
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from);
+        let state = self
+            .state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        if let Some(st) = &state
+            && (st.len() != 2 || !st.bytes().all(|b| b.is_ascii_uppercase()))
+        {
+            return Err(StorageError::Invalid(
+                "state must be a 2-letter code".into(),
+            ));
+        }
+        if text.as_ref().is_some_and(|t| t.len() > 64) {
+            return Err(StorageError::Invalid("q exceeds 64 bytes".into()));
+        }
+        Ok((text.is_some() || state.is_some()).then_some((text, state)))
+    }
+}
+
+/// ULS status as stored (`Active|Expired|Cancelled|Terminated`); `all`/`any` means no filter.
+pub fn fcc_status_filter(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Some("Active".into()));
+    };
+    Ok(match v.to_ascii_lowercase().as_str() {
+        "all" | "any" => None,
+        "a" | "active" => Some("Active".into()),
+        "e" | "expired" => Some("Expired".into()),
+        "c" | "cancelled" | "canceled" => Some("Cancelled".into()),
+        "t" | "terminated" => Some("Terminated".into()),
+        _ => {
+            return Err(StorageError::Invalid(
+                "status must be Active, Expired, Cancelled, Terminated or all".into(),
+            ));
+        }
+    })
+}
+
+/// Upper bound for a text_pattern_ops range scan over prefix `p` (ASCII alphanumerics only).
+fn prefix_upper_bound(p: &str) -> String {
+    let mut bytes = p.as_bytes().to_vec();
+    if let Some(last) = bytes.last_mut() {
+        *last += 1;
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| format!("{p}\u{7f}"))
+}
+
+impl Storage {
+    pub async fn list_birdie_masks(&self, receiver_id: Option<&str>) -> Result<Vec<BirdieMask>> {
+        Ok(sqlx::query_as(
+            "SELECT id, receiver_id, freq_hz, half_bw_hz, band, reason, created_by, created_at \
+             FROM birdie_masks WHERE ($1::text IS NULL OR receiver_id = $1) \
+             ORDER BY receiver_id, freq_hz",
+        )
+        .bind(receiver_id.map(str::trim).filter(|s| !s.is_empty()))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn birdie_bin_masks(&self) -> Result<Vec<crate::spectrogram::BinMask>> {
+        Ok(self
+            .list_birdie_masks(None)
+            .await?
+            .into_iter()
+            .map(|m| crate::spectrogram::BinMask {
+                receiver_id: m.receiver_id,
+                freq_hz: m.freq_hz,
+                half_bw_hz: i64::from(m.half_bw_hz),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_birdie_mask(&self, input: &BirdieMaskInput) -> Result<BirdieMask> {
+        input.validate()?;
+        let band = input
+            .band
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                crate::scheduler::canonicalize_band(b)
+                    .map(String::from)
+                    .ok_or_else(|| StorageError::Invalid(format!("unknown band '{b}'")))
+            })
+            .transpose()?
+            .or_else(|| {
+                crate::scheduler::band_for_freq(input.freq_hz as u64).map(|b| b.tag.to_string())
+            });
+        Ok(sqlx::query_as(
+            "INSERT INTO birdie_masks (receiver_id, freq_hz, half_bw_hz, band, reason, created_by) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (receiver_id, freq_hz) DO UPDATE SET half_bw_hz = EXCLUDED.half_bw_hz, \
+             band = EXCLUDED.band, reason = EXCLUDED.reason, created_by = EXCLUDED.created_by \
+             RETURNING id, receiver_id, freq_hz, half_bw_hz, band, reason, created_by, created_at",
+        )
+        .bind(input.receiver_id.trim())
+        .bind(input.freq_hz)
+        .bind(input.half_bw_hz.unwrap_or(DEFAULT_BIRDIE_HALF_BW_HZ))
+        .bind(band)
+        .bind(crate::ham::clean_text(&input.reason, 512))
+        .bind(input.created_by.as_deref().unwrap_or("operator"))
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn delete_birdie_mask(&self, key: &BirdieMaskKey) -> Result<Option<BirdieMask>> {
+        let returning =
+            "RETURNING id, receiver_id, freq_hz, half_bw_hz, band, reason, created_by, created_at";
+        Ok(match key {
+            BirdieMaskKey::Id(id) => {
+                sqlx::query_as(&format!(
+                    "DELETE FROM birdie_masks WHERE id = $1 {returning}"
+                ))
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            BirdieMaskKey::ReceiverFreq(rx, freq) => {
+                sqlx::query_as(&format!(
+                    "DELETE FROM birdie_masks WHERE receiver_id = $1 AND freq_hz = $2 {returning}"
+                ))
+                .bind(rx.trim())
+                .bind(freq)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        })
+    }
+
+    /// Persistent narrowband carriers over a (hash-sampled) window of PSD tiles, excluding
+    /// directory-listed channels and flagging spans already covered by a birdie mask.
+    pub async fn detect_rfi_spurs(&self, q: &RfiSpurQuery) -> Result<RfiSpurScan> {
+        if q.from >= q.to {
+            return Err(StorageError::Invalid("from must be before to".into()));
+        }
+        let filter = TileFilter {
+            band: q.band.as_deref(),
+            source: q.source.as_deref(),
+            receiver_id: q.receiver_id.as_deref(),
+            ..Default::default()
+        };
+        let (total, _, _) = self.baseline_window_stats(&filter, q.from, q.to).await?;
+        let tiles = if total > 0 {
+            self.baseline_sample(&filter, q.from, q.to, total, RFI_SCAN_TILE_LIMIT)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let listed: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT c.freq_hz, p.site_tag FROM directory_channels c \
+             JOIN directory_profiles p ON p.name = c.profile_name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let listed: Vec<crate::spectrogram::ListedChannel> = listed
+            .into_iter()
+            .map(|(freq_hz, site_tag)| crate::spectrogram::ListedChannel { freq_hz, site_tag })
+            .collect();
+        let masks = self.birdie_bin_masks().await?;
+        let spurs = crate::spectrogram::detect_rfi_spurs(
+            &tiles,
+            &listed,
+            &masks,
+            crate::spectrogram::SpurParams {
+                min_occ_pct: q.min_occ_pct,
+                limit: q.limit.clamp(1, 500),
+                ..Default::default()
+            },
+        );
+        Ok(RfiSpurScan {
+            spurs,
+            tiles_total: total,
+            tiles_scanned: tiles.len(),
+        })
+    }
+
+    /// Inserts or refreshes ULS rows (callsigns stored uppercase). Returns rows written.
+    pub async fn fcc_upsert(&self, rows: &[FccLicense]) -> Result<u64> {
+        let mut written = 0;
+        let mut tx = self.pool.begin().await?;
+        for r in rows {
+            let Some(cs) = crate::ham::sanitize_callsign(&r.callsign) else {
+                continue;
+            };
+            written += sqlx::query(
+                "INSERT INTO fcc_licenses (callsign, frn, entity_name, city, state, zip, operator_class, \
+                 license_status, grant_date, expired_date, previous_callsign, imported_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                 ON CONFLICT (callsign) DO UPDATE SET frn = EXCLUDED.frn, entity_name = EXCLUDED.entity_name, \
+                 city = EXCLUDED.city, state = EXCLUDED.state, zip = EXCLUDED.zip, \
+                 operator_class = EXCLUDED.operator_class, license_status = EXCLUDED.license_status, \
+                 grant_date = EXCLUDED.grant_date, expired_date = EXCLUDED.expired_date, \
+                 previous_callsign = EXCLUDED.previous_callsign, imported_at = EXCLUDED.imported_at",
+            )
+            .bind(cs)
+            .bind(&r.frn)
+            .bind(&r.entity_name)
+            .bind(&r.city)
+            .bind(r.state.to_ascii_uppercase())
+            .bind(&r.zip)
+            .bind(&r.operator_class)
+            .bind(&r.license_status)
+            .bind(r.grant_date)
+            .bind(r.expired_date)
+            .bind(r.previous_callsign.to_ascii_uppercase())
+            .bind(r.imported_at)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    pub async fn fcc_total(&self) -> Result<i64> {
+        let (n,): (i64,) = sqlx::query_as("SELECT count(*)::bigint FROM fcc_licenses")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n)
+    }
+
+    pub async fn fcc_get(&self, callsign: &str) -> Result<Option<FccLicense>> {
+        let Some(cs) = crate::ham::sanitize_callsign(callsign) else {
+            return Ok(None);
+        };
+        Ok(sqlx::query_as(&format!(
+            "SELECT {FCC_COLUMNS} FROM fcc_licenses WHERE callsign = $1"
+        ))
+        .bind(cs)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn fcc_get_many(&self, callsigns: &[String]) -> Result<Vec<FccLicense>> {
+        let wanted: Vec<String> = callsigns
+            .iter()
+            .filter_map(|c| crate::ham::sanitize_callsign(c))
+            .collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_as(&format!(
+            "SELECT {FCC_COLUMNS} FROM fcc_licenses WHERE callsign = ANY($1) ORDER BY callsign"
+        ))
+        .bind(&wanted)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Callsign-prefix matches ride `fcc_licenses_prefix_idx` (a `~>=~`/`~<~` range, so even a
+    /// generic prepared plan uses it); a query with spaces, or of 3+ characters without digits,
+    /// also matches licensee name and city. Exact callsign first.
+    pub async fn fcc_search(&self, q: &FccSearch) -> Result<Vec<FccLicense>> {
+        let limit = q.limit.clamp(1, 100);
+        let Some((text, state)) = q.validated()? else {
+            return Err(StorageError::Invalid(
+                "give q (callsign, name or city) or state".into(),
+            ));
+        };
+        let text = text.as_deref();
+        let push_scope = |qb: &mut QueryBuilder<'_, Postgres>| {
+            if let Some(st) = &state {
+                qb.push(" AND state = ").push_bind(st.clone());
+            }
+            if let Some(status) = &q.status {
+                qb.push(" AND license_status = ").push_bind(status.clone());
+            }
+        };
+        let mut out: Vec<FccLicense> = Vec::new();
+        let Some(text) = text else {
+            let mut qb: QueryBuilder<Postgres> =
+                QueryBuilder::new(format!("SELECT {FCC_COLUMNS} FROM fcc_licenses WHERE TRUE"));
+            push_scope(&mut qb);
+            qb.push(" ORDER BY callsign LIMIT ").push_bind(limit);
+            return Ok(qb.build_query_as().fetch_all(&self.pool).await?);
+        };
+        let upper = text.to_ascii_uppercase();
+        let callsign_like = upper.len() <= 10 && upper.bytes().all(|b| b.is_ascii_alphanumeric());
+        if callsign_like {
+            let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+                "SELECT {FCC_COLUMNS} FROM fcc_licenses WHERE callsign ~>=~ "
+            ));
+            qb.push_bind(upper.clone())
+                .push(" AND callsign ~<~ ")
+                .push_bind(prefix_upper_bound(&upper));
+            push_scope(&mut qb);
+            qb.push(" ORDER BY (callsign = ")
+                .push_bind(upper.clone())
+                .push(") DESC, length(callsign), callsign LIMIT ")
+                .push_bind(limit);
+            out = qb.build_query_as().fetch_all(&self.pool).await?;
+        }
+        let name_like =
+            text.contains(' ') || (text.len() >= 3 && !text.bytes().any(|b| b.is_ascii_digit()));
+        if name_like && (out.len() as i64) < limit {
+            let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+                "SELECT {FCC_COLUMNS} FROM fcc_licenses WHERE (entity_name ILIKE "
+            ));
+            let pat = like_pattern(text);
+            qb.push_bind(pat.clone())
+                .push(" OR city ILIKE ")
+                .push_bind(pat)
+                .push(")");
+            push_scope(&mut qb);
+            qb.push(" ORDER BY callsign LIMIT ").push_bind(limit);
+            let more: Vec<FccLicense> = qb.build_query_as().fetch_all(&self.pool).await?;
+            for r in more {
+                if !out.iter().any(|o| o.callsign == r.callsign) {
+                    out.push(r);
+                }
+            }
+            out.truncate(limit as usize);
+        }
+        Ok(out)
+    }
+
+    /// Directory channels whose callsign matches, or within `tol_hz` of `freq_hz`.
+    pub async fn directory_channels_matching(
+        &self,
+        callsign: Option<&str>,
+        freq_hz: Option<i64>,
+        tol_hz: i64,
+    ) -> Result<Vec<DirectoryChannel>> {
+        let cs = callsign.and_then(crate::ham::sanitize_callsign);
+        if cs.is_none() && freq_hz.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut rows: Vec<DirectoryChannel> = sqlx::query_as(&format!(
+            "SELECT {DIRECTORY_CHANNEL_COLUMNS} FROM directory_channels \
+             WHERE ($1::text IS NOT NULL AND callsign <> '' AND upper(callsign) = $1) \
+                OR ($2::bigint IS NOT NULL AND abs(freq_hz - $2) <= $3) \
+             ORDER BY profile_name, freq_hz LIMIT 200"
+        ))
+        .bind(cs)
+        .bind(freq_hz)
+        .bind(tol_hz.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        for ch in &mut rows {
+            ch.maidenhead = ch
+                .lat
+                .zip(ch.lon)
+                .and_then(|(lat, lon)| lat_lon_to_maidenhead(lat, lon));
+        }
+        Ok(rows)
+    }
+
+    /// Callsigns to bias amateur/GMRS ASR toward: directory callsigns in `[lo, hi]` for the site
+    /// (verified channels first, then nearest to `near_hz`), plus callsign tokens found in channel
+    /// labels. Only syntactically valid callsigns survive.
+    pub async fn directory_prompt_callsigns(
+        &self,
+        lo_hz: i64,
+        hi_hz: i64,
+        near_hz: Option<i64>,
+        site_tag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.callsign, c.label FROM directory_channels c \
+             JOIN directory_profiles p ON p.name = c.profile_name \
+             WHERE c.freq_hz BETWEEN $1 AND $2 \
+               AND ($4::text IS NULL OR p.site_tag IS NULL OR lower(p.site_tag) = lower($4)) \
+             ORDER BY (c.verified_at IS NULL), abs(c.freq_hz - COALESCE($3, c.freq_hz)), c.freq_hz \
+             LIMIT 128",
+        )
+        .bind(lo_hz)
+        .bind(hi_hz)
+        .bind(near_hz)
+        .bind(site_tag.map(str::trim).filter(|s| !s.is_empty()))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<String> = Vec::new();
+        for (callsign, label) in rows {
+            let found = crate::ham::sanitize_callsign(&callsign)
+                .into_iter()
+                .chain(crate::ham::extract_callsigns(&label));
+            for cs in found {
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+                if !out.contains(&cs) {
+                    out.push(cs);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Most recently active sightings centred within `[lo_hz, hi_hz]`.
+    pub async fn sightings_near_freq(
+        &self,
+        lo_hz: i64,
+        hi_hz: i64,
+        source: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<SightingRow>> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {} FROM sightings WHERE freq_hz BETWEEN ",
+            sighting_select("")
+        ));
+        qb.push_bind(lo_hz).push(" AND ").push_bind(hi_hz);
+        push_source_filter(&mut qb, "source", source)?;
+        qb.push(" ORDER BY last_seen_at DESC, id DESC LIMIT ")
+            .push_bind(limit.clamp(1, 200));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fcc_search_validation_is_independent_of_table_contents() {
+        let search = |q: Option<&str>, state: Option<&str>| FccSearch {
+            q: q.map(String::from),
+            state: state.map(String::from),
+            status: None,
+            limit: 25,
+        };
+        assert!(search(None, None).validated().unwrap().is_none());
+        assert!(search(Some("  "), Some(" ")).validated().unwrap().is_none());
+        assert_eq!(
+            search(Some(" w7 "), Some("az")).validated().unwrap(),
+            Some((Some("w7".into()), Some("AZ".into())))
+        );
+        for (q, st) in [
+            (None, Some("ZZZ")),
+            (None, Some("A1")),
+            (Some("x".repeat(65)), None),
+        ] {
+            assert!(
+                search(q.as_deref(), st).validated().is_err(),
+                "{q:?} {st:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn directory_channel_normalize_infers_split_pl_and_rejects_offset_overflow() {
+        let ch = |tx: Option<f32>, rx: Option<f32>, off: Option<i64>| DirectoryChannelInput {
+            freq_hz: 146_940_000,
+            bw_hz: 25_000,
+            mode: "nfm".into(),
+            offset_hz: off,
+            tx_ctcss_hz: tx,
+            rx_ctcss_hz: rx,
+            ..Default::default()
+        };
+        let mode = |tx, rx| ch(tx, rx, None).normalize().unwrap().tone_mode;
+        assert_eq!(mode(Some(162.2), Some(100.0)).as_deref(), Some("cross"));
+        assert_eq!(mode(Some(100.0), Some(100.0)).as_deref(), Some("tsql"));
+        assert_eq!(mode(Some(100.0), Some(100.04)).as_deref(), Some("tsql"));
+        assert_eq!(mode(Some(100.0), None).as_deref(), Some("tone"));
+        for off in [i64::MIN, i64::MAX, 1_000_000_001, -146_940_000] {
+            assert!(ch(None, None, Some(off)).normalize().is_err(), "{off}");
+        }
+        assert!(ch(None, None, Some(-600_000)).normalize().is_ok());
+        assert!(ch(None, None, Some(1_000_000_000)).normalize().is_ok());
+    }
 
     #[test]
     fn blob_keys_are_deterministic_and_reject_traversal() {
@@ -6009,6 +6772,7 @@ mod tests {
                 source_uri: None,
                 lat: None,
                 lon: None,
+                ..Default::default()
             }],
         };
         assert!(input.validate().is_ok());

@@ -20,10 +20,11 @@ use crate::scheduler::{
 use crate::spectrogram;
 use crate::state::{AppState, record_to_watch, watch_to_record};
 use crate::storage::{
-    AircraftQuery, ChannelActivityQuery, CoverageQuery, CoverageSpan, DirectoryProfileInput,
-    EmitterRef, EmitterRemoval, EmitterUpdate, JudgmentInput, JudgmentView, ReceiverCoverage,
-    SightingQuery, SourceClass, SourceCount, StorageError, TakeAggregate, TakeQuery, TriggerRecord,
-    TriggerUpdate,
+    AircraftQuery, BirdieMaskInput, BirdieMaskKey, ChannelActivityQuery, CoverageQuery,
+    CoverageSpan, DirectoryChannelInput, DirectoryProfileInput, EmitterRef, EmitterRemoval,
+    EmitterUpdate, FccLicense, FccSearch, JudgmentInput, JudgmentView, ReceiverCoverage,
+    RfiSpurQuery, SightingQuery, SourceClass, SourceCount, StorageError, TakeAggregate, TakeQuery,
+    TriggerRecord, TriggerUpdate, fcc_status_filter,
 };
 use crate::views::{
     ObservationView, SightingTrackPoint, SightingView, UNTRUSTED_NOTICE, dashboard_url,
@@ -77,7 +78,7 @@ const TRIGGER_KINDS: &[&str] = &[
 ];
 const ACTIVITY_MODES: &[&str] = &["channel_activity", "baseline_diff", "occupancy"];
 
-pub const TOOL_NAMES: [&str; 19] = [
+pub const TOOL_NAMES: [&str; 22] = [
     "list_receivers",
     "manage_directory",
     "create_watch",
@@ -97,6 +98,9 @@ pub const TOOL_NAMES: [&str; 19] = [
     "manage_trigger",
     "manage_emitter",
     "receiver_coverage",
+    "detect_rfi_spurs",
+    "manage_birdies",
+    "lookup_fcc_callsign",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,49 +346,70 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "manage_directory",
             "Manage RF directory",
-            "Agentic RF directory CRUD over named frequency profiles (e.g. airband:kphx, ham:phx-2m). action=search|get|upsert|delete. \
-             upsert replaces the channel list but keeps verified_at stamps for unchanged channels. verified_at is stamped by SPARKS \
-             when live RF is heard, never by agents. Channels may carry the transmitter site as lat/lon (WGS84, both or neither; \
-             omitted coordinates keep the stored ones); reads add the 6-char maidenhead locator. Prefer search_directory for \
-             read-only lookups.",
+            "Agentic RF directory CRUD over named frequency profiles (e.g. airband:kphx, ham:phx_2m). \
+             action=search|get|upsert|delete|import_chirp|import_repeaterbook. upsert replaces the channel list but keeps \
+             verified_at stamps for unchanged channels. verified_at is stamped by SPARKS when live RF is heard, never by agents. \
+             Channels may carry the transmitter site as lat/lon (WGS84, both or neither) and repeater metadata: offset_hz \
+             (input minus output, e.g. -600000), tone_mode none|tone|tsql|dcs|cross, tx_ctcss_hz/rx_ctcss_hz (60..260 Hz), \
+             dcs_code (octal digits, 23 = D023), callsign and sponsor. Omitted coordinates/repeater fields keep the stored ones. \
+             import_chirp parses CHIRP CSV (csv_text) and import_repeaterbook parses RepeaterBook JSON (records or json_text) \
+             or CSV (csv_text) into profile_name, merging by (freq_hz, mode) unless replace=true; malformed rows are reported \
+             per row in rejected (strict=true writes nothing if any row fails). Prefer search_directory for read-only lookups.",
             write(true, true, false),
-            json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": { "type": "string", "enum": ["search", "get", "upsert", "delete"] },
-                    "name": { "type": "string", "description": "profile name for get/delete" },
-                    "query": { "type": "string", "description": "search text over names, descriptions and channel labels" },
-                    "site_tag": { "type": "string" },
-                    "freq_hz": { "type": "integer", "description": "search: profiles with a channel near this frequency" },
-                    "updated_by": { "type": "string", "description": "agent/operator identity for provenance" },
-                    "profile": {
-                        "type": "object",
-                        "required": ["name"],
-                        "properties": {
-                            "name": { "type": "string", "pattern": "^[a-z0-9:_.-]{1,64}$" },
-                            "site_tag": { "type": "string" },
-                            "description": { "type": "string" },
-                            "channels": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "required": ["freq_hz", "mode"],
-                                    "properties": {
-                                        "freq_hz": { "type": "integer" },
-                                        "bw_hz": { "type": "integer", "default": 25000 },
-                                        "mode": { "type": "string", "enum": DEMOD_MODES },
-                                        "label": { "type": "string" },
-                                        "source_uri": { "type": "string", "description": "where the agent found this frequency" },
-                                        "lat": { "type": "number", "minimum": -90, "maximum": 90, "description": "fixed transmitter latitude (WGS84); give with lon, or omit both for mobile/simplex/wide-area channels" },
-                                        "lon": { "type": "number", "minimum": -180, "maximum": 180, "description": "fixed transmitter longitude (WGS84); give with lat" }
+            {
+                let channel_props = json!({
+                    "freq_hz": { "type": "integer" },
+                    "bw_hz": { "type": "integer", "default": 25000 },
+                    "mode": { "type": "string", "enum": DEMOD_MODES },
+                    "label": { "type": "string" },
+                    "source_uri": { "type": "string", "description": "where the agent found this frequency" },
+                    "lat": { "type": "number", "minimum": -90, "maximum": 90, "description": "fixed transmitter latitude (WGS84); give with lon, or omit both for mobile/simplex/wide-area channels" },
+                    "lon": { "type": "number", "minimum": -180, "maximum": 180, "description": "fixed transmitter longitude (WGS84); give with lat" },
+                    "offset_hz": { "type": "integer", "description": "repeater input minus output in Hz (-600000 for a standard 2 m minus split; 0 = simplex)" },
+                    "tone_mode": { "type": "string", "enum": crate::ham::TONE_MODES },
+                    "tx_ctcss_hz": { "type": "number", "minimum": 60, "maximum": 260, "description": "CTCSS tone the radio transmits (repeater access tone)" },
+                    "rx_ctcss_hz": { "type": "number", "minimum": 60, "maximum": 260, "description": "CTCSS tone the repeater transmits (tone squelch)" },
+                    "dcs_code": { "type": "integer", "minimum": 0, "maximum": 777, "description": "DCS code as its octal digits (23 = D023)" },
+                    "callsign": { "type": "string", "description": "repeater/trustee callsign (amateur or GMRS syntax)" },
+                    "sponsor": { "type": "string" }
+                });
+                json!({
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["search", "get", "upsert", "delete", "import_chirp", "import_repeaterbook"] },
+                        "name": { "type": "string", "description": "profile name for get/delete" },
+                        "query": { "type": "string", "description": "search text over names, descriptions and channel labels" },
+                        "site_tag": { "type": "string", "description": "search filter; for imports, the profile site_tag" },
+                        "freq_hz": { "type": "integer", "description": "search: profiles with a channel near this frequency" },
+                        "updated_by": { "type": "string", "description": "agent/operator identity for provenance" },
+                        "profile_name": { "type": "string", "pattern": "^[a-z0-9:_.-]{1,64}$", "description": "import target profile (created if missing)" },
+                        "profile_description": { "type": "string", "description": "import: description for a newly created profile" },
+                        "csv_text": { "type": "string", "description": "import_chirp: CHIRP CSV; import_repeaterbook: RepeaterBook CSV export (max 1 MiB)" },
+                        "json_text": { "type": "string", "description": "import_repeaterbook: RepeaterBook API JSON text (array or {results: [...]})" },
+                        "records": { "type": "array", "items": { "type": "object" }, "description": "import_repeaterbook: RepeaterBook records (Frequency, Input Freq, PL, TSQ, Callsign, Lat, Long, Nearest City, Landmark, Sponsor, FM Analog, ...)" },
+                        "replace": { "type": "boolean", "default": false, "description": "import: replace the profile's channels instead of merging" },
+                        "strict": { "type": "boolean", "default": false, "description": "import: refuse the whole import when any row is rejected" },
+                        "profile": {
+                            "type": "object",
+                            "required": ["name"],
+                            "properties": {
+                                "name": { "type": "string", "pattern": "^[a-z0-9:_.-]{1,64}$" },
+                                "site_tag": { "type": "string" },
+                                "description": { "type": "string" },
+                                "channels": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["freq_hz", "mode"],
+                                        "properties": channel_props
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }),
+                })
+            },
         ),
         tool(
             "create_watch",
@@ -680,12 +705,15 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "search_directory",
             "Search RF directory",
-            "Read-only directory lookup by text, frequency (freq_hz +/- freq_tol_hz), case-insensitive site_tag and verified state. \
-             Channels carry lat, lon and the derived 6-char maidenhead locator when the transmitter site is known (null otherwise). \
-             heard_not_listed=true lists active channels in stored spectrum that no directory channel covers.",
+            "Read-only directory lookup by text, frequency (freq_hz +/- freq_tol_hz), callsign, case-insensitive site_tag and \
+             verified state. Channels carry lat, lon and the derived 6-char maidenhead locator when the transmitter site is known \
+             (null otherwise) plus repeater metadata (offset_hz, tone_mode, tx/rx_ctcss_hz, dcs_code, callsign, sponsor); \
+             fcc_licenses maps each channel callsign found in the offline FCC ULS to its license summary. heard_not_listed=true \
+             lists active channels in stored spectrum that no directory channel covers.",
             READ,
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
+                "callsign": { "type": "string", "description": "only channels with this repeater callsign" },
                 "freq_hz": { "type": "integer" },
                 "freq_tol_hz": { "type": "integer", "default": 5000 },
                 "site_tag": { "type": "string" },
@@ -701,10 +729,12 @@ pub fn tool_definitions() -> Vec<Value> {
             "search_identity",
             "Search identity",
             "Emitters and their identity-judgment history, by text, kind, site_tag, emitter_id, observation_id or sighting_id \
-             (judgments on any member observation).",
+             (judgments on any member observation). A callsign (or a query that is one) adds its offline FCC ULS license and \
+             the directory channels carrying it; FCC data is operator-imported reference data, not RF.",
             READ,
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
+                "callsign": { "type": "string", "description": "amateur/GMRS callsign to enrich from the offline FCC ULS and directory" },
                 "kind": { "type": "string" },
                 "site_tag": { "type": "string" },
                 "emitter_id": { "type": "string", "format": "uuid" },
@@ -775,6 +805,60 @@ pub fn tool_definitions() -> Vec<Value> {
                 "to": time.clone(),
                 "since_minutes": { "type": "integer", "default": 360, "maximum": 20160 },
                 "max_gaps": { "type": "integer", "default": 25, "minimum": 1, "maximum": 200, "description": "gap rows per receiver, most recent first" }
+            } }),
+        ),
+        tool(
+            "detect_rfi_spurs",
+            "Detect RFI spurs",
+            "Read-only persistent-carrier hunt over stored PSD tiles (default last 6 h, max 7 d, source physical): per receiver \
+             and band, bins seen in >= 10 tiles with mean occupancy >= min_occ_pct (default 80) are clustered; narrowband \
+             clusters (<= 50 kHz) more than 15 kHz from every directory channel are returned as likely local spurs/birdies with \
+             SNR against the receiver's band noise floor and already_masked when a birdie mask covers them. Confirm a spur \
+             (e.g. render_spectrogram) before masking it with manage_birdies.",
+            READ,
+            json!({ "type": "object", "properties": {
+                "from": time.clone(),
+                "to": time.clone(),
+                "since_minutes": { "type": "integer", "default": 360, "maximum": 10080 },
+                "source": source_schema(),
+                "receiver_id": { "type": "string" },
+                "band": band_schema(),
+                "min_occ_pct": { "type": "number", "default": 80, "minimum": 1, "maximum": 100 },
+                "limit": { "type": "integer", "default": 50, "maximum": 200 }
+            } }),
+        ),
+        tool(
+            "manage_birdies",
+            "Manage birdie masks",
+            "action=list|upsert|delete for per-receiver birdie masks (freq_hz +/- half_bw_hz, default 15 kHz). Masked spans are \
+             excluded from baseline_diff anomalies and pushed to connected receivers in AllocationSpec.birdie_masks, so dynamic \
+             energy taps stop opening on the spur (explicit pinned channels are never blocked). upsert/delete re-dispatch \
+             affected allocations immediately and report dispatched_receivers. delete takes id or receiver_id + freq_hz.",
+            write(true, true, true),
+            json!({ "type": "object", "required": ["action"], "properties": {
+                "action": { "type": "string", "enum": ["list", "upsert", "delete"] },
+                "id": { "type": "integer", "description": "mask id for delete" },
+                "receiver_id": { "type": "string" },
+                "freq_hz": { "type": "integer" },
+                "half_bw_hz": { "type": "integer", "default": 15000, "minimum": 500, "maximum": 250000 },
+                "band": band_schema(),
+                "reason": { "type": "string", "description": "why this is a local spur (evidence, e.g. detect_rfi_spurs occupancy)" },
+                "updated_by": { "type": "string", "description": "agent/operator identity for provenance" }
+            } }),
+        ),
+        tool(
+            "lookup_fcc_callsign",
+            "Lookup FCC callsign",
+            "Read-only offline FCC ULS amateur license lookup (no network). callsign = exact license; otherwise q matches a \
+             callsign prefix, and (with spaces, or 3+ characters without digits) licensee name or city, filtered by state and \
+             status (default Active, or all). available=false means the ULS import (scripts/fetch-fcc-uls.sh) has not run.",
+            READ,
+            json!({ "type": "object", "properties": {
+                "callsign": { "type": "string" },
+                "q": { "type": "string" },
+                "state": { "type": "string", "description": "2-letter US state" },
+                "status": { "type": "string", "enum": ["Active", "Expired", "Cancelled", "Terminated", "all"], "default": "Active" },
+                "limit": { "type": "integer", "default": 25, "maximum": 100 }
             } }),
         ),
     ];
@@ -1674,6 +1758,9 @@ async fn call_tool(state: &AppState, params: &Value) -> Result<Value, RpcError> 
             "manage_trigger" => manage_trigger(state, args).await,
             "manage_emitter" => manage_emitter(state, args).await,
             "receiver_coverage" => receiver_coverage(state, args).await,
+            "detect_rfi_spurs" => detect_rfi_spurs(state, args).await,
+            "manage_birdies" => manage_birdies(state, args).await,
+            "lookup_fcc_callsign" => lookup_fcc_callsign(state, args).await,
             other => {
                 state
                     .record_mcp_audit(other, &summary, false, "unknown_tool")
@@ -2158,8 +2245,26 @@ async fn list_watches(state: &AppState, args: &Value) -> ToolResult {
 }
 
 async fn manage_directory(state: &AppState, args: &Value) -> ToolResult {
-    let action = arg_enum(args, "action", &["search", "get", "upsert", "delete"])?
-        .ok_or_else(|| missing("action"))?;
+    let action = arg_enum(
+        args,
+        "action",
+        &[
+            "search",
+            "get",
+            "upsert",
+            "delete",
+            "import_chirp",
+            "import_repeaterbook",
+        ],
+    )?
+    .ok_or_else(|| missing("action"))?;
+    let updated_by = || -> Result<&str, ToolError> {
+        let by = arg_str(args, "updated_by")?.unwrap_or("mcp-agent");
+        if by.len() > 64 {
+            return Err(invalid("updated_by must be <= 64 bytes").with("field", "updated_by"));
+        }
+        Ok(by)
+    };
     match action {
         "search" => {
             let profiles = state
@@ -2188,12 +2293,14 @@ async fn manage_directory(state: &AppState, args: &Value) -> ToolResult {
             let input: DirectoryProfileInput =
                 serde_json::from_value(args.get("profile").cloned().unwrap_or(Value::Null))
                     .map_err(|e| invalid(format!("profile: {e}")).with("field", "profile"))?;
-            let by = arg_str(args, "updated_by")?.unwrap_or("mcp-agent");
-            if by.len() > 64 {
-                return Err(invalid("updated_by must be <= 64 bytes").with("field", "updated_by"));
-            }
-            let profile = state.storage.directory_upsert(&input, by).await?;
+            let profile = state
+                .storage
+                .directory_upsert(&input, updated_by()?)
+                .await?;
             Ok(ToolOutput::json(json!({ "profile": profile })))
+        }
+        "import_chirp" | "import_repeaterbook" => {
+            directory_import(state, args, action, updated_by()?).await
         }
         _ => {
             let name = arg_str(args, "name")?.ok_or_else(|| missing("name"))?;
@@ -2203,6 +2310,93 @@ async fn manage_directory(state: &AppState, args: &Value) -> ToolResult {
             ))
         }
     }
+}
+
+async fn directory_import(state: &AppState, args: &Value, action: &str, by: &str) -> ToolResult {
+    let profile_name = arg_str(args, "profile_name")?
+        .or(arg_str(args, "name")?)
+        .ok_or_else(|| missing("profile_name"))?;
+    let parsed = if action == "import_chirp" {
+        let csv = arg_str(args, "csv_text")?.ok_or_else(|| missing("csv_text"))?;
+        crate::ham::import_chirp(csv)
+    } else if let Some(records) = args.get("records").filter(|v| !v.is_null()) {
+        if !records.is_array() {
+            return Err(type_error("records", "array", records));
+        }
+        crate::ham::import_repeaterbook_json(records)
+    } else if let Some(text) = arg_str(args, "json_text")? {
+        if text.len() > crate::ham::MAX_IMPORT_BYTES {
+            return Err(invalid("json_text exceeds 1 MiB").with("field", "json_text"));
+        }
+        let v: Value = serde_json::from_str(text)
+            .map_err(|e| invalid(format!("json_text: {e}")).with("field", "json_text"))?;
+        crate::ham::import_repeaterbook_json(&v)
+    } else if let Some(csv) = arg_str(args, "csv_text")? {
+        crate::ham::import_repeaterbook_csv(csv)
+    } else {
+        return Err(
+            missing("records").with("alternatives", json!(["records", "json_text", "csv_text"]))
+        );
+    }
+    .map_err(invalid)?;
+    let strict = arg_bool(args, "strict")?.unwrap_or(false);
+    let replace = arg_bool(args, "replace")?.unwrap_or(false);
+    if parsed.channels.is_empty() || (strict && !parsed.rejected.is_empty()) {
+        return Err(invalid(if parsed.channels.is_empty() {
+            "no importable rows; nothing written"
+        } else {
+            "strict import refused: some rows were rejected; nothing written"
+        })
+        .with("rejected", json!(parsed.rejected))
+        .with("skipped", json!(parsed.skipped)));
+    }
+    let existing = state.storage.directory_get(profile_name).await?;
+    let mut channels: Vec<DirectoryChannelInput> = match (&existing, replace) {
+        (Some(p), false) => p.channels.iter().map(DirectoryChannelInput::from).collect(),
+        _ => Vec::new(),
+    };
+    let imported = parsed.channels.len();
+    for ch in parsed.channels {
+        match channels
+            .iter()
+            .position(|c| c.freq_hz == ch.freq_hz && c.mode == ch.mode)
+        {
+            Some(i) => channels[i] = ch,
+            None => channels.push(ch),
+        }
+    }
+    let source = if action == "import_chirp" {
+        "CHIRP CSV"
+    } else {
+        "RepeaterBook"
+    };
+    let input = DirectoryProfileInput {
+        name: profile_name.to_string(),
+        site_tag: arg_str(args, "site_tag")?
+            .map(String::from)
+            .or_else(|| existing.as_ref().and_then(|p| p.site_tag.clone())),
+        description: arg_str(args, "profile_description")?
+            .map(String::from)
+            .or_else(|| existing.as_ref().map(|p| p.description.clone()))
+            .unwrap_or_else(|| format!("Imported from {source}")),
+        channels,
+    };
+    let profile = state.storage.directory_upsert(&input, by).await?;
+    let summary = format!(
+        "{imported} channels imported into {profile_name} ({} rejected, {} skipped)",
+        parsed.rejected.len(),
+        parsed.skipped.len()
+    );
+    Ok(ToolOutput::json(json!({
+        "action": action,
+        "profile_name": profile_name,
+        "replace": replace,
+        "imported": imported,
+        "rejected": parsed.rejected,
+        "skipped": parsed.skipped,
+        "profile": profile,
+    }))
+    .summary(summary))
 }
 
 /// A watch carries one band only when every target sits in it. Mixed-band target sets get
@@ -2825,6 +3019,7 @@ async fn capture(state: &AppState, args: &Value) -> ToolResult {
             .heatmap(
                 None,
                 heatmap_source,
+                None,
                 from,
                 t1 + Duration::seconds(1),
                 Some((lo, hi)),
@@ -3761,11 +3956,17 @@ async fn search_directory(state: &AppState, args: &Value) -> ToolResult {
         .unwrap_or(5_000)
         .clamp(0, 100_000_000);
     let verified = arg_bool(args, "verified")?;
+    let callsign = match arg_str(args, "callsign")? {
+        Some(raw) => Some(crate::ham::sanitize_callsign(raw).ok_or_else(|| {
+            invalid("callsign must be an amateur or GMRS callsign").with("field", "callsign")
+        })?),
+        None => None,
+    };
     let heard_not_listed = arg_bool(args, "heard_not_listed")?.unwrap_or(false);
     let limit = arg_i64(args, "limit")?
         .unwrap_or(50)
         .clamp(1, MAX_TAKE_LIMIT);
-    let channel_filter = freq.is_some() || verified.is_some();
+    let channel_filter = freq.is_some() || verified.is_some() || callsign.is_some();
     let mut profiles = state
         .storage
         .directory_search(
@@ -3780,16 +3981,30 @@ async fn search_directory(state: &AppState, args: &Value) -> ToolResult {
             p.channels.retain(|c| {
                 freq.is_none_or(|f| (c.freq_hz - f).abs() <= (i64::from(c.bw_hz) / 2).max(tol))
                     && verified.is_none_or(|v| c.verified_at.is_some() == v)
+                    && callsign
+                        .as_deref()
+                        .is_none_or(|cs| c.callsign.eq_ignore_ascii_case(cs))
             });
         }
         profiles.retain(|p| !p.channels.is_empty());
         profiles.truncate(limit as usize);
     }
     let channels: usize = profiles.iter().map(|p| p.channels.len()).sum();
+    let mut calls: Vec<String> = Vec::new();
+    for c in profiles.iter().flat_map(|p| &p.channels) {
+        if !c.callsign.is_empty() && !calls.contains(&c.callsign) && calls.len() < 200 {
+            calls.push(c.callsign.clone());
+        }
+    }
+    let licenses = state.storage.fcc_get_many(&calls).await?;
     let mut body = json!({
         "count": profiles.len(),
         "channels": channels,
         "profiles": profiles,
+        "fcc_licenses": licenses
+            .iter()
+            .map(|l| (l.callsign.clone(), fcc_summary(l)))
+            .collect::<Map<String, Value>>(),
     });
     if heard_not_listed {
         let sel = arg_source(args)?;
@@ -4104,17 +4319,236 @@ async fn search_identity(state: &AppState, args: &Value) -> ToolResult {
         }
         emitter_rows.push(v);
     }
-    let summary = format!(
-        "{} emitters, {} judgments",
-        emitter_rows.len(),
-        judgments.len()
-    );
-    Ok(ToolOutput::json(json!({
+    let callsign = match arg_str(args, "callsign")? {
+        Some(raw) => Some(crate::ham::sanitize_callsign(raw).ok_or_else(|| {
+            invalid("callsign must be an amateur or GMRS callsign").with("field", "callsign")
+        })?),
+        None => query.and_then(crate::ham::sanitize_callsign),
+    };
+    let mut body = json!({
         "count": emitter_rows.len(),
         "emitters": emitter_rows,
         "judgments": judgments,
-    }))
-    .summary(summary))
+    });
+    if let Some(cs) = &callsign {
+        let license = state.storage.fcc_get(cs).await?;
+        let channels = state
+            .storage
+            .directory_channels_matching(Some(cs), None, 0)
+            .await?;
+        body["callsign"] = json!(cs);
+        body["fcc_available"] = json!(state.storage.fcc_total().await? > 0);
+        body["fcc_license"] = json!(license);
+        body["directory_channels"] = json!(channels);
+    }
+    let summary = format!(
+        "{} emitters, {} judgments{}",
+        emitter_rows.len(),
+        judgments.len(),
+        callsign
+            .as_deref()
+            .map(|cs| format!(
+                ", {cs}: FCC {}",
+                if body["fcc_license"].is_null() {
+                    "not found"
+                } else {
+                    "license found"
+                }
+            ))
+            .unwrap_or_default()
+    );
+    Ok(ToolOutput::json(body).summary(summary))
+}
+
+fn fcc_summary(l: &FccLicense) -> Value {
+    json!({
+        "callsign": l.callsign,
+        "entity_name": l.entity_name,
+        "operator_class": l.operator_class,
+        "license_status": l.license_status,
+        "city": l.city,
+        "state": l.state,
+        "grant_date": l.grant_date,
+        "expired_date": l.expired_date,
+    })
+}
+
+async fn detect_rfi_spurs(state: &AppState, args: &Value) -> ToolResult {
+    let sel = arg_source(args)?;
+    let band = arg_band(args, "band")?;
+    let receiver_id = arg_str(args, "receiver_id")?;
+    let since = arg_i64(args, "since_minutes")?
+        .unwrap_or(360)
+        .clamp(1, 7 * 24 * 60);
+    let to = arg_time(args, "to")?.unwrap_or_else(Utc::now);
+    let from = arg_time(args, "from")?.unwrap_or(to - Duration::minutes(since));
+    if from >= to {
+        return Err(invalid("from must be before to").with("field", "from"));
+    }
+    if to - from > Duration::days(7) {
+        return Err(invalid("window exceeds 7 days").with("field", "from"));
+    }
+    let min_occ_pct = arg_f64(args, "min_occ_pct")?.unwrap_or(80.0);
+    if !(1.0..=100.0).contains(&min_occ_pct) {
+        return Err(invalid("min_occ_pct must be within 1..100").with("field", "min_occ_pct"));
+    }
+    let limit = arg_i64(args, "limit")?.unwrap_or(50).clamp(1, 200) as usize;
+    let scan = state
+        .storage
+        .detect_rfi_spurs(&RfiSpurQuery {
+            from,
+            to,
+            source: sel.filter(),
+            receiver_id: receiver_id.map(String::from),
+            band: band.map(String::from),
+            min_occ_pct: min_occ_pct as f32,
+            limit,
+        })
+        .await?;
+    let unmasked = scan.spurs.iter().filter(|s| !s.already_masked).count();
+    let mut body = json!({
+        "view": "rfi_spurs",
+        "from": from,
+        "to": to,
+        "source": sel.label(),
+        "band": band,
+        "receiver_id": receiver_id,
+        "min_occ_pct": min_occ_pct,
+        "tiles_total": scan.tiles_total,
+        "tiles_scanned": scan.tiles_scanned,
+        "count": scan.spurs.len(),
+        "unmasked": unmasked,
+        "spurs": scan.spurs,
+    });
+    if scan.tiles_total == 0 {
+        body["note"] = json!("no stored PSD tiles match these filters");
+    } else if unmasked > 0 {
+        body["next_step"] = json!(
+            "verify a spur (render_spectrogram around freq_hz), then manage_birdies action=upsert receiver_id=<rx> freq_hz=<freq> reason=<evidence>"
+        );
+    }
+    let summary = format!(
+        "{} persistent narrowband spurs ({unmasked} unmasked) across {} of {} tiles",
+        body["count"], scan.tiles_scanned, scan.tiles_total
+    );
+    Ok(ToolOutput::json(body).summary(summary))
+}
+
+async fn manage_birdies(state: &AppState, args: &Value) -> ToolResult {
+    let action = arg_enum(args, "action", &["list", "upsert", "delete"])?
+        .ok_or_else(|| missing("action"))?;
+    let receiver_id = arg_str(args, "receiver_id")?;
+    let receiver_known = |rx: &str| state.fleet.snapshot().1.iter().any(|r| r.receiver_id == rx);
+    match action {
+        "list" => {
+            let birdies = state.storage.list_birdie_masks(receiver_id).await?;
+            let n = birdies.len();
+            Ok(ToolOutput::json(json!({ "count": n, "birdies": birdies }))
+                .summary(format!("{n} birdie masks")))
+        }
+        "upsert" => {
+            let rx = receiver_id.ok_or_else(|| missing("receiver_id"))?;
+            let freq = arg_i64(args, "freq_hz")?.ok_or_else(|| missing("freq_hz"))?;
+            check_freq(freq)?;
+            let half = arg_i64(args, "half_bw_hz")?
+                .map(|h| {
+                    i32::try_from(h)
+                        .map_err(|_| invalid("half_bw_hz out of range").with("field", "half_bw_hz"))
+                })
+                .transpose()?;
+            let by = arg_str(args, "updated_by")?.unwrap_or("mcp-agent");
+            let mask = state
+                .storage
+                .upsert_birdie_mask(&BirdieMaskInput {
+                    receiver_id: rx.to_string(),
+                    freq_hz: freq,
+                    half_bw_hz: half,
+                    band: arg_band(args, "band")?.map(String::from),
+                    reason: arg_str(args, "reason")?.unwrap_or_default().to_string(),
+                    created_by: Some(by.to_string()),
+                })
+                .await?;
+            let dispatched = state.reload_birdie_masks().await?;
+            let summary = format!(
+                "masked {} Hz +/- {} Hz on {rx}; {dispatched} receivers re-dispatched",
+                mask.freq_hz, mask.half_bw_hz
+            );
+            Ok(ToolOutput::json(json!({
+                "action": "upsert",
+                "birdie": mask,
+                "receiver_known": receiver_known(rx),
+                "dispatched_receivers": dispatched,
+            }))
+            .summary(summary))
+        }
+        _ => {
+            let key = match (arg_i64(args, "id")?, receiver_id, arg_i64(args, "freq_hz")?) {
+                (Some(id), _, _) => BirdieMaskKey::Id(id),
+                (None, Some(rx), Some(f)) => BirdieMaskKey::ReceiverFreq(rx.to_string(), f),
+                _ => {
+                    return Err(
+                        missing("id").with("alternatives", json!(["id", "receiver_id + freq_hz"]))
+                    );
+                }
+            };
+            let deleted = state
+                .storage
+                .delete_birdie_mask(&key)
+                .await?
+                .ok_or_else(|| not_found("no birdie mask matches"))?;
+            let dispatched = state.reload_birdie_masks().await?;
+            Ok(ToolOutput::json(json!({
+                "action": "delete",
+                "deleted": deleted,
+                "dispatched_receivers": dispatched,
+            }))
+            .summary(format!(
+                "birdie mask {} removed; {dispatched} receivers re-dispatched",
+                deleted.id
+            )))
+        }
+    }
+}
+
+async fn lookup_fcc_callsign(state: &AppState, args: &Value) -> ToolResult {
+    let total = state.storage.fcc_total().await?;
+    let available = total > 0;
+    let mut body = if let Some(raw) = arg_str(args, "callsign")? {
+        let cs = crate::ham::sanitize_callsign(raw).ok_or_else(|| {
+            invalid("callsign must be an amateur or GMRS callsign").with("field", "callsign")
+        })?;
+        let license = state.storage.fcc_get(&cs).await?;
+        json!({ "callsign": cs, "found": license.is_some(), "license": license })
+    } else {
+        let status = fcc_status_filter(arg_str(args, "status")?)?;
+        let search = FccSearch {
+            q: arg_str(args, "q")?.map(String::from),
+            state: arg_str(args, "state")?.map(String::from),
+            status: status.clone(),
+            limit: arg_i64(args, "limit")?.unwrap_or(25).clamp(1, 100),
+        };
+        if search.validated()?.is_none() {
+            return Err(missing("callsign").with("alternatives", json!(["callsign", "q", "state"])));
+        }
+        let results = if available {
+            state.storage.fcc_search(&search).await?
+        } else {
+            Vec::new()
+        };
+        json!({ "status": status.as_deref().unwrap_or("all"), "count": results.len(), "results": results })
+    };
+    body["available"] = json!(available);
+    body["total_records"] = json!(total);
+    if !available {
+        body["note"] =
+            json!("offline FCC ULS is empty: run scripts/fetch-fcc-uls.sh to import l_amat.zip");
+    }
+    let summary = if available {
+        format!("offline FCC ULS ({total} licenses)")
+    } else {
+        "offline FCC ULS not loaded".to_string()
+    };
+    Ok(ToolOutput::json(body).summary(summary))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4698,7 +5132,7 @@ pub(crate) mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, TOOL_NAMES);
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 22);
         for t in list["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object");
         }
@@ -5141,6 +5575,8 @@ pub(crate) mod tests {
             "search_identity",
             "list_triggers",
             "receiver_coverage",
+            "detect_rfi_spurs",
+            "lookup_fcc_callsign",
         ] {
             let a = &by_name(name)["annotations"];
             assert_eq!(a["readOnlyHint"], true, "{name}");

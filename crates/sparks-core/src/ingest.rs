@@ -194,6 +194,18 @@ fn select_reflex_target(
     }
 }
 
+/// Decoded CTCSS tone (0.1 Hz) and its confidence (0..1, 2 decimals) when the node reported a
+/// finite tone inside the EIA band; anything else is dropped rather than stored.
+pub fn ctcss_fields(clip: &pb::VoiceClipEvent) -> Option<(f64, Option<f64>)> {
+    let hz = clip.ctcss_hz.filter(|v| crate::ham::valid_ctcss(*v))?;
+    let hz = (f64::from(hz) * 10.0).round() / 10.0;
+    let confidence = clip
+        .ctcss_confidence
+        .filter(|c| c.is_finite())
+        .map(|c| (f64::from(c.clamp(0.0, 1.0)) * 100.0).round() / 100.0);
+    Some((hz, confidence))
+}
+
 fn asr_payload(t: &crate::asr::Transcript) -> Value {
     json!({
         "asr_status": t.status.as_str(),
@@ -412,6 +424,32 @@ impl Ingestor {
             .collect()
     }
 
+    /// Directory repeater callsigns for the clip's ham band and site, nearest first. Lookup
+    /// failures only cost the bias, never the transcription.
+    async fn ham_prompt_callsigns(&self, obs: &ObservationRow) -> Vec<String> {
+        let Some((lo, hi)) = crate::asr::ham_prompt_range_hz(&obs.band) else {
+            return Vec::new();
+        };
+        match self
+            .state
+            .storage
+            .directory_prompt_callsigns(
+                lo,
+                hi,
+                obs.freq_hz,
+                obs.site_tag.as_deref(),
+                crate::asr::MAX_PROMPT_CALLSIGNS,
+            )
+            .await
+        {
+            Ok(calls) => calls,
+            Err(err) => {
+                tracing::warn!(observation_id = %obs.id, error = %err, "ham prompt callsign lookup failed");
+                Vec::new()
+            }
+        }
+    }
+
     /// Commits a voice clip without waiting on Whisper. Precomputed transcripts (and deployments
     /// without ASR) finish inline; otherwise the clip is stored `asr_status = pending` and handed
     /// to the ASR worker pool so telemetry acks never stall behind HTTP transcription.
@@ -465,6 +503,12 @@ impl Ingestor {
         };
         if let (Value::Object(base), Value::Object(patch)) = (&mut payload, status_patch) {
             base.extend(patch);
+        }
+        if let Some((hz, confidence)) = ctcss_fields(&clip) {
+            payload["ctcss_hz"] = json!(hz);
+            if let Some(c) = confidence {
+                payload["ctcss_confidence"] = json!(c);
+            }
         }
         obs.payload = payload;
         obs.untrusted_rf_text = transcript.as_ref().and_then(|t| t.text.clone());
@@ -1042,8 +1086,10 @@ impl Ingestor {
             return;
         };
         let source = SourceClass::parse(&obs.source).unwrap_or(SourceClass::Physical);
-        let callsigns =
-            self.prompt_callsigns(&obs.band, obs.receiver_id.as_deref(), obs.ts, source);
+        let callsigns = match crate::asr::prompt_kind(&obs.band) {
+            Some(crate::asr::PromptKind::Ham) => self.ham_prompt_callsigns(&obs).await,
+            _ => self.prompt_callsigns(&obs.band, obs.receiver_id.as_deref(), obs.ts, source),
+        };
         let event_id = obs.id.to_string();
         let mut attempts: i64 = 0;
         let result = loop {
@@ -1311,5 +1357,31 @@ mod tests {
         assert_eq!(c(Some("sim-corpus")), SourceClass::Replay);
         assert_eq!(c(None), SourceClass::Physical);
         assert_eq!(c(Some("  ")), SourceClass::Physical);
+    }
+
+    #[test]
+    fn ctcss_fields_keep_only_finite_in_band_tones() {
+        let clip = |hz: Option<f32>, c: Option<f32>| pb::VoiceClipEvent {
+            ctcss_hz: hz,
+            ctcss_confidence: c,
+            ..Default::default()
+        };
+        assert_eq!(
+            ctcss_fields(&clip(Some(162.2), Some(0.934))),
+            Some((162.2, Some(0.93)))
+        );
+        assert_eq!(ctcss_fields(&clip(Some(100.04), None)), Some((100.0, None)));
+        assert_eq!(
+            ctcss_fields(&clip(Some(88.5), Some(f32::NAN))),
+            Some((88.5, None))
+        );
+        assert_eq!(
+            ctcss_fields(&clip(Some(67.0), Some(7.0))),
+            Some((67.0, Some(1.0)))
+        );
+        assert_eq!(ctcss_fields(&clip(Some(f32::NAN), Some(0.9))), None);
+        assert_eq!(ctcss_fields(&clip(Some(f32::INFINITY), Some(0.9))), None);
+        assert_eq!(ctcss_fields(&clip(Some(30.0), Some(0.9))), None);
+        assert_eq!(ctcss_fields(&clip(None, Some(0.9))), None);
     }
 }
