@@ -180,6 +180,29 @@ impl TapMode {
         }
     }
 
+    pub fn from_pb(mode: pb::DemodMode) -> Self {
+        match mode {
+            pb::DemodMode::Am => Self::Am,
+            pb::DemodMode::Nfm => Self::Nfm,
+            pb::DemodMode::WfmMpx => Self::WfmMpx,
+            pb::DemodMode::RawAdsb => Self::RawAdsb,
+            pb::DemodMode::RawIq => Self::RawIq,
+            pb::DemodMode::Aprs => Self::Aprs,
+            pb::DemodMode::DigitalVoice => Self::DigitalVoice,
+            pb::DemodMode::Dmr => Self::Dmr,
+            pb::DemodMode::P25 => Self::P25,
+            pb::DemodMode::Ysf => Self::Ysf,
+            pb::DemodMode::Nxdn => Self::Nxdn,
+            pb::DemodMode::Usb => Self::Usb,
+            pb::DemodMode::Lsb => Self::Lsb,
+            pb::DemodMode::Cw => Self::Cw,
+            pb::DemodMode::Ft8 => Self::Ft8,
+            pb::DemodMode::Ft4 => Self::Ft4,
+            pb::DemodMode::Wspr => Self::Wspr,
+            pb::DemodMode::Unspecified => Self::Nfm,
+        }
+    }
+
     pub fn is_digital_voice(self) -> bool {
         matches!(
             self,
@@ -206,189 +229,35 @@ pub struct NamedBand {
     pub channel_bw_hz: u32,
 }
 
-pub const NAMED_BANDS: &[NamedBand] = &[
-    NamedBand {
-        name: "airband",
-        tag: "airband",
-        start_hz: 118_000_000,
-        end_hz: 137_000_000,
-        mode: TapMode::Am,
-        channel_bw_hz: 25_000,
-    },
-    NamedBand {
-        name: "ham:2m",
-        tag: "2m",
-        start_hz: 144_000_000,
-        end_hz: 148_000_000,
-        mode: TapMode::Nfm,
-        channel_bw_hz: 25_000,
-    },
-    NamedBand {
-        name: "ham:70cm",
-        tag: "70cm",
-        start_hz: 420_000_000,
-        end_hz: 450_000_000,
-        mode: TapMode::Nfm,
-        channel_bw_hz: 12_500,
-    },
-    NamedBand {
-        name: "ism:433",
-        tag: "ism433",
-        start_hz: 433_050_000,
-        end_hz: 434_790_000,
-        mode: TapMode::RawIq,
-        channel_bw_hz: 250_000,
-    },
-    NamedBand {
-        name: "ism:915",
-        tag: "ism915",
-        start_hz: 902_000_000,
-        end_hz: 928_000_000,
-        mode: TapMode::RawIq,
-        channel_bw_hz: 250_000,
-    },
-    NamedBand {
-        name: "adsb",
-        tag: "adsb",
-        start_hz: 1_089_000_000,
-        end_hz: 1_091_000_000,
-        mode: TapMode::RawAdsb,
-        channel_bw_hz: 2_000_000,
-    },
-    NamedBand {
-        name: "noaa",
-        tag: "noaa",
-        start_hz: 162_400_000,
-        end_hz: 162_550_000,
-        mode: TapMode::Nfm,
-        channel_bw_hz: 25_000,
-    },
-    NamedBand {
-        name: "marine",
-        tag: "marine",
-        start_hz: 156_000_000,
-        end_hz: 162_025_000,
-        mode: TapMode::Nfm,
-        channel_bw_hz: 25_000,
-    },
-    NamedBand {
-        name: "fm",
-        tag: "fm",
-        start_hz: 87_500_000,
-        end_hz: 108_000_000,
-        mode: TapMode::WfmMpx,
-        channel_bw_hz: 200_000,
-    },
-    NamedBand {
-        name: "ham:160m",
-        tag: "160m",
-        start_hz: 1_800_000,
-        end_hz: 2_000_000,
-        mode: TapMode::Lsb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:80m",
-        tag: "80m",
-        start_hz: 3_500_000,
-        end_hz: 4_000_000,
-        mode: TapMode::Lsb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:60m",
-        tag: "60m",
-        start_hz: 5_330_500,
-        end_hz: 5_406_500,
-        mode: TapMode::Usb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:40m",
-        tag: "40m",
-        start_hz: 7_000_000,
-        end_hz: 7_300_000,
-        mode: TapMode::Lsb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:30m",
-        tag: "30m",
-        start_hz: 10_100_000,
-        end_hz: 10_150_000,
-        mode: TapMode::Usb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:20m",
-        tag: "20m",
-        start_hz: 14_000_000,
-        end_hz: 14_350_000,
-        mode: TapMode::Usb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:17m",
-        tag: "17m",
-        start_hz: 18_068_000,
-        end_hz: 18_168_000,
-        mode: TapMode::Usb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:15m",
-        tag: "15m",
-        start_hz: 21_000_000,
-        end_hz: 21_450_000,
-        mode: TapMode::Usb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:12m",
-        tag: "12m",
-        start_hz: 24_890_000,
-        end_hz: 24_990_000,
-        mode: TapMode::Usb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "ham:10m",
-        tag: "10m",
-        start_hz: 28_000_000,
-        end_hz: 29_700_000,
-        mode: TapMode::Usb,
-        channel_bw_hz: 2_800,
-    },
-    NamedBand {
-        name: "hf",
-        tag: "hf",
-        start_hz: 500_000,
-        end_hz: 30_000_000,
-        mode: TapMode::Am,
-        channel_bw_hz: 10_000,
-    },
-];
+impl From<&sparks_proto::BandAllocation> for NamedBand {
+    fn from(a: &sparks_proto::BandAllocation) -> Self {
+        Self {
+            name: a.name,
+            tag: a.tag,
+            start_hz: a.start_hz,
+            end_hz: a.end_hz,
+            mode: TapMode::from_pb(a.default_mode),
+            channel_bw_hz: a.channel_bw_hz,
+        }
+    }
+}
+
+pub fn active_band_plan() -> sparks_proto::BandPlan {
+    sparks_proto::BandPlan::for_region(sparks_proto::ItuRegion::from_env())
+}
 
 pub const DEFAULT_FIXED_GAIN_DB: f32 = 29.7;
 
-/// Resolves a band by its name or tag, ignoring case and `:`/`_`/`-`/space separators
-/// (`ham:2m`, `ham_2m`, `HAM-2M`, `2m`). Anything else, including qualified or misspelled
-/// forms like `2m:typo`, is not a band.
-pub fn named_band(name: &str) -> Option<&'static NamedBand> {
-    let squash = |s: &str| -> String {
-        s.trim()
-            .chars()
-            .filter(|c| !matches!(c, ':' | '_' | '-' | ' '))
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    };
-    let wanted = squash(name);
-    if wanted.is_empty() {
-        return None;
-    }
-    NAMED_BANDS
-        .iter()
-        .find(|b| squash(b.name) == wanted || squash(b.tag) == wanted)
+/// Resolves a band by its name or tag in `region`, ignoring case and `:`/`_`/`-`/space separators.
+pub fn named_band_in_region(name: &str, region: sparks_proto::ItuRegion) -> Option<NamedBand> {
+    sparks_proto::BandPlan::for_region(region)
+        .named_band(name)
+        .map(NamedBand::from)
+}
+
+/// Resolves a band by its name or tag in the active ITU region.
+pub fn named_band(name: &str) -> Option<NamedBand> {
+    active_band_plan().named_band(name).map(NamedBand::from)
 }
 
 pub fn canonicalize_band(raw: &str) -> Option<&'static str> {
@@ -424,7 +293,8 @@ pub fn band_aliases(raw: &str) -> Option<Vec<String>> {
 pub fn band_filter_values(raw: &str) -> Option<Vec<String>> {
     let mut out = band_aliases(raw)?;
     if canonicalize_band(raw) == Some("hf") {
-        for nb in NAMED_BANDS
+        for nb in active_band_plan()
+            .allocations
             .iter()
             .filter(|b| b.tag != "hf" && sparks_proto::is_hf_band_tag(b.tag))
         {
@@ -474,11 +344,26 @@ fn fixed_gain_for(caps: &pb::ReceiverCapabilities, band: &str) -> f32 {
     gains[gains.len() / 2]
 }
 
-pub fn band_for_freq(freq_hz: u64) -> Option<&'static NamedBand> {
-    NAMED_BANDS
-        .iter()
-        .filter(|b| (b.start_hz..=b.end_hz).contains(&freq_hz))
-        .min_by_key(|b| b.end_hz.saturating_sub(b.start_hz))
+fn fixed_gain_for_freq(caps: &pb::ReceiverCapabilities, freq_hz: u64, band: &str) -> f32 {
+    if freq_hz > 0
+        && let Some(entry) =
+            sparks_proto::BandPlan::lookup_freq_range(&caps.freq_gain_table, freq_hz)
+    {
+        return entry.value_db;
+    }
+    fixed_gain_for(caps, band)
+}
+
+pub fn band_for_freq_in_region(freq_hz: u64, region: sparks_proto::ItuRegion) -> Option<NamedBand> {
+    sparks_proto::BandPlan::for_region(region)
+        .band_for_freq(freq_hz)
+        .map(NamedBand::from)
+}
+
+pub fn band_for_freq(freq_hz: u64) -> Option<NamedBand> {
+    active_band_plan()
+        .band_for_freq(freq_hz)
+        .map(NamedBand::from)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -670,6 +555,36 @@ pub fn antenna_merit_db(caps: &pb::ReceiverCapabilities, bands: &[&str]) -> f32 
         sum += gain;
     }
     sum / bands.len() as f32
+}
+
+/// Frequency-keyed merit (preferring measured `freq_merit_table` with uncertainty penalty
+/// `value_db - uncertainty_db`), falling back to band-keyed `antenna_band_gain_db`.
+pub fn antenna_merit_for_freqs(
+    caps: &pb::ReceiverCapabilities,
+    freqs: &[u64],
+    bands: &[&str],
+) -> f32 {
+    if !caps.freq_merit_table.is_empty() && !freqs.is_empty() {
+        let mut sum = 0.0f32;
+        let mut matched = 0usize;
+        for &f in freqs {
+            if let Some(entry) =
+                sparks_proto::BandPlan::lookup_freq_range(&caps.freq_merit_table, f)
+            {
+                let penalty = if entry.uncertainty_db.is_finite() {
+                    entry.uncertainty_db.max(0.0)
+                } else {
+                    0.0
+                };
+                sum += entry.value_db - penalty;
+                matched += 1;
+            }
+        }
+        if matched > 0 {
+            return sum / matched as f32;
+        }
+    }
+    antenna_merit_db(caps, bands)
 }
 
 fn merit_sort_key(gain_db: f32) -> i32 {
@@ -1033,7 +948,7 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn rx_merit_key(&self, ri: usize, bands: &[&str]) -> (i32, bool, usize, bool) {
+    fn rx_merit_key(&self, ri: usize, freqs: &[u64], bands: &[&str]) -> (i32, bool, usize, bool) {
         let c = &self.receivers[ri].caps;
         let spec = if c.supported_bands.is_empty() {
             usize::MAX
@@ -1041,7 +956,7 @@ impl<'a> Planner<'a> {
             c.supported_bands.len()
         };
         (
-            merit_sort_key(antenna_merit_db(c, bands)),
+            merit_sort_key(antenna_merit_for_freqs(c, freqs, bands)),
             c.is_virtual && self.physical_explicitly_supports(bands),
             spec,
             c.is_virtual,
@@ -1050,12 +965,13 @@ impl<'a> Planner<'a> {
 
     fn build_candidates(&mut self) {
         let req_bands = self.req_bands();
+        let req_freqs: Vec<u64> = self.req.targets.iter().map(|t| t.freq_hz).collect();
         let mut rx_order: Vec<usize> = (0..self.geoms.len())
             .filter(|&ri| self.geoms[ri].is_some())
             .collect();
         rx_order.sort_by(|&a, &b| {
-            self.rx_merit_key(a, &req_bands)
-                .cmp(&self.rx_merit_key(b, &req_bands))
+            self.rx_merit_key(a, &req_freqs, &req_bands)
+                .cmp(&self.rx_merit_key(b, &req_freqs, &req_bands))
                 .then_with(|| {
                     self.receivers[a]
                         .caps
@@ -1208,6 +1124,7 @@ impl<'a> Planner<'a> {
             .collect();
         if prefer_free {
             let req_bands = self.req_bands();
+            let req_freqs: Vec<u64> = self.req.targets.iter().map(|t| t.freq_hz).collect();
             let mut rank: Vec<usize> = (0..self.receivers.len())
                 .filter(|&ri| self.geoms[ri].is_some())
                 .collect();
@@ -1215,7 +1132,7 @@ impl<'a> Planner<'a> {
                 (
                     !self.is_free(ri),
                     self.receivers[ri].busy.as_ref().map(|b| b.priority),
-                    self.rx_merit_key(ri, &req_bands),
+                    self.rx_merit_key(ri, &req_freqs, &req_bands),
                     ri,
                 )
             });
@@ -1287,6 +1204,10 @@ impl<'a> Planner<'a> {
                     }
                 }))
                 .collect();
+            let win_freqs: Vec<u64> = (0..self.order.len())
+                .filter(|&bit| mask & (1u128 << bit) != 0)
+                .map(|bit| self.target(bit).freq_hz)
+                .collect();
             let best = free
                 .iter()
                 .filter_map(|&ri| {
@@ -1296,7 +1217,7 @@ impl<'a> Planner<'a> {
                 .min_by_key(|(ri, _)| {
                     (
                         groups.get(ri).map_or(0, Vec::len),
-                        self.rx_merit_key(*ri, &win_bands),
+                        self.rx_merit_key(*ri, &win_freqs, &win_bands),
                         *ri,
                     )
                 })
@@ -1808,6 +1729,10 @@ pub struct StatusView {
     pub hardware_failed: bool,
     pub tuner_freq_hz: Option<u64>,
     pub hf_frontend_mode: Option<String>,
+    pub epoch_sample_count: u64,
+    pub epoch_adc_rail_count: u64,
+    pub epoch_headroom_p999_db: f32,
+    pub quality_epoch_id: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1904,6 +1829,10 @@ fn status_view(s: &pb::ReceiverStatus) -> StatusView {
         hf_frontend_mode: crate::propagation::HF_FRONTEND_MODES
             .contains(&s.hf_frontend_mode.as_str())
             .then(|| s.hf_frontend_mode.clone()),
+        epoch_sample_count: s.epoch_sample_count,
+        epoch_adc_rail_count: s.epoch_adc_rail_count,
+        epoch_headroom_p999_db: s.epoch_headroom_p999_db,
+        quality_epoch_id: s.quality_epoch_id,
     }
 }
 
@@ -2320,7 +2249,7 @@ impl FleetState {
             receiver_generation: r.generation(),
             center_freq_hz: window.center_freq_hz,
             sample_rate_hz: window.sample_rate_hz,
-            fixed_gain_db: fixed_gain_for(&r.caps, &band),
+            fixed_gain_db: fixed_gain_for_freq(&r.caps, window.center_freq_hz, &band),
             priority: priority.to_pb() as i32,
             offline_deadline_unix_ms: offline_deadline_ms(priority, hold_id.is_some()),
             hold_id: hold_id.unwrap_or_default().to_string(),
@@ -3357,10 +3286,10 @@ impl FleetState {
                     is_virtual: r.caps.is_virtual,
                     connected: r.connected,
                     state,
-                    clip_alarm: r
-                        .status
-                        .as_ref()
-                        .is_some_and(|s| s.adc_clip_pct >= CLIP_ALARM_PCT),
+                    clip_alarm: r.status.as_ref().is_some_and(|s| {
+                        (s.quality_epoch_id == 0 || s.quality_epoch_id == s.tune_epoch_id)
+                            && s.adc_clip_pct >= CLIP_ALARM_PCT
+                    }),
                     status: r.status.as_ref().map(status_view),
                     assignment,
                     cover: r.cover.as_ref().map(|c| CoverView {
@@ -3865,10 +3794,49 @@ mod tests {
     #[test]
     fn band_table_matches_canonical_edges_every_25_khz_and_at_every_edge() {
         for (tag, lo, hi) in sparks_proto::CANONICAL_BAND_EDGES {
-            let nb = named_band(tag).unwrap_or_else(|| panic!("{tag} missing from NAMED_BANDS"));
+            let nb =
+                named_band(tag).unwrap_or_else(|| panic!("{tag} missing from active band plan"));
             assert_eq!((nb.start_hz, nb.end_hz), (*lo, *hi), "{tag}");
         }
-        assert_eq!(NAMED_BANDS.len(), sparks_proto::CANONICAL_BAND_EDGES.len());
+        assert_eq!(
+            active_band_plan().allocations.len(),
+            sparks_proto::CANONICAL_BAND_EDGES.len()
+        );
+        // Region 1 (Europe) schedules FM from 87.5 MHz and 2m at 144..146 MHz.
+        let r1_2m = named_band_in_region("2m", sparks_proto::ItuRegion::Region1).unwrap();
+        assert_eq!((r1_2m.start_hz, r1_2m.end_hz), (144_000_000, 146_000_000));
+        assert_eq!(
+            band_for_freq_in_region(87_500_000, sparks_proto::ItuRegion::Region1).map(|b| b.tag),
+            Some("fm")
+        );
+        assert!(band_for_freq_in_region(146_520_000, sparks_proto::ItuRegion::Region1).is_none());
+
+        // Frequency-range-keyed gain and merit override band-keyed tables and penalize uncertainty.
+        let mut c = caps(
+            "rx-measured",
+            &["2m", "adsb"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        c.fixed_gain_table.insert("2m".into(), 29.7);
+        c.freq_gain_table.push(pb::FreqRangeValue {
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            value_db: 36.4,
+            uncertainty_db: 0.0,
+            sample_count: 10,
+        });
+        assert_eq!(fixed_gain_for_freq(&c, 146_520_000, "2m"), 36.4);
+        c.freq_merit_table.push(pb::FreqRangeValue {
+            start_hz: 1_088_000_000,
+            end_hz: 1_092_000_000,
+            value_db: 9.0,
+            uncertainty_db: 1.5,
+            sample_count: 25,
+        });
+        assert!((antenna_merit_for_freqs(&c, &[1_090_000_000], &["adsb"]) - 7.5).abs() < 1e-4);
+
         let edges = sparks_proto::CANONICAL_BAND_EDGES
             .iter()
             .flat_map(|(_, lo, hi)| [lo - 1, *lo, lo + 1, hi - 1, *hi, hi + 1]);

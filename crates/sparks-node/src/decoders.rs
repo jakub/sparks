@@ -955,6 +955,44 @@ pub const APRS_CONTRACT: DecoderContract = DecoderContract {
     max_instances: 1,
 };
 
+pub const APRS_REGION1_CONTRACT: DecoderContract = DecoderContract {
+    name: "direwolf",
+    input: DecoderInputFormat::FmDiscriminatorS16le,
+    sample_rate_hz: BASEBAND_RATE_HZ,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::Aprs]),
+        DecoderTrigger::FreqWindowHz {
+            center_hz: sparks_proto::APRS_REGION1_FREQ_HZ,
+            half_bw_hz: NARROW_FM_CUTOFF_HZ as u64,
+        },
+    ]),
+    max_instances: 1,
+};
+
+pub const APRS_REGION3_CONTRACT: DecoderContract = DecoderContract {
+    name: "direwolf",
+    input: DecoderInputFormat::FmDiscriminatorS16le,
+    sample_rate_hz: BASEBAND_RATE_HZ,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::Aprs]),
+        DecoderTrigger::FreqWindowHz {
+            center_hz: sparks_proto::APRS_REGION3_FREQ_HZ,
+            half_bw_hz: NARROW_FM_CUTOFF_HZ as u64,
+        },
+    ]),
+    max_instances: 1,
+};
+
+/// Returns the ITU-region-appropriate APRS decoder contract (144.800 MHz in Region 1,
+/// 144.390 MHz in Region 2, 145.175 MHz in Region 3).
+pub const fn aprs_contract_for_region(region: sparks_proto::ItuRegion) -> &'static DecoderContract {
+    match region {
+        sparks_proto::ItuRegion::Region1 => &APRS_REGION1_CONTRACT,
+        sparks_proto::ItuRegion::Region2 => &APRS_CONTRACT,
+        sparks_proto::ItuRegion::Region3 => &APRS_REGION3_CONTRACT,
+    }
+}
+
 const WEAK_SIGNAL_AUDIO_LO_HZ: u64 = sparks_dsp::WEAK_SIGNAL_AUDIO_LO_HZ as u64;
 const WEAK_SIGNAL_AUDIO_HI_HZ: u64 = sparks_dsp::WEAK_SIGNAL_AUDIO_HI_HZ as u64;
 

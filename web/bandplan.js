@@ -82,7 +82,7 @@ export const BANDPLAN = Object.freeze([
   spot(20.0, 5, 'WWV 20 MHz', 'NIST', 'AM'),
   spot(25.0, 5, 'WWV 25 MHz', 'NIST', 'AM'),
 
-  seg(88.0, 108.0, 'FM Broadcast', 'FCC', 'WFM', 'band'),
+  seg(87.5, 108.0, 'FM Broadcast', 'ITU/FCC', 'WFM', 'band'),
 
   seg(108.0, 117.975, 'Aviation Nav (VOR / ILS LOC)', 'FAA', 'AM', 'band'),
   seg(118.0, 137.0, 'VHF Airband Voice', 'FAA', 'AM', 'band'),

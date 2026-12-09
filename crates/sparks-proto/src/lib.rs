@@ -3,9 +3,16 @@ pub use prost;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod bandplan;
+
 pub mod pb {
     tonic::include_proto!("sparks.node.v1");
 }
+
+pub use bandplan::{
+    APRS_REGION1_FREQ_HZ, APRS_REGION2_FREQ_HZ, APRS_REGION3_FREQ_HZ, BandAllocation, BandPlan,
+    ItuRegion,
+};
 
 pub const UNTRUSTED_RF_TRUST_MARKER: &str = "untrusted_over_the_air_rf";
 

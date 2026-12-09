@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use crate::orbit::{TriggerKind, validate_trigger_filter};
 use crate::scheduler::{
-    ContentionPolicy, CoveragePlan, NAMED_BANDS, PlanStatus, Priority, TapMode, Target, Watch,
-    WatchKind, WatchSpec, WatchState, WatchStatus, band_aliases, band_for_freq, canonicalize_band,
-    dispatch, named_band, span_targets,
+    ContentionPolicy, CoveragePlan, PlanStatus, Priority, TapMode, Target, Watch, WatchKind,
+    WatchSpec, WatchState, WatchStatus, active_band_plan, band_aliases, band_for_freq,
+    canonicalize_band, dispatch, named_band, span_targets,
 };
 use crate::spectrogram;
 use crate::state::{AppState, record_to_watch, watch_to_record};
@@ -1100,7 +1100,7 @@ fn arg_enum_list<'s>(
 
 fn band_values() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = Vec::new();
-    for b in NAMED_BANDS {
+    for b in active_band_plan().allocations {
         for s in [b.tag, b.name] {
             if !v.contains(&s) {
                 v.push(s);
@@ -1112,7 +1112,8 @@ fn band_values() -> Vec<&'static str> {
 
 fn band_error(field: &str, raw: &str) -> ToolError {
     let lower = raw.to_ascii_lowercase();
-    let suggestion = NAMED_BANDS
+    let suggestion = active_band_plan()
+        .allocations
         .iter()
         .find(|b| {
             (lower.len() >= 2 && (b.tag.contains(&lower) || b.name.contains(&lower)))
@@ -1874,7 +1875,9 @@ fn resource_templates() -> Value {
 }
 
 fn bands_resource() -> Value {
-    let bands: Vec<Value> = NAMED_BANDS
+    let plan = active_band_plan();
+    let bands: Vec<Value> = plan
+        .allocations
         .iter()
         .map(|b| {
             json!({
@@ -1883,12 +1886,18 @@ fn bands_resource() -> Value {
                 "aliases": band_aliases(b.name).unwrap_or_default(),
                 "start_hz": b.start_hz,
                 "end_hz": b.end_hz,
-                "mode": b.mode,
+                "mode": TapMode::from_pb(b.default_mode),
                 "channel_bw_hz": b.channel_bw_hz,
+                "raster_hz": b.raster_hz,
+                "service": b.service,
             })
         })
         .collect();
-    json!({ "bands": bands })
+    json!({
+        "region": plan.region.as_str(),
+        "aprs_freq_hz": plan.aprs_freq_hz,
+        "bands": bands,
+    })
 }
 
 async fn resources_read(state: &AppState, params: &Value) -> Result<Value, RpcError> {
@@ -2459,7 +2468,7 @@ async fn resolve_targets(
                 let freq =
                     check_freq(arg_i64(t, "freq_hz")?.ok_or_else(|| missing("target.freq_hz"))?)?;
                 let band = band_for_freq(freq);
-                let mode = target_mode(t, band)?;
+                let mode = target_mode(t, band.as_ref())?;
                 let bw = arg_i64(t, "bw_hz")?.unwrap_or_else(|| {
                     i64::from(band.map_or(25_000, |b| b.channel_bw_hz.min(250_000)))
                 });

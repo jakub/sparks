@@ -127,6 +127,10 @@ pub struct ReceiverState {
     pub hardware_failed: bool,
     pub noise_floor_dbfs: f32,
     pub adc_clip_pct: f32,
+    pub epoch_sample_count: u64,
+    pub epoch_adc_rail_count: u64,
+    pub epoch_headroom_p999_db: f32,
+    pub quality_epoch_id: u64,
     pub dropped_samples: u64,
 }
 
@@ -152,8 +156,23 @@ impl ReceiverState {
             hardware_failed: false,
             noise_floor_dbfs: f32::NEG_INFINITY,
             adc_clip_pct: 0.0,
+            epoch_sample_count: 0,
+            epoch_adc_rail_count: 0,
+            epoch_headroom_p999_db: 0.0,
+            quality_epoch_id: 0,
             dropped_samples: 0,
         }
+    }
+
+    /// Resets per-epoch receiver quality metrics on a retune or USB fault so stale clip alarms
+    /// never bleed into a quiet epoch.
+    pub fn clear_epoch_quality(&mut self, epoch_id: u64) {
+        self.noise_floor_dbfs = f32::NEG_INFINITY;
+        self.adc_clip_pct = 0.0;
+        self.epoch_sample_count = 0;
+        self.epoch_adc_rail_count = 0;
+        self.epoch_headroom_p999_db = 0.0;
+        self.quality_epoch_id = epoch_id;
     }
 
     /// `(tuner_freq_hz, hf_frontend_mode)` behind the current RF center, if it is tunable.
@@ -189,6 +208,10 @@ impl ReceiverState {
             hardware_failed: self.hardware_failed,
             tuner_freq_hz: frontend.map(|(tuner, _)| tuner),
             hf_frontend_mode: frontend.map_or("", |(_, mode)| mode).to_string(),
+            epoch_sample_count: self.epoch_sample_count,
+            epoch_adc_rail_count: self.epoch_adc_rail_count,
+            epoch_headroom_p999_db: self.epoch_headroom_p999_db,
+            quality_epoch_id: self.quality_epoch_id,
         }
     }
 
@@ -282,6 +305,8 @@ impl ReceiverProfile {
                 .iter()
                 .map(|(k, v)| ((*k).into(), *v))
                 .collect(),
+            freq_gain_table: Vec::new(),
+            freq_merit_table: Vec::new(),
         }
     }
 }
@@ -398,10 +423,9 @@ pub fn infer_allocation_band(spec: &pb::AllocationSpec, fallback: &str) -> Strin
 }
 
 pub fn band_for_freq(freq_hz: u64) -> Option<&'static str> {
-    CANONICAL_BANDS
-        .iter()
-        .find(|(_, lo, hi)| (*lo..=*hi).contains(&freq_hz))
-        .map(|(tag, _, _)| *tag)
+    sparks_proto::BandPlan::for_region(sparks_proto::ItuRegion::from_env())
+        .band_for_freq(freq_hz)
+        .map(|a| a.tag)
 }
 
 /// A receiver that supports `hf` also supports every HF amateur subband (`160m`..`10m`).

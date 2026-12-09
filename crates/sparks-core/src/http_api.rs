@@ -282,6 +282,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/v1/fleet", get(fleet))
+        .route("/api/v1/bandplan", get(bandplan))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/live-audio", get(live_audio))
         .route("/api/v1/audit", get(audit))
@@ -425,6 +426,34 @@ async fn healthz(State(state): State<AppState>) -> Response {
         Json(json!({ "status": if db { "ok" } else { "degraded" }, "database": db })),
     )
         .into_response()
+}
+
+async fn bandplan() -> Json<Value> {
+    let plan = crate::scheduler::active_band_plan();
+    let allocations: Vec<Value> = plan
+        .allocations
+        .iter()
+        .map(|a| {
+            json!({
+                "name": a.name,
+                "tag": a.tag,
+                "start_hz": a.start_hz,
+                "end_hz": a.end_hz,
+                "mode": crate::scheduler::TapMode::from_pb(a.default_mode),
+                "channel_bw_hz": a.channel_bw_hz,
+                "raster_hz": a.raster_hz,
+                "service": a.service,
+            })
+        })
+        .collect();
+    Json(json!({
+        "region": plan.region.as_str(),
+        "aprs_freq_hz": plan.aprs_freq_hz,
+        "ft8_dials_hz": plan.ft8_dials_hz,
+        "ft4_dials_hz": plan.ft4_dials_hz,
+        "wspr_dials_hz": plan.wspr_dials_hz,
+        "allocations": allocations,
+    }))
 }
 
 async fn fleet(State(state): State<AppState>) -> ApiResult<Json<Value>> {

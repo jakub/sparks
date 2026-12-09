@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use sparks_dsp::{CtcssDetection, IqChunk, PsdSummary, PsdTileBuilder, TuneEpochRing, TuneParams};
+use sparks_dsp::{
+    CtcssDetection, EpochQualityStats, IqChunk, PsdSummary, PsdTileBuilder, TuneEpochRing,
+    TuneParams, compute_adc_quality,
+};
 use sparks_proto::{BandPolicy, pb};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
@@ -18,9 +21,9 @@ use crate::control::{
     is_ism_band, normalize_band, resolve_hf_tuning,
 };
 use crate::decoders::{
-    APRS_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
-    DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe,
-    Rtl433Pipe, decoder_program,
+    AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV, DecoderContext,
+    DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
+    aprs_contract_for_region, decoder_program,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -227,6 +230,7 @@ enum Emission {
         epoch_id: u64,
         floor_dbfs: f32,
         clip_pct: f32,
+        quality: EpochQualityStats,
     },
     Status(pb::ReceiverStatus),
 }
@@ -626,9 +630,9 @@ impl Dongle {
         let epoch_changed = state.tune_epoch_id != new_epoch;
         state.tune_epoch_id = new_epoch;
         state.dropped_samples = self.live.dropped_samples.load(Ordering::Acquire);
-        // Never carry a previous band/gain's noise floor across a retune or USB fault.
+        // Never carry a previous band/gain's noise floor or ADC clip alarm across a retune or USB fault.
         if failed || epoch_changed {
-            state.noise_floor_dbfs = f32::NEG_INFINITY;
+            state.clear_epoch_quality(new_epoch);
         }
         transitioned
     }
@@ -698,10 +702,12 @@ impl Dongle {
                     tile.receiver_id = self.receiver_id.clone();
                     tile.site_tag = self.site_tag.clone();
                     tile.band = state.band.clone();
+                    let quality = compute_adc_quality(&window.samples_cu8);
                     out.push(Emission::Noise {
                         epoch_id: window.epoch_id,
                         floor_dbfs: summary.noise_floor_dbfs,
                         clip_pct: summary.adc_clip_pct,
+                        quality,
                     });
                     out.push(Emission::Telemetry(Box::new(
                         pb::telemetry_item::Item::PsdTile(tile),
@@ -1147,7 +1153,8 @@ impl Dongle {
             Self::decoder_ctx(&self.receiver_id, &self.site_tag, state, freq_hz, watch_id)
         };
         let offset = |freq_hz: u64| freq_hz as f64 - center as f64;
-        if let Some(target) = APRS_CONTRACT.targets(center, rate, taps).into_iter().next() {
+        let aprs_contract = aprs_contract_for_region(sparks_proto::ItuRegion::from_env());
+        if let Some(target) = aprs_contract.targets(center, rate, taps).into_iter().next() {
             let watch_id = target.tap.as_ref().map_or("", |t| t.watch_id.as_str());
             plan.aprs = DirewolfAprsPipe::spawn(
                 &decoder_program(DIREWOLF_BIN_ENV, "direwolf"),
@@ -1294,12 +1301,17 @@ impl Dongle {
                         epoch_id,
                         floor_dbfs,
                         clip_pct,
+                        quality,
                     } => {
                         if let Some(rx) = lock(&plane).receiver_mut(&self.receiver_id)
                             && rx.tune_epoch_id == epoch_id
                         {
                             rx.noise_floor_dbfs = floor_dbfs;
                             rx.adc_clip_pct = clip_pct;
+                            rx.epoch_sample_count = quality.sample_count;
+                            rx.epoch_adc_rail_count = quality.adc_rail_count;
+                            rx.epoch_headroom_p999_db = quality.headroom_p999_db;
+                            rx.quality_epoch_id = epoch_id;
                         }
                     }
                 }

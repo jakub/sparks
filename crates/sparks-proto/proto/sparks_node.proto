@@ -46,6 +46,14 @@ enum DemodMode {
   DEMOD_MODE_WSPR = 17;
 }
 
+message FreqRangeValue {
+  uint64 start_hz = 1;
+  uint64 end_hz = 2;
+  float value_db = 3;
+  float uncertainty_db = 4;
+  uint32 sample_count = 5;
+}
+
 message ReceiverCapabilities {
   string receiver_id = 1;
   string node_id = 2;
@@ -74,6 +82,9 @@ message ReceiverCapabilities {
   uint32 direct_sampling_mode = 23;
   repeated uint32 supported_sample_rates_hz = 24;
   int64 upconverter_offset_hz = 25;
+  // Frequency-range-keyed gain and merit tables (preferred over band-keyed maps).
+  repeated FreqRangeValue freq_gain_table = 26;
+  repeated FreqRangeValue freq_merit_table = 27;
 }
 
 message TapSpec {
@@ -127,6 +138,11 @@ message ReceiverStatus {
   bool hardware_failed = 13;
   optional uint64 tuner_freq_hz = 14;
   string hf_frontend_mode = 15;
+  // Per-epoch receiver quality counters; cleared on every retune or USB fault.
+  uint64 epoch_sample_count = 16;
+  uint64 epoch_adc_rail_count = 17;
+  float epoch_headroom_p999_db = 18;
+  uint64 quality_epoch_id = 19;
 }
 
 message ReceiverSnapshot {

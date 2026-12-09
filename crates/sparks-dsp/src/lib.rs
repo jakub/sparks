@@ -164,6 +164,55 @@ pub fn remove_dc(samples: &mut [Complex32]) {
     }
 }
 
+/// Per-epoch ADC quality telemetry computed over raw `cu8` IQ bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EpochQualityStats {
+    pub sample_count: u64,
+    pub adc_rail_count: u64,
+    /// 99.9th-percentile headroom below full scale in dB (0.0 dB means clipping at rail).
+    pub headroom_p999_db: f32,
+}
+
+/// Computes sample count, exact rail count (`0` or `255`), and 99.9th-percentile ADC headroom in dB
+/// using an allocation-free 128-bin integer amplitude histogram.
+pub fn compute_adc_quality(cu8: &[u8]) -> EpochQualityStats {
+    if cu8.is_empty() {
+        return EpochQualityStats::default();
+    }
+    let mut hist = [0u64; 129];
+    let mut rails = 0u64;
+    for &b in cu8 {
+        if b == 0 || b == 255 {
+            rails += 1;
+        }
+        let dev = if b >= 128 {
+            usize::from(b - 128)
+        } else {
+            usize::from(127 - b)
+        };
+        hist[dev.min(128)] += 1;
+    }
+    let total = cu8.len() as u64;
+    let target = ((total as f64) * 0.999).ceil() as u64;
+    let mut acc = 0u64;
+    let mut p999_dev = 0usize;
+    for (dev, &count) in hist.iter().enumerate() {
+        acc += count;
+        if acc >= target {
+            p999_dev = dev;
+            break;
+        }
+    }
+    // dev in 0..=127 maps to |byte - 127.5| = dev + 0.5; full scale is 127.5.
+    let frac = ((p999_dev as f64) + 0.5) / 127.5;
+    let headroom_p999_db = (-20.0 * frac.clamp(1e-6, 1.0).log10()).max(0.0) as f32;
+    EpochQualityStats {
+        sample_count: total / 2,
+        adc_rail_count: rails,
+        headroom_p999_db,
+    }
+}
+
 /// Percentage of bytes pinned at either ADC rail.
 pub fn adc_clip_pct(cu8: &[u8]) -> f32 {
     if cu8.is_empty() {

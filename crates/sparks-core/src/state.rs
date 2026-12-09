@@ -836,6 +836,10 @@ mod tests {
             hardware_failed: failed,
             tuner_freq_hz: None,
             hf_frontend_mode: None,
+            epoch_sample_count: 0,
+            epoch_adc_rail_count: 0,
+            epoch_headroom_p999_db: 0.0,
+            quality_epoch_id: 1,
         }
     }
 
