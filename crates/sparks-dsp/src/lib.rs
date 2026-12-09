@@ -2,6 +2,7 @@ pub mod adsb;
 pub mod channelizer;
 pub mod ctcss;
 pub mod demod;
+pub mod live;
 pub mod psd;
 pub mod ring;
 pub mod spectrogram;
@@ -19,6 +20,10 @@ pub use demod::{
     NcoFirChannelizer, NfmDemodulator, RfFeatures, SquelchConfig, SquelchGate, am_demod,
     encode_wav_16k, extract_channel_rf_features, extract_rf_features, nfm_demod,
 };
+pub use live::{
+    LIVE_FRAME_SAMPLES, LiveDemodConfig, LiveDemodulator, LiveFrame, LiveMode, LiveTelemetry,
+    live_channel_cutoff_hz,
+};
 pub use psd::{
     EnergyPeak, PSD_FFT_LEN, PSD_TILE_BINS, PsdSummary, PsdTileBuilder, compute_psd_tile,
     detect_energy_peaks, detect_energy_peaks_where, noise_floor_dbfs, welch_psd_dbfs,
@@ -28,8 +33,8 @@ pub use rustfft::num_complex::Complex32;
 pub use spectrogram::render_spectrogram_png;
 pub use virtual_iq::{AudioSource, VirtualIq};
 pub use wfm::{
-    WFM_CHANNEL_HALF_WIDTH_HZ, WFM_MPX_RATE_HZ, WFM_MPX_SCALE, WfmMpxDemodulator, mpx_to_s16le,
-    pilot_19khz_snr_db,
+    WFM_CHANNEL_HALF_WIDTH_HZ, WFM_DEEMPHASIS_TAU_S, WFM_MPX_RATE_HZ, WFM_MPX_SCALE,
+    WfmMonoAudioDemodulator, WfmMpxDemodulator, mpx_to_s16le, pilot_19khz_snr_db,
 };
 
 /// Hardware tuning state; any change to it starts a new tune epoch.

@@ -5,6 +5,7 @@ mod control;
 mod decoders;
 mod hardware;
 mod link;
+mod live;
 mod replay;
 mod rtlsdr;
 mod spool;

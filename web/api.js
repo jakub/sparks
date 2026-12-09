@@ -71,6 +71,7 @@ export function fmtAudioTime(secs) {
 }
 
 export function fmtNum(v, digits = 1) {
+  if (v == null || v === '') return '—';
   const n = Number(v);
   return Number.isFinite(n) ? n.toFixed(digits) : '—';
 }

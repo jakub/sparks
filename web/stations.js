@@ -5,6 +5,7 @@ import {
   envelopeTexts, INJECTION_RE,
 } from './api.js';
 import { state, actions, MODE_STATIONS, getWindowIso, syncUrl, cleanCallsign } from './state.js';
+import { findCoveringReceiver } from './live_audio.js';
 
 const FCC_DEBOUNCE_MS = 250;
 const RFI_REFRESH_MS = 60_000;
@@ -349,6 +350,17 @@ function onAction(btn) {
   } else if (act === 'dossier-spectrum') {
     const ctx = dossierContext();
     if (ctx.freqHz) actions.inspectSpectrum({ freqHz: ctx.freqHz, band: coreBand(ctx.band) });
+  } else if (act === 'dossier-listen') {
+    const ctx = dossierContext();
+    const cover = dossierCover(ctx);
+    if (!cover) return;
+    actions.startLiveAudio({
+      receiverId: cover.receiverId,
+      freqHz: ctx.freqHz,
+      mode: ctx.ch0?.mode,
+      bwHz: ctx.ch0?.bw_hz,
+      label: [ctx.callsign, ctx.ch0?.label].filter(Boolean).join(' · '),
+    });
   } else if (act === 'jump-sighting' && btn.dataset.id) {
     actions.jumpToSighting(btn.dataset.id);
   } else if (act === 'dossier-retry') {
@@ -847,6 +859,15 @@ function judgmentsHtml(list) {
   return `<section class="st-dsec"><h4 class="st-h4">Analyst judgments</h4>${html}</section>`;
 }
 
+function dossierListenKey() {
+  return dossierCover(dossierContext())?.receiverId || '';
+}
+
+function dossierCover(ctx) {
+  if (!ctx.freqHz) return null;
+  return findCoveringReceiver(ctx.freqHz, state.fleet, { mode: ctx.ch0?.mode, bwHz: ctx.ch0?.bw_hz, source: state.source });
+}
+
 function renderDossier() {
   const el = q('[data-st="dossier"]');
   if (!el) return;
@@ -873,11 +894,16 @@ function renderDossier() {
       `<button type="button" class="plainlink" data-st-act="dossier-retry">Retry</button></p>`;
   }
 
+  const listenCover = dossierCover(ctx);
+  ST.dos.listenKey = listenCover?.receiverId || '';
   const jumps =
     `<div class="st-jumps">` +
       `<button type="button" class="st-btn" data-st-act="dossier-filter"${ctx.freqHz || ctx.callsign ? '' : ' disabled'}>Filter Sightings</button>` +
       (ctx.geo ? `<button type="button" class="st-btn" data-st-act="dossier-map">View on Map ↗</button>` : '') +
       (ctx.freqHz ? `<button type="button" class="st-btn" data-st-act="dossier-spectrum">Inspect on Spectrum</button>` : '') +
+      (listenCover
+        ? `<button type="button" class="st-btn ll-btn" data-st-act="dossier-listen" title="${esc(`Passive tap on ${listenCover.receiverId}`)}">Listen Live</button>`
+        : '') +
     `</div>`;
 
   el.innerHTML =
@@ -1046,7 +1072,8 @@ export function refreshStationsIfVisible({ directory = false, rfi = false, force
   if (!isVisible()) return;
   if (directory) {
     renderDirectory();
-    if (state.dossier && !ST.dos.data) renderDossier();
+    // Fleet polls land every few seconds; only re-render when the Listen Live target changes.
+    if (state.dossier && (!ST.dos.data || dossierListenKey() !== ST.dos.listenKey)) renderDossier();
   }
   if (rfi) loadRfi({ force });
   if (dossier) showStationDossier({ force });

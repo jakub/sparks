@@ -2,10 +2,12 @@ import {
   $, $$, esc, fetchJson, fmtMHz, fmtNum, fmtClockSec, normalizeBand, renderTable, renderSection,
 } from './api.js';
 import { state, emit, actions, MODE_FLEET, MODE_STATIONS } from './state.js';
+import { receiverTapFit } from './live_audio.js';
 
 let fleetReqSeq = 0;
 let fleetAppliedSeq = 0;
 let fleetPendingForce = false;
+let listenTargets = new Map();
 
 // Polls overlap (SSE hops, 15 s timer, source switches); never let an older snapshot land
 // after a newer one has been applied.
@@ -98,6 +100,29 @@ function calibrationPills(r, dark) {
   const ds = Number(r.direct_sampling_mode);
   if (ds === 1 || ds === 2) pills.push(`<span class="cal-pill${cls}" title="Direct sampling (HF) on the ${ds === 1 ? 'I' : 'Q'} branch">DS-${ds === 1 ? 'I' : 'Q'}</span>`);
   return pills.join('');
+}
+
+// Listen Live on a receiver: its first in-span watch target, else its centre, under Core/Node gating.
+function listenTarget(r, watches) {
+  if (state.source === 'replay') return null;
+  const centerHz = Number(r.status?.center_freq_hz);
+  if (!(centerHz > 0)) return null;
+  const ws = watches.find(w => w.watch.id === (r.cover?.watch_id || r.assignment?.watch_id));
+  const spec = ws?.watch.spec;
+  const candidates = [
+    ...(spec?.targets || []).map(t => ({ freqHz: Number(t.freq_hz), mode: t.mode || spec.mode, bwHz: t.bw_hz, label: t.label || ws.watch.name || '' })),
+    { freqHz: centerHz, mode: spec?.mode, bwHz: undefined, label: ws?.watch.name || '' },
+  ];
+  for (const c of candidates) {
+    const fit = receiverTapFit(r, c.freqHz, { mode: c.mode, bwHz: c.bwHz });
+    if (fit) return { receiverId: r.receiver_id, freqHz: c.freqHz, mode: fit.mode, bwHz: c.bwHz, label: c.label };
+  }
+  return null;
+}
+
+function listenButtonHtml(target, cls) {
+  if (!target) return '';
+  return `<button type="button" class="ll-btn ${cls}" data-ll-rx="${esc(target.receiverId)}" title="${esc(`Passive tap on ${target.receiverId} · never retunes`)}">Listen Live · ${esc(fmtMHz(target.freqHz, 3))}</button>`;
 }
 
 function receiverTopMerits(r) {
@@ -309,6 +334,11 @@ export function renderFleet() {
   const fleet = state.fleet || { receivers: [], watches: [], triggers: [], webhook_targets: [] };
   const { receivers, watches, routes } = buildFleetTopology();
   const q = state.q.toLowerCase();
+  listenTargets = new Map();
+  for (const r of receivers) {
+    const t = listenTarget(r, watches);
+    if (t) listenTargets.set(r.receiver_id, t);
+  }
 
   const sdrCards = receivers.length
     ? receivers
@@ -346,9 +376,11 @@ export function renderFleet() {
           const merits = receiverTopMerits(r);
           const antLine = [r.antenna_desc || null, merits || null].filter(Boolean).join(' · ');
           const calHtml = calibrationPills(r, true);
+          const llHtml = listenButtonHtml(listenTargets.get(r.receiver_id), 'll-card');
 
           return (
-            `<button type="button" class="sdr-card ${selected ? 'selected' : ''} ${modeClass === 'hold' ? 'is-hold' : ''} ${dimmed ? 'dimmed' : ''}" data-sdr="${esc(r.receiver_id)}" aria-pressed="${!!selected}">` +
+            `<div class="sdr-slot${dimmed ? ' dimmed' : ''}">` +
+            `<button type="button" class="sdr-card ${llHtml ? 'has-ll' : ''} ${selected ? 'selected' : ''} ${modeClass === 'hold' ? 'is-hold' : ''} ${dimmed ? 'dimmed' : ''}" data-sdr="${esc(r.receiver_id)}" aria-pressed="${!!selected}">` +
               `<div class="sdr-top">` +
                 `<span class="sdr-id"><i class="dot ${modeClass}"></i>${esc(r.receiver_id)}${r.is_virtual ? '<span class="virt-tag dark">virtual</span>' : ''}${r.state === 'faulted' ? '<span class="virt-tag dark" style="color:#f08a7a;border-color:rgba(240,138,122,0.45)">faulted</span>' : ''}</span>` +
                 `<span class="sdr-hw" title="${esc((r.node_id || '') + ' · ' + (r.tuner_model || ''))}">${esc(r.node_id || r.tuner_model || 'RTL-SDR')}</span>` +
@@ -364,7 +396,9 @@ export function renderFleet() {
                 `<div class="span-edges"><span>${esc(loMhz)}</span><span class="span-ch">${esc(spanCenterLabel)}</span><span>${esc(hiMhz)} MHz</span></div>` +
               `</div>` +
               `<span class="port-r ${modeClass}"></span>` +
-            `</button>`
+            `</button>` +
+            llHtml +
+            `</div>`
           );
         })
         .join('')
@@ -452,7 +486,7 @@ export function renderFleet() {
 
   const listHtml =
     renderTable(
-      ['Receiver', 'Node', 'Hardware', 'Antenna & merits', 'Calibration', 'Tuned / floor', 'State', 'Mission'],
+      ['Receiver', 'Node', 'Hardware', 'Antenna & merits', 'Calibration', 'Tuned / floor', 'State', 'Mission', 'Listen'],
       receivers.map(r => {
         const st = r.status || {};
         const w = watches.find(x => x.watch.id === (r.cover?.watch_id || r.assignment?.watch_id));
@@ -465,6 +499,7 @@ export function renderFleet() {
           esc(`${st.center_freq_hz ? fmtMHz(st.center_freq_hz, 3) : '—'} / ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'}`),
           `<span class="badge-inline ${r.state === 'hold' || r.state === 'cover' ? 'hold' : r.state === 'faulted' || !r.connected ? 'blocked' : ''}">${esc(r.state)}</span>`,
           esc(w ? w.watch.name : 'idle'),
+          listenButtonHtml(listenTargets.get(r.receiver_id), 'll-row') || '—',
         ];
       })
     ) +
@@ -577,6 +612,13 @@ export function renderFleet() {
       const id = b.dataset.mission;
       state.topoFocus = state.topoFocus?.kind === 'mission' && state.topoFocus.id === id ? null : { kind: 'mission', id };
       renderFleet();
+    };
+  });
+  $$('[data-ll-rx]').forEach(b => {
+    b.onclick = ev => {
+      ev.stopPropagation();
+      const t = listenTargets.get(b.dataset.llRx);
+      if (t) actions.startLiveAudio(t);
     };
   });
   const openStations = $('#fleet-open-stations');

@@ -4,6 +4,7 @@ pub mod grpc;
 pub mod ham;
 pub mod http_api;
 pub mod ingest;
+pub mod live_audio;
 pub mod mcp;
 pub mod orbit;
 pub mod scheduler;

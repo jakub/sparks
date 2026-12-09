@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::asr::AsrClient;
+use crate::live_audio::LiveAudioHub;
 use crate::orbit::{OrbitDetector, TriggerEvent, TriggerKind, WebhookDispatcher, trigger_matches};
 use crate::scheduler::{
     CaptureRecord, CoveragePlan, FleetState, Priority, ReceiverInfo, Watch, WatchSpec, WatchStatus,
@@ -135,6 +136,7 @@ pub struct AppState {
     pub config: Arc<CoreConfig>,
     pub watch_lock: Arc<tokio::sync::Mutex<()>>,
     pub asr_queue: Arc<AsrQueue>,
+    pub live_audio: Arc<LiveAudioHub>,
     /// Per-receiver interval state & lock; heartbeats that match never reach Postgres, and a slow
     /// Postgres call on one receiver cannot stall control traffic for any other receiver.
     interval_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<IntervalCacheEntry>>>>>,
@@ -271,6 +273,7 @@ impl AppState {
     ) -> Self {
         let (events, _) = broadcast::channel(256);
         let (shutdown_tx, _) = watch::channel(false);
+        let live_audio = Arc::new(LiveAudioHub::new(fleet.clone()));
         Self {
             storage,
             fleet,
@@ -280,6 +283,7 @@ impl AppState {
             config: Arc::new(config),
             watch_lock: Arc::new(tokio::sync::Mutex::new(())),
             asr_queue: Arc::new(AsrQueue::new(ASR_QUEUE_DEPTH)),
+            live_audio,
             interval_locks: Arc::new(Mutex::new(HashMap::new())),
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             sighting_notify: Arc::new(Mutex::new(HashMap::new())),

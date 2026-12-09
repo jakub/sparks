@@ -188,6 +188,9 @@ impl NodeControl for NodeControlService {
         let node_id = snapshot.node_id.clone();
         let (tx, rx) = mpsc::channel::<pb::ControlCommand>(256);
         let (conn_id, outbound) = self.state.fleet.connect_node(&snapshot, tx.clone());
+        self.state
+            .live_audio
+            .close_stale_node_conns(&node_id, conn_id, "node_disconnected");
         tracing::info!(%node_id, receivers = snapshot.receivers.len(), "node connected");
         dispatch(outbound).await;
         self.persist_plans().await;
@@ -224,6 +227,7 @@ impl NodeControl for NodeControlService {
                         fleet.handle_hold_change_for_conn(&node_id, Some(conn_id), &h),
                     ),
                     Some(pb::node_event::Payload::CommandResult(r)) => {
+                        svc.state.live_audio.command_result(&node_id, &r);
                         if let Some(outcome) =
                             fleet.apply_command_result_for_conn(&node_id, Some(conn_id), &r)
                         {
@@ -247,6 +251,9 @@ impl NodeControl for NodeControlService {
                     svc.state.notify_fleet_changed(r);
                 }
             }
+            svc.state
+                .live_audio
+                .close_node_conn(&node_id, conn_id, "node_disconnected");
             let outbound = svc.state.fleet.disconnect_node(&node_id, conn_id);
             tracing::info!(%node_id, "node disconnected");
             dispatch(outbound).await;
@@ -284,6 +291,20 @@ impl NodeControl for NodeControlService {
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn live_audio_uplink(
+        &self,
+        request: Request<Streaming<pb::LiveAudioFrame>>,
+    ) -> Result<Response<pb::LiveAudioAck>, Status> {
+        self.authorize_node(request.metadata())?;
+        let ack = crate::live_audio::pump_uplink(
+            &self.state.live_audio,
+            request.into_inner(),
+            self.state.shutdown_rx(),
+        )
+        .await?;
+        Ok(Response::new(ack))
     }
 
     async fn upload_artifact(
@@ -542,5 +563,142 @@ mod tests {
             MetadataValue::from_static("Bearer roof-pi-secret"),
         );
         assert!(check_node_token(Some("roof-pi-secret"), &good).is_ok());
+    }
+
+    struct NodeConn {
+        events: mpsc::Sender<pb::NodeEvent>,
+        commands: Streaming<pb::ControlCommand>,
+        conn_id: Uuid,
+    }
+
+    async fn connect_node(
+        client: &mut sparks_proto::pb::node_control_client::NodeControlClient<
+            tonic::transport::Channel,
+        >,
+        state: &AppState,
+    ) -> NodeConn {
+        let (events, rx) = mpsc::channel(8);
+        let snapshot = pb::ReceiverSnapshot {
+            node_id: "node-a".into(),
+            site_tag: "phx".into(),
+            receivers: vec![pb::ReceiverCapabilities {
+                receiver_id: "rx1".into(),
+                node_id: "node-a".into(),
+                site_tag: "phx".into(),
+                freq_min_hz: 24_000_000,
+                freq_max_hz: 1_766_000_000,
+                usable_bw_hz: 2_000_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        events
+            .send(pb::NodeEvent {
+                payload: Some(pb::node_event::Payload::Snapshot(snapshot)),
+            })
+            .await
+            .unwrap();
+        let commands = client
+            .control_stream(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let conn_id = state.fleet.live_audio_target("rx1").unwrap().conn_id;
+        NodeConn {
+            events,
+            commands,
+            conn_id,
+        }
+    }
+
+    async fn next_command(conn: &mut NodeConn) -> pb::ControlCommand {
+        tokio::time::timeout(std::time::Duration::from_secs(5), conn.commands.message())
+            .await
+            .expect("control command")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_stream_drives_live_audio_session_lifecycle() {
+        use crate::live_audio::LiveAudioParams;
+        use crate::state::StreamEvent;
+        use pb::control_command::Payload;
+
+        let state = crate::mcp::tests::test_state(None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = NodeControlService::new(state.clone()).into_server();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = sparks_proto::pb::node_control_client::NodeControlClient::connect(
+            format!("http://{addr}"),
+        )
+        .await
+        .unwrap();
+        let hub = &state.live_audio;
+        let params = LiveAudioParams {
+            receiver_id: Some("rx1".into()),
+            freq_hz: Some(162_550_000),
+            ..Default::default()
+        };
+
+        // A node refusing the start closes the listener at once.
+        let mut conn_1 = connect_node(&mut client, &state).await;
+        let settings = crate::live_audio::validate(&state.fleet, &params, None)
+            .unwrap()
+            .0;
+        let mut refused = hub.reserve("node-a", conn_1.conn_id, "rx1").unwrap();
+        assert!(refused.send_start(&settings));
+        let start = next_command(&mut conn_1).await;
+        assert!(matches!(start.payload, Some(Payload::LiveAudioStart(_))));
+        conn_1
+            .events
+            .send(pb::NodeEvent {
+                payload: Some(pb::node_event::Payload::CommandResult(pb::CommandResult {
+                    command_id: start.command_id,
+                    accepted: false,
+                    error: "unsupported command".into(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(refused.wait_closed().await, "node_rejected");
+        drop(refused);
+        assert!(matches!(
+            next_command(&mut conn_1).await.payload,
+            Some(Payload::LiveAudioStop(_))
+        ));
+
+        // A fast reconnect retires the zombie session on the old connection immediately.
+        let zombie = hub.reserve("node-a", conn_1.conn_id, "rx1").unwrap();
+        let conn_2 = connect_node(&mut client, &state).await;
+        assert_ne!(conn_1.conn_id, conn_2.conn_id);
+        assert_eq!(zombie.close_reason().as_deref(), Some("node_disconnected"));
+        drop(zombie);
+
+        // The old connection's late EOF leaves the session on the new one alone.
+        let mut fresh = hub.reserve("node-a", conn_2.conn_id, "rx1").unwrap();
+        let mut events = state.subscribe();
+        drop(conn_1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(StreamEvent::FleetChanged { reason, .. }) = events.recv().await
+                    && reason == "node_disconnected"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("old connection torn down");
+        assert_eq!(fresh.close_reason(), None);
+
+        drop(conn_2);
+        assert_eq!(fresh.wait_closed().await, "node_disconnected");
     }
 }

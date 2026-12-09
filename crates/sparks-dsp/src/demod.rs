@@ -15,17 +15,17 @@ pub const AUDIO_RATE_HZ: u32 = 16_000;
 pub const DEFAULT_CHANNEL_CUTOFF_HZ: f64 = 9_000.0;
 pub const NFM_DEVIATION_HZ: f64 = 5_000.0;
 
-const CIC_ORDER: usize = 3;
+pub(crate) const CIC_ORDER: usize = 3;
 const AUDIO_DECIM: usize = (BASEBAND_RATE_HZ / AUDIO_RATE_HZ) as usize;
 const AUDIO_CUTOFF_HZ: f64 = 3_400.0;
 const AUDIO_TAPS: usize = 95;
-const DC_BLOCK_POLE: f32 = 0.995;
+pub(crate) const DC_BLOCK_POLE: f32 = 0.995;
 const WAV_HEADROOM: f32 = 0.95;
 
 /// Stateful polyphase-free FIR decimator: history carries across calls so chunk boundaries are
 /// seamless.
 #[derive(Debug, Clone)]
-struct FirDecimator<T> {
+pub(crate) struct FirDecimator<T> {
     taps: Vec<f32>,
     decim: usize,
     buf: Vec<T>,
@@ -36,7 +36,7 @@ impl<T> FirDecimator<T>
 where
     T: Copy + Default + Add<Output = T> + Mul<f32, Output = T>,
 {
-    fn new(taps: Vec<f32>, decim: usize) -> Self {
+    pub(crate) fn new(taps: Vec<f32>, decim: usize) -> Self {
         let history = taps.len() - 1;
         Self {
             buf: vec![T::default(); history],
@@ -46,7 +46,7 @@ where
         }
     }
 
-    fn process(&mut self, input: &[T], out: &mut Vec<T>) {
+    pub(crate) fn process(&mut self, input: &[T], out: &mut Vec<T>) {
         self.buf.extend_from_slice(input);
         while self.next < self.buf.len() {
             let newest = self.next;
@@ -71,7 +71,11 @@ fn normalize_dc(taps: &[f64]) -> Vec<f32> {
     taps.iter().map(|t| (t / sum) as f32).collect()
 }
 
-fn windowed_sinc_lowpass(num_taps: usize, cutoff_hz: f64, sample_rate_hz: f64) -> Vec<f32> {
+pub(crate) fn windowed_sinc_lowpass(
+    num_taps: usize,
+    cutoff_hz: f64,
+    sample_rate_hz: f64,
+) -> Vec<f32> {
     let fc = cutoff_hz / sample_rate_hz;
     let mid = (num_taps - 1) as f64 / 2.0;
     let taps: Vec<f64> = (0..num_taps)
@@ -90,7 +94,7 @@ fn windowed_sinc_lowpass(num_taps: usize, cutoff_hz: f64, sample_rate_hz: f64) -
 }
 
 /// Cascaded boxcars: an order-N CIC expressed as an FIR so it shares the decimator.
-fn cic_taps(decim: usize, order: usize) -> Vec<f32> {
+pub(crate) fn cic_taps(decim: usize, order: usize) -> Vec<f32> {
     let mut taps = vec![1.0f64];
     for _ in 0..order {
         let mut next = vec![0.0; taps.len() + decim - 1];
@@ -224,7 +228,7 @@ fn decimate_audio(baseband_rate_audio: &[f32]) -> Vec<f32> {
     out
 }
 
-fn audio_filter() -> FirDecimator<f32> {
+pub(crate) fn audio_filter() -> FirDecimator<f32> {
     FirDecimator::new(
         windowed_sinc_lowpass(AUDIO_TAPS, AUDIO_CUTOFF_HZ, f64::from(BASEBAND_RATE_HZ)),
         AUDIO_DECIM,

@@ -6,6 +6,7 @@ import {
   state, actions, getWindowIso, MAX_TRACK_WINDOW_MINS, MAX_ADSB_TRACK_WINDOW_MS, MODE_MAP,
   stopAudio, setActiveAudio, isAudioPlaying, recordSource,
 } from './state.js';
+import { findCoveringReceiver, isLiveAudioActive } from './live_audio.js';
 import {
   haversineKm, kmToNm, initialBearingDeg, greatCirclePoints, latLonToMaidenhead, buildMaidenheadGridGeoJson,
   buildLosRingsGeoJson, buildMeasuredEnvelopeGeoJson, buildGraticuleGeoJson, normLon, lonDelta, unwrapLonCoords,
@@ -756,8 +757,9 @@ function popupEl(html, buttons = []) {
   for (const b of buttons) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'mx-pop-btn';
+    btn.className = b.className ? `mx-pop-btn ${b.className}` : 'mx-pop-btn';
     btn.textContent = b.label;
+    if (b.title) btn.title = b.title;
     btn.onclick = b.onClick;
     el.appendChild(btn);
   }
@@ -851,6 +853,7 @@ function directoryPopup(p) {
   const callsign = String(p.callsign || '').trim();
   const sponsor = String(p.sponsor || '').trim();
   const band = dirBand(p.freq_hz) === 'other' ? '' : dirBand(p.freq_hz);
+  const cover = findCoveringReceiver(p.freq_hz, state.fleet, { mode: p.mode, bwHz: p.bw_hz, source: state.source });
   return popupEl(
     `<div class="mx-pop-h"><strong>${esc(callsign || p.label || fmtMHz(p.freq_hz))}</strong><span>${esc(fmtMode(p.mode))}</span></div>` +
       kv([
@@ -865,6 +868,20 @@ function directoryPopup(p) {
         ['Verified', p.verified_at ? `${fmtUtcDateSec(p.verified_at)} (${fmtDateClock(p.verified_at)} local)` : 'unverified'],
       ]),
     [
+      ...(cover
+        ? [{
+            label: 'Listen Live',
+            className: 'mx-pop-ll',
+            title: `Passive tap on ${cover.receiverId} · never retunes`,
+            onClick: () => actions.startLiveAudio({
+              receiverId: cover.receiverId,
+              freqHz: p.freq_hz,
+              mode: p.mode,
+              bwHz: p.bw_hz,
+              label: [callsign, p.label].filter(Boolean).join(' · '),
+            }),
+          }]
+        : []),
       { label: 'Filter sightings ↗', onClick: () => actions.filterSightings(p.freq_hz, band) },
       { label: 'Open Dossier ↗', onClick: () => actions.openStationDossier({ callsign, freqHz: p.freq_hz }) },
     ]
@@ -1675,7 +1692,7 @@ function stopAutoAudio() {
 function maybeAutoPlay(prev, cur) {
   if (!M.autoPlay || M.speed !== 1 || !M.playing || document.visibilityState !== 'visible') return;
   if (!Number.isFinite(prev) || cur <= prev) return;
-  if (isAudioPlaying()) return;
+  if (isAudioPlaying() || isLiveAudioActive()) return;
   const crossed = visibleVoice().filter(o => o.t > prev && o.t <= cur);
   const pick = crossed[crossed.length - 1];
   if (!pick) return;

@@ -105,6 +105,9 @@ pub fn welch_psd_dbfs(samples: &[Complex32], fft_len: usize) -> Vec<f32> {
     acc.iter().map(|&p| to_db(p / frames as f64)).collect()
 }
 
+/// Quantile of the spectrum that [`noise_floor_dbfs`] reports.
+pub(crate) const NOISE_FLOOR_PERCENTILE: f64 = 0.25;
+
 /// 25th percentile of the inner 80% of the band, which excludes the anti-alias roll-off edges.
 pub fn noise_floor_dbfs(spectrum_dbfs: &[f32]) -> f32 {
     if spectrum_dbfs.is_empty() {
@@ -117,7 +120,7 @@ pub fn noise_floor_dbfs(spectrum_dbfs: &[f32]) -> f32 {
         inner = spectrum_dbfs.to_vec();
     }
     inner.sort_by(f32::total_cmp);
-    percentile_sorted(&inner, 0.25)
+    percentile_sorted(&inner, NOISE_FLOOR_PERCENTILE)
 }
 
 #[derive(Debug, Clone, PartialEq)]

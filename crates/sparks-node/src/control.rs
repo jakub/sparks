@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use sparks_proto::{BandPolicy, pb};
 
 use crate::capture::CapturedIq;
+use crate::live::LiveIqSource;
 use crate::uplink::Uplink;
 use crate::util::{lock, now_unix_ms};
 
@@ -677,6 +678,11 @@ pub trait Driver: Send + Sync + 'static {
         request: &pb::CaptureRequest,
     ) -> impl Future<Output = anyhow::Result<CapturedIq>> + Send;
 
+    /// Read-only IQ for a passive live audio session; `None` for an unknown receiver.
+    fn live_source(&self, _receiver_id: &str) -> Option<Box<dyn LiveIqSource>> {
+        None
+    }
+
     /// Starts process-lifetime telemetry producers.
     fn start(self: &std::sync::Arc<Self>, uplink: Uplink);
 
@@ -695,6 +701,8 @@ fn target_receiver(payload: &pb::control_command::Payload) -> Option<&str> {
         Payload::ReleaseAllocation(r) => Some(&r.receiver_id),
         Payload::RevokeHoldCover(r) => Some(&r.receiver_id),
         Payload::CaptureRequest(c) => Some(&c.receiver_id),
+        Payload::LiveAudioStart(s) => Some(&s.receiver_id),
+        Payload::LiveAudioStop(s) => Some(&s.receiver_id),
     }
 }
 
@@ -729,6 +737,9 @@ pub fn execute<D: Driver>(driver: &D, command: &pb::ControlCommand) -> Executed 
         Payload::ReleaseAllocation(r) => plane.release(r),
         Payload::RevokeHoldCover(r) => plane.revoke_hold(r),
         Payload::CaptureRequest(_) => Err("capture requests are not allocation commands".into()),
+        Payload::LiveAudioStart(_) | Payload::LiveAudioStop(_) => {
+            Err("live audio commands are not allocation commands".into())
+        }
     };
     let generation_now =
         |plane: &ControlPlane| plane.receiver(&receiver_id).map_or(0, |r| r.generation);

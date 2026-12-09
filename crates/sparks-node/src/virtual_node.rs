@@ -14,6 +14,7 @@ use crate::control::{
     ControlPlane, Driver, ReceiverIdentity, ReceiverProfile, ReceiverState,
     SUPPORTED_SAMPLE_RATE_HZ, Tuning,
 };
+use crate::live::{LiveIqSource, SynthSource};
 use crate::tap::channel_wav;
 use crate::uplink::Uplink;
 use crate::util::{event_id, lock, now_unix_ms};
@@ -457,7 +458,7 @@ fn ism_packet(tick: u64) -> pb::DecodedPacketEvent {
 }
 
 pub struct VirtualNode {
-    plane: Mutex<ControlPlane>,
+    plane: Arc<Mutex<ControlPlane>>,
     site_tag: String,
     opened: Notify,
     clips: OnceCell<Arc<Vec<SynthClip>>>,
@@ -466,11 +467,11 @@ pub struct VirtualNode {
 impl VirtualNode {
     pub fn new(node_id: &str, site_tag: &str) -> Arc<Self> {
         Arc::new(Self {
-            plane: Mutex::new(ControlPlane::new(
+            plane: Arc::new(Mutex::new(ControlPlane::new(
                 node_id,
                 site_tag,
                 receivers(node_id, site_tag),
-            )),
+            ))),
             site_tag: site_tag.to_string(),
             opened: Notify::new(),
             clips: OnceCell::new(),
@@ -727,6 +728,11 @@ impl Driver for VirtualNode {
                 .await
                 .context("capture synthesis panicked")?
         }
+    }
+
+    fn live_source(&self, receiver_id: &str) -> Option<Box<dyn LiveIqSource>> {
+        lock(&self.plane).receiver(receiver_id)?;
+        Some(Box::new(SynthSource::new(self.plane.clone(), receiver_id)))
     }
 
     fn start(self: &Arc<Self>, uplink: Uplink) {

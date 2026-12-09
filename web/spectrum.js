@@ -1615,6 +1615,13 @@ function birdiePrompt(info) {
   return lines.join('\n');
 }
 
+function listenButtonHtml(cover) {
+  if (cover) {
+    return `<button type="button" class="spec-btn ll-btn" data-act="listen" title="${esc(`Passive tap on ${cover.receiverId}`)}">Listen Live</button>`;
+  }
+  return '<button type="button" class="spec-btn ll-btn" data-act="listen" disabled title="No receiver currently tuned to this span (passive tap never retunes)">Listen Live</button>';
+}
+
 function inspectorHtml(info) {
   const { freqHz, plan, channel, st, model, band } = info;
   const khz = (freqHz / 1e3).toFixed(2);
@@ -1655,6 +1662,7 @@ function inspectorHtml(info) {
     `<p class="spec-pop-note">S-meter is relative to the local p50 floor, not calibrated dBm.</p>` +
     `<div class="spec-pop-actions">` +
       (info.canFilter ? '<button type="button" class="spec-btn spec-btn-primary" data-act="filter">Filter Sightings near this freq</button>' : '') +
+      (info.canListen ? listenButtonHtml(info.cover) : '') +
       '<button type="button" class="spec-btn" data-act="triage">Copy MCP triage prompt</button>' +
       '<button type="button" class="spec-btn" data-act="directory">Copy MCP directory prompt</button>' +
       '<button type="button" class="spec-btn" data-act="birdie">Copy MCP birdie mask prompt</button>' +
@@ -1670,6 +1678,7 @@ function openInspector({ hit, model, options, clientX, clientY, freqHz }) {
   const channel = matchChannel(f, model.channels, Math.max(12500, (model.hzPerPx || 0) * 2));
   const band = st.band || (hit && hit.band) || (model.cluster && model.cluster.band) || null;
   const birdie = matchBirdie(f, options.birdieMasks, st.receivers);
+  const listenChannel = { mode: channel?.mode || plan?.mode || '', bwHz: channel?.bw_hz };
   const info = {
     birdie,
     freqHz: f,
@@ -1680,6 +1689,8 @@ function openInspector({ hit, model, options, clientX, clientY, freqHz }) {
     band,
     source: options.source,
     canFilter: typeof options.onFilterSightings === 'function',
+    canListen: typeof options.onListenLive === 'function',
+    cover: typeof options.findCoveringReceiver === 'function' ? options.findCoveringReceiver(f, listenChannel) : null,
   };
   const el = document.createElement('div');
   el.className = 'spec-pop';
@@ -1718,6 +1729,17 @@ function openInspector({ hit, model, options, clientX, clientY, freqHz }) {
     else if (act === 'filter') {
       closeInspector();
       options.onFilterSightings(Math.round(f), band);
+    } else if (act === 'listen') {
+      const cover = options.findCoveringReceiver ? options.findCoveringReceiver(f, listenChannel) : null;
+      if (!cover) return;
+      closeInspector();
+      options.onListenLive({
+        receiverId: cover.receiverId,
+        freqHz: Math.round(f),
+        mode: listenChannel.mode,
+        bwHz: listenChannel.bwHz,
+        label: channel?.label || (plan ? plan.label : ''),
+      });
     } else if (act === 'triage') flash(btn, await copyText(triagePrompt(info)));
     else if (act === 'directory') flash(btn, await copyText(directoryPrompt(info)));
     else if (act === 'birdie') flash(btn, await copyText(birdiePrompt(info)));
@@ -2424,6 +2446,8 @@ function wfOptions() {
       renderWaterfall();
     },
     onFilterSightings: S.ctx && typeof S.ctx.onFilterSightings === 'function' ? S.ctx.onFilterSightings : undefined,
+    findCoveringReceiver: S.ctx && typeof S.ctx.findCoveringReceiver === 'function' ? S.ctx.findCoveringReceiver : undefined,
+    onListenLive: S.ctx && typeof S.ctx.onListenLive === 'function' ? S.ctx.onListenLive : undefined,
   };
 }
 

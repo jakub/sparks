@@ -22,6 +22,7 @@ use crate::decoders::{
     AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
     decoder_program,
 };
+use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
     BoardVariant, DeviceDescriptor, DeviceId, READ_BLOCK_BYTES, RtlSdr, TunerType, list_devices,
 };
@@ -537,6 +538,18 @@ impl Dongle {
             taps: Mutex::new(TapSupervisor::default()),
             rds_history: Default::default(),
         }))
+    }
+
+    /// Passive tail of this dongle's ring; holds no reader command channel, so it cannot retune.
+    fn live_source(&self) -> RingSource {
+        let live = self.live.clone();
+        RingSource::new(
+            self.ring.clone(),
+            Box::new(move || Health {
+                failed: live.failed.load(Ordering::Acquire),
+                settled: live.settled.load(Ordering::Acquire),
+            }),
+        )
     }
 
     fn sync_live(&self, state: &mut ReceiverState) -> bool {
@@ -1523,6 +1536,14 @@ impl Driver for HardwareNode {
                 .await
                 .context("capture worker panicked")?
         }
+    }
+
+    fn live_source(&self, receiver_id: &str) -> Option<Box<dyn LiveIqSource>> {
+        if let Some(dongle) = self.dongle(receiver_id) {
+            return Some(Box::new(dongle.live_source()));
+        }
+        self.stub(receiver_id)?;
+        Some(Box::new(SynthSource::new(self.plane.clone(), receiver_id)))
     }
 
     fn start(self: &Arc<Self>, uplink: Uplink) {

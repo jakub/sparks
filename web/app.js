@@ -16,6 +16,7 @@ import { renderSpectrumTab, refreshSpectrumIfVisible, destroySpectrum, queueSpec
 import {
   renderStationsTab, teardownStations, refreshStationsIfVisible, showStationDossier, setStationsQuery,
 } from './stations.js';
+import { startLiveAudio, stopLiveAudio, findCoveringReceiver } from './live_audio.js';
 
 const spectrumEl = () => $('#spectrum-view');
 const stationsEl = () => $('#stations-view');
@@ -41,6 +42,8 @@ function spectrumCtx() {
       state.heatmapLayer = layer || 'p95';
     },
     onFilterSightings: (freqHz, band) => actions.filterSightings(freqHz, band),
+    findCoveringReceiver: (freqHz, opts = {}) => findCoveringReceiver(freqHz, state.fleet, { ...opts, source: state.source }),
+    onListenLive: opts => actions.startLiveAudio(opts),
   };
 }
 
@@ -201,6 +204,8 @@ Object.assign(actions, {
   openStationDossier,
   inspectSpectrum,
   focusMapPoint,
+  startLiveAudio,
+  stopLiveAudio,
 });
 
 on('controls', () => renderControls());

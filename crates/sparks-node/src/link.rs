@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::capture::{build_bundle, chunk_artifact};
 use crate::control::{Driver, execute, receiver_generation};
+use crate::live::{FrameQueue, LiveSessions, forward_frames};
 use crate::uplink::Uplink;
 use crate::util::{lock, now_unix_ms};
 
@@ -34,6 +35,8 @@ const UPLOAD_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration
 const STATUS_INTERVAL: Duration = Duration::from_secs(10);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const LIVE_UPLINK_QUEUE: usize = 1;
+const LIVE_ACK_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct LinkConfig {
@@ -246,7 +249,7 @@ async fn serve<D: Driver>(
     let (retry_tx, retry_rx) = tokio::sync::watch::channel(Duration::ZERO);
     let mut infra: JoinSet<anyhow::Result<()>> = JoinSet::new();
     infra.spawn({
-        let uplink = uplink.clone();
+        let (uplink, node_id) = (uplink.clone(), node_id.clone());
         async move { pump_batches(uplink, node_id, batch_tx, retry_rx).await }
     });
     infra.spawn({
@@ -286,6 +289,7 @@ async fn serve<D: Driver>(
         }
     });
 
+    let mut live = LiveSessions::new(node_id);
     let mut status_tick = interval(STATUS_INTERVAL);
     status_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     status_tick.tick().await;
@@ -320,6 +324,7 @@ async fn serve<D: Driver>(
                     &event_tx,
                     &site_tag,
                     captures,
+                    &mut live,
                     command,
                 )
                 .await?;
@@ -377,9 +382,50 @@ async fn dispatch<D: Driver>(
     event_tx: &mpsc::Sender<pb::NodeEvent>,
     site_tag: &str,
     captures: &mut Captures,
+    live: &mut LiveSessions,
     command: pb::ControlCommand,
 ) -> anyhow::Result<()> {
     use pb::control_command::Payload;
+
+    let live_outcome = match &command.payload {
+        Some(Payload::LiveAudioStart(spec)) => Some((
+            spec.receiver_id.as_str(),
+            live.start(
+                spec,
+                || driver.live_source(&spec.receiver_id),
+                |queue, cancel| {
+                    live_uplink(
+                        client.clone(),
+                        node_token.map(str::to_string),
+                        queue,
+                        cancel,
+                    )
+                },
+            )
+            .map(drop),
+        )),
+        Some(Payload::LiveAudioStop(stop)) => {
+            live.stop(stop);
+            Some((stop.receiver_id.as_str(), Ok(())))
+        }
+        _ => None,
+    };
+    if let Some((receiver_id, outcome)) = live_outcome {
+        if let Err(error) = &outcome {
+            warn!(command_id = %command.command_id, "rejected live audio: {error}");
+        }
+        let result = pb::CommandResult {
+            command_id: command.command_id.clone(),
+            accepted: outcome.is_ok(),
+            error: outcome.err().unwrap_or_default(),
+            receiver_generation: receiver_generation(driver.as_ref(), receiver_id),
+        };
+        event_tx
+            .send(event(pb::node_event::Payload::CommandResult(result)))
+            .await
+            .context("send live audio result")?;
+        return Ok(());
+    }
 
     if let Some(Payload::CaptureRequest(request)) = &command.payload {
         if captures.tasks.len() >= MAX_CAPTURES {
@@ -452,6 +498,49 @@ async fn dispatch<D: Driver>(
             .context("send snapshot")?;
     }
     Ok(())
+}
+
+/// Streams one live session's frames to Core until the queue closes, the session is cancelled or
+/// Core ends the call.
+async fn live_uplink(
+    mut client: NodeControlClient<Channel>,
+    node_token: Option<String>,
+    queue: Arc<FrameQueue>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) {
+    let (tx, rx) = mpsc::channel(LIVE_UPLINK_QUEUE);
+    let request = match attach_auth(ReceiverStream::new(rx), node_token.as_deref()) {
+        Ok(request) => request,
+        Err(error) => {
+            warn!("live audio uplink not opened: {error:#}");
+            return;
+        }
+    };
+    let forward = async move { forward_frames(&queue, cancel, tx).await };
+    let call = client.live_audio_uplink(request);
+    tokio::pin!(call);
+    let result = tokio::select! {
+        result = &mut call => result,
+        () = forward => match tokio::time::timeout(LIVE_ACK_WAIT, call).await {
+            Ok(result) => result,
+            Err(_) => {
+                debug!("live audio ack timed out");
+                return;
+            }
+        },
+    };
+    match result {
+        Ok(ack) => {
+            let ack = ack.into_inner();
+            debug!(
+                session_id = ack.session_id,
+                frames = ack.frames_received,
+                reason = ack.reason,
+                "live audio uplink closed"
+            );
+        }
+        Err(status) => warn!("live audio uplink ended: {status}"),
+    }
 }
 
 fn next_retry_delay(current: Duration, requeued: usize, has_error: bool) -> Duration {
@@ -636,7 +725,12 @@ mod session_tests {
         uploads: mpsc::UnboundedSender<pb::ArtifactChunk>,
         commands: Mutex<std::collections::VecDeque<mpsc::Receiver<pb::ControlCommand>>>,
         upload_gate: Option<Arc<tokio::sync::Semaphore>>,
+        /// `(authorization header, frame)`; a frame with `status_reason == STREAM_END` marks the
+        /// end of one uplink call.
+        live: mpsc::UnboundedSender<(String, pb::LiveAudioFrame)>,
     }
+
+    const STREAM_END: &str = "test:stream_end";
 
     #[tonic::async_trait]
     impl NodeControl for MockCore {
@@ -714,6 +808,36 @@ mod session_tests {
                 ..Default::default()
             }))
         }
+
+        async fn live_audio_uplink(
+            &self,
+            request: Request<Streaming<pb::LiveAudioFrame>>,
+        ) -> Result<Response<pb::LiveAudioAck>, Status> {
+            let auth = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let mut inbound = request.into_inner();
+            let (mut frames, mut session_id) = (0, String::new());
+            while let Ok(Some(frame)) = inbound.message().await {
+                frames += 1;
+                session_id.clone_from(&frame.session_id);
+                let _ = self.live.send((auth.clone(), frame));
+            }
+            let end = pb::LiveAudioFrame {
+                session_id: session_id.clone(),
+                status_reason: STREAM_END.into(),
+                ..Default::default()
+            };
+            let _ = self.live.send((auth, end));
+            Ok(Response::new(pb::LiveAudioAck {
+                session_id,
+                frames_received: frames,
+                reason: String::new(),
+            }))
+        }
     }
 
     async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>, mut pred: impl FnMut(&T) -> bool) -> T {
@@ -752,6 +876,7 @@ mod session_tests {
             uploads: uploads_tx,
             commands: Mutex::new([command_rx].into()),
             upload_gate: None,
+            live: mpsc::unbounded_channel().0,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -909,6 +1034,7 @@ mod session_tests {
             batches: mpsc::unbounded_channel().0,
             commands: Mutex::new([first_rx, second_rx].into()),
             upload_gate: Some(gate.clone()),
+            live: mpsc::unbounded_channel().0,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -995,6 +1121,192 @@ mod session_tests {
         worker.abort();
     }
 
+    fn live_start(
+        id: &str,
+        session_id: &str,
+        freq_hz: u64,
+        mode: pb::DemodMode,
+    ) -> pb::ControlCommand {
+        pb::ControlCommand {
+            command_id: id.into(),
+            payload: Some(pb::control_command::Payload::LiveAudioStart(
+                pb::LiveAudioSpec {
+                    session_id: session_id.into(),
+                    receiver_id: V4.into(),
+                    freq_hz,
+                    bw_hz: 10_000,
+                    mode: mode as i32,
+                    squelch_snr_db: Some(10.0),
+                    squelch_open: false,
+                    deemphasis: true,
+                },
+            )),
+        }
+    }
+
+    async fn next_live(
+        rx: &mut mpsc::UnboundedReceiver<(String, pb::LiveAudioFrame)>,
+        pred: impl Fn(&pb::LiveAudioFrame) -> bool,
+    ) -> (String, pb::LiveAudioFrame) {
+        next(rx, |(_, f)| pred(f)).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn live_audio_sessions_against_mock_core() {
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let (live_tx, mut live) = mpsc::unbounded_channel();
+        let (command_tx, command_rx) = mpsc::channel(8);
+        let mock = MockCore {
+            events: events_tx,
+            batches: mpsc::unbounded_channel().0,
+            uploads: mpsc::unbounded_channel().0,
+            commands: Mutex::new([command_rx].into()),
+            upload_gate: None,
+            live: live_tx,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(NodeControlServer::new(mock))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let node = VirtualNode::new("node-test", "PHX");
+        let uplink = Uplink::new();
+        node.start(uplink.clone());
+        let worker = tokio::spawn(run(
+            node.clone(),
+            uplink,
+            LinkConfig {
+                core_url: format!("http://{addr}"),
+                node_token: Some("live-secret".into()),
+            },
+        ));
+        next(&mut events, |e| {
+            matches!(e.payload, Some(pb::node_event::Payload::Snapshot(_)))
+        })
+        .await;
+        let tuning_before = lock(node.plane()).receiver(V4).unwrap().tuning;
+
+        let tower = 119_200_000;
+        command_tx
+            .send(live_start("l1", "s1", tower, pb::DemodMode::Am))
+            .await
+            .unwrap();
+        let started = command_result(next(&mut events, result_for("l1")).await);
+        assert!(started.accepted, "{}", started.error);
+        let (auth, audio) = next_live(&mut live, |f| f.session_id == "s1" && f.squelch_open).await;
+        assert_eq!(auth, "Bearer live-secret");
+        assert!(audio.in_span);
+        assert_eq!(audio.pcm_s16le.len(), 1_280);
+        assert_eq!(audio.sample_rate_hz, 16_000);
+        assert_eq!(audio.freq_hz, tower);
+        assert_eq!(audio.node_id, "node-test");
+        assert_eq!(audio.receiver_center_hz, tuning_before.center_freq_hz);
+        assert!(audio.snr_db > 10.0, "{audio:?}");
+        assert_eq!(
+            lock(node.plane()).receiver(V4).unwrap().tuning,
+            tuning_before,
+            "a live tap never retunes"
+        );
+        assert!(
+            lock(node.plane())
+                .receiver(V4)
+                .unwrap()
+                .allocation
+                .is_none()
+        );
+
+        // Same session id: parameters change in place; no second session appears.
+        command_tx
+            .send(live_start("l1b", "s1", tower + 100_000, pb::DemodMode::Nfm))
+            .await
+            .unwrap();
+        assert!(command_result(next(&mut events, result_for("l1b")).await).accepted);
+        next_live(&mut live, |f| {
+            f.session_id == "s1" && f.freq_hz == tower + 100_000 && f.squelch_open
+        })
+        .await;
+
+        command_tx
+            .send(live_start("l2", "s2", tower, pb::DemodMode::Am))
+            .await
+            .unwrap();
+        assert!(command_result(next(&mut events, result_for("l2")).await).accepted);
+        command_tx
+            .send(live_start("l3", "s3", tower, pb::DemodMode::Am))
+            .await
+            .unwrap();
+        let refused = command_result(next(&mut events, result_for("l3")).await);
+        assert!(!refused.accepted);
+        assert_eq!(refused.error, crate::live::SESSION_LIMIT_ERROR);
+
+        // An allocation hops the receiver to 2m: the tap pauses with out-of-span status frames.
+        let hop =
+            |id: &str, center_freq_hz: u64, band: &str, expected_generation| pb::ControlCommand {
+                command_id: id.into(),
+                payload: Some(pb::control_command::Payload::ApplyAllocation(
+                    pb::ApplyAllocation {
+                        allocation: Some(pb::AllocationSpec {
+                            allocation_id: format!("alloc-{id}"),
+                            receiver_id: V4.into(),
+                            center_freq_hz,
+                            sample_rate_hz: 2_400_000,
+                            fixed_gain_db: 29.7,
+                            band: band.into(),
+                            ..Default::default()
+                        }),
+                        expected_generation,
+                    },
+                )),
+            };
+        command_tx
+            .send(hop("away", 146_700_000, "2m", 1))
+            .await
+            .unwrap();
+        assert!(command_result(next(&mut events, result_for("away")).await).accepted);
+        let (_, paused) = next_live(&mut live, |f| f.session_id == "s2" && !f.in_span).await;
+        assert_eq!(paused.status_reason, crate::live::REASON_OUT_OF_SPAN);
+        assert_eq!(paused.receiver_center_hz, 146_700_000);
+        assert!(paused.pcm_s16le.is_empty());
+
+        command_tx
+            .send(hop("back", 119_800_000, "airband", 2))
+            .await
+            .unwrap();
+        assert!(command_result(next(&mut events, result_for("back")).await).accepted);
+        next_live(&mut live, |f| {
+            f.session_id == "s2" && f.in_span && f.pcm_s16le.len() == 1_280
+        })
+        .await;
+
+        command_tx
+            .send(pb::ControlCommand {
+                command_id: "stop1".into(),
+                payload: Some(pb::control_command::Payload::LiveAudioStop(
+                    pb::LiveAudioStop {
+                        session_id: "s1".into(),
+                        receiver_id: V4.into(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(command_result(next(&mut events, result_for("stop1")).await).accepted);
+        next_live(&mut live, |f| {
+            f.session_id == "s1" && f.status_reason == STREAM_END
+        })
+        .await;
+
+        // Losing the control stream tears down the remaining session.
+        drop(command_tx);
+        next_live(&mut live, |f| {
+            f.session_id == "s2" && f.status_reason == STREAM_END
+        })
+        .await;
+        worker.abort();
+    }
+
     struct FlakyUploadCore {
         responses: Mutex<std::collections::VecDeque<Result<pb::ArtifactReceipt, Status>>>,
         attempts: std::sync::atomic::AtomicUsize,
@@ -1032,6 +1344,13 @@ mod session_tests {
                 Some(Err(status)) => Err(status),
                 None => Err(Status::internal("unexpected attempt")),
             }
+        }
+
+        async fn live_audio_uplink(
+            &self,
+            _request: Request<Streaming<pb::LiveAudioFrame>>,
+        ) -> Result<Response<pb::LiveAudioAck>, Status> {
+            Err(Status::unimplemented("unused"))
         }
     }
 
@@ -1074,6 +1393,12 @@ mod session_tests {
                 req: Request<Streaming<pb::ArtifactChunk>>,
             ) -> Result<Response<pb::ArtifactReceipt>, Status> {
                 self.0.upload_artifact(req).await
+            }
+            async fn live_audio_uplink(
+                &self,
+                req: Request<Streaming<pb::LiveAudioFrame>>,
+            ) -> Result<Response<pb::LiveAudioAck>, Status> {
+                self.0.live_audio_uplink(req).await
             }
         }
 

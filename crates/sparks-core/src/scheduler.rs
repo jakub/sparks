@@ -1695,6 +1695,16 @@ pub struct ReceiverInfo {
     pub last_error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAudioTarget {
+    pub node_id: String,
+    /// The node's ControlStream connection when the target was resolved.
+    pub conn_id: Uuid,
+    pub available: bool,
+    pub freq_min_hz: u64,
+    pub freq_max_hz: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeInfo {
     pub node_id: String,
@@ -3223,6 +3233,30 @@ impl FleetState {
             .get(receiver_id)
             .is_some_and(|r| r.caps.is_virtual)
             || looks_virtual(receiver_id)
+    }
+
+    pub fn live_audio_target(&self, receiver_id: &str) -> Option<LiveAudioTarget> {
+        let inner = self.read();
+        let r = inner.receivers.get(receiver_id)?;
+        let node = inner.nodes.get(&r.node_id);
+        let node_connected = node.is_some_and(|n| n.tx.is_some());
+        Some(LiveAudioTarget {
+            node_id: r.node_id.clone(),
+            conn_id: node.map_or(Uuid::nil(), |n| n.conn_id),
+            available: r.is_available() && node_connected,
+            freq_min_hz: r.caps.freq_min_hz,
+            freq_max_hz: r.caps.freq_max_hz,
+        })
+    }
+
+    /// The ControlStream sender of a connected node; with `conn_id`, only while that connection
+    /// is still the current one.
+    pub fn command_tx(&self, node_id: &str, conn_id: Option<Uuid>) -> Option<CommandTx> {
+        let inner = self.read();
+        if !Self::conn_is_current(&inner, node_id, conn_id) {
+            return None;
+        }
+        Self::node_tx(&inner, node_id)
     }
 
     pub fn request_capture(

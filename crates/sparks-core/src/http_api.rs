@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -279,6 +282,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/stream", get(stream))
+        .route("/api/v1/live-audio", get(live_audio))
         .route("/api/v1/audit", get(audit))
         .route("/api/v1/baseline-diff", get(baseline_diff))
         .route("/api/v1/heatmap", get(heatmap))
@@ -324,12 +328,82 @@ pub fn router(state: AppState) -> Router {
 /// protobuf glyphs, WOFF2 fonts and audio are already compressed (and audio needs byte ranges
 /// for seeking).
 pub fn compression_predicate() -> impl Predicate {
+    let not_informational =
+        |status: StatusCode, _: _, _: &HeaderMap, _: &_| !status.is_informational();
     DefaultPredicate::new()
+        .and(not_informational)
         .and(NotForContentType::const_new("application/octet-stream"))
         .and(NotForContentType::const_new("font/woff2"))
         .and(NotForContentType::const_new("application/x-protobuf"))
         .and(NotForContentType::const_new("audio/"))
         .and(NotForContentType::const_new("video/"))
+}
+
+/// Every query, BandPolicy, receiver and capacity check runs before the upgrade is accepted, so
+/// a refused listener gets a plain JSON error instead of a socket that closes at once.
+async fn live_audio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<crate::live_audio::LiveAudioParams>, QueryRejection>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        if !ws_origin_allowed(origin, host, &state.config.public_url) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "cross-origin live audio is not allowed" })),
+            )
+                .into_response();
+        }
+    }
+    let params = match query {
+        Ok(Query(p)) => p,
+        Err(e) => return bad_request(e.body_text()).into_response(),
+    };
+    let (settings, target) = match crate::live_audio::validate(&state.fleet, &params, None) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let session =
+        match state
+            .live_audio
+            .reserve(&target.node_id, target.conn_id, &settings.receiver_id)
+        {
+            Ok(s) => s,
+            Err(e) => return e.into_response(),
+        };
+    match ws {
+        Ok(ws) => ws
+            .max_message_size(4096)
+            .max_frame_size(4096)
+            .on_upgrade(move |socket| {
+                crate::live_audio::serve_socket(socket, state, session, settings)
+            }),
+        Err(rejection) => rejection.into_response(),
+    }
+}
+
+/// Browsers always send `Origin` on a WebSocket handshake and never enforce CORS on it, so a
+/// present `Origin` must be this server: the already-vetted `Host` the request came in on, or
+/// the configured public URL.
+pub fn ws_origin_allowed(origin: &HeaderValue, host: Option<&str>, public_url: &str) -> bool {
+    let Some(origin) = origin
+        .to_str()
+        .ok()
+        .and_then(|raw| reqwest::Url::parse(raw).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+    else {
+        return false;
+    };
+    let same = |u: &reqwest::Url| {
+        u.scheme() == origin.scheme()
+            && u.host_str() == origin.host_str()
+            && u.port_or_known_default() == origin.port_or_known_default()
+    };
+    host.and_then(|h| reqwest::Url::parse(&format!("{}://{h}", origin.scheme())).ok())
+        .is_some_and(|u| same(&u))
+        || reqwest::Url::parse(public_url).is_ok_and(|u| same(&u))
 }
 
 async fn local_webhook_sink() -> Json<Value> {
@@ -2979,5 +3053,574 @@ mod tests {
         );
         drop(sse);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Just enough RFC 6455 client to drive the endpoint over a real socket without adding a
+    /// WebSocket client dependency.
+    mod ws_client {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        #[derive(Debug, PartialEq)]
+        pub enum Frame {
+            Text(String),
+            Binary(Vec<u8>),
+            Close(u16, String),
+            Other(u8),
+        }
+
+        pub struct Ws {
+            stream: TcpStream,
+        }
+
+        pub async fn connect(addr: std::net::SocketAddr, path: &str) -> (String, Option<Ws>) {
+            let host = addr.to_string();
+            let origin = format!("http://{addr}");
+            connect_as(addr, path, &host, Some(&origin)).await
+        }
+
+        pub async fn connect_as(
+            addr: std::net::SocketAddr,
+            path: &str,
+            host: &str,
+            origin: Option<&str>,
+        ) -> (String, Option<Ws>) {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let origin = origin.map_or(String::new(), |o| format!("Origin: {o}\r\n"));
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip\r\n{origin}\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let upgraded = head.starts_with("http/1.1 101");
+            (head, upgraded.then_some(Ws { stream }))
+        }
+
+        impl Ws {
+            pub async fn recv(&mut self) -> Frame {
+                let b0 = self.stream.read_u8().await.unwrap();
+                let b1 = self.stream.read_u8().await.unwrap();
+                assert_eq!(b0 & 0x80, 0x80, "server frames are unfragmented");
+                assert_eq!(b1 & 0x80, 0, "server frames are unmasked");
+                let len = match b1 & 0x7f {
+                    126 => u64::from(self.stream.read_u16().await.unwrap()),
+                    127 => self.stream.read_u64().await.unwrap(),
+                    n => u64::from(n),
+                };
+                let mut payload = vec![0u8; len as usize];
+                self.stream.read_exact(&mut payload).await.unwrap();
+                match b0 & 0x0f {
+                    1 => Frame::Text(String::from_utf8(payload).unwrap()),
+                    2 => Frame::Binary(payload),
+                    8 => {
+                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                        Frame::Close(code, String::from_utf8(payload[2..].to_vec()).unwrap())
+                    }
+                    op => Frame::Other(op),
+                }
+            }
+
+            pub async fn send(&mut self, opcode: u8, payload: &[u8]) {
+                let key = [0x37u8, 0xfa, 0x21, 0x3d];
+                let mut out = vec![0x80 | opcode];
+                match payload.len() {
+                    n if n < 126 => out.push(0x80 | n as u8),
+                    n => {
+                        out.push(0x80 | 126);
+                        out.extend_from_slice(&(n as u16).to_be_bytes());
+                    }
+                }
+                out.extend_from_slice(&key);
+                out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
+                self.stream.write_all(&out).await.unwrap();
+            }
+
+            pub async fn send_text(&mut self, body: &str) {
+                self.send(1, body.as_bytes()).await;
+            }
+        }
+    }
+
+    async fn ws_recv(ws: &mut ws_client::Ws) -> ws_client::Frame {
+        tokio::time::timeout(std::time::Duration::from_secs(5), ws.recv())
+            .await
+            .expect("websocket frame")
+    }
+
+    async fn ws_json(ws: &mut ws_client::Ws) -> Value {
+        match ws_recv(ws).await {
+            ws_client::Frame::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+
+    async fn next_command(
+        rx: &mut tokio::sync::mpsc::Receiver<sparks_proto::pb::ControlCommand>,
+    ) -> sparks_proto::pb::control_command::Payload {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("control command")
+            .unwrap()
+            .payload
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn live_audio_refuses_bad_requests_before_upgrade() {
+        use crate::live_audio::tests::fake_node;
+        let state = test_state(None);
+        let (_conn_a, _node_a) = fake_node(&state.fleet, "node-a", "rx1");
+        let (conn_b, _node_b) = fake_node(&state.fleet, "node-b", "rx2");
+        state.fleet.disconnect_node("node-b", conn_b);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router(state.clone())).into_future());
+        let http = reqwest::Client::new();
+        let get = |q: &str| {
+            http.get(format!("http://{addr}/api/v1/live-audio?{q}"))
+                .send()
+        };
+        let expect = async |q: &str, code: u16, needle: &str| {
+            let resp = get(q).await.unwrap();
+            assert_eq!(resp.status(), code, "{q}");
+            let body: Value = resp.json().await.unwrap();
+            let err = body["error"].as_str().unwrap();
+            assert!(err.contains(needle), "{q}: {err}");
+        };
+        expect("receiver_id=rx1&freq_hz=850000000", 400, "BandPolicy").await;
+        expect(
+            "receiver_id=rx1&freq_hz=930000000&mode=am",
+            400,
+            "pocsag_flex_929",
+        )
+        .await;
+        expect(
+            "receiver_id=ghost&freq_hz=880000000",
+            400,
+            "cellular_850_dl",
+        )
+        .await;
+        expect("receiver_id=rx1&freq_hz=abc", 400, "freq_hz").await;
+        expect("receiver_id=rx1&freq_hz=162550000&mode=usb", 400, "mode").await;
+        expect("receiver_id=rx1&freq_hz=5000000", 400, "range").await;
+        expect("freq_hz=162550000", 400, "receiver_id").await;
+        expect(
+            "receiver_id=ghost&freq_hz=162550000",
+            404,
+            "unknown receiver",
+        )
+        .await;
+        expect("receiver_id=rx2&freq_hz=162550000", 409, "offline").await;
+
+        let nil = Uuid::nil();
+        let mut held: Vec<_> = (0..2)
+            .map(|_| state.live_audio.reserve("node-a", nil, "rx1").unwrap())
+            .collect();
+        expect("receiver_id=rx1&freq_hz=162550000", 429, "rx1").await;
+        let more: Vec<_> = ["rx7", "rx8"]
+            .iter()
+            .map(|r| state.live_audio.reserve("node-x", nil, r).unwrap())
+            .collect();
+        held.pop();
+        assert_eq!(state.live_audio.len(), 3);
+        let _fourth = state.live_audio.reserve("node-x", nil, "rx9").unwrap();
+        expect("receiver_id=rx1&freq_hz=162550000", 429, "4 concurrent").await;
+        drop(more);
+        drop(held);
+        drop(_fourth);
+        assert!(state.live_audio.is_empty());
+
+        // A valid request that is not a WebSocket upgrade is refused and leaves no session.
+        let plain = get("receiver_id=rx1&freq_hz=162550000").await.unwrap();
+        assert!(plain.status().is_client_error(), "{}", plain.status());
+        assert!(state.live_audio.is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_audio_websocket_streams_pcm_meters_tunes_and_tears_down() {
+        use crate::live_audio::tests::fake_node;
+        use sparks_proto::pb;
+        use sparks_proto::pb::control_command::Payload;
+        use ws_client::Frame;
+
+        let state = test_state(None);
+        let (conn, mut node) = fake_node(&state.fleet, "node-a", "rx1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router(state.clone())).into_future());
+
+        let (head, ws) = ws_client::connect(
+            addr,
+            "/api/v1/live-audio?receiver_id=rx1&freq_hz=119700000&mode=am&squelch_open=true",
+        )
+        .await;
+        let mut ws = ws.unwrap_or_else(|| panic!("no upgrade: {head}"));
+        assert!(head.contains("upgrade: websocket"), "{head}");
+        assert!(
+            !head.contains("content-encoding"),
+            "gzip never touches a 101 upgrade: {head}"
+        );
+
+        let started = ws_json(&mut ws).await;
+        assert_eq!(started["type"], "started");
+        assert_eq!(started["receiver_id"], "rx1");
+        assert_eq!(started["freq_hz"], 119_700_000);
+        assert_eq!(started["mode"], "am");
+        assert_eq!(started["bw_hz"], 10_000);
+        assert_eq!(started["sample_rate_hz"], 16_000);
+        assert_eq!(started["squelch_open"], true);
+        assert_eq!(started["deemphasis"], false);
+        let session_id = started["session_id"].as_str().unwrap().to_string();
+        assert_eq!(Uuid::parse_str(&session_id).unwrap().get_version_num(), 7);
+        assert_eq!(state.live_audio.len(), 1);
+
+        let Payload::LiveAudioStart(spec) = next_command(&mut node).await else {
+            panic!("expected LiveAudioStart");
+        };
+        assert_eq!(spec.session_id, session_id);
+        assert_eq!(spec.receiver_id, "rx1");
+        assert_eq!(spec.freq_hz, 119_700_000);
+        assert_eq!(spec.bw_hz, 10_000);
+        assert_eq!(spec.mode, pb::DemodMode::Am as i32);
+        assert!(spec.squelch_open);
+
+        let (uplink_tx, uplink_rx) = tokio::sync::mpsc::channel(8);
+        let pump = {
+            let hub = state.live_audio.clone();
+            let shutdown = state.shutdown_rx();
+            tokio::spawn(async move {
+                crate::live_audio::pump_uplink(
+                    &hub,
+                    tokio_stream::wrappers::ReceiverStream::new(uplink_rx),
+                    shutdown,
+                )
+                .await
+            })
+        };
+        let frame = |seq: u64| pb::LiveAudioFrame {
+            session_id: session_id.clone(),
+            node_id: "node-a".into(),
+            receiver_id: "rx1".into(),
+            seq,
+            ts_unix_ms: 1_765_000_000_000,
+            sample_rate_hz: 16_000,
+            pcm_s16le: vec![0x10, 0x00, 0xf0, 0xff],
+            in_span: true,
+            receiver_center_hz: 119_000_000,
+            receiver_sample_rate_hz: 2_400_000,
+            freq_hz: 119_700_000,
+            level_dbfs: -42.5,
+            noise_floor_dbfs: -64.0,
+            snr_db: 21.5,
+            squelch_open: true,
+            ctcss_hz: None,
+            ctcss_confidence: None,
+            status_reason: String::new(),
+        };
+        uplink_tx.send(Ok(frame(0))).await.unwrap();
+        assert_eq!(
+            ws_recv(&mut ws).await,
+            Frame::Binary(vec![0x10, 0x00, 0xf0, 0xff])
+        );
+        let meter = ws_json(&mut ws).await;
+        assert_eq!(meter["type"], "meter");
+        assert_eq!(meter["session_id"], session_id.as_str());
+        assert_eq!(meter["in_span"], true);
+        assert_eq!(meter["receiver_center_hz"], 119_000_000);
+        assert_eq!(meter["receiver_sample_rate_hz"], 2_400_000);
+        assert_eq!(meter["mode"], "am");
+        assert_eq!(meter["bw_hz"], 10_000);
+        assert_eq!(meter["level_dbfs"], -42.5);
+        assert_eq!(meter["snr_db"], 21.5);
+        assert!(meter["ctcss_hz"].is_null());
+        assert_eq!(meter["status_reason"], "");
+
+        // Same state inside 100 ms: PCM only, no meter. A squelch change forces a meter.
+        uplink_tx.send(Ok(frame(1))).await.unwrap();
+        assert!(matches!(ws_recv(&mut ws).await, Frame::Binary(_)));
+        let mut closed_sq = frame(2);
+        closed_sq.squelch_open = false;
+        closed_sq.pcm_s16le.clear();
+        uplink_tx.send(Ok(closed_sq)).await.unwrap();
+        let meter = ws_json(&mut ws).await;
+        assert_eq!(meter["squelch_open"], false);
+
+        ws.send_text(r#"{"type":"tune","freq_hz":120000000,"squelch_snr_db":12}"#)
+            .await;
+        let tuned = ws_json(&mut ws).await;
+        assert_eq!(tuned["type"], "tuned");
+        assert_eq!(tuned["session_id"], session_id.as_str());
+        assert_eq!(tuned["freq_hz"], 120_000_000);
+        assert_eq!(tuned["mode"], "am");
+        assert_eq!(tuned["squelch_snr_db"], 12.0);
+        let Payload::LiveAudioStart(retune) = next_command(&mut node).await else {
+            panic!("expected re-issued LiveAudioStart");
+        };
+        assert_eq!(retune.session_id, session_id);
+        assert_eq!(retune.freq_hz, 120_000_000);
+
+        ws.send_text(r#"{"type":"tune","freq_hz":851000000}"#).await;
+        let refused = ws_json(&mut ws).await;
+        assert_eq!(refused["type"], "error");
+        assert!(
+            refused["error"].as_str().unwrap().contains("BandPolicy"),
+            "{refused}"
+        );
+        ws.send_text("not json").await;
+        assert_eq!(ws_json(&mut ws).await["type"], "error");
+        assert!(node.try_recv().is_err(), "a refused tune reaches no node");
+
+        // Still alive after the refused tunes.
+        uplink_tx.send(Ok(frame(3))).await.unwrap();
+        assert!(matches!(ws_recv(&mut ws).await, Frame::Binary(_)));
+
+        ws.send(8, &1000u16.to_be_bytes()).await;
+        let Payload::LiveAudioStop(stop) = next_command(&mut node).await else {
+            panic!("expected LiveAudioStop");
+        };
+        assert_eq!(stop.session_id, session_id);
+        assert_eq!(stop.receiver_id, "rx1");
+        assert!(state.live_audio.is_empty());
+        drop(ws);
+
+        // The idle uplink notices the listener left without waiting for another frame.
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(5), pump)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.reason, "listener_closed");
+        assert_eq!(ack.session_id, session_id);
+        assert_eq!(ack.frames_received, 4);
+        drop(uplink_tx);
+
+        // A node dropping its ControlStream closes its listeners with a status notice.
+        let path = "/api/v1/live-audio?receiver_id=rx1&freq_hz=162550000";
+        let (_, ws) = ws_client::connect(addr, path).await;
+        let mut ws = ws.unwrap();
+        let started = ws_json(&mut ws).await;
+        assert!(matches!(
+            next_command(&mut node).await,
+            Payload::LiveAudioStart(_)
+        ));
+        assert_eq!(
+            state
+                .live_audio
+                .close_node_conn("node-a", conn, "node_disconnected"),
+            1
+        );
+        let notice = ws_json(&mut ws).await;
+        assert_eq!(notice["type"], "closed");
+        assert_eq!(notice["reason"], "node_disconnected");
+        assert_eq!(notice["session_id"], started["session_id"]);
+        assert_eq!(
+            ws_recv(&mut ws).await,
+            Frame::Close(1000, "node_disconnected".into())
+        );
+        assert!(matches!(
+            next_command(&mut node).await,
+            Payload::LiveAudioStop(_)
+        ));
+        assert!(state.live_audio.is_empty());
+
+        // A node rejecting the start closes the listener instead of leaving it connecting.
+        let (_, ws) = ws_client::connect(addr, path).await;
+        let mut ws = ws.unwrap();
+        let started = ws_json(&mut ws).await;
+        let start = node.recv().await.unwrap();
+        assert!(matches!(start.payload, Some(Payload::LiveAudioStart(_))));
+        let rejection = pb::CommandResult {
+            command_id: start.command_id,
+            accepted: false,
+            error: "live audio session limit reached".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.live_audio.command_result("node-a", &rejection),
+            started["session_id"].as_str().map(String::from)
+        );
+        let notice = ws_json(&mut ws).await;
+        assert_eq!(notice["type"], "closed");
+        assert_eq!(notice["reason"], "node_rejected");
+        assert_eq!(
+            ws_recv(&mut ws).await,
+            Frame::Close(1000, "node_rejected".into())
+        );
+        assert!(matches!(
+            next_command(&mut node).await,
+            Payload::LiveAudioStop(_)
+        ));
+
+        // An uplink that ends while the listener is still there closes it too.
+        let (_, ws) = ws_client::connect(addr, path).await;
+        let mut ws = ws.unwrap();
+        let started = ws_json(&mut ws).await;
+        assert!(matches!(
+            next_command(&mut node).await,
+            Payload::LiveAudioStart(_)
+        ));
+        let sid = started["session_id"].as_str().unwrap().to_string();
+        let one = pb::LiveAudioFrame {
+            session_id: sid.clone(),
+            node_id: "node-a".into(),
+            receiver_id: "rx1".into(),
+            ..Default::default()
+        };
+        let ack = crate::live_audio::pump_uplink(
+            &state.live_audio,
+            tokio_stream::iter(vec![Ok(one)]),
+            state.shutdown_rx(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack.reason, "stream_ended");
+        // The delivered frame's meter may race ahead of the close notice.
+        let mut notice = ws_json(&mut ws).await;
+        if notice["type"] == "meter" {
+            notice = ws_json(&mut ws).await;
+        }
+        assert_eq!(notice["type"], "closed");
+        assert_eq!(notice["reason"], "uplink_closed");
+        assert_eq!(notice["session_id"], sid.as_str());
+        assert_eq!(
+            ws_recv(&mut ws).await,
+            Frame::Close(1000, "uplink_closed".into())
+        );
+        assert!(matches!(
+            next_command(&mut node).await,
+            Payload::LiveAudioStop(_)
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !state.live_audio.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Core shutdown closes listeners too.
+        let (_, ws) = ws_client::connect(addr, path).await;
+        let mut ws = ws.unwrap();
+        assert_eq!(ws_json(&mut ws).await["type"], "started");
+        state.signal_shutdown();
+        let notice = ws_json(&mut ws).await;
+        assert_eq!(notice["type"], "closed");
+        assert_eq!(notice["reason"], "core_shutdown");
+        assert_eq!(
+            ws_recv(&mut ws).await,
+            Frame::Close(1001, "core_shutdown".into())
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !state.live_audio.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn websocket_origin_must_be_this_server() {
+        let public = "https://sparks.example.org";
+        let ok = |origin: &str, host: Option<&str>| {
+            ws_origin_allowed(&HeaderValue::from_str(origin).unwrap(), host, public)
+        };
+        let lan = Some("10.0.0.10:8080");
+        let tailnet = Some("node.example-tailnet.ts.net:8443");
+        assert!(ok("http://10.0.0.10:8080", lan));
+        assert!(ok("https://node.example-tailnet.ts.net:8443", tailnet));
+        assert!(ok("https://NODE.example-tailnet.ts.net:8443", tailnet));
+        assert!(
+            ok("https://sparks.example.org", lan),
+            "configured public URL"
+        );
+        assert!(ok("https://sparks.example.org:443", None));
+        assert!(ok("http://localhost", Some("localhost:80")));
+
+        assert!(!ok("https://evil.example", lan));
+        assert!(!ok("null", lan));
+        assert!(!ok("http://10.0.0.10:3000", lan), "wrong port");
+        assert!(!ok("http://10.0.0.10", lan), "default port is not 8080");
+        assert!(!ok("http://10.0.0.11:8080", lan), "another LAN host");
+        assert!(!ok("file:///tmp/x.html", lan));
+        assert!(!ok("chrome-extension://abcdef", lan));
+        assert!(
+            !ok("http://sparks.example.org", None),
+            "scheme must match too"
+        );
+        assert!(!ok("not a url", lan));
+        assert!(!ok("http://10.0.0.10:8080", None));
+        let non_utf8 = HeaderValue::from_bytes(b"http://\xff.example").unwrap();
+        assert!(!ws_origin_allowed(&non_utf8, lan, public));
+    }
+
+    #[tokio::test]
+    async fn live_audio_refuses_cross_origin_websockets_before_anything_else() {
+        use crate::live_audio::tests::fake_node;
+        let state = test_state(None);
+        let (_conn, mut node) = fake_node(&state.fleet, "node-a", "rx1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router(state.clone())).into_future());
+        let path = "/api/v1/live-audio?receiver_id=rx1&freq_hz=162550000";
+
+        let lan = "10.0.0.10:8080";
+        let tailnet = "node.example-tailnet.ts.net:8443";
+        for (host, origin) in [
+            (lan, "https://evil.example"),
+            (lan, "null"),
+            (lan, "http://10.0.0.10:3000"),
+        ] {
+            let (head, ws) = ws_client::connect_as(addr, path, host, Some(origin)).await;
+            assert!(ws.is_none(), "{origin}");
+            assert!(head.starts_with("http/1.1 403"), "{origin}: {head}");
+        }
+        // A blocked frequency with a hostile Origin is still a 403: Origin is checked first.
+        let (head, _) = ws_client::connect_as(
+            addr,
+            "/api/v1/live-audio?receiver_id=rx1&freq_hz=850000000",
+            lan,
+            Some("https://evil.example"),
+        )
+        .await;
+        assert!(head.starts_with("http/1.1 403"), "{head}");
+        assert!(state.live_audio.is_empty());
+        assert!(
+            node.try_recv().is_err(),
+            "a refused handshake reaches no node"
+        );
+
+        for (host, origin) in [
+            (lan, Some("http://10.0.0.10:8080")),
+            (tailnet, Some("https://node.example-tailnet.ts.net:8443")),
+            (lan, None),
+        ] {
+            let (head, ws) = ws_client::connect_as(addr, path, host, origin).await;
+            let mut ws = ws.unwrap_or_else(|| panic!("{origin:?}: {head}"));
+            assert_eq!(ws_json(&mut ws).await["type"], "started", "{origin:?}");
+            drop(ws);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !state.live_audio.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn csp_allows_same_origin_websockets_only() {
+        // CSP Level 3 matches ws:/wss: same-origin URLs against 'self'.
+        assert!(WEB_CSP.contains("connect-src 'self'"));
+        let connect = WEB_CSP
+            .split(';')
+            .find(|d| d.trim().starts_with("connect-src"))
+            .unwrap();
+        assert_eq!(connect.trim(), "connect-src 'self'");
     }
 }

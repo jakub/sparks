@@ -3,6 +3,7 @@ use std::f64::consts::TAU;
 use anyhow::ensure;
 
 use crate::channelizer::{kaiser_lowpass, kaiser_transition_hz};
+use crate::demod::{AUDIO_RATE_HZ, FirDecimator};
 use crate::psd::welch_psd_dbfs;
 use crate::{Complex32, cu8_to_complex};
 
@@ -12,7 +13,7 @@ pub const WFM_MPX_RATE_HZ: u32 = 240_000;
 /// 75 kHz peak deviation lands near ±7500 with headroom.
 pub const WFM_MPX_SCALE: f32 = 12_000.0 / std::f32::consts::PI;
 
-const IF_PASSBAND_HZ: f64 = 90_000.0;
+pub(crate) const IF_PASSBAND_HZ: f64 = 90_000.0;
 /// One-sided IF stopband edge: a WFM tap needs this much room inside the capture's Nyquist span.
 pub const WFM_CHANNEL_HALF_WIDTH_HZ: u32 = 125_000;
 const IF_STOPBAND_HZ: f64 = WFM_CHANNEL_HALF_WIDTH_HZ as f64;
@@ -140,6 +141,135 @@ impl WfmMpxDemodulator {
         let consumed = self.buf.len() - (self.taps.len() - 1);
         self.buf.drain(..consumed);
         self.next -= consumed;
+        out
+    }
+}
+
+/// US broadcast FM de-emphasis time constant.
+pub const WFM_DEEMPHASIS_TAU_S: f64 = 75e-6;
+const WFM_PEAK_DEVIATION_HZ: f64 = 75_000.0;
+const MONO_STAGE1_DECIM: usize = 5;
+const MONO_STAGE2_DECIM: usize = 3;
+const MONO_PASSBAND_HZ: f64 = 15_000.0;
+const MONO_STAGE1_STOPBAND_HZ: f64 = 33_000.0;
+const MONO_AUDIO_PASSBAND_HZ: f64 = 7_000.0;
+const MONO_AUDIO_STOPBAND_HZ: f64 = 8_000.0;
+const MONO_STOPBAND_DB: f64 = 60.0;
+const MONO_DC_BLOCK_HZ: f64 = 25.0;
+
+fn kaiser_decimator(
+    passband_hz: f64,
+    stopband_hz: f64,
+    sample_rate_hz: f64,
+    decim: usize,
+) -> FirDecimator<f32> {
+    let mut num_taps = 3;
+    while kaiser_transition_hz(num_taps, MONO_STOPBAND_DB, sample_rate_hz)
+        > stopband_hz - passband_hz
+    {
+        num_taps += 2;
+    }
+    let taps = kaiser_lowpass(
+        num_taps,
+        (passband_hz + stopband_hz) / 2.0,
+        sample_rate_hz,
+        MONO_STOPBAND_DB,
+    )
+    .into_iter()
+    .map(|t| t as f32)
+    .collect();
+    FirDecimator::new(taps, decim)
+}
+
+/// Broadcast mono audio at [`AUDIO_RATE_HZ`]: the [`WfmMpxDemodulator`] multiplex through a 15 kHz
+/// low-pass (240 → 48 kHz), 75 µs de-emphasis, then a 7 kHz anti-alias low-pass (48 → 16 kHz),
+/// an exact 15× decimation, and a 25 Hz DC blocker so a mistuned carrier reads as silence.
+/// Full ±75 kHz deviation maps to ±1.0.
+#[derive(Debug, Clone)]
+pub struct WfmMonoAudioDemodulator {
+    mpx: WfmMpxDemodulator,
+    stage1: FirDecimator<f32>,
+    stage2: FirDecimator<f32>,
+    deemphasis_alpha: f32,
+    deemphasis: f32,
+    dc_pole: f32,
+    dc_prev_in: f32,
+    dc_prev_out: f32,
+    scaled: Vec<f32>,
+    mid: Vec<f32>,
+}
+
+impl WfmMonoAudioDemodulator {
+    pub fn new(sample_rate_hz: u32, offset_hz: f64) -> anyhow::Result<Self> {
+        let mpx_rate = f64::from(WFM_MPX_RATE_HZ);
+        let mid_rate = mpx_rate / MONO_STAGE1_DECIM as f64;
+        debug_assert_eq!(
+            WFM_MPX_RATE_HZ as usize / (MONO_STAGE1_DECIM * MONO_STAGE2_DECIM),
+            AUDIO_RATE_HZ as usize
+        );
+        Ok(Self {
+            mpx: WfmMpxDemodulator::new(sample_rate_hz, offset_hz)?,
+            stage1: kaiser_decimator(
+                MONO_PASSBAND_HZ,
+                MONO_STAGE1_STOPBAND_HZ,
+                mpx_rate,
+                MONO_STAGE1_DECIM,
+            ),
+            stage2: kaiser_decimator(
+                MONO_AUDIO_PASSBAND_HZ,
+                MONO_AUDIO_STOPBAND_HZ,
+                mid_rate,
+                MONO_STAGE2_DECIM,
+            ),
+            deemphasis_alpha: (1.0 - (-1.0 / (mid_rate * WFM_DEEMPHASIS_TAU_S)).exp()) as f32,
+            deemphasis: 0.0,
+            dc_pole: (1.0 - TAU * MONO_DC_BLOCK_HZ / f64::from(AUDIO_RATE_HZ)) as f32,
+            dc_prev_in: 0.0,
+            dc_prev_out: 0.0,
+            scaled: Vec::new(),
+            mid: Vec::new(),
+        })
+    }
+
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.mpx.sample_rate_hz()
+    }
+
+    pub fn offset_hz(&self) -> f64 {
+        self.mpx.offset_hz()
+    }
+
+    pub fn process_cu8(&mut self, cu8: &[u8]) -> Vec<f32> {
+        let mpx = self.mpx.process_cu8(cu8);
+        self.audio(&mpx)
+    }
+
+    pub fn process_complex(&mut self, input: &[Complex32]) -> Vec<f32> {
+        let mpx = self.mpx.process_complex(input);
+        self.audio(&mpx)
+    }
+
+    fn audio(&mut self, mpx: &[i16]) -> Vec<f32> {
+        let rad_per_sample_to_unit = (f64::from(WFM_MPX_RATE_HZ)
+            / (TAU * WFM_PEAK_DEVIATION_HZ)
+            / f64::from(WFM_MPX_SCALE)) as f32;
+        self.scaled.clear();
+        self.scaled
+            .extend(mpx.iter().map(|&s| f32::from(s) * rad_per_sample_to_unit));
+        self.mid.clear();
+        self.stage1.process(&self.scaled, &mut self.mid);
+        for x in &mut self.mid {
+            self.deemphasis += self.deemphasis_alpha * (*x - self.deemphasis);
+            *x = self.deemphasis;
+        }
+        let mut out = Vec::with_capacity(self.mid.len() / MONO_STAGE2_DECIM + 1);
+        self.stage2.process(&self.mid, &mut out);
+        for x in &mut out {
+            let y = *x - self.dc_prev_in + self.dc_pole * self.dc_prev_out;
+            self.dc_prev_in = *x;
+            self.dc_prev_out = y;
+            *x = y;
+        }
         out
     }
 }
@@ -302,6 +432,101 @@ mod tests {
         assert_eq!(whole, pieces);
         assert_eq!(whole.len(), 24_000);
         assert_eq!(mpx_to_s16le(&whole[..2]).len(), 4);
+    }
+
+    /// Mono broadcast at `rate`: `AUDIO_DEV` of 1 kHz plus pilot and 57 kHz subcarrier.
+    fn broadcast_at(rate: u32, num_samples: usize, offset_hz: f64) -> Vec<u8> {
+        let fs = f64::from(rate);
+        let mut phase = 0.0f64;
+        let samples: Vec<Complex32> = (0..num_samples)
+            .map(|n| {
+                let t = n as f64 / fs;
+                let dev = AUDIO_DEV * (TAU * 1_000.0 * t).sin()
+                    + PILOT_DEV * (TAU * PILOT_HZ * t).sin()
+                    + RDS_DEV * (TAU * 57_000.0 * t).sin();
+                let s = Complex32::from_polar(0.5, phase as f32);
+                phase = (phase + TAU * (offset_hz + dev) / fs).rem_euclid(TAU);
+                s
+            })
+            .collect();
+        crate::complex_to_cu8(&samples)
+    }
+
+    /// Least-squares fit of a `freq_hz` sinusoid: (amplitude, residual RMS).
+    fn fit_tone(audio: &[f32], freq_hz: f64, rate: f64) -> (f64, f64) {
+        let w = TAU * freq_hz / rate;
+        let n = audio.len() as f64;
+        let (re, im) = audio
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (i, &x)| {
+                let x = f64::from(x);
+                (re + x * (w * i as f64).cos(), im + x * (w * i as f64).sin())
+            });
+        let (a, b) = (2.0 * re / n, 2.0 * im / n);
+        let residual = audio
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                let fit = a * (w * i as f64).cos() + b * (w * i as f64).sin();
+                (f64::from(x) - fit).powi(2)
+            })
+            .sum::<f64>()
+            / n;
+        ((a * a + b * b).sqrt(), residual.sqrt())
+    }
+
+    #[test]
+    fn mono_audio_recovers_a_1khz_tone_at_16khz() {
+        let deemph = 1.0 / (1.0 + (TAU * 1_000.0 * WFM_DEEMPHASIS_TAU_S).powi(2)).sqrt();
+        let expected = AUDIO_DEV / WFM_PEAK_DEVIATION_HZ * deemph;
+        for (rate, offset) in [(2_400_000u32, OFFSET), (960_000, -OFFSET)] {
+            let cu8 = broadcast_at(rate, rate as usize / 2, offset);
+            let mut demod = WfmMonoAudioDemodulator::new(rate, offset).unwrap();
+            let mut audio = Vec::new();
+            for piece in cu8.chunks(12_345) {
+                audio.extend(demod.process_cu8(piece));
+            }
+            assert_eq!(audio.len(), AUDIO_RATE_HZ as usize / 2, "{rate}");
+            let steady = &audio[1_600..1_600 + 4_800];
+            let (amplitude, residual) = fit_tone(steady, 1_000.0, f64::from(AUDIO_RATE_HZ));
+            let level_db = 20.0 * (amplitude / expected).log10();
+            assert!(
+                level_db.abs() < 0.5,
+                "{rate}: level off by {level_db:.2} dB"
+            );
+            let sinad = 20.0 * (amplitude / std::f64::consts::SQRT_2 / residual).log10();
+            assert!(sinad > 40.0, "{rate}: SINAD {sinad:.1} dB");
+        }
+    }
+
+    #[test]
+    fn mono_audio_blocks_dc_from_a_mistuned_carrier() {
+        let rate = 960_000u32;
+        let fs = f64::from(rate);
+        let mut phase = 0.0f64;
+        let carrier: Vec<Complex32> = (0..rate as usize)
+            .map(|_| {
+                let s = Complex32::from_polar(0.5, phase as f32);
+                phase = (phase + TAU * (OFFSET + 10_000.0) / fs).rem_euclid(TAU);
+                s
+            })
+            .collect();
+        let mut demod = WfmMonoAudioDemodulator::new(rate, OFFSET).unwrap();
+        let mut audio = Vec::new();
+        for piece in carrier.chunks(9_600) {
+            audio.extend(demod.process_complex(piece));
+        }
+        let steady = &audio[audio.len() / 2..];
+        let mean = steady.iter().map(|&x| f64::from(x)).sum::<f64>() / steady.len() as f64;
+        assert!(mean.abs() < 0.01, "DC {mean:.4}");
+    }
+
+    #[test]
+    fn mono_audio_rejects_the_rate_the_multiplex_rejects() {
+        assert!(WfmMonoAudioDemodulator::new(2_048_000, 0.0).is_err());
+        assert!(WfmMonoAudioDemodulator::new(240_000, 0.0).is_err());
+        assert!(WfmMonoAudioDemodulator::new(480_000, 0.0).is_ok());
     }
 
     #[test]

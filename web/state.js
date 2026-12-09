@@ -126,6 +126,8 @@ export const actions = {
   openStationDossier: () => {},
   inspectSpectrum: () => {},
   focusMapPoint: () => {},
+  startLiveAudio: () => false,
+  stopLiveAudio: () => {},
 };
 
 // Callsigns are looked up, never rendered raw; keep only ULS-legal characters.
@@ -218,7 +220,9 @@ export function isAudioPlaying() {
   return !!(state.audio && !state.audio.paused && !state.audio.ended);
 }
 
+// Recorded clips and Listen Live share the speaker: starting a clip ends the live tap.
 export function setActiveAudio(audio, cleanup) {
+  actions.stopLiveAudio();
   if (state.audio && state.audio !== audio) stopAudio();
   state.audio = audio;
   state.audioCleanup = cleanup || null;

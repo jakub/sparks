@@ -12,6 +12,9 @@ service NodeControl {
 
   // Independent artifact upload path so IQ pulls never block control/telemetry.
   rpc UploadArtifact(stream ArtifactChunk) returns (ArtifactReceipt);
+
+  // Ephemeral passive in-span audio monitor streamed outbound from node to Core on demand.
+  rpc LiveAudioUplink(stream LiveAudioFrame) returns (LiveAudioAck);
 }
 
 enum Priority {
@@ -174,6 +177,22 @@ message CaptureRequest {
   string reflex_bundle_id = 9;
 }
 
+message LiveAudioSpec {
+  string session_id = 1;
+  string receiver_id = 2;
+  uint64 freq_hz = 3;
+  uint32 bw_hz = 4;
+  DemodMode mode = 5;
+  optional float squelch_snr_db = 6;
+  bool squelch_open = 7;
+  bool deemphasis = 8;
+}
+
+message LiveAudioStop {
+  string session_id = 1;
+  string receiver_id = 2;
+}
+
 message ControlCommand {
   string command_id = 1;
   oneof payload {
@@ -181,6 +200,8 @@ message ControlCommand {
     ReleaseAllocation release_allocation = 3;
     RevokeHoldCover revoke_hold_cover = 4;
     CaptureRequest capture_request = 5;
+    LiveAudioSpec live_audio_start = 6;
+    LiveAudioStop live_audio_stop = 7;
   }
 }
 
@@ -307,4 +328,31 @@ message ArtifactReceipt {
   string blob_key = 3;
   bool partial_coverage = 4;
   string error = 5;
+}
+
+message LiveAudioFrame {
+  string session_id = 1;
+  string receiver_id = 2;
+  uint64 seq = 3;
+  int64 ts_unix_ms = 4;
+  uint32 sample_rate_hz = 5;
+  bytes pcm_s16le = 6;
+  bool in_span = 7;
+  uint64 receiver_center_hz = 8;
+  uint32 receiver_sample_rate_hz = 9;
+  uint64 freq_hz = 10;
+  float level_dbfs = 11;
+  float noise_floor_dbfs = 12;
+  float snr_db = 13;
+  bool squelch_open = 14;
+  optional float ctcss_hz = 15;
+  optional float ctcss_confidence = 16;
+  string status_reason = 17;
+  string node_id = 18;
+}
+
+message LiveAudioAck {
+  string session_id = 1;
+  uint64 frames_received = 2;
+  string reason = 3;
 }
