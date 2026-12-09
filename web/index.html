@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/map.css">
 <link rel="stylesheet" href="/spectrum.css">
+<link rel="stylesheet" href="/stations.css">
 <!-- Deferred classic and module scripts run in one in-order queue: vendor globals must stay above app.js. -->
 <script src="/vendor/maplibre-gl.js" defer></script>
 <script src="/vendor/pmtiles.js" defer></script>
@@ -29,7 +30,8 @@
     <button type="button" class="on" data-mode="0" role="tab" aria-selected="true" aria-controls="observer" title="Sightings (1)">Sightings</button>
     <button type="button" data-mode="1" role="tab" aria-selected="false" aria-controls="map-view" title="Map (2)">Map</button>
     <button type="button" data-mode="2" role="tab" aria-selected="false" aria-controls="spectrum-view" title="Spectrum (3)">Spectrum</button>
-    <button type="button" data-mode="3" role="tab" aria-selected="false" aria-controls="fleet" title="Missions &amp; Fleet (4)">Missions &amp; Fleet</button>
+    <button type="button" data-mode="3" role="tab" aria-selected="false" aria-controls="stations-view" title="Stations &amp; Directory (4)">Stations &amp; Directory</button>
+    <button type="button" data-mode="4" role="tab" aria-selected="false" aria-controls="fleet" title="Missions &amp; Fleet (5)">Missions &amp; Fleet</button>
   </nav>
   <span class="live-pill mono" id="live-status" title="Live Server-Sent Events connection">
     <i class="live-dot" id="live-dot"></i>
@@ -93,7 +95,10 @@
   <!-- Tab 3: Spectrum -->
   <div id="spectrum-view" role="tabpanel" hidden></div>
 
-  <!-- Tab 4: Missions & Fleet -->
+  <!-- Tab 4: Stations & Directory -->
+  <div id="stations-view" role="tabpanel" hidden></div>
+
+  <!-- Tab 5: Missions & Fleet -->
   <div id="fleet" role="tabpanel" hidden></div>
 </main>
 </body>

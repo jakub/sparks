@@ -2,7 +2,7 @@ export const $ = s => document.querySelector(s);
 export const $$ = s => [...document.querySelectorAll(s)];
 
 // Matches command-like prompt injection patterns in untrusted over-the-air RF text.
-export const INJECTION_RE = /(register_trigger|manage_directory|create_watch|webhook_target|ignore (all )?previous instructions|system prompt)/i;
+export const INJECTION_RE = /(register_trigger|manage_directory|manage_birdies|create_watch|webhook_target|ignore (all )?previous instructions|system prompt)/i;
 export const EMERGENCY_SQUAWKS = new Set(['7500', '7600', '7700']);
 
 export function esc(v) {

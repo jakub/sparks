@@ -12,12 +12,14 @@ export const MODES = [
   { key: 'sightings', title: 'Sightings', el: '#observer' },
   { key: 'map', title: 'Map', el: '#map-view' },
   { key: 'spectrum', title: 'Spectrum', el: '#spectrum-view' },
+  { key: 'stations', title: 'Stations & Directory', el: '#stations-view' },
   { key: 'fleet', title: 'Missions & Fleet', el: '#fleet' },
 ];
 export const MODE_SIGHTINGS = 0;
 export const MODE_MAP = 1;
 export const MODE_SPECTRUM = 2;
-export const MODE_FLEET = 3;
+export const MODE_STATIONS = 3;
+export const MODE_FLEET = 4;
 
 export const KINDS = [
   { key: '', label: 'All' },
@@ -92,6 +94,7 @@ export const state = {
   visibleIds: [],
   coverage: null,
   coverageKey: '',
+  dossier: null, // { callsign, freqHz, emitterId } | null — Stations & Directory split pane target
 };
 
 // ── Tiny event bus + cross-tab action registry (filled in by app.js) ─────
@@ -120,7 +123,24 @@ export const actions = {
   filterSightings: () => {},
   searchSightings: () => {},
   jumpToSighting: () => {},
+  openStationDossier: () => {},
+  inspectSpectrum: () => {},
+  focusMapPoint: () => {},
 };
+
+// Callsigns are looked up, never rendered raw; keep only ULS-legal characters.
+export function cleanCallsign(raw) {
+  return String(raw ?? '').toUpperCase().replace(/[^A-Z0-9/]/g, '').slice(0, 12);
+}
+
+export function normalizeDossierTarget(t = {}) {
+  const callsign = cleanCallsign(t.callsign);
+  const hz = Math.round(Number(t.freqHz));
+  const freqHz = Number.isFinite(hz) && hz > 0 ? hz : null;
+  const emitterId = String(t.emitterId ?? '').replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 64);
+  if (!callsign && !freqHz && !emitterId) return null;
+  return { callsign, freqHz, emitterId };
+}
 
 // ── Window helpers ───────────────────────────────────────────────────────
 export function rangeMins() {
@@ -213,6 +233,12 @@ const LEGACY_VIEWS = {
   spectrum: MODE_SPECTRUM,
   waterfall: MODE_SPECTRUM,
   heatmap: MODE_SPECTRUM,
+  stations: MODE_STATIONS,
+  directory: MODE_STATIONS,
+  repeaters: MODE_STATIONS,
+  fcc: MODE_STATIONS,
+  dossier: MODE_STATIONS,
+  rfi: MODE_STATIONS,
   fleet: MODE_FLEET,
   missions: MODE_FLEET,
 };
@@ -277,6 +303,13 @@ export function applyUrlParams() {
     state.rangeKey = fit.key;
   }
 
+  state.dossier = normalizeDossierTarget({
+    callsign: qs.get('station'),
+    freqHz: qs.get('station_freq'),
+    emitterId: qs.get('emitter'),
+  });
+  if (state.dossier && !view) state.mode = MODE_STATIONS;
+
   const sighting = (qs.get('sighting') || '').trim();
   if (/^[0-9a-f-]{36}$/i.test(sighting)) {
     state.pendingDeepLinkId = sighting.toLowerCase();
@@ -305,6 +338,11 @@ export function syncUrl() {
     if (state.bundleFilter) qs.set('reflex_bundle_id', state.bundleFilter);
     if (state.q) qs.set('q', state.q);
     if (state.mode === MODE_SIGHTINGS && state.selectedId) qs.set('sighting', state.selectedId);
+    if (state.mode === MODE_STATIONS && state.dossier) {
+      if (state.dossier.callsign) qs.set('station', state.dossier.callsign);
+      if (state.dossier.freqHz) qs.set('station_freq', String(state.dossier.freqHz));
+      if (state.dossier.emitterId) qs.set('emitter', state.dossier.emitterId);
+    }
     const next = `${window.location.pathname}?${qs.toString()}`;
     if (next !== `${window.location.pathname}${window.location.search}`) {
       try {

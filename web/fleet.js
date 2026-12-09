@@ -1,8 +1,7 @@
 import {
-  $, $$, esc, fetchJson, fmtMHz, fmtNum, fmtMode, fmtClockSec, fmtDateClock, normalizeBand,
-  renderTable, renderSection,
+  $, $$, esc, fetchJson, fmtMHz, fmtNum, fmtClockSec, normalizeBand, renderTable, renderSection,
 } from './api.js';
-import { state, emit, MODE_FLEET } from './state.js';
+import { state, emit, actions, MODE_FLEET, MODE_STATIONS } from './state.js';
 
 let fleetReqSeq = 0;
 let fleetAppliedSeq = 0;
@@ -31,7 +30,10 @@ export async function loadFleet(forceRender = false) {
       t: fleet.triggers,
       d: (dir.profiles || []).map(p => [
         p.name,
-        (p.channels || []).map(c => [c.freq_hz, c.mode, c.label, c.verified_at, c.last_heard_snr_db]),
+        (p.channels || []).map(c => [
+          c.freq_hz, c.mode, c.label, c.verified_at, c.last_heard_snr_db, c.lat, c.lon, c.offset_hz, c.tone_mode,
+          c.tx_ctcss_hz, c.rx_ctcss_hz, c.dcs_code, c.callsign, c.sponsor,
+        ]),
       ]),
       a: audit.entries?.[0]?.id,
       ac: audit.entries?.length,
@@ -60,6 +62,42 @@ export async function loadFleet(forceRender = false) {
   } catch (err) {
     console.warn('fleet load error:', err);
   }
+}
+
+function fmtRate(hz) {
+  const n = Number(hz);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return `${parseFloat((n / 1e6).toFixed(3))} MS/s`;
+}
+
+function activeSampleRate(r) {
+  const direct = [r.sample_rate_hz, r.status?.sample_rate_hz, r.assignment?.sample_rate_hz].map(Number).find(v => Number.isFinite(v) && v > 0);
+  if (direct) return direct;
+  const rates = Array.isArray(r.supported_sample_rates_hz) ? r.supported_sample_rates_hz.map(Number).filter(v => v > 0) : [];
+  return rates.length === 1 ? rates[0] : null;
+}
+
+// Calibration & safety state reported by the node (Phase 4A); every pill is optional.
+function calibrationPills(r, dark) {
+  const pills = [];
+  const cls = dark ? ' dark' : '';
+  if (r.bias_t_enabled === true) {
+    pills.push(`<span class="cal-pill cal-bias${cls}" title="Bias-T is powering the antenna port (4.5 V DC). A DC-shorted antenna or splitter can damage the dongle.">BIAS-T 4.5V ON</span>`);
+  }
+  const ppm = Number(r.ppm);
+  if (Number.isFinite(ppm) && ppm !== 0) {
+    pills.push(`<span class="cal-pill${cls}" title="Frequency correction applied by librtlsdr">PPM ${ppm > 0 ? '+' : ''}${esc(String(Math.trunc(ppm)))}</span>`);
+  }
+  const rate = activeSampleRate(r);
+  if (rate) pills.push(`<span class="cal-pill${cls}" title="Active sample rate">${esc(fmtRate(rate))}</span>`);
+  const bw = Number(r.tuner_bw_hz);
+  if (Number.isFinite(bw) && bw > 0) {
+    pills.push(`<span class="cal-pill${cls}" title="Tuner IF bandwidth">IF ${esc(bw >= 1e6 ? (bw / 1e6).toFixed(2) + ' MHz' : Math.round(bw / 1e3) + ' kHz')}</span>`);
+  }
+  if (r.rtl_agc_enabled === true) pills.push(`<span class="cal-pill${cls}" title="RTL2832 digital AGC enabled">RTL AGC</span>`);
+  const ds = Number(r.direct_sampling_mode);
+  if (ds === 1 || ds === 2) pills.push(`<span class="cal-pill${cls}" title="Direct sampling (HF) on the ${ds === 1 ? 'I' : 'Q'} branch">DS-${ds === 1 ? 'I' : 'Q'}</span>`);
+  return pills.join('');
 }
 
 function receiverTopMerits(r) {
@@ -307,6 +345,7 @@ export function renderFleet() {
             : r.state;
           const merits = receiverTopMerits(r);
           const antLine = [r.antenna_desc || null, merits || null].filter(Boolean).join(' · ');
+          const calHtml = calibrationPills(r, true);
 
           return (
             `<button type="button" class="sdr-card ${selected ? 'selected' : ''} ${modeClass === 'hold' ? 'is-hold' : ''} ${dimmed ? 'dimmed' : ''}" data-sdr="${esc(r.receiver_id)}" aria-pressed="${!!selected}">` +
@@ -315,6 +354,7 @@ export function renderFleet() {
                 `<span class="sdr-hw" title="${esc((r.node_id || '') + ' · ' + (r.tuner_model || ''))}">${esc(r.node_id || r.tuner_model || 'RTL-SDR')}</span>` +
               `</div>` +
               (antLine ? `<div class="sdr-ant" title="${esc(antLine)}">${esc(antLine)}</div>` : '') +
+              (calHtml ? `<div class="sdr-cal">${calHtml}</div>` : '') +
               `<div class="sdr-meta">` +
                 `<strong>${centerHz ? (centerHz / 1e6).toFixed(3) + ' MHz' : 'idle'}</strong>` +
                 `<span>${st.gain_db != null ? fmtNum(st.gain_db, 1) + ' dB' : '—'} · ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'} · <span class="${r.clip_alarm ? 'clip-warn' : ''}">${fmtNum(st.adc_clip_pct ?? 0, 1)}% clip</span></span>` +
@@ -412,7 +452,7 @@ export function renderFleet() {
 
   const listHtml =
     renderTable(
-      ['Receiver', 'Node', 'Hardware', 'Antenna & merits', 'Tuned / floor', 'State', 'Mission'],
+      ['Receiver', 'Node', 'Hardware', 'Antenna & merits', 'Calibration', 'Tuned / floor', 'State', 'Mission'],
       receivers.map(r => {
         const st = r.status || {};
         const w = watches.find(x => x.watch.id === (r.cover?.watch_id || r.assignment?.watch_id));
@@ -421,6 +461,7 @@ export function renderFleet() {
           esc(r.node_id || '—'),
           esc(r.tuner_model),
           esc([r.antenna_desc, receiverTopMerits(r)].filter(Boolean).join(' · ') || '—'),
+          calibrationPills(r, false) || '—',
           esc(`${st.center_freq_hz ? fmtMHz(st.center_freq_hz, 3) : '—'} / ${st.noise_floor_dbfs != null ? fmtNum(st.noise_floor_dbfs, 1) + ' dBFS' : '—'}`),
           `<span class="badge-inline ${r.state === 'hold' || r.state === 'cover' ? 'hold' : r.state === 'faulted' || !r.connected ? 'blocked' : ''}">${esc(r.state)}</span>`,
           esc(w ? w.watch.name : 'idle'),
@@ -457,20 +498,12 @@ export function renderFleet() {
     .filter(t => !q || [t.name, t.kind, t.webhook_target].join(' ').toLowerCase().includes(q))
     .map(t => [esc(t.name), esc(t.kind), esc(`${t.webhook_target} · HMAC-SHA256${t.reflex_capture ? ' · reflex' : ''}`)]);
 
-  const dirRows = [];
+  let dirTotal = 0;
   let dirVerifiedCount = 0;
   for (const prof of state.directory) {
     for (const ch of (prof.channels || [])) {
-      const hay = [prof.name, ch.label, fmtMHz(ch.freq_hz), ch.mode].join(' ').toLowerCase();
-      if (q && !hay.includes(q)) continue;
+      dirTotal++;
       if (ch.verified_at) dirVerifiedCount++;
-      dirRows.push([
-        esc(`${prof.name} · ${ch.label || ''}`.trim()),
-        esc(`${fmtMHz(ch.freq_hz)} · ${fmtMode(ch.mode)}`),
-        esc(ch.maidenhead || '—'),
-        esc(ch.last_heard_snr_db != null ? `+${fmtNum(ch.last_heard_snr_db, 1)} dB` : '—'),
-        esc(ch.verified_at ? fmtDateClock(ch.verified_at) : 'unverified'),
-      ]);
     }
   }
 
@@ -511,11 +544,10 @@ export function renderFleet() {
             : '<p class="empty">No triggers registered.</p>'
         ) +
         renderSection(
-          'RF directory',
-          dirRows.length
-            ? `<div class="dir-scroll">${renderTable(['Entry', 'Channel', 'Grid', 'Verified SNR', 'Last verified'], dirRows)}</div>`
-            : '<p class="empty">No directory profiles populated.</p>',
-          dirRows.length ? `<span class="sub">${dirVerifiedCount}/${dirRows.length} verified</span>` : ''
+          'Repeaters, CHIRP & FCC',
+          `<p class="fleet-pointer">${dirTotal ? `${dirTotal} directory channel${dirTotal === 1 ? '' : 's'} · ${dirVerifiedCount} verified. ` : ''}` +
+            `Repeater metadata, CHIRP CSV export, offline FCC ULS lookups, station dossiers and RFI birdie masks live in ` +
+            `<button type="button" class="plainlink" id="fleet-open-stations">Stations &amp; Directory ↗</button></p>`
         ) +
       `</div>` +
       renderSection(
@@ -547,6 +579,8 @@ export function renderFleet() {
       renderFleet();
     };
   });
+  const openStations = $('#fleet-open-stations');
+  if (openStations) openStations.onclick = () => actions.switchTab(MODE_STATIONS);
   const clear = $('#clear-focus');
   if (clear) {
     clear.onclick = () => {

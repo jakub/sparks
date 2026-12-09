@@ -6,6 +6,7 @@ import {
 import {
   state, KINDS, KIND_LABELS, RANGES, MODE_SIGHTINGS, MAX_HEATMAP_WINDOW_MS, MAX_COVERAGE_WINDOW_MS, FREQ_FILTER_TOL_HZ,
   rangeMins, recordSource, matchesSource, stopAudio, isAudioPlaying, setActiveAudio, actions, emit, syncUrl,
+  cleanCallsign,
 } from './state.js';
 import { mountDetailMap, destroyDetailMap, resizeDetailMap } from './map.js';
 import { drawPsdWaterfall, renderCoverageStrip } from './spectrum.js';
@@ -77,6 +78,66 @@ function sightingSemanticClass(s) {
   return 'routine';
 }
 
+// Decoded CTCSS (PL) tone from VoiceClipEvent metadata; null/absent must never read as 0 Hz.
+function ctcssHz(meta) {
+  const v = meta?.ctcss_hz;
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 60 && n <= 260 ? n : null;
+}
+
+function plBadge(meta) {
+  const hz = ctcssHz(meta);
+  if (hz == null) return '';
+  const raw = meta?.ctcss_confidence;
+  const conf = raw != null && raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+  const title = `Decoded CTCSS tone${conf != null ? ` · confidence ${fmtNum(conf, 2)}` : ''}`;
+  return `<span class="pl-badge" title="${esc(title)}">PL ${esc(hz.toFixed(1))} Hz</span>`;
+}
+
+function directoryMatch(freqHz, tolHz = 5_000) {
+  const f = Number(freqHz);
+  if (!Number.isFinite(f) || f <= 0) return null;
+  let best = null;
+  for (const ch of directoryChannels()) {
+    const d = Math.abs(Number(ch.freq_hz) - f);
+    if (d <= tolHz && (!best || d < Math.abs(Number(best.freq_hz) - f))) best = ch;
+  }
+  return best;
+}
+
+function dossierButton({ callsign = '', freqHz = null, label }) {
+  const cs = cleanCallsign(callsign);
+  const hz = Number(freqHz);
+  const hzAttr = Number.isFinite(hz) && hz > 0 ? String(Math.round(hz)) : '';
+  return `<button type="button" class="plainlink dossier-link" data-dossier-call="${esc(cs)}" data-dossier-freq="${hzAttr}">${esc(label || cs || 'Station dossier')}</button>`;
+}
+
+// RBDS callsigns are 4-letter broadcast calls (KJZZ); only digit-bearing amateur/GMRS calls are dossier callsigns.
+function rdsCallsignHtml(rdsCallsign, freqHz) {
+  const cs = cleanCallsign(rdsCallsign);
+  if (!cs) return esc(rdsCallsign || '—');
+  return /\d/.test(cs)
+    ? dossierButton({ callsign: cs, freqHz, label: cs })
+    : dossierButton({ freqHz, label: cs });
+}
+
+function stationLineHtml(freqHz, tones) {
+  const ch = directoryMatch(freqHz);
+  const parts = [];
+  if (ch) {
+    const cs = cleanCallsign(ch.callsign);
+    parts.push(
+      `<span class="sub">Directory</span> ` +
+      (cs ? dossierButton({ callsign: cs, freqHz: ch.freq_hz, label: `${cs} ↗` }) + ' ' : '') +
+      `<span class="sub">${esc([ch.label, ch.sponsor, ch.profile_name].filter(Boolean).join(' · ') || fmtMHz(ch.freq_hz))}</span>`
+    );
+  }
+  if (tones.length) parts.push(tones.map(hz => `<span class="pl-badge">PL ${esc(hz.toFixed(1))} Hz</span>`).join(''));
+  parts.push(dossierButton({ freqHz, label: 'Station dossier ↗' }));
+  return `<div class="station-line">${parts.join('<span class="station-sep"></span>')}</div>`;
+}
+
 function sightingMetaLine(s) {
   const sum = s.summary || {};
   if (s.kind === 'episode') {
@@ -97,7 +158,8 @@ function sightingMetaLine(s) {
     const turnCount = sum.turn_count ?? s.item_count ?? 0;
     const turns = `${turnCount} turn${turnCount === 1 ? '' : 's'}`;
     if (hasEmergencyOrQuarantine(s)) return `Untrusted payload · ${turns}`;
-    return [freq, mode, turns].filter(Boolean).join(' · ');
+    const pl = ctcssHz(sum);
+    return [freq, mode, pl != null ? `PL ${pl.toFixed(1)} Hz` : null, turns].filter(Boolean).join(' · ');
   }
   if (s.kind === 'triage') {
     const stageMap = { iq_complete: 'IQ complete', coarse_pending: 'Coarse PSD', artifact_only: 'Artifact capture' };
@@ -1144,7 +1206,7 @@ function renderEpisodeVoiceItem(vo, parentSource) {
   const label = vo.metadata?.label || fmtMHz(vo.freq_hz);
   return (
     `<div class="ep-voice-item">` +
-      `<div class="line"><span><strong>${esc(label)}</strong>${srcBadge}</span><time>${esc(fmtClockSec(vo.ts))} · SNR ${fmtNum(vo.snr_db, 1)} dB</time></div>` +
+      `<div class="line"><span><strong>${esc(label)}</strong>${plBadge(vo.metadata)}${srcBadge}</span><time>${esc(fmtClockSec(vo.ts))} · SNR ${fmtNum(vo.snr_db, 1)} dB</time></div>` +
       (aUrl ? renderAudioPlayer(aUrl, vo.id, vo.metadata?.duration_ms) : '') +
       `<div class="untrusted-box ${disp.warn ? 'warn-box' : ''}">` +
         `<div class="line"><span class="sub">${esc(fmtMHz(vo.freq_hz))}</span><span class="sub">Untrusted RF</span></div>` +
@@ -1284,6 +1346,8 @@ function renderDetail(detail) {
   } else if (s.kind === 'conversation') {
     const snr = sum.peak_snr_db != null ? ` · +${fmtNum(sum.peak_snr_db, 1)} dB` : '';
     desc = `${sightingMetaLine(s)} · ${fmtDur(s.duration_secs)}${snr}`;
+    const tones = [...new Set([ctcssHz(sum), ...obs.map(o => ctcssHz(o.metadata))].filter(v => v != null).map(v => Math.round(v * 10) / 10))];
+    if (s.freq_hz) body += stationLineHtml(s.freq_hz, tones);
     body += `<canvas class="water" id="detail-wf" width="640" height="110" aria-label="Channel waterfall"></canvas>`;
     wfConfig = { band: s.band || '', freqHz: s.freq_hz || null, source: state.source !== 'all' ? state.source : sSource };
     if (hasEmergencyOrQuarantine(s)) {
@@ -1302,7 +1366,7 @@ function renderDetail(detail) {
           const srcBadge = oSrc !== sSource || oSrc !== 'physical' ? sourceBadgeHtml(oSrc) : '';
           return (
             `<div class="turn">` +
-              `<div class="line"><span><strong>${esc(label)}</strong>${srcBadge}</span><time>${esc(fmtClockSec(o.ts))} · SNR ${fmtNum(o.snr_db, 1)} dB</time></div>` +
+              `<div class="line"><span><strong>${esc(label)}</strong>${plBadge(o.metadata)}${srcBadge}</span><time>${esc(fmtClockSec(o.ts))} · SNR ${fmtNum(o.snr_db, 1)} dB</time></div>` +
               (aUrl ? renderAudioPlayer(aUrl, o.id, o.metadata?.duration_ms) : '') +
               `<div class="untrusted-box ${disp.warn ? 'warn-box' : ''}"><blockquote class="${disp.cls}">${esc(disp.text)}</blockquote></div>` +
             `</div>`
@@ -1374,7 +1438,7 @@ function renderDetail(detail) {
         'FM Broadcast RBDS / RDS (Untrusted RF)',
         '<div class="untrusted-box">' +
           `<div class="rds-grid">` +
-            `<div><span class="sub">RBDS Callsign</span><div class="measure">${esc(rdsCallsign || '—')}</div></div>` +
+            `<div><span class="sub">RBDS Callsign</span><div class="measure">${rdsCallsignHtml(rdsCallsign, s.freq_hz)}</div></div>` +
             `<div><span class="sub">Station PS</span><div class="measure">${esc(rdsPs || '—')}</div></div>` +
             `<div><span class="sub">PI / Program type</span><div class="measure">${esc(rdsPi || '—')} <span class="sub">${esc(rdsPty || '')}</span></div></div>` +
             `<div><span class="sub">Audio mode</span><div class="measure">${esc(audioMode)}</div></div>` +
@@ -1431,6 +1495,9 @@ function renderDetail(detail) {
 
   $$('#detail [data-jump-id]').forEach(btn => {
     btn.onclick = () => jumpToSighting(btn.dataset.jumpId);
+  });
+  $$('#detail [data-dossier-call], #detail [data-dossier-freq]').forEach(btn => {
+    btn.onclick = () => actions.openStationDossier({ callsign: btn.dataset.dossierCall, freqHz: btn.dataset.dossierFreq });
   });
 
   const epToggle = $('#toggle-ep-voice');
@@ -1508,7 +1575,7 @@ function renderDetail(detail) {
     const fromMs = Math.max(rawFromMs, toMs - MAX_HEATMAP_WINDOW_MS);
     const from = new Date(fromMs).toISOString();
     const to = new Date(toMs).toISOString();
-    const qs = new URLSearchParams({ from, to, source: wfConfig.source });
+    const qs = new URLSearchParams({ from, to, source: wfConfig.source, max_tiles: '4000' });
     if (wfConfig.band) qs.set('band', wfConfig.band);
     const covQs = new URLSearchParams({ from, to, source: wfConfig.source });
     const draw = (tiles, coverage) => {

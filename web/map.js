@@ -829,17 +829,45 @@ function receiverPopup(rx) {
   );
 }
 
+function fmtRepeaterOffset(hz) {
+  const n = Number(hz);
+  if (hz == null || hz === '' || !Number.isFinite(n)) return '';
+  if (n === 0) return 'simplex';
+  return `${n > 0 ? '+' : '-'}${(Math.abs(n) / 1e6).toFixed(3)} MHz`;
+}
+
+function fmtTone(p) {
+  const tone = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? `${Number(v).toFixed(1)} Hz` : '');
+  const dcs = Number.isFinite(Number(p.dcs_code)) && p.dcs_code !== null && p.dcs_code !== '' ? `D${String(Math.trunc(Number(p.dcs_code))).padStart(3, '0')}` : '';
+  const mode = String(p.tone_mode || 'none').toLowerCase();
+  if (mode === 'tone') return tone(p.tx_ctcss_hz) ? `PL ${tone(p.tx_ctcss_hz)} (TX)` : 'PL';
+  if (mode === 'tsql') return `TSQL ${tone(p.rx_ctcss_hz) || tone(p.tx_ctcss_hz)}`.trim();
+  if (mode === 'dcs') return dcs ? `DCS ${dcs}` : 'DCS';
+  if (mode === 'cross') return ['Cross', tone(p.tx_ctcss_hz) && `TX ${tone(p.tx_ctcss_hz)}`, tone(p.rx_ctcss_hz) && `RX ${tone(p.rx_ctcss_hz)}`, dcs].filter(Boolean).join(' · ');
+  return '';
+}
+
 function directoryPopup(p) {
+  const callsign = String(p.callsign || '').trim();
+  const sponsor = String(p.sponsor || '').trim();
+  const band = dirBand(p.freq_hz) === 'other' ? '' : dirBand(p.freq_hz);
   return popupEl(
-    `<div class="mx-pop-h"><strong>${esc(p.label || fmtMHz(p.freq_hz))}</strong><span>${esc(fmtMode(p.mode))}</span></div>` +
+    `<div class="mx-pop-h"><strong>${esc(callsign || p.label || fmtMHz(p.freq_hz))}</strong><span>${esc(fmtMode(p.mode))}</span></div>` +
       kv([
         ['Frequency', fmtMHz(p.freq_hz, 4)],
+        ['Offset', fmtRepeaterOffset(p.offset_hz)],
+        ['Tone', fmtTone(p)],
+        ['Label', callsign ? p.label || '' : ''],
+        ['Sponsor', sponsor],
         ['Profile', p.profile_name || '—'],
         ['Grid', p.maidenhead || latLonToMaidenhead(p.lat, p.lon)],
         ['Last-heard SNR', p.last_heard_snr_db != null ? `+${fmtNum(p.last_heard_snr_db, 1)} dB` : '—'],
         ['Verified', p.verified_at ? `${fmtUtcDateSec(p.verified_at)} (${fmtDateClock(p.verified_at)} local)` : 'unverified'],
       ]),
-    [{ label: 'Filter sightings ↗', onClick: () => actions.filterSightings(p.freq_hz, dirBand(p.freq_hz) === 'other' ? '' : dirBand(p.freq_hz)) }]
+    [
+      { label: 'Filter sightings ↗', onClick: () => actions.filterSightings(p.freq_hz, band) },
+      { label: 'Open Dossier ↗', onClick: () => actions.openStationDossier({ callsign, freqHz: p.freq_hz }) },
+    ]
   );
 }
 
@@ -885,6 +913,7 @@ const M = {
   override: null,
   focusIcao: null,
   pendingFit: false,
+  pendingCenter: null,
   live: true,
   playing: false,
   speed: 1,
@@ -1185,6 +1214,12 @@ function updateGrid() {
 function fitMain(includeTracks) {
   const map = M.map;
   if (!map || !M.ready || !window.maplibregl) return;
+  if (M.pendingCenter) {
+    const c = M.pendingCenter;
+    M.pendingCenter = null;
+    map.jumpTo({ center: [c.lon, c.lat], zoom: Math.max(map.getZoom(), 11) });
+    return;
+  }
   const pts = [];
   if (M.focusIcao) {
     const ac = M.model.find(a => a.icao === M.focusIcao);
@@ -1846,6 +1881,7 @@ export async function showMapTab() {
   await ensureMainMap();
   if (!isMapVisible()) return;
   M.map?.resize();
+  if (M.pendingCenter && M.ready) fitMain(false);
   const stale = !M.tracks || Date.now() - M.tracksAt > 15_000;
   refreshOverlays(false);
   if (stale && (M.live || !M.tracks)) loadTracks();
@@ -1916,6 +1952,18 @@ export function openOnMap({ fromMs, toMs, icao, cursorMs } = {}) {
   renderFocusChip();
   actions.switchTab(MODE_MAP);
   if (M.map) loadTracks();
+}
+
+// Centre the live map on a geolocated station (Stations & Directory "View on Map").
+export function focusMapPoint({ lat, lon } = {}) {
+  const la = Number(lat);
+  const lo = Number(lon);
+  if (!Number.isFinite(la) || !Number.isFinite(lo) || Math.abs(la) > 90 || Math.abs(lo) > 180) return;
+  initMapTab();
+  M.pendingCenter = { lat: la, lon: lo };
+  const alreadyVisible = isMapVisible();
+  actions.switchTab(MODE_MAP);
+  if (alreadyVisible && M.ready) fitMain(false);
 }
 
 export function handleMapKey(e) {

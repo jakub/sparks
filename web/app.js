@@ -1,7 +1,7 @@
-import { $, $$, esc, fetchJson, fmtMHz, fmtClock, fmtClockSec, fmtDur, normalizeSource } from './api.js';
+import { $, $$, esc, fetchJson, fmtMHz, fmtClock, fmtClockSec, fmtDur, normalizeSource, normalizeBand } from './api.js';
 import {
-  state, MODES, RANGES, MODE_SIGHTINGS, MODE_MAP, MODE_SPECTRUM, MODE_FLEET, actions, on, getWindowIso, rangeMins,
-  applyUrlParams, syncUrl, isAudioPlaying,
+  state, MODES, RANGES, MODE_SIGHTINGS, MODE_MAP, MODE_SPECTRUM, MODE_STATIONS, MODE_FLEET, actions, on, getWindowIso,
+  rangeMins, applyUrlParams, syncUrl, isAudioPlaying, normalizeDossierTarget,
 } from './state.js';
 import { loadFleet, renderFleet, redrawTopoWires, teardownFleet } from './fleet.js';
 import {
@@ -10,10 +10,15 @@ import {
 } from './timeline.js';
 import {
   initMapTab, showMapTab, hideMapTab, refreshMapIfVisible, onMapWindowChanged, openOnMap, handleMapKey, invalidateMapOverlays,
+  focusMapPoint,
 } from './map.js';
-import { renderSpectrumTab, refreshSpectrumIfVisible, destroySpectrum } from './spectrum.js';
+import { renderSpectrumTab, refreshSpectrumIfVisible, destroySpectrum, queueSpectrumJump } from './spectrum.js';
+import {
+  renderStationsTab, teardownStations, refreshStationsIfVisible, showStationDossier, setStationsQuery,
+} from './stations.js';
 
 const spectrumEl = () => $('#spectrum-view');
+const stationsEl = () => $('#stations-view');
 
 function spectrumCtx() {
   const w = getWindowIso();
@@ -44,6 +49,7 @@ function leaveTab(mode) {
   if (mode === MODE_SIGHTINGS) onSightingsHidden();
   else if (mode === MODE_MAP) hideMapTab();
   else if (mode === MODE_SPECTRUM) destroySpectrum();
+  else if (mode === MODE_STATIONS) teardownStations();
   else if (mode === MODE_FLEET) teardownFleet();
 }
 
@@ -51,6 +57,7 @@ function enterTab() {
   if (state.mode === MODE_SIGHTINGS) onSightingsShown();
   else if (state.mode === MODE_MAP) showMapTab();
   else if (state.mode === MODE_SPECTRUM) renderSpectrumTab(spectrumEl(), spectrumCtx());
+  else if (state.mode === MODE_STATIONS) renderStationsTab(stationsEl());
   else if (state.mode === MODE_FLEET) {
     state.fleetDigest = '';
     renderFleet();
@@ -114,6 +121,7 @@ function renderControls() {
 function onGlobalWindowChanged() {
   onMapWindowChanged();
   if (state.mode === MODE_SPECTRUM) refreshSpectrumIfVisible(spectrumEl(), spectrumCtx());
+  else if (state.mode === MODE_STATIONS) refreshStationsIfVisible({ rfi: true, force: true, dossier: true });
 }
 
 function updateMastheadStamp() {
@@ -161,6 +169,28 @@ function jumpToSightingTab(id) {
   jumpToSighting(id);
 }
 
+function openStationDossier(target) {
+  const t = normalizeDossierTarget(target);
+  if (!t) return;
+  state.dossier = t;
+  if (state.mode === MODE_STATIONS) {
+    showStationDossier();
+    renderControls();
+  } else {
+    switchTab(MODE_STATIONS);
+  }
+}
+
+function inspectSpectrum({ freqHz, band, receiverId } = {}) {
+  const f = Number(freqHz);
+  if (!Number.isFinite(f) || f <= 0) {
+    switchTab(MODE_SPECTRUM);
+    return;
+  }
+  queueSpectrumJump({ freqHz: Math.round(f), band: normalizeBand(band) || null, receiverId: receiverId || null });
+  switchTab(MODE_SPECTRUM);
+}
+
 Object.assign(actions, {
   switchTab,
   openOnMap,
@@ -168,6 +198,9 @@ Object.assign(actions, {
   filterSightings,
   searchSightings,
   jumpToSighting: jumpToSightingTab,
+  openStationDossier,
+  inspectSpectrum,
+  focusMapPoint,
 });
 
 on('controls', () => renderControls());
@@ -181,6 +214,7 @@ on('fleet', ({ wasFirstFleet, changed }) => {
   if (changed) {
     refreshMapIfVisible({ tracks: false });
     if (state.mode === MODE_SPECTRUM) refreshSpectrumIfVisible(spectrumEl(), spectrumCtx());
+    else if (state.mode === MODE_STATIONS) refreshStationsIfVisible({ directory: true });
   }
 });
 
@@ -265,6 +299,7 @@ function refreshAll() {
   loadCoverage(true);
   refreshMapIfVisible({ overlays: true });
   if (state.mode === MODE_SPECTRUM) refreshSpectrumIfVisible(spectrumEl(), spectrumCtx());
+  else if (state.mode === MODE_STATIONS) refreshStationsIfVisible({ rfi: true, force: true, dossier: true });
 }
 
 function connectSse() {
@@ -345,6 +380,10 @@ function initEvents() {
       renderFleet();
       return;
     }
+    if (state.mode === MODE_STATIONS) {
+      setStationsQuery(state.q);
+      return;
+    }
     if (!state.q && state.unfilteredSightings.length) {
       state.sightings = state.unfilteredSightings;
       state.loadedQuery = '';
@@ -370,7 +409,7 @@ function initEvents() {
       $('#search-input').focus();
       return;
     }
-    if (e.key >= '1' && e.key <= '4') {
+    if (e.key >= '1' && e.key <= '5') {
       e.preventDefault();
       switchTab(Number(e.key) - 1);
       return;
@@ -412,5 +451,7 @@ setInterval(() => {
     refreshMapIfVisible({ tracks: true });
   } else if (state.mode === MODE_SPECTRUM) {
     refreshSpectrumIfVisible(spectrumEl(), spectrumCtx());
+  } else if (state.mode === MODE_STATIONS) {
+    refreshStationsIfVisible({ rfi: true });
   }
 }, 15_000);
