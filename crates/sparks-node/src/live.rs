@@ -98,11 +98,11 @@ pub fn in_span(params: &LiveParams, center_freq_hz: u64, sample_rate_hz: u32) ->
     }
     match params.mode {
         LiveMode::WfmMono => {
-            sample_rate_hz.is_multiple_of(WFM_MPX_RATE_HZ)
+            sparks_dsp::supports_decimation_rate(sample_rate_hz, WFM_MPX_RATE_HZ)
                 && offset + u64::from(WFM_CHANNEL_HALF_WIDTH_HZ) <= u64::from(sample_rate_hz) / 2
         }
         LiveMode::Am | LiveMode::Nfm | LiveMode::Usb | LiveMode::Lsb | LiveMode::Cw => {
-            sample_rate_hz.is_multiple_of(sparks_dsp::BASEBAND_RATE_HZ)
+            sparks_dsp::supports_decimation_rate(sample_rate_hz, sparks_dsp::BASEBAND_RATE_HZ)
                 && offset as f64 + live_channel_cutoff_hz(params.mode, params.bw_hz)
                     <= f64::from(sample_rate_hz) / 2.0
         }

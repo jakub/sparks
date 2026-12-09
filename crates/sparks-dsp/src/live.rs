@@ -143,53 +143,73 @@ impl LiveFrame {
 /// NCO mix to DC with a phase-resynced rotator, then the CIC + windowed-sinc decimation chain of
 /// [`crate::NcoFirChannelizer`] down to [`BASEBAND_RATE_HZ`].
 #[derive(Debug, Clone)]
+enum LiveChanBackend {
+    Integer {
+        stage1: Option<FirDecimator<Complex32>>,
+        stage2: FirDecimator<Complex32>,
+        intermediate: Vec<Complex32>,
+    },
+    Rational(Box<crate::resample::RationalResampler>),
+}
+
+#[derive(Debug, Clone)]
 struct Channelizer {
     nco_step: f64,
     nco_anchor: f64,
     nco_rot: (f64, f64),
     nco: (f64, f64),
     n: u64,
-    stage1: Option<FirDecimator<Complex32>>,
-    stage2: FirDecimator<Complex32>,
+    backend: LiveChanBackend,
     mixed: Vec<Complex32>,
-    intermediate: Vec<Complex32>,
 }
 
 impl Channelizer {
     fn new(sample_rate_hz: u32, offset_hz: f64, cutoff_hz: f64) -> anyhow::Result<Self> {
         ensure!(
-            sample_rate_hz >= BASEBAND_RATE_HZ && sample_rate_hz.is_multiple_of(BASEBAND_RATE_HZ),
-            "sample rate {sample_rate_hz} must be a non-zero multiple of {BASEBAND_RATE_HZ}"
+            crate::demod::supports_decimation_rate(sample_rate_hz, BASEBAND_RATE_HZ),
+            "sample rate {sample_rate_hz} cannot cleanly decimate to {BASEBAND_RATE_HZ}"
         );
         let fs = f64::from(sample_rate_hz);
         ensure!(
             offset_hz.is_finite() && offset_hz.abs() + cutoff_hz <= fs / 2.0,
             "offset {offset_hz} Hz leaves no room for a ±{cutoff_hz} Hz channel"
         );
-        let output = f64::from(BASEBAND_RATE_HZ);
-        let total = (sample_rate_hz / BASEBAND_RATE_HZ) as usize;
-        let d2 = (4..=total)
-            .find(|d| total.is_multiple_of(*d))
-            .unwrap_or(total);
-        let d1 = total / d2;
-        let stage2_rate = output * d2 as f64;
-        let transition = (output / 2.0 - cutoff_hz).max(1_000.0);
-        let stage2_taps = ((4.0 * stage2_rate / transition).ceil() as usize | 1).clamp(31, 1023);
         let nco_step = -offset_hz / fs;
         let rot = TAU * nco_step;
+        let backend = if sample_rate_hz.is_multiple_of(BASEBAND_RATE_HZ) {
+            let output = f64::from(BASEBAND_RATE_HZ);
+            let total = (sample_rate_hz / BASEBAND_RATE_HZ) as usize;
+            let d2 = (4..=total)
+                .find(|d| total.is_multiple_of(*d))
+                .unwrap_or(total);
+            let d1 = total / d2;
+            let stage2_rate = output * d2 as f64;
+            let transition = (output / 2.0 - cutoff_hz).max(1_000.0);
+            let stage2_taps =
+                ((4.0 * stage2_rate / transition).ceil() as usize | 1).clamp(31, 1023);
+            LiveChanBackend::Integer {
+                stage1: (d1 > 1).then(|| FirDecimator::new(cic_taps(d1, CIC_ORDER), d1)),
+                stage2: FirDecimator::new(
+                    windowed_sinc_lowpass(stage2_taps, cutoff_hz, stage2_rate),
+                    d2,
+                ),
+                intermediate: Vec::new(),
+            }
+        } else {
+            LiveChanBackend::Rational(Box::new(crate::resample::RationalResampler::new(
+                sample_rate_hz,
+                BASEBAND_RATE_HZ,
+                cutoff_hz,
+            )?))
+        };
         Ok(Self {
             nco_step,
             nco_anchor: 0.0,
             nco_rot: (rot.cos(), rot.sin()),
             nco: (1.0, 0.0),
             n: 0,
-            stage1: (d1 > 1).then(|| FirDecimator::new(cic_taps(d1, CIC_ORDER), d1)),
-            stage2: FirDecimator::new(
-                windowed_sinc_lowpass(stage2_taps, cutoff_hz, stage2_rate),
-                d2,
-            ),
+            backend,
             mixed: Vec::new(),
-            intermediate: Vec::new(),
         })
     }
 
@@ -208,13 +228,22 @@ impl Channelizer {
             self.nco = (c * rc - si * rs, c * rs + si * rc);
             self.n += 1;
         }
-        match &mut self.stage1 {
-            Some(stage1) => {
-                self.intermediate.clear();
-                stage1.process(&self.mixed, &mut self.intermediate);
-                self.stage2.process(&self.intermediate, out);
+        match &mut self.backend {
+            LiveChanBackend::Integer {
+                stage1,
+                stage2,
+                intermediate,
+            } => match stage1 {
+                Some(stage1) => {
+                    intermediate.clear();
+                    stage1.process(&self.mixed, intermediate);
+                    stage2.process(intermediate, out);
+                }
+                None => stage2.process(&self.mixed, out),
+            },
+            LiveChanBackend::Rational(rs) => {
+                rs.process_into(&self.mixed, out);
             }
-            None => self.stage2.process(&self.mixed, out),
         }
     }
 }
@@ -1058,7 +1087,9 @@ mod tests {
     #[test]
     fn rejects_channels_outside_the_capture() {
         assert!(LiveDemodulator::new(cfg(240_000, 115_000.0, LiveMode::Nfm)).is_err());
-        assert!(LiveDemodulator::new(cfg(250_000, 0.0, LiveMode::Am)).is_err());
+        assert!(LiveDemodulator::new(cfg(999_999, 0.0, LiveMode::Am)).is_err());
+        assert!(LiveDemodulator::new(cfg(2_000_000, 0.0, LiveMode::Am)).is_ok());
+        assert!(LiveDemodulator::new(cfg(2_048_000, 0.0, LiveMode::Nfm)).is_ok());
         assert!(LiveDemodulator::new(cfg(240_000, 90_000.0, LiveMode::Am)).is_ok());
     }
 }

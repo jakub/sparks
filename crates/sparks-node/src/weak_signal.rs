@@ -1207,8 +1207,12 @@ mod tests {
         );
         assert!(dials(146_520_000, 2_400_000, &[]).is_empty());
         assert!(
-            dials(14_080_000, 2_048_000, &[]).is_empty(),
-            "rate % 48 kHz != 0"
+            dials(14_080_000, 999_999, &[]).is_empty(),
+            "unsupported non-rational rate"
+        );
+        assert!(
+            !dials(14_080_000, 2_048_000, &[]).is_empty(),
+            "2.048 MS/s supported via rational resampler"
         );
         assert_eq!(
             dials(7_050_000, 240_000, &[]),

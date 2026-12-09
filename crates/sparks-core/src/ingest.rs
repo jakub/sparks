@@ -509,8 +509,26 @@ impl Ingestor {
         }
         let mut row = SpectrumTile::from_pb(&tile);
         row.band = band_or_infer(&tile.band, tile.center_freq_hz);
-        row.source = self.source_of(Some(&tile.receiver_id)).as_str().into();
+        let src = self.source_of(Some(&tile.receiver_id));
+        row.source = src.as_str().into();
         self.state.storage.insert_spectrum_tile(&row).await?;
+        if src == SourceClass::Physical {
+            let floor_source = if !tile.floor_db_x10.is_empty() {
+                &tile.floor_db_x10
+            } else {
+                &tile.p50_db_x10
+            };
+            let mut vals: Vec<i32> = floor_source.to_vec();
+            vals.sort_unstable();
+            if let Some(&q25) = vals.get(vals.len() / 4) {
+                self.state.fleet.observe_noise_floor(
+                    &tile.receiver_id,
+                    &tile.site_tag,
+                    tile.center_freq_hz,
+                    q25 as f32 / 10.0,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -765,6 +783,23 @@ impl Ingestor {
             let sighting_id = self.state.storage.record_flight_sighting(&point).await?;
             self.state.notify_sighting_updated(sighting_id, "flight");
             let site = opt_str(&point.site_tag);
+            if source == SourceClass::Physical
+                && let Some((rx_lat, rx_lon)) = self
+                    .state
+                    .fleet
+                    .receiver_location(&point.receiver_id)
+                    .filter(|&(la, lo)| la != 0.0 || lo != 0.0)
+            {
+                let range_km = crate::views::haversine_km(rx_lat, rx_lon, point.lat, point.lon);
+                let bearing_deg =
+                    crate::views::initial_bearing_deg(rx_lat, rx_lon, point.lat, point.lon);
+                self.state.fleet.observe_adsb_fix(
+                    &point.receiver_id,
+                    &point.site_tag,
+                    bearing_deg,
+                    range_km,
+                );
+            }
             if source == SourceClass::Physical
                 && self.should_verify_throttled(ADSB_FREQ_HZ, site.as_deref(), Instant::now())
             {
@@ -1113,6 +1148,14 @@ impl Ingestor {
         } else {
             kind
         };
+        if matches!(kind.as_str(), "ft8" | "ft4" | "wspr")
+            && self.source_of(Some(&p.receiver_id)) == SourceClass::Physical
+            && p.freq_hz > 0
+        {
+            self.state
+                .fleet
+                .observe_hf_decode(&p.receiver_id, &p.site_tag, p.freq_hz, p.snr_db);
+        }
         if p.payload_json.len() > 64 * 1024 || p.untrusted_text.len() > 16 * 1024 {
             return Err(IngestError::Invalid(
                 "decoded packet exceeds size limits".into(),

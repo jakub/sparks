@@ -129,6 +129,7 @@ pub struct OverlapSaveChannelizer {
     fold: Vec<Complex32>,
     scratch: Vec<Complex32>,
     pending_byte: Option<u8>,
+    rational_fallback: Option<Vec<crate::demod::NcoFirChannelizer>>,
 }
 
 impl std::fmt::Debug for OverlapSaveChannelizer {
@@ -144,10 +145,55 @@ impl std::fmt::Debug for OverlapSaveChannelizer {
 impl OverlapSaveChannelizer {
     pub fn new(sample_rate_hz: u32, channels: Vec<ChannelSpec>) -> anyhow::Result<Self> {
         ensure!(
-            sample_rate_hz >= BASEBAND_RATE_HZ && sample_rate_hz.is_multiple_of(BASEBAND_RATE_HZ),
-            "sample rate {sample_rate_hz} must be a non-zero multiple of {BASEBAND_RATE_HZ}"
+            crate::demod::supports_decimation_rate(sample_rate_hz, BASEBAND_RATE_HZ),
+            "sample rate {sample_rate_hz} cannot cleanly decimate to {BASEBAND_RATE_HZ}"
         );
         let fs = f64::from(sample_rate_hz);
+        if !sample_rate_hz.is_multiple_of(BASEBAND_RATE_HZ) {
+            let max_bw = f64::from(BASEBAND_RATE_HZ) * 0.85;
+            let mut fallback = Vec::with_capacity(channels.len());
+            for spec in &channels {
+                ensure!(
+                    spec.offset_hz.is_finite() && spec.offset_hz.abs() < fs / 2.0,
+                    "channel {:?}: offset {} Hz outside the sampled span",
+                    spec.label,
+                    spec.offset_hz
+                );
+                ensure!(
+                    spec.bw_hz.is_finite() && spec.bw_hz > 0.0 && spec.bw_hz <= max_bw,
+                    "channel {:?}: bandwidth {} Hz must lie inside (0, {max_bw:.0}]",
+                    spec.label,
+                    spec.bw_hz
+                );
+                fallback.push(crate::demod::NcoFirChannelizer::new(
+                    crate::demod::ChannelizerConfig {
+                        input_rate_hz: sample_rate_hz,
+                        offset_hz: spec.offset_hz,
+                        output_rate_hz: BASEBAND_RATE_HZ,
+                        cutoff_hz: (spec.bw_hz / 2.0).min(f64::from(BASEBAND_RATE_HZ) * 0.45),
+                    },
+                )?);
+            }
+            let mut planner = FftPlanner::<f32>::new();
+            let forward = planner.plan_fft_forward(64);
+            let inverse = planner.plan_fft_inverse(64);
+            return Ok(Self {
+                sample_rate_hz,
+                decim: (sample_rate_hz / BASEBAND_RATE_HZ).max(1) as usize,
+                fft_len: 0,
+                step: 0,
+                specs: channels,
+                channels: Vec::new(),
+                forward,
+                inverse,
+                buf: Vec::new(),
+                spectrum: Vec::new(),
+                fold: Vec::new(),
+                scratch: Vec::new(),
+                pending_byte: None,
+                rational_fallback: Some(fallback),
+            });
+        }
         let decim = (sample_rate_hz / BASEBAND_RATE_HZ) as usize;
         let fft_len = FRAME_BB * decim;
         let overlap = OVERLAP_BB * decim;
@@ -236,6 +282,7 @@ impl OverlapSaveChannelizer {
             fold: vec![Complex32::default(); FRAME_BB],
             scratch,
             pending_byte: None,
+            rational_fallback: None,
         })
     }
 
@@ -276,6 +323,9 @@ impl OverlapSaveChannelizer {
     }
 
     pub fn process_complex(&mut self, input: &[Complex32]) -> Vec<Vec<Complex32>> {
+        if let Some(fallback) = &mut self.rational_fallback {
+            return fallback.iter_mut().map(|ch| ch.process(input)).collect();
+        }
         self.buf.extend_from_slice(input);
         let blocks = match self.buf.len().checked_sub(self.fft_len) {
             Some(extra) => extra / self.step + 1,
@@ -406,7 +456,9 @@ mod tests {
                 OverlapSaveChannelizer::new(rate, vec![ChannelSpec::new("a", 0.0, 1e4)]).unwrap();
             assert_eq!(ch.fft_len() % ch.decimation(), 0);
         }
-        assert!(OverlapSaveChannelizer::new(2_000_000, specs()).is_err());
+        assert!(OverlapSaveChannelizer::new(2_000_000, specs()).is_ok());
+        assert!(OverlapSaveChannelizer::new(2_048_000, specs()).is_ok());
+        assert!(OverlapSaveChannelizer::new(999_999, specs()).is_err());
         assert!(
             OverlapSaveChannelizer::new(RATE, vec![ChannelSpec::new("x", 1.3e6, 1e4)]).is_err()
         );

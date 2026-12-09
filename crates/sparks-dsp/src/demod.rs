@@ -127,26 +127,43 @@ impl ChannelizerConfig {
     }
 }
 
-/// Golden-reference channelizer: complex NCO mix to DC, CIC stage-1 decimation, then a
-/// Hann-windowed sinc FIR that sets adjacent-channel rejection before the final decimation.
+#[derive(Debug, Clone)]
+enum ChannelizerBackend {
+    Integer {
+        stage1: Option<FirDecimator<Complex32>>,
+        stage2: FirDecimator<Complex32>,
+        intermediate: Vec<Complex32>,
+    },
+    Rational(Box<crate::resample::RationalResampler>),
+}
+
+/// Golden-reference channelizer: complex NCO mix to DC, CIC + FIR decimation for integer ratios
+/// or polyphase rational resampling for arbitrary SDR rates such as `2.0` and `2.048 MS/s`.
 #[derive(Debug, Clone)]
 pub struct NcoFirChannelizer {
     cfg: ChannelizerConfig,
     phase: f64,
     phase_inc: f64,
-    stage1: Option<FirDecimator<Complex32>>,
-    stage2: FirDecimator<Complex32>,
+    backend: ChannelizerBackend,
     mixed: Vec<Complex32>,
-    intermediate: Vec<Complex32>,
+}
+
+/// Returns true when `input_rate_hz` can decimate cleanly to `output_rate_hz` (either integer or
+/// low-order rational interpolation <= 64, covering 2.0, 2.048, and 2.4 MS/s).
+pub fn supports_decimation_rate(input_rate_hz: u32, output_rate_hz: u32) -> bool {
+    if output_rate_hz == 0 || input_rate_hz < output_rate_hz {
+        return false;
+    }
+    let g = crate::resample::gcd_u32(input_rate_hz, output_rate_hz);
+    output_rate_hz / g <= 64
 }
 
 impl NcoFirChannelizer {
     pub fn new(cfg: ChannelizerConfig) -> anyhow::Result<Self> {
         ensure!(cfg.output_rate_hz > 0, "output rate must be non-zero");
         ensure!(
-            cfg.input_rate_hz >= cfg.output_rate_hz
-                && cfg.input_rate_hz.is_multiple_of(cfg.output_rate_hz),
-            "input rate {} must be an integer multiple of output rate {}",
+            supports_decimation_rate(cfg.input_rate_hz, cfg.output_rate_hz),
+            "input rate {} cannot cleanly decimate to output rate {}",
             cfg.input_rate_hz,
             cfg.output_rate_hz
         );
@@ -163,25 +180,37 @@ impl NcoFirChannelizer {
             cfg.offset_hz
         );
 
-        let total = (cfg.input_rate_hz / cfg.output_rate_hz) as usize;
-        let d2 = (4..=total)
-            .find(|d| total.is_multiple_of(*d))
-            .unwrap_or(total);
-        let d1 = total / d2;
-        let stage2_rate = output * d2 as f64;
-        let transition = (output / 2.0 - cfg.cutoff_hz).max(1_000.0);
-        let stage2_taps = ((4.0 * stage2_rate / transition).ceil() as usize | 1).clamp(31, 1023);
+        let backend = if cfg.input_rate_hz.is_multiple_of(cfg.output_rate_hz) {
+            let total = (cfg.input_rate_hz / cfg.output_rate_hz) as usize;
+            let d2 = (4..=total)
+                .find(|d| total.is_multiple_of(*d))
+                .unwrap_or(total);
+            let d1 = total / d2;
+            let stage2_rate = output * d2 as f64;
+            let transition = (output / 2.0 - cfg.cutoff_hz).max(1_000.0);
+            let stage2_taps =
+                ((4.0 * stage2_rate / transition).ceil() as usize | 1).clamp(31, 1023);
+            ChannelizerBackend::Integer {
+                stage1: (d1 > 1).then(|| FirDecimator::new(cic_taps(d1, CIC_ORDER), d1)),
+                stage2: FirDecimator::new(
+                    windowed_sinc_lowpass(stage2_taps, cfg.cutoff_hz, stage2_rate),
+                    d2,
+                ),
+                intermediate: Vec::new(),
+            }
+        } else {
+            ChannelizerBackend::Rational(Box::new(crate::resample::RationalResampler::new(
+                cfg.input_rate_hz,
+                cfg.output_rate_hz,
+                cfg.cutoff_hz,
+            )?))
+        };
 
         Ok(Self {
             phase: 0.0,
             phase_inc: -TAU * cfg.offset_hz / f64::from(cfg.input_rate_hz),
-            stage1: (d1 > 1).then(|| FirDecimator::new(cic_taps(d1, CIC_ORDER), d1)),
-            stage2: FirDecimator::new(
-                windowed_sinc_lowpass(stage2_taps, cfg.cutoff_hz, stage2_rate),
-                d2,
-            ),
+            backend,
             mixed: Vec::new(),
-            intermediate: Vec::new(),
             cfg,
         })
     }
@@ -203,15 +232,24 @@ impl NcoFirChannelizer {
             self.mixed.push(s * Complex32::new(cos as f32, sin as f32));
             self.phase = (self.phase + self.phase_inc).rem_euclid(TAU);
         }
-        let ratio = (self.cfg.input_rate_hz / self.cfg.output_rate_hz) as usize;
-        let mut out = Vec::with_capacity(input.len() / ratio + 1);
-        match &mut self.stage1 {
-            Some(stage1) => {
-                self.intermediate.clear();
-                stage1.process(&self.mixed, &mut self.intermediate);
-                self.stage2.process(&self.intermediate, &mut out);
+        let ratio = (self.cfg.input_rate_hz / self.cfg.output_rate_hz).max(1) as usize;
+        let mut out = Vec::with_capacity(input.len() / ratio + 2);
+        match &mut self.backend {
+            ChannelizerBackend::Integer {
+                stage1,
+                stage2,
+                intermediate,
+            } => match stage1 {
+                Some(stage1) => {
+                    intermediate.clear();
+                    stage1.process(&self.mixed, intermediate);
+                    stage2.process(intermediate, &mut out);
+                }
+                None => stage2.process(&self.mixed, &mut out),
+            },
+            ChannelizerBackend::Rational(rs) => {
+                rs.process_into(&self.mixed, &mut out);
             }
-            None => self.stage2.process(&self.mixed, &mut out),
         }
         out
     }
@@ -1825,8 +1863,10 @@ mod tests {
 
     #[test]
     fn channelizer_validates_rates() {
-        assert!(NcoFirChannelizer::new(ChannelizerConfig::new(1_000_000, 0.0)).is_err());
+        assert!(NcoFirChannelizer::new(ChannelizerConfig::new(999_999, 0.0)).is_err());
         assert!(NcoFirChannelizer::new(ChannelizerConfig::new(2_400_000, 1_300_000.0)).is_err());
+        assert!(NcoFirChannelizer::new(ChannelizerConfig::new(2_000_000, 100_000.0)).is_ok());
+        assert!(NcoFirChannelizer::new(ChannelizerConfig::new(2_048_000, 100_000.0)).is_ok());
         assert!(NcoFirChannelizer::new(ChannelizerConfig::new(2_400_000, 500_000.0)).is_ok());
         assert!(NcoFirChannelizer::new(ChannelizerConfig::new(48_000, 0.0)).is_ok());
     }

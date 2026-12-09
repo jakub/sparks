@@ -1623,6 +1623,7 @@ struct FleetInner {
     pending_commands: HashMap<String, PendingCommand>,
     pending_command_order: VecDeque<String>,
     birdie_masks: HashMap<String, Vec<pb::BirdieMask>>,
+    merit: crate::merit::MeritStore,
 }
 
 /// Masks of `receiver_id` overlapping the tuned span `center +/- rate/2`, sorted by frequency.
@@ -3202,6 +3203,82 @@ impl FleetState {
             }
         }
         out
+    }
+
+    /// Records a measured noise floor into the fleet's merit & outlier monitor.
+    pub fn observe_noise_floor(
+        &self,
+        receiver_id: &str,
+        site_tag: &str,
+        center_freq_hz: u64,
+        floor_dbfs: f32,
+    ) {
+        let mut inner = self.write();
+        inner.merit.observe_noise_floor(
+            receiver_id,
+            site_tag,
+            center_freq_hz,
+            floor_dbfs,
+            Utc::now(),
+        );
+    }
+
+    /// Records a positioned ADS-B fix for bearing/range learning and updates 1090 MHz merit.
+    pub fn observe_adsb_fix(
+        &self,
+        receiver_id: &str,
+        site_tag: &str,
+        bearing_deg: f64,
+        range_km: f64,
+    ) {
+        let mut inner = self.write();
+        inner
+            .merit
+            .observe_adsb_fix(receiver_id, site_tag, bearing_deg, range_km, Utc::now());
+        let merit_pb = inner.merit.freq_merit_pb(receiver_id);
+        if let Some(r) = inner.receivers.get_mut(receiver_id)
+            && !merit_pb.is_empty()
+        {
+            r.caps.freq_merit_table = merit_pb;
+        }
+    }
+
+    /// Records an HF weak-signal decode (FT8/FT4/WSPR) as HF reception merit proof.
+    pub fn observe_hf_decode(&self, receiver_id: &str, site_tag: &str, freq_hz: u64, snr_db: f32) {
+        let mut inner = self.write();
+        inner
+            .merit
+            .observe_hf_decode(receiver_id, site_tag, freq_hz, snr_db, Utc::now());
+        let merit_pb = inner.merit.freq_merit_pb(receiver_id);
+        if let Some(r) = inner.receivers.get_mut(receiver_id)
+            && !merit_pb.is_empty()
+        {
+            r.caps.freq_merit_table = merit_pb;
+        }
+    }
+
+    /// Records an arbitrary measured merit cell (e.g., from a gain-ladder survey) and refreshes
+    /// the receiver's `freq_merit_table` for live routing.
+    pub fn observe_merit_cell(&self, obs: crate::merit::MeritObservation<'_>) {
+        let receiver_id = obs.receiver_id.to_string();
+        let mut inner = self.write();
+        inner.merit.observe_merit(obs);
+        let merit_pb = inner.merit.freq_merit_pb(&receiver_id);
+        if let Some(r) = inner.receivers.get_mut(&receiver_id)
+            && !merit_pb.is_empty()
+        {
+            r.caps.freq_merit_table = merit_pb;
+        }
+    }
+
+    /// Returns all active automated receiver health findings (floor outliers, antenna changes).
+    pub fn health_findings(&self) -> Vec<crate::merit::HealthFinding> {
+        self.read().merit.findings()
+    }
+
+    /// Returns the learned 12-sector ADS-B range pattern for `receiver_id`, if any.
+    pub fn adsb_pattern(&self, receiver_id: &str) -> Option<crate::merit::AdsbBearingPattern> {
+        self.read().merit.adsb_pattern(receiver_id).cloned()
     }
 
     pub fn snapshot(&self) -> (Vec<NodeInfo>, Vec<ReceiverInfo>) {
@@ -5506,5 +5583,63 @@ mod tests {
         );
         let v = serde_json::to_value(&rx[0]).unwrap();
         assert_eq!(v["bias_t_enabled"], true);
+    }
+
+    #[test]
+    fn empty_config_routes_adsb_and_2m_from_measured_merit() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        // Both receivers have ZERO hand-declared antenna_band_gain_db (simulating empty receivers.json).
+        let rx_fa = caps("rx-fa", &["adsb", "2m"], 24_000_000, 1_766_000_000, 0);
+        let rx_whip = caps("rx-whip", &["adsb", "2m"], 24_000_000, 1_766_000_000, 0);
+        assert!(rx_fa.antenna_band_gain_db.is_empty());
+        assert!(rx_whip.antenna_band_gain_db.is_empty());
+        fleet.connect_node(&snapshot(vec![rx_fa, rx_whip]), tx);
+
+        // Measured evidence: rx-fa decodes distant ADS-B and is deaf on 2m; rx-whip is strong on 2m.
+        let now = Utc::now();
+        for deg in [0.0, 90.0, 180.0, 270.0] {
+            fleet.observe_adsb_fix("rx-fa", "PHX", deg, 220.0);
+        }
+        fleet.observe_adsb_fix("rx-whip", "PHX", 90.0, 12.0);
+        fleet.observe_merit_cell(crate::merit::MeritObservation {
+            receiver_id: "rx-fa",
+            site_tag: "PHX",
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            obs_db: -3.0,
+            obs_uncertainty_db: 1.5,
+            source: "gain_ladder",
+            now,
+        });
+        fleet.observe_merit_cell(crate::merit::MeritObservation {
+            receiver_id: "rx-whip",
+            site_tag: "PHX",
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            obs_db: 6.0,
+            obs_uncertainty_db: 1.5,
+            source: "gain_ladder",
+            now,
+        });
+
+        let w_adsb = watch(
+            vec![chan("1090ES", 1090.0)],
+            "adsb",
+            Priority::P1,
+            ContentionPolicy::Hop,
+        );
+        let plan_adsb = fleet.plan_watch(&w_adsb);
+        assert_eq!(plan_adsb.windows[0].receiver_id, "rx-fa");
+        fleet.activate_watch(w_adsb, plan_adsb);
+
+        let w_2m = watch(
+            vec![chan("W7ARA", 146.94)],
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let plan_2m = fleet.plan_watch(&w_2m);
+        assert_eq!(plan_2m.windows[0].receiver_id, "rx-whip");
     }
 }

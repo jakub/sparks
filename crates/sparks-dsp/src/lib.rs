@@ -4,9 +4,11 @@ pub mod ctcss;
 pub mod demod;
 pub mod live;
 pub mod psd;
+pub mod resample;
 pub mod ring;
 pub mod spectrogram;
 pub mod ssb;
+pub mod survey;
 pub mod virtual_iq;
 pub mod wfm;
 
@@ -21,7 +23,7 @@ pub use demod::{
     FM_DISCRIMINATOR_FULL_SCALE_HZ, FmDiscriminator, MAX_WAV_BYTES, ModulationHint,
     NcoFirChannelizer, NfmDemodulator, RfFeatures, SquelchConfig, SquelchGate, SquelchMode,
     am_demod, decode_wav_pcm_mono, encode_wav_16k, extract_channel_rf_features,
-    extract_rf_features, nfm_demod, upsample_8k_to_16k,
+    extract_rf_features, nfm_demod, supports_decimation_rate, upsample_8k_to_16k,
 };
 pub use live::{
     LIVE_FRAME_SAMPLES, LiveDemodConfig, LiveDemodulator, LiveFrame, LiveMode, LiveTelemetry,
@@ -33,6 +35,7 @@ pub use psd::{
     detect_energy_peaks_where, detect_energy_peaks_with_floor, is_dc_bin_freq, noise_floor_dbfs,
     os_cfar_floor_dbfs, welch_psd_dbfs,
 };
+pub use resample::{RationalResampler, gcd_u32};
 pub use ring::{DrainWindow, PreRoll, RewindResult, RingError, TuneEpochHeader, TuneEpochRing};
 pub use rustfft::num_complex::Complex32;
 pub use spectrogram::render_spectrogram_png;
@@ -40,6 +43,11 @@ pub use ssb::{
     CW_PITCH_HZ, DEFAULT_CW_BW_HZ, DEFAULT_SSB_BW_HZ, MIN_CW_BW_HZ, SSB_LOW_CUT_HZ,
     SsbCwDemodulator, SsbMode, WEAK_SIGNAL_AUDIO_HI_HZ, WEAK_SIGNAL_AUDIO_LO_HZ,
     WEAK_SIGNAL_RATE_HZ, encode_wav_12k, ssb_bw_hz, ssb_passband_hz,
+};
+pub use survey::{
+    GainAction, GainLadderPoint, GainLadderResult, PpmEstimate, analyze_gain_ladder,
+    confirm_spur_offset_retune, estimate_ppm_from_carrier, measure_gain_ladder_point,
+    next_auto_gain,
 };
 pub use virtual_iq::{AudioSource, VirtualIq};
 pub use wfm::{

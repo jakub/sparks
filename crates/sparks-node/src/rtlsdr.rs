@@ -210,6 +210,10 @@ impl RtlSdr {
         self.descriptor.board_variant
     }
 
+    pub fn supported_gains(&self) -> &[i32] {
+        &self.gains
+    }
+
     pub fn tuner_type(&self) -> TunerType {
         let raw = unsafe { rtlsdr_get_tuner_type(self.dev) };
         TunerType::from_raw(raw)

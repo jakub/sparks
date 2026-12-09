@@ -283,6 +283,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/bandplan", get(bandplan))
+        .route("/api/v1/health/findings", get(health_findings))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/live-audio", get(live_audio))
         .route("/api/v1/audit", get(audit))
@@ -456,6 +457,12 @@ async fn bandplan() -> Json<Value> {
     }))
 }
 
+async fn health_findings(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "findings": state.fleet.health_findings(),
+    }))
+}
+
 async fn fleet(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let (nodes, receivers) = state.fleet.snapshot();
     let triggers = state.storage.list_triggers(false).await?;
@@ -467,6 +474,7 @@ async fn fleet(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         "fleet_generation": fleet_generation,
         "nodes": nodes,
         "receivers": receivers,
+        "health_findings": state.fleet.health_findings(),
         "watches": state.fleet.watches(),
         "triggers": triggers,
         "webhook_targets": state.webhooks.target_ids(),

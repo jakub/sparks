@@ -1072,7 +1072,7 @@ impl DecoderContract {
         taps: &[pb::TapSpec],
     ) -> Vec<DecoderTarget> {
         let front_end_rate = self.input.front_end_rate_hz();
-        if sample_rate_hz == 0 || !sample_rate_hz.is_multiple_of(front_end_rate) {
+        if !sparks_dsp::supports_decimation_rate(sample_rate_hz, front_end_rate) {
             return Vec::new();
         }
         let half_span = usable_half_span_hz(sample_rate_hz);
@@ -2486,8 +2486,13 @@ cat > /dev/null"#,
         );
         assert_eq!(at(144_480_000, 240_000, &[]).len(), 1);
         assert!(
-            at(APRS_NA_FREQ_HZ, 250_000, &[]).is_empty(),
-            "rate not a 48 kHz multiple"
+            at(APRS_NA_FREQ_HZ, 999_999, &[]).is_empty(),
+            "rate without bounded rational resampler"
+        );
+        assert_eq!(
+            at(APRS_NA_FREQ_HZ, 2_000_000, &[]),
+            [(APRS_NA_FREQ_HZ, None)],
+            "2.0 MS/s supported via rational resampler"
         );
         let iss = tap("iss", 145_825_000, pb::DemodMode::Aprs);
         assert_eq!(
@@ -2581,8 +2586,13 @@ cat > /dev/null"#,
             [14_074_000]
         );
         assert!(
-            dials(&FT8_CONTRACT, 14_074_000, 250_000).is_empty(),
-            "rate not a 48 kHz multiple"
+            dials(&FT8_CONTRACT, 14_074_000, 999_999).is_empty(),
+            "rate without bounded rational resampler"
+        );
+        assert_eq!(
+            dials(&FT8_CONTRACT, 14_074_000, 2_048_000),
+            [14_074_000],
+            "2.048 MS/s supported via rational resampler"
         );
         assert_eq!(
             dials(&WSPR_CONTRACT, 7_000_000, 2_400_000),
@@ -3194,6 +3204,6 @@ cat > /dev/null"#,
             )
             .is_none()
         );
-        assert!(DirewolfAprsPipe::spawn("/bin/cat", 250_000, 0.0, ctx("2m", 0)).is_none());
+        assert!(DirewolfAprsPipe::spawn("/bin/cat", 999_999, 0.0, ctx("2m", 0)).is_none());
     }
 }

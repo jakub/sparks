@@ -10,9 +10,15 @@ use crate::util::{lock, now_unix_ms};
 
 /// Default and fallback capture rate.
 pub const SUPPORTED_SAMPLE_RATE_HZ: u32 = 2_400_000;
-/// 960 kHz rather than 1.024 MHz: every voice, WFM and squelch channelizer decimates by an
-/// integer ratio to 48 kHz (and 240 kHz for WFM), which 1.024/2.048 MHz cannot do.
-pub const DEFAULT_SAMPLE_RATES_HZ: [u32; 3] = [240_000, 960_000, SUPPORTED_SAMPLE_RATE_HZ];
+/// Supported RTL-SDR sample rates (rational resampler covers 2.0 and 2.048 MS/s in addition to
+/// integer multiples of 48 kHz / 240 kHz).
+pub const DEFAULT_SAMPLE_RATES_HZ: [u32; 5] = [
+    240_000,
+    960_000,
+    2_000_000,
+    2_048_000,
+    SUPPORTED_SAMPLE_RATE_HZ,
+];
 pub const MAX_GAIN_DB: f32 = 49.6;
 /// Mode S needs 2 MS/s to resolve its 1 µs chips.
 const MIN_ADSB_SAMPLE_RATE_HZ: u32 = 2_000_000;
@@ -453,11 +459,11 @@ pub struct Applied {
     pub hold_changes: Vec<pb::HoldStateChange>,
 }
 
-/// Inside the RTL2832U resampler range (the chip rejects the 300_001..=900_000 Hz gap) and an
-/// integer multiple of the 48 kHz voice baseband.
+/// Inside the RTL2832U resampler range (the chip rejects the 300_001..=900_000 Hz gap) and
+/// cleanly decimatable to the 48 kHz voice baseband (integer or low-order rational ratio).
 pub fn is_valid_rtl_sample_rate(rate_hz: u32) -> bool {
     ((225_001..=300_000).contains(&rate_hz) || (900_001..=3_200_000).contains(&rate_hz))
-        && rate_hz.is_multiple_of(sparks_dsp::BASEBAND_RATE_HZ)
+        && sparks_dsp::supports_decimation_rate(rate_hz, sparks_dsp::BASEBAND_RATE_HZ)
 }
 
 fn supported_rates(caps: &pb::ReceiverCapabilities) -> &[u32] {
@@ -553,7 +559,7 @@ pub fn validate_allocation(
         if mode == pb::DemodMode::WfmMpx {
             let offset = tap.freq_hz.abs_diff(spec.center_freq_hz);
             let wfm_rate = sparks_dsp::WFM_MPX_RATE_HZ;
-            if !spec.sample_rate_hz.is_multiple_of(wfm_rate)
+            if !sparks_dsp::supports_decimation_rate(spec.sample_rate_hz, wfm_rate)
                 || offset + u64::from(sparks_dsp::WFM_CHANNEL_HALF_WIDTH_HZ)
                     > u64::from(spec.sample_rate_hz) / 2
             {
@@ -600,6 +606,22 @@ impl ControlPlane {
             online: false,
             offline_since_ms: None,
         }
+    }
+
+    pub fn receivers(&self) -> &[ReceiverState] {
+        &self.receivers
+    }
+
+    pub fn add_receiver(&mut self, rx: ReceiverState) -> bool {
+        if self
+            .receivers
+            .iter()
+            .any(|r| r.caps.receiver_id == rx.caps.receiver_id)
+        {
+            return false;
+        }
+        self.receivers.push(rx);
+        true
     }
 
     pub fn set_online(&mut self, online: bool, now_ms: i64) {
@@ -1025,9 +1047,11 @@ pub mod tests {
     fn rejects_bad_rate_gain_band_range_and_taps() {
         let policy = BandPolicy::default_rx_only();
         let mut a = spec(119_500_000);
-        a.sample_rate_hz = 960_000;
-        assert!(validate_allocation(&policy, &caps(), &a).is_ok());
-        for bad in [0, 500_000, 1_024_000, 2_048_000, 3_500_000] {
+        for good in [960_000, 2_000_000, 2_048_000, 2_400_000] {
+            a.sample_rate_hz = good;
+            assert!(validate_allocation(&policy, &caps(), &a).is_ok(), "{good}");
+        }
+        for bad in [0, 500_000, 999_999, 3_500_000] {
             a.sample_rate_hz = bad;
             assert!(
                 validate_allocation(&policy, &caps(), &a)
@@ -1232,13 +1256,9 @@ pub mod tests {
         fm.sample_rate_hz = 1_920_000;
         fm.taps = vec![wfm(0)];
         assert!(validate_allocation(&policy, &odd_caps, &fm).is_ok());
-        odd_caps.supported_sample_rates_hz = vec![1_008_000];
-        fm.sample_rate_hz = 1_008_000;
-        assert!(
-            validate_allocation(&policy, &odd_caps, &fm)
-                .unwrap_err()
-                .contains("multiple of 240000")
-        );
+        odd_caps.supported_sample_rates_hz = vec![999_999];
+        fm.sample_rate_hz = 999_999;
+        assert!(validate_allocation(&policy, &odd_caps, &fm).is_err());
     }
 
     #[test]
@@ -1747,5 +1767,39 @@ pub mod tests {
         assert!(rx.allocation.is_none());
         assert_eq!(rx.tuning, rx.default_tuning);
         assert_eq!(rx.generation, 3);
+    }
+
+    #[test]
+    fn hotplug_add_receiver_updates_snapshot_without_duplicates() {
+        let mut p = ControlPlane::new("n", "PHX", vec![]);
+        let initial_count = p.snapshot(0).receivers.len();
+        let id = ReceiverIdentity {
+            receiver_id: "rx-hotplug-1".into(),
+            node_id: "n".into(),
+            site_tag: "PHX".into(),
+            serial: "HOT001".into(),
+            lat: 0.0,
+            lon: 0.0,
+            is_virtual: false,
+        };
+        let caps = PROFILE_GENERIC_R820T2.capabilities(&id);
+        let state = ReceiverState::new(
+            caps,
+            Tuning {
+                center_freq_hz: 146_000_000,
+                sample_rate_hz: 2_400_000,
+                gain_db: 29.7,
+            },
+            "2m",
+        );
+        assert!(p.add_receiver(state.clone()));
+        assert!(!p.add_receiver(state), "duplicate receiver_id rejected");
+        let snap = p.snapshot(0);
+        assert_eq!(snap.receivers.len(), initial_count + 1);
+        assert!(
+            snap.receivers
+                .iter()
+                .any(|r| r.receiver_id == "rx-hotplug-1")
+        );
     }
 }

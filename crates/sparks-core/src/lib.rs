@@ -7,6 +7,7 @@ pub mod http_api;
 pub mod ingest;
 pub mod live_audio;
 pub mod mcp;
+pub mod merit;
 pub mod orbit;
 pub mod propagation;
 pub mod scheduler;

@@ -32,6 +32,9 @@ pub struct WfmMpxDemodulator {
     taps: Vec<f32>,
     buf: Vec<Complex32>,
     next: usize,
+    rational: Option<Box<crate::resample::RationalResampler>>,
+    mixed_tmp: Vec<Complex32>,
+    resampled_tmp: Vec<Complex32>,
     nco_step: f64,
     nco_anchor: f64,
     nco_rot: (f64, f64),
@@ -44,45 +47,74 @@ pub struct WfmMpxDemodulator {
 impl WfmMpxDemodulator {
     pub fn new(sample_rate_hz: u32, offset_hz: f64) -> anyhow::Result<Self> {
         ensure!(
-            sample_rate_hz >= WFM_MPX_RATE_HZ && sample_rate_hz.is_multiple_of(WFM_MPX_RATE_HZ),
-            "sample rate {sample_rate_hz} must be a non-zero multiple of {WFM_MPX_RATE_HZ}"
+            crate::demod::supports_decimation_rate(sample_rate_hz, WFM_MPX_RATE_HZ),
+            "sample rate {sample_rate_hz} cannot cleanly decimate to {WFM_MPX_RATE_HZ}"
         );
         let fs = f64::from(sample_rate_hz);
         ensure!(
             offset_hz.is_finite() && offset_hz.abs() + IF_STOPBAND_HZ <= fs / 2.0,
             "offset {offset_hz} Hz leaves no room for a ±{IF_STOPBAND_HZ} Hz channel"
         );
-        let width = IF_STOPBAND_HZ - IF_PASSBAND_HZ;
-        let mut num_taps = 3;
-        while kaiser_transition_hz(num_taps, IF_STOPBAND_DB, fs) > width {
-            num_taps += 2;
-        }
-        let taps = kaiser_lowpass(
-            num_taps,
-            (IF_PASSBAND_HZ + IF_STOPBAND_HZ) / 2.0,
-            fs,
-            IF_STOPBAND_DB,
-        )
-        .into_iter()
-        .map(|t| t as f32)
-        .collect();
         let nco_step = -offset_hz / fs;
         let rot = TAU * nco_step;
-        Ok(Self {
-            sample_rate_hz,
-            offset_hz,
-            decim: (sample_rate_hz / WFM_MPX_RATE_HZ) as usize,
-            buf: vec![Complex32::default(); num_taps - 1],
-            next: num_taps - 1,
-            taps,
-            nco_step,
-            nco_anchor: 0.0,
-            nco_rot: (rot.cos(), rot.sin()),
-            nco: (1.0, 0.0),
-            n: 0,
-            prev: Complex32::default(),
-            pending_byte: None,
-        })
+        if sample_rate_hz.is_multiple_of(WFM_MPX_RATE_HZ) {
+            let width = IF_STOPBAND_HZ - IF_PASSBAND_HZ;
+            let mut num_taps = 3;
+            while kaiser_transition_hz(num_taps, IF_STOPBAND_DB, fs) > width {
+                num_taps += 2;
+            }
+            let taps = kaiser_lowpass(
+                num_taps,
+                (IF_PASSBAND_HZ + IF_STOPBAND_HZ) / 2.0,
+                fs,
+                IF_STOPBAND_DB,
+            )
+            .into_iter()
+            .map(|t| t as f32)
+            .collect();
+            Ok(Self {
+                sample_rate_hz,
+                offset_hz,
+                decim: (sample_rate_hz / WFM_MPX_RATE_HZ) as usize,
+                buf: vec![Complex32::default(); num_taps - 1],
+                next: num_taps - 1,
+                taps,
+                rational: None,
+                mixed_tmp: Vec::new(),
+                resampled_tmp: Vec::new(),
+                nco_step,
+                nco_anchor: 0.0,
+                nco_rot: (rot.cos(), rot.sin()),
+                nco: (1.0, 0.0),
+                n: 0,
+                prev: Complex32::default(),
+                pending_byte: None,
+            })
+        } else {
+            let rs = crate::resample::RationalResampler::new(
+                sample_rate_hz,
+                WFM_MPX_RATE_HZ,
+                (IF_PASSBAND_HZ + IF_STOPBAND_HZ) / 2.0,
+            )?;
+            Ok(Self {
+                sample_rate_hz,
+                offset_hz,
+                decim: (sample_rate_hz / WFM_MPX_RATE_HZ).max(1) as usize,
+                buf: Vec::new(),
+                next: 0,
+                taps: Vec::new(),
+                rational: Some(Box::new(rs)),
+                mixed_tmp: Vec::new(),
+                resampled_tmp: Vec::new(),
+                nco_step,
+                nco_anchor: 0.0,
+                nco_rot: (rot.cos(), rot.sin()),
+                nco: (1.0, 0.0),
+                n: 0,
+                prev: Complex32::default(),
+                pending_byte: None,
+            })
+        }
     }
 
     pub fn sample_rate_hz(&self) -> u32 {
@@ -109,6 +141,32 @@ impl WfmMpxDemodulator {
     }
 
     pub fn process_complex(&mut self, input: &[Complex32]) -> Vec<i16> {
+        if let Some(rs) = &mut self.rational {
+            self.mixed_tmp.clear();
+            self.mixed_tmp.reserve(input.len());
+            for &s in input {
+                if self.n.is_multiple_of(NCO_RESYNC) {
+                    let phase = TAU * self.nco_anchor;
+                    self.nco = (phase.cos(), phase.sin());
+                    self.nco_anchor =
+                        (self.nco_anchor + self.nco_step * NCO_RESYNC as f64).rem_euclid(1.0);
+                }
+                let (c, si) = self.nco;
+                self.mixed_tmp.push(s * Complex32::new(c as f32, si as f32));
+                let (rc, rs_sin) = self.nco_rot;
+                self.nco = (c * rc - si * rs_sin, c * rs_sin + si * rc);
+                self.n += 1;
+            }
+            self.resampled_tmp.clear();
+            rs.process_into(&self.mixed_tmp, &mut self.resampled_tmp);
+            let mut out = Vec::with_capacity(self.resampled_tmp.len());
+            for &z in &self.resampled_tmp {
+                let d = (z * self.prev.conj()).arg();
+                self.prev = z;
+                out.push((d * WFM_MPX_SCALE).round().clamp(-32_767.0, 32_767.0) as i16);
+            }
+            return out;
+        }
         self.buf.reserve(input.len());
         for &s in input {
             if self.n.is_multiple_of(NCO_RESYNC) {
@@ -524,15 +582,19 @@ mod tests {
 
     #[test]
     fn mono_audio_rejects_the_rate_the_multiplex_rejects() {
-        assert!(WfmMonoAudioDemodulator::new(2_048_000, 0.0).is_err());
+        assert!(WfmMonoAudioDemodulator::new(999_999, 0.0).is_err());
         assert!(WfmMonoAudioDemodulator::new(240_000, 0.0).is_err());
+        assert!(WfmMonoAudioDemodulator::new(2_000_000, 0.0).is_ok());
+        assert!(WfmMonoAudioDemodulator::new(2_048_000, 0.0).is_ok());
         assert!(WfmMonoAudioDemodulator::new(480_000, 0.0).is_ok());
     }
 
     #[test]
     fn validates_rate_and_offset() {
-        assert!(WfmMpxDemodulator::new(2_048_000, 0.0).is_err());
+        assert!(WfmMpxDemodulator::new(999_999, 0.0).is_err());
         assert!(WfmMpxDemodulator::new(RATE, 1_100_000.0).is_err());
+        assert!(WfmMpxDemodulator::new(2_000_000, 0.0).is_ok());
+        assert!(WfmMpxDemodulator::new(2_048_000, 0.0).is_ok());
         assert!(WfmMpxDemodulator::new(480_000, 0.0).is_ok());
     }
 }

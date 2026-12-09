@@ -47,6 +47,7 @@ const PERIODIC_EVERY_MS: i64 = 60_000;
 const PERIODIC_CLIP_MS: i64 = 8_000;
 const SQUELCH_MAX_HOLD_MS: i64 = 15_000;
 const REOPEN_EVERY: Duration = Duration::from_secs(10);
+const HOTPLUG_POLL_EVERY: Duration = Duration::from_secs(15);
 const READER_STOP_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
@@ -269,8 +270,9 @@ struct Dongle {
 
 pub struct HardwareNode {
     plane: Arc<Mutex<ControlPlane>>,
-    dongles: Vec<Arc<Dongle>>,
+    dongles: Mutex<Vec<Arc<Dongle>>>,
     stubs: Vec<Arc<Stub>>,
+    options: HardwareOptions,
 }
 
 /// The value `rtlsdr_set_center_freq` needs for true RF `rf_freq_hz` on this board and front end.
@@ -534,17 +536,132 @@ impl HardwareNode {
                 &options.site_tag,
                 receivers,
             ))),
-            dongles,
+            dongles: Mutex::new(dongles),
             stubs,
+            options: options.clone(),
         })
     }
 
-    fn dongle(&self, receiver_id: &str) -> Option<&Arc<Dongle>> {
-        self.dongles.iter().find(|d| d.receiver_id == receiver_id)
+    fn dongle(&self, receiver_id: &str) -> Option<Arc<Dongle>> {
+        lock(&self.dongles)
+            .iter()
+            .find(|d| d.receiver_id == receiver_id)
+            .cloned()
     }
 
     fn stub(&self, receiver_id: &str) -> Option<&Arc<Stub>> {
         self.stubs.iter().find(|s| s.receiver_id() == receiver_id)
+    }
+
+    /// Re-enumerates USB RTL-SDR devices and attaches any newly plugged dongle without restarting
+    /// the node, immediately publishing an updated `ReceiverSnapshot` to Core.
+    pub fn attach_hotplug_devices(&self, devices: Vec<DeviceDescriptor>, uplink: &Uplink) -> usize {
+        let mut known_serials: std::collections::HashSet<String> = {
+            let plane = lock(&self.plane);
+            plane
+                .receivers()
+                .iter()
+                .filter(|r| !r.caps.is_virtual && !r.caps.serial.is_empty())
+                .map(|r| r.caps.serial.clone())
+                .collect()
+        };
+        let mut used_ids: std::collections::HashSet<String> = {
+            let plane = lock(&self.plane);
+            plane
+                .receivers()
+                .iter()
+                .map(|r| r.caps.receiver_id.clone())
+                .collect()
+        };
+        let default_ids = receiver_ids(&self.options.site_tag, &devices);
+        let mut added = 0usize;
+        for (descriptor, default_id) in devices.into_iter().zip(default_ids) {
+            if !descriptor.serial.is_empty() && known_serials.contains(&descriptor.serial) {
+                continue;
+            }
+            if let Some(wanted) = &self.options.serial
+                && descriptor.serial != *wanted
+            {
+                continue;
+            }
+            let overrides = self
+                .options
+                .receiver_config
+                .resolve(&descriptor.serial, &default_id);
+            if overrides.disabled == Some(true) {
+                continue;
+            }
+            let raw_id = overrides
+                .receiver_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_id)
+                .to_string();
+            let receiver_id = unique_id(&mut used_ids, raw_id);
+            let settings = overrides.rtl_settings(&receiver_id);
+            let info = DeviceInfo {
+                serial: descriptor.serial.clone(),
+                board: descriptor.board_variant,
+                tuner: TunerType::Unknown,
+            };
+            let mut caps = capabilities(
+                &info,
+                &receiver_id,
+                &self.options.node_id,
+                &self.options.site_tag,
+                self.options.lat,
+                self.options.lon,
+            );
+            overrides.apply(&mut caps);
+            caps.bias_t_enabled = settings.bias_t;
+            let center_freq_hz = initial_center_hz(&caps);
+            let mut initial = Tuning {
+                center_freq_hz,
+                sample_rate_hz: effective_sample_rate(&caps, 0),
+                gain_db: self.options.gain_db,
+            };
+            let sdr = open_configured(
+                DeviceId::Index(descriptor.index),
+                &mut initial,
+                &settings,
+                descriptor.board_variant,
+            )
+            .ok();
+            let (lat, lon) = (caps.lat, caps.lon);
+            let default_band = band_for_freq(center_freq_hz).unwrap_or("");
+            let mut rx_state = ReceiverState::new(caps, initial, default_band);
+            rx_state.hardware_failed = sdr.is_none();
+            let reopen = if descriptor.serial.is_empty() {
+                Reopen::Index(descriptor.index)
+            } else {
+                Reopen::Serial(descriptor.serial.clone())
+            };
+            let Ok(dongle) = Dongle::spawn(
+                sdr,
+                (reopen, settings),
+                info,
+                receiver_id.clone(),
+                &self.options.site_tag,
+                (lat, lon),
+                initial,
+            ) else {
+                continue;
+            };
+            if lock(&self.plane).add_receiver(rx_state) {
+                if !descriptor.serial.is_empty() {
+                    known_serials.insert(descriptor.serial);
+                }
+                lock(&self.dongles).push(dongle.clone());
+                tokio::spawn(dongle.produce(self.plane.clone(), uplink.clone()));
+                info!(receiver_id, "hot-plugged RTL-SDR attached");
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let snapshot = lock(&self.plane).snapshot(uplink.spool_evictions());
+            uplink.send_event(pb::node_event::Payload::Snapshot(snapshot));
+        }
+        added
     }
 }
 
@@ -1823,7 +1940,7 @@ impl Driver for HardwareNode {
         &self,
         request: &pb::CaptureRequest,
     ) -> impl Future<Output = anyhow::Result<CapturedIq>> + Send {
-        let dongle = self.dongle(&request.receiver_id).cloned();
+        let dongle = self.dongle(&request.receiver_id);
         let is_stub = self.stub(&request.receiver_id).is_some();
         let plane = self.plane.clone();
         let request = request.clone();
@@ -1848,14 +1965,33 @@ impl Driver for HardwareNode {
     }
 
     fn start(self: &Arc<Self>, uplink: Uplink) {
-        for dongle in &self.dongles {
+        let initial_dongles: Vec<Arc<Dongle>> = lock(&self.dongles).clone();
+        for dongle in &initial_dongles {
             tokio::spawn(dongle.clone().produce(self.plane.clone(), uplink.clone()));
         }
         for stub in &self.stubs {
             tokio::spawn(stub.clone().produce(self.plane.clone(), uplink.clone()));
         }
+        if !self.options.no_hardware {
+            let node = self.clone();
+            let hotplug_uplink = uplink.clone();
+            tokio::spawn(async move {
+                let mut ticker = interval(HOTPLUG_POLL_EVERY);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let found = tokio::task::spawn_blocking(list_devices)
+                        .await
+                        .unwrap_or_default();
+                    if !found.is_empty() {
+                        node.attach_hotplug_devices(found, &hotplug_uplink);
+                    }
+                }
+            });
+        }
         info!(
-            dongles = self.dongles.len(),
+            dongles = initial_dongles.len(),
             stubs = self.stubs.len(),
             "hardware pool started"
         );

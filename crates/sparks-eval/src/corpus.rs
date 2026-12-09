@@ -5,7 +5,7 @@ use serde::Deserialize;
 use sparks_dsp::{
     AdsbDecoder, BASEBAND_RATE_HZ, ChannelSpec, ModulationHint, OverlapSaveChannelizer,
     PsdTileBuilder, SquelchConfig, SquelchGate, detect_energy_peaks_with_floor,
-    extract_channel_rf_features,
+    estimate_ppm_from_carrier, extract_channel_rf_features,
 };
 
 use crate::report::{Outcome, Scorecard};
@@ -53,6 +53,8 @@ struct ExpectedSignal {
     freq_hz: u64,
     tolerance_hz: u64,
     expected_modulation: String,
+    expected_ppm: Option<f64>,
+    ppm_tolerance: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,6 +176,8 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
     let mut burst_details = Vec::new();
     let mut birdie_details = Vec::new();
     let mut steady_details = Vec::new();
+    let mut ppm_details = Vec::new();
+    let mut ppm_ok = true;
 
     for tc in &truth.captures {
         let Some(mc) = manifest.captures.iter().find(|c| c.file == tc.file) else {
@@ -272,6 +276,27 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
                     "{} ({}): detected={detected}, hint={}",
                     sig.label, tc.file, feat.modulation_hint
                 ));
+            }
+            if let (Some(exp_ppm), Some(tol_ppm)) = (sig.expected_ppm, sig.ppm_tolerance) {
+                if let Some(est) = estimate_ppm_from_carrier(
+                    &cu8,
+                    mc.sample_rate_hz,
+                    mc.center_freq_hz,
+                    sig.freq_hz,
+                    5_000.0,
+                ) {
+                    let err = (est.ppm - exp_ppm).abs();
+                    if err > tol_ppm {
+                        ppm_ok = false;
+                    }
+                    ppm_details.push(format!(
+                        "{}: {:.2} ppm (expect {:.2}±{:.2})",
+                        sig.label, est.ppm, exp_ppm, tol_ppm
+                    ));
+                } else {
+                    ppm_ok = false;
+                    ppm_details.push(format!("{}: PPM estimation returned None", sig.label));
+                }
             }
         }
 
@@ -465,4 +490,16 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
             Ok(Outcome::new(adsb_details.join("; ")))
         })(),
     );
+
+    if !ppm_details.is_empty() {
+        sc.record(
+            "corpus",
+            "corpus.ppm_calibration",
+            started,
+            (|| -> Result<Outcome> {
+                ensure!(ppm_ok, "PPM out of tolerance: {}", ppm_details.join("; "));
+                Ok(Outcome::new(ppm_details.join("; ")))
+            })(),
+        );
+    }
 }

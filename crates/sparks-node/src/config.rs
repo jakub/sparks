@@ -384,7 +384,7 @@ mod tests {
         }
         assert_eq!(
             v4.supported_sample_rates_hz.as_deref(),
-            Some(&DEFAULT_SAMPLE_RATES_HZ[..])
+            Some(&[240_000, 960_000, 2_400_000][..])
         );
     }
 
@@ -411,7 +411,7 @@ mod tests {
         let o = ReceiverConfig::from_json(
             r#"{"S": {"ppm": -3, "tuner_bw_hz": 1500000, "rtl_agc_enabled": true,
                       "direct_sampling_mode": 2, "bias_t_allowed": true,
-                      "supported_sample_rates_hz": [2400000, 500000, 1024000, 240000, 240000]}}"#,
+                      "supported_sample_rates_hz": [2400000, 500000, 999999, 240000, 240000]}}"#,
         )
         .unwrap()
         .resolve("S", "rx");
