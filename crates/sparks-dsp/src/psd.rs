@@ -47,17 +47,39 @@ impl HannFft {
         self.window.len()
     }
 
-    /// `frame` may be shorter than the FFT; the remainder is zero-padded.
+    /// `frame` may be shorter than the FFT; the remainder is zero-padded and windowed over the
+    /// actual sample count with noise-bandwidth-matched scaling so short slices keep consistent
+    /// dBFS/bin floors.
     pub(crate) fn power_shifted(&mut self, frame: &[Complex32], out: &mut [f64]) {
         let n = self.len();
-        for (i, slot) in self.buf.iter_mut().enumerate() {
-            *slot = frame
-                .get(i)
-                .map_or(Complex32::default(), |s| s * self.window[i]);
-        }
+        let used = frame.len().min(n);
+        let scale = if used == n || used == 0 {
+            for (i, slot) in self.buf.iter_mut().enumerate() {
+                *slot = frame
+                    .get(i)
+                    .map_or(Complex32::default(), |s| s * self.window[i]);
+            }
+            self.norm
+        } else {
+            let mut sum_sq = 0.0f64;
+            for (i, slot) in self.buf.iter_mut().enumerate() {
+                if i < used {
+                    let w = (0.5 - 0.5 * (TAU * i as f64 / used as f64).cos()) as f32;
+                    sum_sq += f64::from(w) * f64::from(w);
+                    *slot = frame[i] * w;
+                } else {
+                    *slot = Complex32::default();
+                }
+            }
+            if sum_sq > 0.0 {
+                1.5 / (n as f64 * sum_sq)
+            } else {
+                self.norm
+            }
+        };
         self.fft.process(&mut self.buf);
         for (i, o) in out.iter_mut().enumerate().take(n) {
-            *o = f64::from(self.buf[(i + n / 2) % n].norm_sqr()) * self.norm;
+            *o = f64::from(self.buf[(i + n / 2) % n].norm_sqr()) * scale;
         }
     }
 }
@@ -399,5 +421,28 @@ mod tests {
         let freqs: Vec<u64> = peaks.iter().map(|p| p.freq_hz).collect();
         assert_eq!(freqs, vec![CENTER - 200_000, CENTER + 150_000]);
         assert!(peaks.iter().all(|p| p.snr_db > 15.0));
+    }
+
+    #[test]
+    fn sub_fft_slice_keeps_consistent_noise_floor() {
+        let cu8 = VirtualIq::new(RATE, 11)
+            .noise_floor_dbfs(NOISE_DBFS)
+            .next_cu8(PSD_FFT_LEN / 4);
+        let summary = compute_psd_tile(&cu8, RATE, CENTER, 0.0);
+        // A single unaveraged FFT frame has exponential bin power (25th percentile sits ~5.4 dB
+        // below the mean), so verify the mean linear bin power matches calibrated noise density.
+        let mean_lin = summary
+            .spectrum_dbfs
+            .iter()
+            .map(|&db| 10f64.powf(f64::from(db) / 10.0))
+            .sum::<f64>()
+            / summary.spectrum_dbfs.len() as f64;
+        let mean_db = (10.0 * mean_lin.log10()) as f32;
+        let err = (mean_db - expected_noise_density_dbfs()).abs();
+        assert!(
+            err < 1.0,
+            "short slice mean bin power {mean_db} dBFS deviated {err} dB from {}",
+            expected_noise_density_dbfs()
+        );
     }
 }

@@ -215,7 +215,11 @@ impl TapSupervisor {
 enum Emission {
     Telemetry(Box<pb::telemetry_item::Item>),
     HoldChange(pb::HoldStateChange),
-    Noise { floor_dbfs: f32, clip_pct: f32 },
+    Noise {
+        epoch_id: u64,
+        floor_dbfs: f32,
+        clip_pct: f32,
+    },
     Status(pb::ReceiverStatus),
 }
 
@@ -489,9 +493,12 @@ impl Dongle {
         let transitioned = state.hardware_failed != failed;
         state.hardware_failed = failed;
         state.settled = !failed && self.live.settled.load(Ordering::Acquire);
-        state.tune_epoch_id = self.live.epoch_id.load(Ordering::Acquire);
+        let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
+        let epoch_changed = state.tune_epoch_id != new_epoch;
+        state.tune_epoch_id = new_epoch;
         state.dropped_samples = self.live.dropped_samples.load(Ordering::Acquire);
-        if failed {
+        // Never carry a previous band/gain's noise floor across a retune or USB fault.
+        if failed || epoch_changed {
             state.noise_floor_dbfs = f32::NEG_INFINITY;
         }
         transitioned
@@ -544,7 +551,12 @@ impl Dongle {
             // Drop the ring mutex guard BEFORE running the Welch PSD FFT so the USB reader never stalls.
             let rewound = lock(&self.ring).rewind(now - PSD_WINDOW_MS, now, center);
             match rewound {
-                Ok(window) if !window.samples_cu8.is_empty() => {
+                Ok(window)
+                    if window.epoch_id == state.tune_epoch_id
+                        && window.samples_cu8.len() / 2
+                            >= (window.sample_rate_hz as usize / 2)
+                                .max(sparks_dsp::PSD_FFT_LEN) =>
+                {
                     let summary = compute_psd_tile(
                         &window.samples_cu8,
                         window.sample_rate_hz,
@@ -558,6 +570,7 @@ impl Dongle {
                     tile.site_tag = self.site_tag.clone();
                     tile.band = state.band.clone();
                     out.push(Emission::Noise {
+                        epoch_id: window.epoch_id,
                         floor_dbfs: summary.noise_floor_dbfs,
                         clip_pct: summary.adc_clip_pct,
                     });
@@ -965,10 +978,13 @@ impl Dongle {
                         uplink.send_event(pb::node_event::Payload::Status(status));
                     }
                     Emission::Noise {
+                        epoch_id,
                         floor_dbfs,
                         clip_pct,
                     } => {
-                        if let Some(rx) = lock(&plane).receiver_mut(&self.receiver_id) {
+                        if let Some(rx) = lock(&plane).receiver_mut(&self.receiver_id)
+                            && rx.tune_epoch_id == epoch_id
+                        {
                             rx.noise_floor_dbfs = floor_dbfs;
                             rx.adc_clip_pct = clip_pct;
                         }
@@ -2133,5 +2149,79 @@ mod tests {
         assert!(failing.sdr.is_none());
         assert!(failing.live.failed.load(Ordering::Acquire));
         assert_eq!(failing.tuning, default);
+    }
+
+    #[test]
+    fn retune_clears_previous_band_noise_floor_before_seeding_voice_taps() {
+        let mut rx = crate::control::tests::state();
+        let rate = 240_000;
+        rx.tuning = Tuning {
+            center_freq_hz: 146_730_000,
+            sample_rate_hz: rate,
+            gain_db: 32.8,
+        };
+        rx.band = "2m".into();
+        rx.tune_epoch_id = 99;
+        rx.noise_floor_dbfs = -61.0; // stale Airband floor from previous epoch
+        rx.allocation = Some(pb::AllocationSpec {
+            center_freq_hz: 146_730_000,
+            band: rx.band.clone(),
+            taps: vec![pb::TapSpec {
+                tap_id: "w7ara".into(),
+                watch_id: "w".into(),
+                freq_hz: 146_760_000,
+                bw_hz: 25_000,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let d = test_dongle(&rx);
+        let start_ms = now_unix_ms() - 1_000;
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: 146_730_000,
+                    sample_rate_hz: rate,
+                    gain_db: 32.8,
+                },
+                start_ms,
+                0,
+            )
+            .unwrap();
+        let loud_2m_static = VirtualIq::new(rate, 91)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(rate as usize);
+        lock(&d.ring)
+            .push_samples(&loud_2m_static, start_ms)
+            .unwrap();
+        d.live.settled.store(true, Ordering::Release);
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+
+        // Tick 1 (not a PSD tick): epoch changed 1 -> epoch.epoch_id, so the stale -61 dBFS
+        // Airband floor must be cleared rather than seeded into the new 2m voice taps.
+        let emissions = d.tick(&plane, 1);
+        assert!(
+            !lock(&plane)
+                .receiver(&d.receiver_id)
+                .unwrap()
+                .noise_floor_dbfs
+                .is_finite()
+        );
+        assert!(
+            emissions.iter().all(|e| !matches!(
+                e,
+                Emission::Telemetry(item)
+                    if matches!(item.as_ref(), pb::telemetry_item::Item::VoiceClip(_))
+            )),
+            "stale cross-band floor must not produce static clips"
+        );
+        assert!(
+            emissions
+                .iter()
+                .all(|e| !matches!(e, Emission::HoldChange(h) if h.active)),
+            "static must not assert a physical squelch hold"
+        );
     }
 }

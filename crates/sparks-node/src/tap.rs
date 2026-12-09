@@ -123,7 +123,7 @@ impl ClipCutter {
         };
         let mut gate = SquelchGate::new(config, BASEBAND_RATE_HZ);
         if mode == pb::DemodMode::Nfm {
-            gate.cap_initial_noise_floor(-55.0);
+            gate.enable_nfm_quieting(channel_spec(&spec, 0).bw_hz);
         }
         Ok(Self {
             pre_roll_samples: u64::from(pre_roll_ms) * u64::from(BASEBAND_RATE_HZ) / 1000,
@@ -913,5 +913,51 @@ mod tests {
         assert!(!voice.observe_spectrum(&quiet_db, quiet_floor, 55_000));
         let freqs: Vec<_> = voice.dynamic_specs().map(|d| d.freq_hz).collect();
         assert_eq!(freqs.len(), 1, "clip activity refreshed the tap: {freqs:?}");
+    }
+
+    #[test]
+    fn nfm_bank_ignores_stale_low_seed_on_static_and_isolates_active_channel() {
+        let center = 146_730_000;
+        let specs = vec![
+            pb::TapSpec {
+                tap_id: "calling".into(),
+                freq_hz: 146_520_000,
+                bw_hz: 25_000,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            },
+            pb::TapSpec {
+                tap_id: "w7ara".into(),
+                freq_hz: 146_940_000,
+                bw_hz: 25_000,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            },
+        ];
+        let mut voice = VoiceTaps::new(&specs, center, RATE);
+        // Simulate a stale Airband floor 15 dB lower than actual 2m static.
+        voice.seed_floor(-75.0);
+
+        let loud_2m_static = VirtualIq::new(RATE, 81)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(RATE as usize);
+        let clips = voice.feed(&loud_2m_static, 1_000);
+        assert!(
+            clips.is_empty() && voice.open_spec().is_none(),
+            "stale low seed must not open NFM taps on 2m static"
+        );
+
+        // Now key only W7ARA (+210 kHz from 146.730 MHz); 146.520 MHz stays quiet.
+        let w7ara_keyed = VirtualIq::new(RATE, 82)
+            .noise_floor_dbfs(-45.0)
+            .nfm(210_000.0, -28.0, 4_500.0, AudioSource::VoiceLike)
+            .next_cu8(RATE as usize);
+        let after_quiet = VirtualIq::new(RATE, 83)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(RATE as usize);
+        let mut emitted = voice.feed(&w7ara_keyed, 2_000);
+        emitted.extend(voice.feed(&after_quiet, 3_000));
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(emitted[0].spec.tap_id, "w7ara");
     }
 }

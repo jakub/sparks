@@ -380,12 +380,116 @@ const SQUELCH_FRAME_MS: u64 = 5;
 const SQUELCH_CLOSE_HYSTERESIS_DB: f32 = 3.0;
 const NOISE_RISE_DB_PER_SEC: f32 = 3.0;
 const NOISE_FALL_ALPHA: f32 = 0.2;
+/// Ultrasonic FM discriminator noise-quieting thresholds (dB below unquieted channel noise).
+/// Pure band-limited Gaussian static sits near 0 dB (worst-case 5 ms dip < 2.5 dB across
+/// 8.3–30 kHz channels); a real keyed NFM carrier at >= 8 dB RF SNR quiets 8–25+ dB.
+const NFM_QUIETING_OPEN_DB: f32 = 5.5;
+const NFM_QUIETING_COLD_OPEN_DB: f32 = 8.0;
+const NFM_QUIETING_HOLD_DB: f32 = 3.5;
+const NFM_QUIETING_COLD_HOLD_DB: f32 = 6.0;
+/// Below this channel power (well under 8-bit RTL-SDR quantization noise), treat baseband as
+/// digital silence so exact-zero frames never look like a quieted FM carrier.
+const NFM_SILENCE_FLOOR_DBFS: f32 = -110.0;
+
+/// FM discriminator ultrasonic noise-quieting detector (`5.5 kHz` 2nd-order Butterworth HPF on
+/// instantaneous phase delta at 48 kHz baseband). Amplitude-invariant: broadband noise floor jumps
+/// from band hops, gain changes, or RFI never look like a keyed FM carrier, while landing cold on
+/// an already-keyed repeater quiets immediately on frame 1.
+#[derive(Debug, Clone)]
+struct NfmQuieting {
+    unquieted_rms: f64,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    prev: Option<Complex32>,
+    primed: bool,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+    frame_hpf_energy: f64,
+    frame_hpf_count: u64,
+}
+
+impl NfmQuieting {
+    fn new(sample_rate_hz: u32, channel_bw_hz: f64) -> Self {
+        let bw = channel_bw_hz.clamp(8_000.0, 30_000.0);
+        let fc = (0.45 * bw).clamp(3_200.0, 5_500.0);
+        let w0 = std::f64::consts::TAU * fc / f64::from(sample_rate_hz);
+        let cosw = w0.cos();
+        let alpha = w0.sin() / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        // Analytical unquieted HPF discriminator RMS scales linearly with channel bandwidth
+        // (~0.037 rad/sample per kHz at 48 kHz with a 5.5 kHz HPF; scale with 48000 / fs).
+        let unquieted_rms =
+            0.037 * (bw / 1_000.0) * (f64::from(BASEBAND_RATE_HZ) / f64::from(sample_rate_hz));
+        Self {
+            unquieted_rms,
+            b0: (1.0 + cosw) / (2.0 * a0),
+            b1: -(1.0 + cosw) / a0,
+            b2: (1.0 + cosw) / (2.0 * a0),
+            a1: -2.0 * cosw / a0,
+            a2: (1.0 - alpha) / a0,
+            prev: None,
+            primed: false,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+            frame_hpf_energy: 0.0,
+            frame_hpf_count: 0,
+        }
+    }
+
+    fn push(&mut self, s: Complex32) {
+        let Some(prev) = self.prev else {
+            self.prev = Some(s);
+            return;
+        };
+        self.prev = Some(s);
+        let prod = s * prev.conj();
+        let dphi = f64::from(prod.im).atan2(f64::from(prod.re));
+        if !self.primed {
+            // Prime delay line at constant `dphi` so an off-center carrier starts with zero HPF
+            // transient (DC gain of the HPF is identically zero).
+            self.x1 = dphi;
+            self.x2 = dphi;
+            self.y1 = 0.0;
+            self.y2 = 0.0;
+            self.primed = true;
+        }
+        let y = self.b0 * dphi + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = dphi;
+        self.y2 = self.y1;
+        self.y1 = y;
+        self.frame_hpf_energy += y * y;
+        self.frame_hpf_count += 1;
+    }
+
+    fn finish_frame(&mut self, power_db: f32) -> f32 {
+        let count = self.frame_hpf_count;
+        let energy = self.frame_hpf_energy;
+        self.frame_hpf_energy = 0.0;
+        self.frame_hpf_count = 0;
+        if count == 0 || power_db <= NFM_SILENCE_FLOOR_DBFS {
+            return 0.0;
+        }
+        let rms = (energy / count as f64 + 1e-12).sqrt();
+        (20.0 * (self.unquieted_rms / rms).log10()) as f32
+    }
+}
 
 /// SNR-relative squelch over channelized baseband. The noise reference is frozen while open so a
 /// long transmission cannot raise its own floor.
 #[derive(Debug, Clone)]
 pub struct SquelchGate {
     cfg: SquelchConfig,
+    sample_rate_hz: u32,
     frame_len: u64,
     hang: u64,
     min_clip: u64,
@@ -397,6 +501,7 @@ pub struct SquelchGate {
     position: u64,
     noise_db: Option<f32>,
     initial_floor_cap_db: Option<f32>,
+    nfm_quieting: Option<NfmQuieting>,
     open: Option<OpenClip>,
 }
 
@@ -410,14 +515,23 @@ impl SquelchGate {
             max_clip: samples(u64::from(cfg.max_clip_ms)),
             noise_rise_per_frame: NOISE_RISE_DB_PER_SEC * SQUELCH_FRAME_MS as f32 / 1000.0,
             cfg,
+            sample_rate_hz,
             frame_energy: 0.0,
             initial_power_sq: 0.0,
             frame_fill: 0,
             position: 0,
             noise_db: None,
             initial_floor_cap_db: None,
+            nfm_quieting: None,
             open: None,
         }
+    }
+
+    /// Enables amplitude-invariant FM discriminator ultrasonic noise-quieting squelch for NFM
+    /// channels of width `channel_bw_hz`. Prevents false static opens across band hops or noise
+    /// floor jumps while opening immediately when landing cold on an already-keyed FM carrier.
+    pub fn enable_nfm_quieting(&mut self, channel_bw_hz: f64) {
+        self.nfm_quieting = Some(NfmQuieting::new(self.sample_rate_hz, channel_bw_hz));
     }
 
     pub fn seed_noise_floor(&mut self, db: f32) {
@@ -446,11 +560,15 @@ impl SquelchGate {
             if self.noise_db.is_none() && self.initial_floor_cap_db.is_some() {
                 self.initial_power_sq += power * power;
             }
+            if let Some(q) = &mut self.nfm_quieting {
+                q.push(*s);
+            }
             self.frame_fill += 1;
             self.position += 1;
             if self.frame_fill == self.frame_len {
                 let power_db =
                     (10.0 * (self.frame_energy / self.frame_len as f64 + 1e-20).log10()) as f32;
+                let quieting_db = self.nfm_quieting.as_mut().map(|q| q.finish_frame(power_db));
                 if self.noise_db.is_none()
                     && let Some(cap) = self.initial_floor_cap_db
                 {
@@ -463,7 +581,7 @@ impl SquelchGate {
                 }
                 self.frame_energy = 0.0;
                 self.frame_fill = 0;
-                self.on_frame(power_db, &mut clips);
+                self.on_frame(power_db, quieting_db, &mut clips);
             }
         }
         clips
@@ -479,18 +597,41 @@ impl SquelchGate {
         })
     }
 
-    fn on_frame(&mut self, power_db: f32, clips: &mut Vec<ClipSegment>) {
+    fn on_frame(&mut self, power_db: f32, quieting_db: Option<f32>, clips: &mut Vec<ClipSegment>) {
         let frame_end = self.position;
         let frame_start = frame_end - self.frame_len;
         let noise = *self.noise_db.get_or_insert(power_db);
         let snr = power_db - noise;
 
+        let (should_open, should_hold, effective_snr) = match quieting_db {
+            None => (
+                snr >= self.cfg.open_snr_db,
+                snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB,
+                snr,
+            ),
+            Some(q_db) => {
+                // On NFM, require discriminator quieting so broadband noise jumps never open or
+                // hold the gate; strong quieting also opens when landing cold on a keyed carrier.
+                let open = (snr >= self.cfg.open_snr_db && q_db >= NFM_QUIETING_OPEN_DB)
+                    || q_db >= NFM_QUIETING_COLD_OPEN_DB;
+                let hold = q_db >= NFM_QUIETING_HOLD_DB
+                    && (snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB
+                        || q_db >= NFM_QUIETING_COLD_HOLD_DB);
+                let eff = if snr >= self.cfg.open_snr_db {
+                    snr
+                } else {
+                    snr.max(q_db)
+                };
+                (open, hold, eff)
+            }
+        };
+
         let Some(clip) = self.open.as_mut() else {
-            if snr >= self.cfg.open_snr_db {
+            if should_open {
                 self.open = Some(OpenClip {
                     start: frame_start,
                     last_active_end: frame_end,
-                    peak_snr_db: snr,
+                    peak_snr_db: effective_snr,
                 });
             } else {
                 let delta = power_db - noise;
@@ -504,9 +645,9 @@ impl SquelchGate {
             return;
         };
 
-        if snr >= self.cfg.open_snr_db - SQUELCH_CLOSE_HYSTERESIS_DB {
+        if should_hold {
             clip.last_active_end = frame_end;
-            clip.peak_snr_db = clip.peak_snr_db.max(snr);
+            clip.peak_snr_db = clip.peak_snr_db.max(effective_snr);
         }
         if frame_end - clip.start >= self.max_clip {
             clips.push(ClipSegment {
@@ -1260,6 +1401,77 @@ mod tests {
             }
             gate.process(&vec![Complex32::new(0.05, 0.0); 240]);
             assert!(gate.is_open());
+        }
+    }
+
+    #[test]
+    fn nfm_quieting_rejects_static_floor_jumps_and_opens_cold_on_keyed_carrier() {
+        use crate::{ChannelizerConfig, NcoFirChannelizer};
+
+        let rate = 240_000u32;
+        for bw_hz in [12_500.0, 25_000.0] {
+            // 1. Broadband static + stale -20 dB lower seed must never open NFM squelch.
+            let mut ch = NcoFirChannelizer::new(ChannelizerConfig {
+                cutoff_hz: bw_hz / 2.0,
+                ..ChannelizerConfig::new(rate, 0.0)
+            })
+            .unwrap();
+            let loud_noise = VirtualIq::new(rate, 71)
+                .noise_floor_dbfs(-28.0)
+                .next_cu8(rate as usize);
+            let bb_noise = ch.process_cu8(&loud_noise);
+
+            let mut gate = SquelchGate::new(Default::default(), BASEBAND_RATE_HZ);
+            gate.enable_nfm_quieting(bw_hz);
+            gate.seed_noise_floor(-65.0);
+            let clips = gate.process(&bb_noise);
+            assert!(
+                clips.is_empty() && !gate.is_open(),
+                "bw={bw_hz}: static with stale low seed must stay closed"
+            );
+
+            // 2. Digital silence (exact zeros) must never trigger NFM quieting.
+            let mut zero_gate = SquelchGate::new(Default::default(), BASEBAND_RATE_HZ);
+            zero_gate.enable_nfm_quieting(bw_hz);
+            assert!(
+                zero_gate
+                    .process(&vec![Complex32::default(); 2400])
+                    .is_empty()
+            );
+            assert!(!zero_gate.is_open());
+
+            // 3. Cold start landing directly on an already-keyed NFM carrier (no prior seed)
+            // opens immediately and closes cleanly when the carrier drops back to static, even if
+            // the static floor jumps +15 dB higher than before.
+            let mut ch_sig = NcoFirChannelizer::new(ChannelizerConfig {
+                cutoff_hz: bw_hz / 2.0,
+                ..ChannelizerConfig::new(rate, 0.0)
+            })
+            .unwrap();
+            let keyed = VirtualIq::new(rate, 72)
+                .noise_floor_dbfs(-45.0)
+                .nfm(1_500.0, -32.0, 4_000.0, AudioSource::VoiceLike)
+                .next_cu8(rate as usize);
+            let louder_static = VirtualIq::new(rate, 73)
+                .noise_floor_dbfs(-30.0)
+                .next_cu8(rate as usize);
+            let bb_keyed = ch_sig.process_cu8(&keyed);
+            let bb_after = ch_sig.process_cu8(&louder_static);
+
+            let mut cold_gate = SquelchGate::new(Default::default(), BASEBAND_RATE_HZ);
+            cold_gate.enable_nfm_quieting(bw_hz);
+            assert!(cold_gate.process(&bb_keyed).is_empty());
+            assert!(
+                cold_gate.is_open(),
+                "bw={bw_hz}: cold landing on keyed FM carrier must open immediately"
+            );
+            let closed = cold_gate.process(&bb_after);
+            assert_eq!(
+                closed.len(),
+                1,
+                "bw={bw_hz}: dropping carrier into +15 dB louder static must close clip"
+            );
+            assert!(!cold_gate.is_open());
         }
     }
 
