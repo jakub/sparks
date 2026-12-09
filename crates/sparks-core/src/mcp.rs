@@ -20,9 +20,10 @@ use crate::scheduler::{
 use crate::spectrogram;
 use crate::state::{AppState, record_to_watch, watch_to_record};
 use crate::storage::{
-    AircraftQuery, ChannelActivityQuery, DirectoryProfileInput, EmitterRef, EmitterRemoval,
-    EmitterUpdate, JudgmentInput, JudgmentView, SightingQuery, SourceClass, SourceCount,
-    StorageError, TakeAggregate, TakeQuery, TriggerRecord, TriggerUpdate,
+    AircraftQuery, ChannelActivityQuery, CoverageQuery, CoverageSpan, DirectoryProfileInput,
+    EmitterRef, EmitterRemoval, EmitterUpdate, JudgmentInput, JudgmentView, ReceiverCoverage,
+    SightingQuery, SourceClass, SourceCount, StorageError, TakeAggregate, TakeQuery, TriggerRecord,
+    TriggerUpdate,
 };
 use crate::views::{
     ObservationView, SightingTrackPoint, SightingView, UNTRUSTED_NOTICE, dashboard_url,
@@ -76,7 +77,7 @@ const TRIGGER_KINDS: &[&str] = &[
 ];
 const ACTIVITY_MODES: &[&str] = &["channel_activity", "baseline_diff", "occupancy"];
 
-pub const TOOL_NAMES: [&str; 18] = [
+pub const TOOL_NAMES: [&str; 19] = [
     "list_receivers",
     "manage_directory",
     "create_watch",
@@ -95,6 +96,7 @@ pub const TOOL_NAMES: [&str; 18] = [
     "list_triggers",
     "manage_trigger",
     "manage_emitter",
+    "receiver_coverage",
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,7 +344,9 @@ pub fn tool_definitions() -> Vec<Value> {
             "Manage RF directory",
             "Agentic RF directory CRUD over named frequency profiles (e.g. airband:kphx, ham:phx-2m). action=search|get|upsert|delete. \
              upsert replaces the channel list but keeps verified_at stamps for unchanged channels. verified_at is stamped by SPARKS \
-             when live RF is heard, never by agents. Prefer search_directory for read-only lookups.",
+             when live RF is heard, never by agents. Channels may carry the transmitter site as lat/lon (WGS84, both or neither; \
+             omitted coordinates keep the stored ones); reads add the 6-char maidenhead locator. Prefer search_directory for \
+             read-only lookups.",
             write(true, true, false),
             json!({
                 "type": "object",
@@ -371,7 +375,9 @@ pub fn tool_definitions() -> Vec<Value> {
                                         "bw_hz": { "type": "integer", "default": 25000 },
                                         "mode": { "type": "string", "enum": DEMOD_MODES },
                                         "label": { "type": "string" },
-                                        "source_uri": { "type": "string", "description": "where the agent found this frequency" }
+                                        "source_uri": { "type": "string", "description": "where the agent found this frequency" },
+                                        "lat": { "type": "number", "minimum": -90, "maximum": 90, "description": "fixed transmitter latitude (WGS84); give with lon, or omit both for mobile/simplex/wide-area channels" },
+                                        "lon": { "type": "number", "minimum": -180, "maximum": 180, "description": "fixed transmitter longitude (WGS84); give with lat" }
                                     }
                                 }
                             }
@@ -675,6 +681,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "search_directory",
             "Search RF directory",
             "Read-only directory lookup by text, frequency (freq_hz +/- freq_tol_hz), case-insensitive site_tag and verified state. \
+             Channels carry lat, lon and the derived 6-char maidenhead locator when the transmitter site is known (null otherwise). \
              heard_not_listed=true lists active channels in stored spectrum that no directory channel covers.",
             READ,
             json!({ "type": "object", "properties": {
@@ -749,6 +756,25 @@ pub fn tool_definitions() -> Vec<Value> {
                 "kind": { "type": "string" },
                 "notes": { "type": "string" },
                 "site_tag": { "type": "string" }
+            } }),
+        ),
+        tool(
+            "receiver_coverage",
+            "Receiver coverage",
+            "Read-only receiver utilization over a UTC window (default last 6 h, max 14 d): per receiver the share of time \
+             active_settled, unsettled, usb_down, offline and unknown (no record), settled seconds per band, what it is doing now, \
+             and a compact gap list. With band set, every gap is attributed: tuned_elsewhere (settled on another band), unsettled, \
+             usb_down, offline or unknown, so a quiet stretch is never misread as RF silence. origin says whether spans come from \
+             logged intervals or were derived from 5 s PSD tiles (spectrum_fallback) for history before interval logging.",
+            READ,
+            json!({ "type": "object", "properties": {
+                "receiver_id": { "type": "string" },
+                "band": band_schema(),
+                "source": source_schema(),
+                "from": time.clone(),
+                "to": time.clone(),
+                "since_minutes": { "type": "integer", "default": 360, "maximum": 20160 },
+                "max_gaps": { "type": "integer", "default": 25, "minimum": 1, "maximum": 200, "description": "gap rows per receiver, most recent first" }
             } }),
         ),
     ];
@@ -1647,6 +1673,7 @@ async fn call_tool(state: &AppState, params: &Value) -> Result<Value, RpcError> 
             "list_triggers" => list_triggers(state, args).await,
             "manage_trigger" => manage_trigger(state, args).await,
             "manage_emitter" => manage_emitter(state, args).await,
+            "receiver_coverage" => receiver_coverage(state, args).await,
             other => {
                 state
                     .record_mcp_audit(other, &summary, false, "unknown_tool")
@@ -3797,6 +3824,215 @@ async fn search_directory(state: &AppState, args: &Value) -> ToolResult {
     Ok(ToolOutput::json(body).summary(summary))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct CoverageGap {
+    kind: &'static str,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    bands: BTreeSet<String>,
+    reason: Option<String>,
+    origin: Option<&'static str>,
+}
+
+/// Non-productive stretches for one receiver: every span that is not settled (or, with a band,
+/// not settled on that band) plus unrecorded time. Touching gaps of the same kind merge, so a
+/// hopping receiver's run of short tuned_elsewhere dwells reads as one gap, but any productive
+/// span between them, however short, keeps them apart.
+fn coverage_gaps(rx: &ReceiverCoverage, band: Option<&str>) -> Vec<CoverageGap> {
+    let kind_of = |span: &CoverageSpan| -> Option<&'static str> {
+        match (band, span.attribution) {
+            (Some(_), Some("on_band")) => None,
+            (Some(_), Some(a)) => Some(a),
+            _ => match span.state.as_str() {
+                "active_settled" => None,
+                "unsettled" => Some("unsettled"),
+                "usb_down" => Some("usb_down"),
+                _ => Some("offline"),
+            },
+        }
+    };
+    // `Err(start)` marks a productive span: a barrier no gap merge may cross.
+    let mut raw: Vec<Result<CoverageGap, DateTime<Utc>>> = rx
+        .intervals
+        .iter()
+        .map(|span| match kind_of(span) {
+            Some(kind) => Ok(CoverageGap {
+                kind,
+                started_at: span.started_at,
+                ended_at: span.ended_at,
+                bands: span.band.iter().cloned().collect(),
+                reason: (!span.reason.is_empty()).then(|| span.reason.clone()),
+                origin: Some(span.origin),
+            }),
+            None => Err(span.started_at),
+        })
+        .chain(rx.unknown_spans.iter().map(|u| {
+            Ok(CoverageGap {
+                kind: "unknown",
+                started_at: u.started_at,
+                ended_at: u.ended_at,
+                bands: BTreeSet::new(),
+                reason: None,
+                origin: None,
+            })
+        }))
+        .collect();
+    raw.sort_by_key(|item| match item {
+        Ok(g) => g.started_at,
+        Err(start) => *start,
+    });
+    let mut merged: Vec<CoverageGap> = Vec::new();
+    let mut barrier = false;
+    for item in raw {
+        let g = match item {
+            Ok(g) => g,
+            Err(_) => {
+                barrier = true;
+                continue;
+            }
+        };
+        if let Some(last) = merged.last_mut()
+            && !std::mem::take(&mut barrier)
+            && last.kind == g.kind
+            && last.origin == g.origin
+            && g.started_at <= last.ended_at + Duration::seconds(1)
+        {
+            last.ended_at = last.ended_at.max(g.ended_at);
+            last.bands.extend(g.bands);
+            if last.reason != g.reason {
+                last.reason = None;
+            }
+            continue;
+        }
+        barrier = false;
+        merged.push(g);
+    }
+    merged
+}
+
+async fn receiver_coverage(state: &AppState, args: &Value) -> ToolResult {
+    let sel = arg_source(args)?;
+    let band = arg_band(args, "band")?;
+    let receiver_id = arg_str(args, "receiver_id")?;
+    let max_gaps = arg_i64(args, "max_gaps")?.unwrap_or(25).clamp(1, 200) as usize;
+    let now = Utc::now();
+    let (from, to) = arg_window(args, false, 360)?;
+    let to = to.unwrap_or(now);
+    let from = from.unwrap_or(to - Duration::minutes(360));
+    if from >= to {
+        return Err(invalid("from must be before to").with("field", "from"));
+    }
+    if to - from > Duration::days(14) {
+        return Err(invalid("coverage window is at most 14 days").with("field", "from"));
+    }
+    let report = state
+        .coverage(&CoverageQuery {
+            from,
+            to,
+            now,
+            source: sel.filter(),
+            receiver_id: receiver_id.map(String::from),
+            band: band.map(String::from),
+        })
+        .await?;
+    if let Some(rx) = receiver_id
+        && report.receivers.is_empty()
+    {
+        return Err(not_found(format!(
+            "no fleet receiver or coverage history for receiver_id '{rx}' (source {})",
+            sel.label()
+        ))
+        .with("field", "receiver_id"));
+    }
+    let round1 = |v: f64| (v * 10.0).round() / 10.0;
+    let mut lines = Vec::new();
+    let receivers: Vec<Value> = report
+        .receivers
+        .iter()
+        .map(|rx| {
+            let s = &rx.summary;
+            let gaps = coverage_gaps(rx, report.band.as_deref());
+            let gaps_total = gaps.len();
+            let current = rx.intervals.last().filter(|span| span.open).map(|span| {
+                json!({
+                    "state": span.state,
+                    "band": span.band,
+                    "center_freq_hz": span.center_freq_hz,
+                    "since": rfc3339(span.started_at),
+                })
+            });
+            let gap_rows: Vec<Value> = gaps
+                .iter()
+                .rev()
+                .take(max_gaps)
+                .map(|g| {
+                    json!({
+                        "kind": g.kind,
+                        "from": rfc3339(g.started_at),
+                        "to": rfc3339(g.ended_at),
+                        "secs": round1(((g.ended_at - g.started_at).num_milliseconds() as f64) / 1_000.0),
+                        "bands": g.bands,
+                        "reason": g.reason,
+                        "origin": g.origin,
+                    })
+                })
+                .collect();
+            let uptime_pct = round1(s.settled_pct + s.unsettled_pct);
+            lines.push(match &rx.gap_for_band {
+                Some(g) => format!(
+                    "{}: on {} {:.1}%, tuned elsewhere {:.0}s, unknown {:.1}% ({})",
+                    rx.receiver_id, g.band, g.on_band_pct, g.tuned_elsewhere_secs, s.unknown_pct, rx.origin
+                ),
+                None => format!(
+                    "{}: settled {:.1}%, uptime {uptime_pct:.1}%, offline {:.1}%, unknown {:.1}% ({})",
+                    rx.receiver_id, s.settled_pct, s.offline_pct, s.unknown_pct, rx.origin
+                ),
+            });
+            json!({
+                "receiver_id": rx.receiver_id,
+                "site_tag": rx.site_tag,
+                "source": rx.source,
+                "origin": rx.origin,
+                "first_interval_at": rx.first_interval_at.map(rfc3339),
+                "total_secs": s.total_secs,
+                "uptime_pct": uptime_pct,
+                "settled_pct": s.settled_pct,
+                "unsettled_pct": s.unsettled_pct,
+                "usb_down_pct": s.usb_down_pct,
+                "offline_pct": s.offline_pct,
+                "unknown_pct": s.unknown_pct,
+                "settled_secs": s.settled_secs,
+                "band_secs": s.band_secs,
+                "gap_for_band": rx.gap_for_band,
+                "current": current,
+                "gaps": gap_rows,
+                "gaps_total": gaps_total,
+                "gaps_truncated": gaps_total > max_gaps,
+            })
+        })
+        .collect();
+    let body = json!({
+        "from": rfc3339(report.from),
+        "to": rfc3339(report.to),
+        "effective_to": rfc3339(report.effective_to),
+        "source": sel.label(),
+        "band": report.band,
+        "origin": report.origin,
+        "intervals_truncated": report.intervals_truncated,
+        "receivers": receivers,
+        "notes": [
+            "unknown = no interval and no PSD tile on record (Core down, or before history)",
+            format!("spectrum_fallback spans are derived from 5 s PSD tiles merged across gaps <= {} s", report.fallback_gap_secs),
+        ],
+    });
+    let summary = if lines.is_empty() {
+        format!("no receiver coverage for source {}", sel.label())
+    } else {
+        lines.join("; ")
+    };
+    Ok(ToolOutput::json(body).summary(summary))
+}
+
 fn profiles_len(body: &Value) -> usize {
     body["profiles"].as_array().map_or(0, Vec::len)
 }
@@ -4418,6 +4654,7 @@ pub(crate) mod tests {
                 mcp_token: token.map(String::from),
                 node_token: None,
                 web_dir: std::env::temp_dir(),
+                map_dir: std::env::temp_dir().join("sparks-no-maps"),
             },
         )
     }
@@ -4461,6 +4698,7 @@ pub(crate) mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, TOOL_NAMES);
+        assert_eq!(names.len(), 19);
         for t in list["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object");
         }
@@ -4902,6 +5140,7 @@ pub(crate) mod tests {
             "search_directory",
             "search_identity",
             "list_triggers",
+            "receiver_coverage",
         ] {
             let a = &by_name(name)["annotations"];
             assert_eq!(a["readOnlyHint"], true, "{name}");
@@ -5018,6 +5257,115 @@ pub(crate) mod tests {
         assert_eq!(c.code(), "conflict");
         let i: ToolError = StorageError::Invalid("bad".into()).into();
         assert_eq!(i.code(), "invalid_argument");
+    }
+
+    #[tokio::test]
+    async fn receiver_coverage_validates_arguments_before_storage() {
+        let state = test_state(None);
+        for (args, code) in [
+            (json!({"band": "nope"}), "invalid_band"),
+            (json!({"source": "fake"}), "invalid_argument"),
+            (json!({"since_minutes": 60 * 24 * 15}), "invalid_argument"),
+            (
+                json!({"from": "2026-12-07T10:00:00Z", "to": "2026-12-07T09:00:00Z"}),
+                "invalid_argument",
+            ),
+            (json!({"max_gaps": "many"}), "invalid_type"),
+        ] {
+            let out = call(&state, "receiver_coverage", args.clone()).await;
+            assert_eq!(out["isError"], true, "{args}");
+            assert_eq!(out["structuredContent"]["error_code"], code, "{args}");
+        }
+        let schema = tool_definitions()
+            .into_iter()
+            .find(|t| t["name"] == "manage_directory")
+            .unwrap();
+        let ch = &schema["inputSchema"]["properties"]["profile"]["properties"]["channels"]["items"]
+            ["properties"];
+        assert_eq!(ch["lat"]["type"], "number");
+        assert_eq!(ch["lon"]["maximum"], 180);
+    }
+
+    #[test]
+    fn coverage_gaps_merge_hops_and_attribute_bands() {
+        use crate::storage::{CoverageSummary, UnknownSpan};
+        use chrono::TimeZone;
+        let t = |s: i64| Utc.timestamp_opt(1_765_000_000 + s, 0).unwrap();
+        let span =
+            |a: i64, b: i64, state: &str, band: &str, attribution: &'static str| CoverageSpan {
+                origin: "intervals",
+                state: state.into(),
+                band: Some(band.into()),
+                center_freq_hz: None,
+                usable_bw_hz: None,
+                allocation_id: None,
+                reason: "retuned".into(),
+                started_at: t(a),
+                ended_at: t(b),
+                open: false,
+                duration_secs: (b - a) as f64,
+                attribution: Some(attribution),
+            };
+        let rx = ReceiverCoverage {
+            receiver_id: "rx".into(),
+            site_tag: "phx".into(),
+            source: "physical".into(),
+            origin: "intervals",
+            first_interval_at: Some(t(0)),
+            summary: CoverageSummary::default(),
+            gap_for_band: None,
+            intervals: vec![
+                span(0, 5, "active_settled", "airband", "on_band"),
+                span(5, 10, "active_settled", "2m", "tuned_elsewhere"),
+                span(10, 15, "active_settled", "noaa", "tuned_elsewhere"),
+                span(15, 20, "active_settled", "airband", "on_band"),
+                span(20, 30, "usb_down", "airband", "usb_down"),
+            ],
+            unknown_spans: vec![UnknownSpan {
+                started_at: t(30),
+                ended_at: t(60),
+                duration_secs: 30.0,
+            }],
+        };
+        let gaps = coverage_gaps(&rx, Some("airband"));
+        let kinds: Vec<&str> = gaps.iter().map(|g| g.kind).collect();
+        assert_eq!(kinds, ["tuned_elsewhere", "usb_down", "unknown"]);
+        assert_eq!((gaps[0].started_at, gaps[0].ended_at), (t(5), t(15)));
+        assert_eq!(
+            gaps[0].bands.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["2m", "noaa"]
+        );
+        let unbanded = coverage_gaps(&rx, None);
+        let kinds: Vec<&str> = unbanded.iter().map(|g| g.kind).collect();
+        assert_eq!(kinds, ["usb_down", "unknown"], "settled spans are not gaps");
+
+        let ms = |m: i64| t(0) + Duration::milliseconds(m);
+        let brief = |a: i64, b: i64, band: &str, attribution: &'static str| {
+            let mut sp = span(0, 0, "active_settled", band, attribution);
+            sp.started_at = ms(a);
+            sp.ended_at = ms(b);
+            sp
+        };
+        let rx = ReceiverCoverage {
+            intervals: vec![
+                brief(0, 10_000, "2m", "tuned_elsewhere"),
+                brief(10_000, 10_500, "airband", "on_band"),
+                brief(10_500, 20_000, "noaa", "tuned_elsewhere"),
+            ],
+            unknown_spans: vec![],
+            ..rx
+        };
+        let gaps = coverage_gaps(&rx, Some("airband"));
+        assert_eq!(
+            gaps.len(),
+            2,
+            "0.5 s on_band keeps the gaps apart: {gaps:?}"
+        );
+        assert_eq!((gaps[0].started_at, gaps[0].ended_at), (ms(0), ms(10_000)));
+        assert_eq!(
+            (gaps[1].started_at, gaps[1].ended_at),
+            (ms(10_500), ms(20_000))
+        );
     }
 
     #[tokio::test]

@@ -16,6 +16,11 @@ pub struct BootstrapReport {
     pub watches_seeded: usize,
 }
 
+/// KPHX Sky Harbor airport reference point.
+pub const KPHX_SKY_HARBOR: (f64, f64) = (33.4343, -112.0116);
+/// South Mountain communications site (NOAA KEC94, W7ARA, Phoenix FM broadcast towers).
+pub const SOUTH_MOUNTAIN: (f64, f64) = (33.3336, -112.0628);
+
 fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
     vec![
         DirectoryProfileInput {
@@ -29,6 +34,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     mode: "am".into(),
                     label: "KPHX Tower South".into(),
                     source_uri: Some("faa:kphx".into()),
+                    lat: Some(KPHX_SKY_HARBOR.0),
+                    lon: Some(KPHX_SKY_HARBOR.1),
                 },
                 DirectoryChannelInput {
                     freq_hz: 119_200_000,
@@ -36,6 +43,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     mode: "am".into(),
                     label: "Phoenix Approach".into(),
                     source_uri: Some("faa:kphx".into()),
+                    lat: Some(KPHX_SKY_HARBOR.0),
+                    lon: Some(KPHX_SKY_HARBOR.1),
                 },
                 DirectoryChannelInput {
                     freq_hz: 120_900_000,
@@ -43,6 +52,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     mode: "am".into(),
                     label: "KPHX Tower North".into(),
                     source_uri: Some("faa:kphx".into()),
+                    lat: Some(KPHX_SKY_HARBOR.0),
+                    lon: Some(KPHX_SKY_HARBOR.1),
                 },
             ],
         },
@@ -56,6 +67,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                 mode: "nfm".into(),
                 label: "NOAA WX KEC94".into(),
                 source_uri: Some("noaa:kec94".into()),
+                lat: Some(SOUTH_MOUNTAIN.0),
+                lon: Some(SOUTH_MOUNTAIN.1),
             }],
         },
         DirectoryProfileInput {
@@ -69,6 +82,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     mode: "nfm".into(),
                     label: "2m National Calling".into(),
                     source_uri: Some("arrl:2m".into()),
+                    lat: None,
+                    lon: None,
                 },
                 DirectoryChannelInput {
                     freq_hz: 146_940_000,
@@ -76,6 +91,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     mode: "nfm".into(),
                     label: "W7ARA Repeater".into(),
                     source_uri: Some("repeaterbook:phx".into()),
+                    lat: Some(SOUTH_MOUNTAIN.0),
+                    lon: Some(SOUTH_MOUNTAIN.1),
                 },
             ],
         },
@@ -90,6 +107,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     mode: "wfm_mpx".into(),
                     label: "KUPD 97.9 FM RDS".into(),
                     source_uri: Some("fcc:phx-fm".into()),
+                    lat: Some(SOUTH_MOUNTAIN.0),
+                    lon: Some(SOUTH_MOUNTAIN.1),
                 },
                 DirectoryChannelInput {
                     freq_hz: 98_700_000,
@@ -97,6 +116,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                     mode: "wfm_mpx".into(),
                     label: "KMVP 98.7 FM".into(),
                     source_uri: Some("fcc:phx-fm".into()),
+                    lat: Some(SOUTH_MOUNTAIN.0),
+                    lon: Some(SOUTH_MOUNTAIN.1),
                 },
             ],
         },
@@ -110,6 +131,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                 mode: "raw_iq".into(),
                 label: "ISM 433.92 MHz".into(),
                 source_uri: Some("ism:433".into()),
+                lat: None,
+                lon: None,
             }],
         },
         DirectoryProfileInput {
@@ -122,6 +145,8 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
                 mode: "raw_adsb".into(),
                 label: "1090 MHz ADS-B".into(),
                 source_uri: Some("icao:adsb".into()),
+                lat: None,
+                lon: None,
             }],
         },
     ]
@@ -358,6 +383,22 @@ mod tests {
             .collect();
         assert!(!two_meter.is_empty());
         assert!(two_meter.iter().all(|&bw| bw == 25_000), "{two_meter:?}");
+        let pinned: Vec<(i64, Option<f64>, Option<f64>)> = phoenix_directory_profiles()
+            .iter()
+            .flat_map(|p| &p.channels)
+            .map(|c| (c.freq_hz, c.lat, c.lon))
+            .collect();
+        for (freq, lat, lon) in &pinned {
+            match freq {
+                118_700_000 | 119_200_000 | 120_900_000 => {
+                    assert_eq!((*lat, *lon), (Some(33.4343), Some(-112.0116)), "{freq}")
+                }
+                162_550_000 | 146_940_000 | 97_900_000 | 98_700_000 => {
+                    assert_eq!((*lat, *lon), (Some(33.3336), Some(-112.0628)), "{freq}")
+                }
+                _ => assert_eq!((*lat, *lon), (None, None), "{freq} stays unpinned"),
+            }
+        }
         for p in phoenix_directory_profiles() {
             for c in p
                 .channels

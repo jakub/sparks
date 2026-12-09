@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::scheduler::band_aliases;
 use crate::sightings;
-use crate::views::split_untrusted;
+use crate::views::{lat_lon_to_maidenhead, split_untrusted};
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -743,6 +743,10 @@ pub struct DirectoryChannelInput {
     pub label: String,
     #[serde(default)]
     pub source_uri: Option<String>,
+    #[serde(default)]
+    pub lat: Option<f64>,
+    #[serde(default)]
+    pub lon: Option<f64>,
 }
 
 fn default_channel_bw() -> i32 {
@@ -808,6 +812,7 @@ impl DirectoryProfileInput {
                     "channel label/source_uri too long".into(),
                 ));
             }
+            validate_lat_lon(ch.lat, ch.lon)?;
             if !seen.insert((ch.freq_hz, ch.mode.clone())) {
                 return Err(StorageError::Invalid(format!(
                     "duplicate channel {} Hz / {}",
@@ -816,6 +821,29 @@ impl DirectoryProfileInput {
             }
         }
         Ok(())
+    }
+}
+
+/// Both coordinates or neither, finite and inside WGS84 bounds.
+pub fn validate_lat_lon(lat: Option<f64>, lon: Option<f64>) -> Result<()> {
+    match (lat, lon) {
+        (None, None) => Ok(()),
+        (Some(lat), Some(lon)) => {
+            if lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+            {
+                Ok(())
+            } else {
+                Err(StorageError::Invalid(format!(
+                    "lat/lon ({lat}, {lon}) outside WGS84 bounds (-90..90, -180..180)"
+                )))
+            }
+        }
+        _ => Err(StorageError::Invalid(
+            "lat and lon must be given together".into(),
+        )),
     }
 }
 
@@ -831,6 +859,10 @@ pub struct DirectoryChannel {
     pub updated_by: String,
     pub verified_at: Option<DateTime<Utc>>,
     pub last_heard_snr_db: Option<f32>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    #[sqlx(skip)]
+    pub maidenhead: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -1434,9 +1466,15 @@ impl Storage {
         limit: i64,
     ) -> Result<Vec<SpectrumTile>> {
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-            "SELECT {TILE_COLUMNS} FROM spectrum_bins WHERE ts >= "
+            "SELECT {TILE_COLUMNS} FROM spectrum_bins WHERE ts > "
         ));
-        qb.push_bind(from).push(" AND ts < ").push_bind(to);
+        qb.push_bind(from)
+            .push(" AND ts < ")
+            .push_bind(to + chrono::Duration::seconds(i64::from(i16::MAX) + 1))
+            .push(
+                " AND ts - make_interval(secs => GREATEST(observed_secs, 1)::double precision) < ",
+            )
+            .push_bind(to);
         TileFilter {
             band,
             source,
@@ -1791,7 +1829,7 @@ impl Storage {
         } else {
             sqlx::query_as(
                 "SELECT id, profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by, verified_at, \
-                 last_heard_snr_db FROM directory_channels WHERE profile_name = ANY($1) \
+                 last_heard_snr_db, lat, lon FROM directory_channels WHERE profile_name = ANY($1) \
                  ORDER BY profile_name, freq_hz",
             )
             .bind(&names)
@@ -1799,7 +1837,11 @@ impl Storage {
             .await?
         };
         let mut by_profile: HashMap<String, Vec<DirectoryChannel>> = HashMap::new();
-        for ch in channels {
+        for mut ch in channels {
+            ch.maidenhead = ch
+                .lat
+                .zip(ch.lon)
+                .and_then(|(lat, lon)| lat_lon_to_maidenhead(lat, lon));
             by_profile
                 .entry(ch.profile_name.clone())
                 .or_default()
@@ -1849,10 +1891,13 @@ impl Storage {
         .await?;
         for ch in &input.channels {
             sqlx::query(
-                "INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (profile_name, freq_hz, mode) DO UPDATE SET \
+                "INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by, \
+                 lat, lon) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 ON CONFLICT (profile_name, freq_hz, mode) DO UPDATE SET \
                  bw_hz = EXCLUDED.bw_hz, label = EXCLUDED.label, source_uri = EXCLUDED.source_uri, \
-                 updated_by = EXCLUDED.updated_by",
+                 updated_by = EXCLUDED.updated_by, \
+                 lat = COALESCE(EXCLUDED.lat, directory_channels.lat), \
+                 lon = COALESCE(EXCLUDED.lon, directory_channels.lon)",
             )
             .bind(&input.name)
             .bind(ch.freq_hz)
@@ -1861,6 +1906,8 @@ impl Storage {
             .bind(&ch.label)
             .bind(&ch.source_uri)
             .bind(updated_by)
+            .bind(ch.lat)
+            .bind(ch.lon)
             .execute(&mut *tx)
             .await?;
         }
@@ -4324,6 +4371,771 @@ fn is_missing_partition(err: &sqlx::Error) -> bool {
     db.code().as_deref() == Some("23514") && db.message().contains("no partition of relation")
 }
 
+// ---------------------------------------------------------------------------------------------
+// Receiver utilization intervals & coverage
+
+/// Largest `AdsbPointQuery::limit`: callers ask for one row past their cap to detect truncation.
+pub const ADSB_POINT_QUERY_MAX: i64 = 200_001;
+
+pub const RECEIVER_STATES: &[&str] = &["active_settled", "unsettled", "usb_down", "offline"];
+/// Consecutive PSD tiles closer than this coalesce into one derived `active_settled` run.
+pub const SPECTRUM_FALLBACK_GAP_SECS: i64 = 20;
+pub const COVERAGE_INTERVAL_LIMIT: usize = 100_000;
+pub const COVERAGE_FALLBACK_RUN_LIMIT: usize = 100_000;
+
+/// What makes two consecutive receiver reports the same interval. `usable_bw_hz` rides along
+/// but never splits a row on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverIntervalKey {
+    pub state: &'static str,
+    pub band: Option<String>,
+    pub center_freq_hz: Option<i64>,
+    pub allocation_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverTransition {
+    pub receiver_id: String,
+    pub node_id: String,
+    pub site_tag: String,
+    pub source: SourceClass,
+    pub key: ReceiverIntervalKey,
+    pub usable_bw_hz: Option<i32>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct ReceiverIntervalRow {
+    pub id: i64,
+    pub receiver_id: String,
+    pub node_id: String,
+    pub site_tag: String,
+    pub source: String,
+    pub state: String,
+    pub band: Option<String>,
+    pub center_freq_hz: Option<i64>,
+    pub usable_bw_hz: Option<i32>,
+    pub allocation_id: Option<Uuid>,
+    pub reason: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+type OpenIntervalKey = (String, Option<String>, Option<i64>, Option<Uuid>);
+
+/// An interval row that is still open, as the reconciler compares it with the live fleet.
+#[derive(Debug, Clone, FromRow)]
+pub struct OpenReceiverInterval {
+    pub receiver_id: String,
+    pub node_id: String,
+    pub site_tag: String,
+    pub source: String,
+    pub state: String,
+    pub band: Option<String>,
+    pub center_freq_hz: Option<i64>,
+    pub allocation_id: Option<Uuid>,
+    pub started_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+impl OpenReceiverInterval {
+    pub fn matches(&self, key: &ReceiverIntervalKey) -> bool {
+        self.state == key.state
+            && self.band == key.band
+            && self.center_freq_hz == key.center_freq_hz
+            && self.allocation_id == key.allocation_id
+    }
+}
+
+const INTERVAL_COLUMNS: &str = "id, receiver_id, node_id, site_tag, source, state, band, center_freq_hz, \
+     usable_bw_hz, allocation_id, reason, started_at, ended_at";
+
+/// A contiguous run of PSD tiles standing in for `active_settled` before interval logging existed.
+#[derive(Debug, Clone, FromRow)]
+pub struct SpectrumFallbackRun {
+    pub receiver_id: String,
+    pub source: String,
+    pub site_tag: String,
+    pub band: Option<String>,
+    pub center_freq_hz: Option<i64>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoverageQuery {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub now: DateTime<Utc>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub band: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverageSpan {
+    pub origin: &'static str,
+    pub state: String,
+    pub band: Option<String>,
+    pub center_freq_hz: Option<i64>,
+    pub usable_bw_hz: Option<i32>,
+    pub allocation_id: Option<Uuid>,
+    pub reason: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    /// The interval is still open (the receiver is in this state now).
+    pub open: bool,
+    pub duration_secs: f64,
+    /// Only with a `band` filter: on_band | tuned_elsewhere | unsettled | usb_down | offline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnknownSpan {
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub duration_secs: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CoverageSummary {
+    pub total_secs: f64,
+    pub settled_secs: f64,
+    pub unsettled_secs: f64,
+    pub usb_down_secs: f64,
+    pub offline_secs: f64,
+    pub unknown_secs: f64,
+    pub settled_pct: f64,
+    pub unsettled_pct: f64,
+    pub usb_down_pct: f64,
+    pub offline_pct: f64,
+    pub unknown_pct: f64,
+    /// Settled seconds per canonical band (`unknown` when the band could not be derived).
+    pub band_secs: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BandGapSummary {
+    pub band: String,
+    pub on_band_secs: f64,
+    pub on_band_pct: f64,
+    pub tuned_elsewhere_secs: f64,
+    pub unsettled_secs: f64,
+    pub usb_down_secs: f64,
+    pub offline_secs: f64,
+    pub unknown_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReceiverCoverage {
+    pub receiver_id: String,
+    pub site_tag: String,
+    pub source: String,
+    /// intervals | spectrum_fallback | mixed | none
+    pub origin: &'static str,
+    pub first_interval_at: Option<DateTime<Utc>>,
+    pub summary: CoverageSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_for_band: Option<BandGapSummary>,
+    pub intervals: Vec<CoverageSpan>,
+    pub unknown_spans: Vec<UnknownSpan>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverageReport {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    /// `min(to, now)`: time after now is not counted.
+    pub effective_to: DateTime<Utc>,
+    pub source: String,
+    pub band: Option<String>,
+    /// intervals | spectrum_fallback | mixed
+    pub origin: &'static str,
+    pub fallback_gap_secs: i64,
+    /// The interval or PSD-fallback row cap was hit: time past the cap shows as `unknown`
+    /// because it was not read, not because the receiver was silent.
+    pub intervals_truncated: bool,
+    pub receivers: Vec<ReceiverCoverage>,
+}
+
+fn secs_between(a: DateTime<Utc>, b: DateTime<Utc>) -> f64 {
+    ((b - a).num_milliseconds().max(0) as f64) / 1_000.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1_000.0).round() / 1_000.0
+}
+
+fn pct(part: f64, total: f64) -> f64 {
+    if total > 0.0 {
+        ((part / total) * 10_000.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+/// Canonical band tag of a span, falling back to the band plan at its centre frequency.
+fn span_band(band: Option<&str>, center_freq_hz: Option<i64>) -> Option<String> {
+    band.filter(|b| !b.trim().is_empty())
+        .map(|b| {
+            crate::scheduler::canonicalize_band(b)
+                .unwrap_or(b)
+                .to_string()
+        })
+        .or_else(|| {
+            center_freq_hz
+                .and_then(|f| u64::try_from(f).ok())
+                .and_then(crate::scheduler::band_for_freq)
+                .map(|nb| nb.tag.to_string())
+        })
+}
+
+fn span_attribution(state: &str, span_band: Option<&str>, wanted: &str) -> &'static str {
+    match state {
+        "active_settled" if span_band == Some(wanted) => "on_band",
+        "active_settled" => "tuned_elsewhere",
+        "unsettled" => "unsettled",
+        "usb_down" => "usb_down",
+        _ => "offline",
+    }
+}
+
+#[derive(Default)]
+struct ReceiverAcc {
+    site_tag: String,
+    source: String,
+    first_interval_at: Option<DateTime<Utc>>,
+    spans: Vec<CoverageSpan>,
+}
+
+/// Merges persisted intervals with PSD-derived runs for the stretch before each receiver's
+/// first interval row and summarizes every receiver over `[from, min(to, now)]`.
+pub fn build_coverage(
+    q: &CoverageQuery,
+    intervals: Vec<ReceiverIntervalRow>,
+    first_seen: &HashMap<String, DateTime<Utc>>,
+    fallback: Vec<SpectrumFallbackRun>,
+    extra_receivers: &[(String, String, String)],
+) -> CoverageReport {
+    let effective_to = q.to.min(q.now).max(q.from);
+    let wanted_band = q.band.as_deref().map(|b| {
+        crate::scheduler::canonicalize_band(b)
+            .unwrap_or(b)
+            .to_string()
+    });
+    let mut by_rx: BTreeMap<String, ReceiverAcc> = BTreeMap::new();
+    for row in intervals {
+        let start = row.started_at.max(q.from);
+        let end = row.ended_at.unwrap_or(q.now).min(effective_to);
+        let acc = by_rx.entry(row.receiver_id.clone()).or_default();
+        acc.site_tag = row.site_tag.clone();
+        acc.source = row.source.clone();
+        acc.first_interval_at = first_seen.get(&row.receiver_id).copied();
+        if end <= start {
+            continue;
+        }
+        acc.spans.push(CoverageSpan {
+            origin: "intervals",
+            state: row.state,
+            band: span_band(row.band.as_deref(), row.center_freq_hz),
+            center_freq_hz: row.center_freq_hz,
+            usable_bw_hz: row.usable_bw_hz,
+            allocation_id: row.allocation_id,
+            reason: row.reason,
+            started_at: start,
+            ended_at: end,
+            open: row.ended_at.is_none(),
+            duration_secs: round3(secs_between(start, end)),
+            attribution: None,
+        });
+    }
+    for run in fallback {
+        let cutoff = first_seen
+            .get(&run.receiver_id)
+            .copied()
+            .unwrap_or(effective_to)
+            .min(effective_to);
+        let start = run.started_at.max(q.from);
+        let end = run.ended_at.min(cutoff);
+        let acc = by_rx.entry(run.receiver_id.clone()).or_default();
+        if acc.source.is_empty() {
+            acc.source = run.source.clone();
+        }
+        if acc.site_tag.is_empty() {
+            acc.site_tag = run.site_tag.clone();
+        }
+        acc.first_interval_at = first_seen.get(&run.receiver_id).copied();
+        if end <= start {
+            continue;
+        }
+        acc.spans.push(CoverageSpan {
+            origin: "spectrum_fallback",
+            state: "active_settled".into(),
+            band: span_band(run.band.as_deref(), run.center_freq_hz),
+            center_freq_hz: run.center_freq_hz,
+            usable_bw_hz: None,
+            allocation_id: None,
+            reason: "derived from 5s PSD tiles".into(),
+            started_at: start,
+            ended_at: end,
+            open: false,
+            duration_secs: round3(secs_between(start, end)),
+            attribution: None,
+        });
+    }
+    for (receiver_id, site_tag, source) in extra_receivers {
+        if q.receiver_id.as_ref().is_some_and(|r| r != receiver_id) {
+            continue;
+        }
+        if q.source.as_ref().is_some_and(|s| s != source) {
+            continue;
+        }
+        let acc = by_rx.entry(receiver_id.clone()).or_default();
+        if acc.site_tag.is_empty() {
+            acc.site_tag = site_tag.clone();
+        }
+        if acc.source.is_empty() {
+            acc.source = source.clone();
+        }
+        if acc.first_interval_at.is_none() {
+            acc.first_interval_at = first_seen.get(receiver_id).copied();
+        }
+    }
+
+    let total = secs_between(q.from, effective_to);
+    let mut receivers = Vec::with_capacity(by_rx.len());
+    let (mut any_intervals, mut any_fallback) = (false, false);
+    for (receiver_id, mut acc) in by_rx {
+        acc.spans
+            .sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.origin.cmp(b.origin)));
+        let mut s = CoverageSummary {
+            total_secs: round3(total),
+            ..Default::default()
+        };
+        let mut gap = wanted_band.as_ref().map(|b| BandGapSummary {
+            band: b.clone(),
+            ..Default::default()
+        });
+        let mut unknown_spans = Vec::new();
+        let mut cursor = q.from;
+        let (mut has_intervals, mut has_fallback) = (false, false);
+        for span in &mut acc.spans {
+            has_intervals |= span.origin == "intervals";
+            has_fallback |= span.origin == "spectrum_fallback";
+            if span.started_at > cursor {
+                unknown_spans.push(UnknownSpan {
+                    started_at: cursor,
+                    ended_at: span.started_at,
+                    duration_secs: round3(secs_between(cursor, span.started_at)),
+                });
+            }
+            // Overlapping spans (clock skew between Core restarts) are only counted once.
+            let counted_from = span.started_at.max(cursor);
+            let secs = secs_between(counted_from, span.ended_at);
+            cursor = cursor.max(span.ended_at);
+            match span.state.as_str() {
+                "active_settled" => {
+                    s.settled_secs += secs;
+                    *s.band_secs
+                        .entry(span.band.clone().unwrap_or_else(|| "unknown".into()))
+                        .or_default() += secs;
+                }
+                "unsettled" => s.unsettled_secs += secs,
+                "usb_down" => s.usb_down_secs += secs,
+                _ => s.offline_secs += secs,
+            }
+            if let (Some(g), Some(wanted)) = (gap.as_mut(), wanted_band.as_deref()) {
+                let attribution = span_attribution(&span.state, span.band.as_deref(), wanted);
+                span.attribution = Some(attribution);
+                match attribution {
+                    "on_band" => g.on_band_secs += secs,
+                    "tuned_elsewhere" => g.tuned_elsewhere_secs += secs,
+                    "unsettled" => g.unsettled_secs += secs,
+                    "usb_down" => g.usb_down_secs += secs,
+                    _ => g.offline_secs += secs,
+                }
+            }
+        }
+        if effective_to > cursor {
+            unknown_spans.push(UnknownSpan {
+                started_at: cursor,
+                ended_at: effective_to,
+                duration_secs: round3(secs_between(cursor, effective_to)),
+            });
+        }
+        s.unknown_secs = unknown_spans.iter().map(|u| u.duration_secs).sum();
+        s.settled_pct = pct(s.settled_secs, total);
+        s.unsettled_pct = pct(s.unsettled_secs, total);
+        s.usb_down_pct = pct(s.usb_down_secs, total);
+        s.offline_pct = pct(s.offline_secs, total);
+        s.unknown_pct = pct(s.unknown_secs, total);
+        for v in [
+            &mut s.settled_secs,
+            &mut s.unsettled_secs,
+            &mut s.usb_down_secs,
+            &mut s.offline_secs,
+            &mut s.unknown_secs,
+        ] {
+            *v = round3(*v);
+        }
+        for v in s.band_secs.values_mut() {
+            *v = round3(*v);
+        }
+        if let Some(g) = gap.as_mut() {
+            g.unknown_secs = s.unknown_secs;
+            g.on_band_pct = pct(g.on_band_secs, total);
+            for v in [
+                &mut g.on_band_secs,
+                &mut g.tuned_elsewhere_secs,
+                &mut g.unsettled_secs,
+                &mut g.usb_down_secs,
+                &mut g.offline_secs,
+            ] {
+                *v = round3(*v);
+            }
+        }
+        any_intervals |= has_intervals;
+        any_fallback |= has_fallback;
+        receivers.push(ReceiverCoverage {
+            receiver_id,
+            site_tag: acc.site_tag,
+            source: acc.source,
+            origin: match (has_intervals, has_fallback) {
+                (true, true) => "mixed",
+                (true, false) => "intervals",
+                (false, true) => "spectrum_fallback",
+                (false, false) => "none",
+            },
+            first_interval_at: acc.first_interval_at,
+            summary: s,
+            gap_for_band: gap,
+            intervals: acc.spans,
+            unknown_spans,
+        });
+    }
+    CoverageReport {
+        from: q.from,
+        to: q.to,
+        effective_to,
+        source: q.source.clone().unwrap_or_else(|| "all".into()),
+        band: wanted_band,
+        origin: match (any_intervals, any_fallback) {
+            (true, true) => "mixed",
+            (false, true) => "spectrum_fallback",
+            _ => "intervals",
+        },
+        fallback_gap_secs: SPECTRUM_FALLBACK_GAP_SECS,
+        intervals_truncated: false,
+        receivers,
+    }
+}
+
+fn push_interval_filters(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    source: Option<&str>,
+    receiver_id: Option<&str>,
+) -> Result<()> {
+    push_source_filter(qb, "source", source)?;
+    if let Some(rx) = receiver_id {
+        qb.push(" AND receiver_id = ").push_bind(rx.to_string());
+    }
+    Ok(())
+}
+
+impl Storage {
+    /// Closes every interval left open by a previous Core process. Run before accepting nodes.
+    pub async fn close_open_receiver_intervals(
+        &self,
+        now: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE receiver_intervals \
+             SET ended_at = GREATEST(LEAST($1, last_seen_at), started_at), \
+             reason = CASE WHEN reason = '' THEN $2 ELSE reason || '; ' || $2 END \
+             WHERE ended_at IS NULL",
+        )
+        .bind(now)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Closes the receiver's open interval and opens the next one in a single transaction.
+    /// Returns `false` (and writes nothing) when the open row already has the same key.
+    pub async fn record_receiver_transition(
+        &self,
+        t: &ReceiverTransition,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.record_receiver_transition_with_gap(t, at, None).await
+    }
+
+    /// Like [`Self::record_receiver_transition`], except when `close_open_at` is `Some(gap_at)`
+    /// the previously open row is always closed at `gap_at` (leaving `[gap_at, at]` honestly
+    /// unrecorded/unknown) before opening the new row at `at`.
+    pub async fn record_receiver_transition_with_gap(
+        &self,
+        t: &ReceiverTransition,
+        at: DateTime<Utc>,
+        close_open_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 7))")
+            .bind(&t.receiver_id)
+            .execute(&mut *tx)
+            .await?;
+        let open: Option<OpenIntervalKey> = sqlx::query_as(
+            "SELECT state, band, center_freq_hz, allocation_id FROM receiver_intervals \
+             WHERE receiver_id = $1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
+        )
+        .bind(&t.receiver_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if close_open_at.is_none()
+            && let Some((state, band, center, alloc)) = open
+            && state == t.key.state
+            && band == t.key.band
+            && center == t.key.center_freq_hz
+            && alloc == t.key.allocation_id
+        {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        if let Some(gap_at) = close_open_at {
+            let close_ts = gap_at.min(at);
+            sqlx::query(
+                "UPDATE receiver_intervals \
+                 SET ended_at = GREATEST($2, started_at), \
+                     reason = CASE WHEN reason = '' THEN 'db_write_retry_gap' \
+                                   ELSE reason || '; db_write_retry_gap' END \
+                 WHERE receiver_id = $1 AND ended_at IS NULL",
+            )
+            .bind(&t.receiver_id)
+            .bind(close_ts)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE receiver_intervals SET ended_at = GREATEST($2, started_at) \
+                 WHERE receiver_id = $1 AND ended_at IS NULL",
+            )
+            .bind(&t.receiver_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO receiver_intervals (receiver_id, node_id, site_tag, source, state, band, \
+             center_freq_hz, usable_bw_hz, allocation_id, reason, started_at, last_seen_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)",
+        )
+        .bind(&t.receiver_id)
+        .bind(&t.node_id)
+        .bind(&t.site_tag)
+        .bind(t.source.as_str())
+        .bind(t.key.state)
+        .bind(&t.key.band)
+        .bind(t.key.center_freq_hz)
+        .bind(t.usable_bw_hz)
+        .bind(t.key.allocation_id)
+        .bind(&t.reason)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Marks the open rows of `receiver_ids` as still true at `now`, in one statement.
+    pub async fn touch_open_receiver_intervals(
+        &self,
+        receiver_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<u64> {
+        if receiver_ids.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query(
+            "UPDATE receiver_intervals SET last_seen_at = GREATEST($1, started_at) \
+             WHERE ended_at IS NULL AND receiver_id = ANY($2)",
+        )
+        .bind(now)
+        .bind(receiver_ids)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn open_receiver_intervals(&self) -> Result<Vec<OpenReceiverInterval>> {
+        Ok(sqlx::query_as(
+            "SELECT DISTINCT ON (receiver_id) receiver_id, node_id, site_tag, source, state, band, \
+             center_freq_hz, allocation_id, started_at, last_seen_at FROM receiver_intervals \
+             WHERE ended_at IS NULL ORDER BY receiver_id, started_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn receiver_intervals(
+        &self,
+        receiver_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ReceiverIntervalRow>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {INTERVAL_COLUMNS} FROM receiver_intervals WHERE receiver_id = $1 \
+             ORDER BY started_at DESC, id DESC LIMIT $2"
+        ))
+        .bind(receiver_id)
+        .bind(limit.clamp(1, 10_000))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn query_coverage(
+        &self,
+        q: &CoverageQuery,
+        extra_receivers: &[(String, String, String)],
+    ) -> Result<CoverageReport> {
+        if q.from >= q.to {
+            return Err(StorageError::Invalid("from must be before to".into()));
+        }
+        let effective_to = q.to.min(q.now).max(q.from);
+        let source = q.source.as_deref();
+        let receiver_id = q.receiver_id.as_deref();
+
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {INTERVAL_COLUMNS} FROM receiver_intervals WHERE started_at < "
+        ));
+        qb.push_bind(effective_to)
+            .push(" AND (ended_at IS NULL OR ended_at > ")
+            .push_bind(q.from)
+            .push(")");
+        push_interval_filters(&mut qb, source, receiver_id)?;
+        qb.push(" ORDER BY receiver_id, started_at, id LIMIT ")
+            .push_bind(COVERAGE_INTERVAL_LIMIT as i64 + 1);
+        let mut intervals: Vec<ReceiverIntervalRow> =
+            qb.build_query_as().fetch_all(&self.pool).await?;
+        let mut truncated = intervals.len() > COVERAGE_INTERVAL_LIMIT;
+        intervals.truncate(COVERAGE_INTERVAL_LIMIT);
+
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT receiver_id, min(started_at) FROM receiver_intervals WHERE TRUE",
+        );
+        push_interval_filters(&mut qb, source, receiver_id)?;
+        qb.push(" GROUP BY receiver_id");
+        let first_seen: HashMap<String, DateTime<Utc>> = qb
+            .build_query_as::<(String, DateTime<Utc>)>()
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .collect();
+        let fallback: Vec<SpectrumFallbackRun> = if q.from < effective_to {
+            // A tile covers `[ts - observed_secs, ts]`; apply each receiver's first logged interval
+            // cutoff BEFORE merging runs so post-cutover tiles can never bridge pre-cutover gaps.
+            let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+                "WITH fi AS (SELECT receiver_id, min(started_at) AS first_at \
+                 FROM receiver_intervals WHERE TRUE",
+            );
+            push_interval_filters(&mut qb, source, receiver_id)?;
+            qb.push(
+                " GROUP BY receiver_id), \
+                 t AS (SELECT sb.receiver_id, sb.source, sb.site_tag, NULLIF(sb.band, '') AS band, \
+                 sb.center_freq_hz, \
+                 GREATEST(sb.ts - make_interval(secs => GREATEST(sb.observed_secs, 1)::double precision), ",
+            );
+            qb.push_bind(q.from)
+                .push(") AS s, LEAST(sb.ts, LEAST(")
+                .push_bind(effective_to)
+                .push(", COALESCE(fi.first_at, ")
+                .push_bind(effective_to)
+                .push("))) AS e FROM spectrum_bins sb LEFT JOIN fi ON fi.receiver_id = sb.receiver_id WHERE sb.ts > ")
+                .push_bind(q.from)
+                .push(" AND sb.ts < ")
+                .push_bind(effective_to + chrono::Duration::seconds(i64::from(i16::MAX) + 1))
+                .push(" AND sb.ts - make_interval(secs => GREATEST(sb.observed_secs, 1)::double precision) < LEAST(")
+                .push_bind(effective_to)
+                .push(", COALESCE(fi.first_at, ")
+                .push_bind(effective_to)
+                .push(")) AND ")
+                .push_bind(q.from)
+                .push(" < COALESCE(fi.first_at, ")
+                .push_bind(effective_to)
+                .push(")");
+            push_source_filter(&mut qb, "sb.source", source)?;
+            if let Some(rx) = receiver_id {
+                qb.push(" AND sb.receiver_id = ").push_bind(rx.to_string());
+            }
+            qb.push(format!(
+                "), g AS (SELECT *, CASE WHEN lag(e) OVER w IS NOT NULL \
+                 AND s - lag(e) OVER w <= interval '{SPECTRUM_FALLBACK_GAP_SECS} seconds' \
+                 AND band IS NOT DISTINCT FROM lag(band) OVER w THEN 0 ELSE 1 END AS brk \
+                 FROM t WINDOW w AS (PARTITION BY receiver_id, source ORDER BY e, center_freq_hz)), \
+                 r AS (SELECT *, sum(brk) OVER (PARTITION BY receiver_id, source ORDER BY e, center_freq_hz \
+                 ROWS UNBOUNDED PRECEDING) AS run FROM g) \
+                 SELECT receiver_id, source, max(site_tag) AS site_tag, band, \
+                 CASE WHEN min(center_freq_hz) = max(center_freq_hz) THEN min(center_freq_hz) END AS center_freq_hz, \
+                 min(s) AS started_at, max(e) AS ended_at \
+                 FROM r GROUP BY receiver_id, source, run, band ORDER BY receiver_id, source, min(s) LIMIT "
+            ));
+            qb.push_bind(COVERAGE_FALLBACK_RUN_LIMIT as i64 + 1);
+            let mut runs: Vec<SpectrumFallbackRun> =
+                qb.build_query_as().fetch_all(&self.pool).await?;
+            truncated |= runs.len() > COVERAGE_FALLBACK_RUN_LIMIT;
+            runs.truncate(COVERAGE_FALLBACK_RUN_LIMIT);
+            runs
+        } else {
+            Vec::new()
+        };
+        let mut report = build_coverage(q, intervals, &first_seen, fallback, extra_receivers);
+        report.intervals_truncated = truncated;
+        Ok(report)
+    }
+
+    pub async fn adsb_track_points(&self, q: &AdsbPointQuery) -> Result<Vec<AdsbTrackPoint>> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {ADSB_COLUMNS} FROM adsb_tracks WHERE ts >= "
+        ));
+        qb.push_bind(q.from).push(" AND ts < ").push_bind(q.to);
+        push_source_filter(&mut qb, "source", q.source.as_deref())?;
+        if let Some(rx) = q.receiver_id.as_deref() {
+            qb.push(" AND receiver_id = ").push_bind(rx.to_string());
+        }
+        if let Some(site) = q.site_tag.as_deref() {
+            qb.push(" AND lower(site_tag) = lower(")
+                .push_bind(site.to_string())
+                .push(")");
+        }
+        if let Some((min_lon, min_lat, max_lon, max_lat)) = q.bbox {
+            qb.push(" AND lon BETWEEN ")
+                .push_bind(min_lon)
+                .push(" AND ")
+                .push_bind(max_lon)
+                .push(" AND lat BETWEEN ")
+                .push_bind(min_lat)
+                .push(" AND ")
+                .push_bind(max_lat);
+        }
+        qb.push(" ORDER BY icao_hex, source, ts LIMIT ")
+            .push_bind(q.limit.clamp(1, ADSB_POINT_QUERY_MAX));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdsbPointQuery {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub site_tag: Option<String>,
+    /// `(min_lon, min_lat, max_lon, max_lat)`
+    pub bbox: Option<(f64, f64, f64, f64)>,
+    pub limit: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionCadence {
     Daily,
@@ -4414,6 +5226,7 @@ pub struct MaintenanceReport {
     pub created: Vec<String>,
     pub detached: Vec<String>,
     pub sightings: SightingHousekeeping,
+    pub intervals_pruned: u64,
 }
 
 /// A row is held while an unexpired `retain_until` covers it, or while it carries an
@@ -4441,6 +5254,7 @@ pub struct PartitionMaintainer {
     blobs: BlobStore,
     tables: Vec<PartitionedTable>,
     observation_days: u32,
+    interval_days: u32,
 }
 
 impl PartitionMaintainer {
@@ -4466,7 +5280,21 @@ impl PartitionMaintainer {
                 },
             ],
             observation_days: retention.observation_days,
+            interval_days: retention.spectrum_days,
         }
+    }
+
+    /// Closed receiver intervals share spectrum retention: past it the timeline has no PSD
+    /// tiles to explain anyway. Open rows are never pruned.
+    pub async fn prune_receiver_intervals(&self, now: DateTime<Utc>) -> Result<u64> {
+        let cutoff = now - chrono::Duration::days(i64::from(self.interval_days));
+        let res = sqlx::query(
+            "DELETE FROM receiver_intervals WHERE ended_at IS NOT NULL AND ended_at < $1",
+        )
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Persists `closed` for sightings past their inactivity gap (the API only computed it on
@@ -4814,6 +5642,7 @@ impl PartitionMaintainer {
         let created = self.ensure_partitions(now).await?;
         let detached = self.detach_expired(now).await?;
         let sightings = self.housekeep_sightings(now).await?;
+        let intervals_pruned = self.prune_receiver_intervals(now).await?;
         let _ = sqlx::query(
             "DELETE FROM mcp_audit_log WHERE id < COALESCE(( \
                 SELECT id FROM mcp_audit_log ORDER BY id DESC OFFSET 10000 LIMIT 1 \
@@ -4825,6 +5654,7 @@ impl PartitionMaintainer {
             created,
             detached,
             sightings,
+            intervals_pruned,
         })
     }
 
@@ -4953,6 +5783,219 @@ mod tests {
     }
 
     #[test]
+    fn coverage_merges_intervals_fallback_and_unknown_with_band_attribution() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 0, 0, 0).unwrap();
+        let t = |s: i64| t0 + chrono::Duration::seconds(s);
+        let row = |rx: &str, state: &str, band: Option<&str>, a: i64, b: Option<i64>| {
+            ReceiverIntervalRow {
+                id: a,
+                receiver_id: rx.into(),
+                node_id: "node".into(),
+                site_tag: "phx".into(),
+                source: "physical".into(),
+                state: state.into(),
+                band: band.map(String::from),
+                center_freq_hz: None,
+                usable_bw_hz: Some(2_000_000),
+                allocation_id: None,
+                reason: "x".into(),
+                started_at: t(a),
+                ended_at: b.map(t),
+            }
+        };
+        let q = CoverageQuery {
+            from: t(0),
+            to: t(1_000),
+            now: t(900),
+            source: Some("physical".into()),
+            receiver_id: None,
+            band: Some("ham:2m".into()),
+        };
+        // rx-a: interval history starts at 300; PSD tiles explain 0..200 before it.
+        let intervals = vec![
+            row("rx-a", "active_settled", Some("2m"), 300, Some(500)),
+            row("rx-a", "active_settled", Some("airband"), 500, Some(600)),
+            row("rx-a", "unsettled", Some("airband"), 600, Some(650)),
+            row("rx-a", "offline", None, 650, Some(700)),
+            row("rx-a", "active_settled", Some("2m"), 700, None),
+        ];
+        let first_seen: HashMap<String, DateTime<Utc>> = [("rx-a".to_string(), t(300))].into();
+        let fallback = vec![
+            SpectrumFallbackRun {
+                receiver_id: "rx-a".into(),
+                source: "physical".into(),
+                site_tag: "phx".into(),
+                band: Some("2m".into()),
+                center_freq_hz: Some(146_520_000),
+                started_at: t(-10),
+                ended_at: t(200),
+            },
+            // Overlaps the first logged interval: clipped at first_seen.
+            SpectrumFallbackRun {
+                receiver_id: "rx-a".into(),
+                source: "physical".into(),
+                site_tag: "phx".into(),
+                band: Some("2m".into()),
+                center_freq_hz: None,
+                started_at: t(250),
+                ended_at: t(400),
+            },
+            SpectrumFallbackRun {
+                receiver_id: "rx-legacy".into(),
+                source: "physical".into(),
+                site_tag: "phx".into(),
+                band: None,
+                center_freq_hz: Some(119_200_000),
+                started_at: t(100),
+                ended_at: t(400),
+            },
+        ];
+        let extra = vec![
+            (
+                "rx-idle".to_string(),
+                "phx".to_string(),
+                "physical".to_string(),
+            ),
+            (
+                "rx-sim".to_string(),
+                "phx".to_string(),
+                "virtual".to_string(),
+            ),
+        ];
+        let report = build_coverage(&q, intervals, &first_seen, fallback, &extra);
+        assert_eq!(report.effective_to, t(900));
+        assert_eq!(report.origin, "mixed");
+        assert_eq!(report.band.as_deref(), Some("2m"));
+        let ids: Vec<&str> = report
+            .receivers
+            .iter()
+            .map(|r| r.receiver_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["rx-a", "rx-idle", "rx-legacy"],
+            "virtual extras are filtered out"
+        );
+
+        let a = &report.receivers[0];
+        assert_eq!(a.origin, "mixed");
+        assert_eq!(a.first_interval_at, Some(t(300)));
+        let s = &a.summary;
+        assert_eq!(s.total_secs, 900.0);
+        // 0..200 + 250..300 fallback, 300..500 2m, 500..600 airband, 700..900 2m (open).
+        assert_eq!(s.settled_secs, 200.0 + 50.0 + 200.0 + 100.0 + 200.0);
+        assert_eq!(s.unsettled_secs, 50.0);
+        assert_eq!(s.offline_secs, 50.0);
+        assert_eq!(s.unknown_secs, 50.0, "200..250 has no record");
+        assert_eq!(s.band_secs["2m"], 650.0);
+        assert_eq!(s.band_secs["airband"], 100.0);
+        assert_eq!(s.settled_pct, 83.33);
+        let g = a.gap_for_band.as_ref().unwrap();
+        assert_eq!(g.on_band_secs, 650.0);
+        assert_eq!(g.tuned_elsewhere_secs, 100.0);
+        assert_eq!(g.unsettled_secs, 50.0);
+        assert_eq!(g.offline_secs, 50.0);
+        assert_eq!(g.unknown_secs, 50.0);
+        let open = a.intervals.last().unwrap();
+        assert!(open.open);
+        assert_eq!(open.ended_at, t(900), "open interval runs to now");
+        assert_eq!(open.attribution, Some("on_band"));
+        assert!(
+            a.intervals
+                .iter()
+                .any(|i| i.attribution == Some("tuned_elsewhere")
+                    && i.band.as_deref() == Some("airband")),
+            "other bands stay in the list for gap attribution"
+        );
+        let fb: Vec<_> = a
+            .intervals
+            .iter()
+            .filter(|i| i.origin == "spectrum_fallback")
+            .collect();
+        assert_eq!(fb.len(), 2);
+        assert_eq!((fb[0].started_at, fb[0].ended_at), (t(0), t(200)));
+        assert_eq!((fb[1].started_at, fb[1].ended_at), (t(250), t(300)));
+        assert_eq!(a.unknown_spans.len(), 1);
+
+        let idle = &report.receivers[1];
+        assert_eq!(idle.origin, "none");
+        assert_eq!(idle.summary.unknown_secs, 900.0);
+        assert_eq!(idle.summary.unknown_pct, 100.0);
+
+        let legacy = &report.receivers[2];
+        assert_eq!(legacy.origin, "spectrum_fallback");
+        assert_eq!(
+            legacy.intervals[0].band.as_deref(),
+            Some("airband"),
+            "band from centre"
+        );
+        assert_eq!(legacy.intervals[0].attribution, Some("tuned_elsewhere"));
+        assert_eq!(legacy.summary.settled_secs, 300.0);
+    }
+
+    #[test]
+    fn coverage_without_band_has_no_attribution_and_counts_overlap_once() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 0, 0, 0).unwrap();
+        let t = |s: i64| t0 + chrono::Duration::seconds(s);
+        let row = |id: i64, a: i64, b: i64| ReceiverIntervalRow {
+            id,
+            receiver_id: "rx".into(),
+            node_id: "node".into(),
+            site_tag: "phx".into(),
+            source: "physical".into(),
+            state: "active_settled".into(),
+            band: Some("airband".into()),
+            center_freq_hz: None,
+            usable_bw_hz: None,
+            allocation_id: None,
+            reason: String::new(),
+            started_at: t(a),
+            ended_at: Some(t(b)),
+        };
+        let q = CoverageQuery {
+            from: t(0),
+            to: t(100),
+            now: t(1_000),
+            source: None,
+            receiver_id: None,
+            band: None,
+        };
+        let report = build_coverage(
+            &q,
+            vec![row(1, -50, 60), row(2, 40, 80)],
+            &[("rx".to_string(), t(-50))].into(),
+            Vec::new(),
+            &[],
+        );
+        assert_eq!(report.origin, "intervals");
+        assert_eq!(report.source, "all");
+        let rx = &report.receivers[0];
+        assert!(rx.gap_for_band.is_none());
+        assert!(rx.intervals.iter().all(|i| i.attribution.is_none()));
+        assert_eq!(rx.summary.settled_secs, 80.0);
+        assert_eq!(rx.summary.unknown_secs, 20.0);
+        assert_eq!(rx.intervals[0].started_at, t(0), "clamped to from");
+        assert!(!report.intervals_truncated);
+
+        let future = CoverageQuery {
+            from: t(2_000),
+            to: t(3_000),
+            ..q
+        };
+        let report = build_coverage(
+            &future,
+            vec![row(1, -50, 60)],
+            &[("rx".to_string(), t(-50))].into(),
+            Vec::new(),
+            &[],
+        );
+        assert_eq!(report.effective_to, t(2_000), "never before from");
+        let rx = &report.receivers[0];
+        assert_eq!(rx.summary.total_secs, 0.0);
+        assert!(rx.unknown_spans.is_empty());
+    }
+
+    #[test]
     fn directory_input_validation() {
         let mut input = DirectoryProfileInput {
             name: "airband:kphx".into(),
@@ -4964,9 +6007,22 @@ mod tests {
                 mode: "am".into(),
                 label: "PHX TWR".into(),
                 source_uri: None,
+                lat: None,
+                lon: None,
             }],
         };
         assert!(input.validate().is_ok());
+        input.channels[0].lat = Some(33.4343);
+        assert!(input.validate().is_err(), "lat without lon");
+        input.channels[0].lon = Some(-112.0116);
+        assert!(input.validate().is_ok());
+        input.channels[0].lon = Some(-212.0);
+        assert!(input.validate().is_err(), "lon out of range");
+        input.channels[0].lat = Some(f64::NAN);
+        input.channels[0].lon = Some(-112.0);
+        assert!(input.validate().is_err(), "NaN lat");
+        input.channels[0].lat = None;
+        input.channels[0].lon = None;
         input.name = "Airband KPHX; DROP".into();
         assert!(input.validate().is_err());
         input.name = "airband:kphx".into();

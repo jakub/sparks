@@ -191,6 +191,7 @@ async fn full_pipeline_against_postgres() {
             mcp_token: Some(MCP_TOKEN.into()),
             node_token: None,
             web_dir: blob_dir.join("no-web"),
+            map_dir: std::env::temp_dir().join("sparks-no-maps"),
         },
     );
     let router = sparks_core::http_api::router(state.clone());
@@ -998,6 +999,7 @@ async fn full_pipeline_against_postgres() {
             mcp_token: None,
             node_token: None,
             web_dir: blob_dir.clone(),
+            map_dir: std::env::temp_dir().join("sparks-no-maps"),
         },
     );
     assert_eq!(restarted.restore_watches().await.unwrap(), 1);
@@ -1614,6 +1616,7 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
             mcp_token: None,
             node_token: None,
             web_dir: blob_dir.clone(),
+            map_dir: std::env::temp_dir().join("sparks-no-maps"),
         },
     );
     let first = sparks_core::bootstrap::apply_bootstrap_profile(&state, "phoenix")
@@ -1874,6 +1877,7 @@ fn test_state(storage: &Storage, webhooks: WebhookDispatcher, asr: AsrClient) ->
             mcp_token: None,
             node_token: None,
             web_dir: std::env::temp_dir().join("sparks-no-web"),
+            map_dir: std::env::temp_dir().join("sparks-no-maps"),
         },
     )
 }
@@ -2199,6 +2203,8 @@ async fn source_provenance_triggers_and_http_filters_against_postgres() {
                     mode: "raw_iq".into(),
                     label: "ISM".into(),
                     source_uri: None,
+                    lat: None,
+                    lon: None,
                 }],
             },
             "it",
@@ -3100,6 +3106,8 @@ async fn retention_holds_storage_reads_and_watch_races_against_postgres() {
                     mode: "nfm".into(),
                     label: "W7ARA".into(),
                     source_uri: None,
+                    lat: None,
+                    lon: None,
                 }],
             },
             "it",
@@ -5484,6 +5492,8 @@ async fn residual_phase1_2_polish_holds_tracks_judgments_and_backfill() {
                         mode: "wfm_mpx".into(),
                         label: "KUPD".into(),
                         source_uri: None,
+                        lat: None,
+                        lon: None,
                     },
                     sparks_core::storage::DirectoryChannelInput {
                         freq_hz: 99_900_000,
@@ -5491,6 +5501,8 @@ async fn residual_phase1_2_polish_holds_tracks_judgments_and_backfill() {
                         mode: "wfm_mpx".into(),
                         label: "Virtual Only".into(),
                         source_uri: None,
+                        lat: None,
+                        lon: None,
                     },
                 ],
             },
@@ -5542,6 +5554,838 @@ async fn residual_phase1_2_polish_holds_tracks_judgments_and_backfill() {
     assert!(kupd.verified_at.is_some());
     assert_eq!(kupd.last_heard_snr_db, Some(24.5));
     assert!(virt_ch.verified_at.is_none());
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+async fn wait_intervals(
+    storage: &Storage,
+    receiver_id: &str,
+    n: usize,
+) -> Vec<sparks_core::storage::ReceiverIntervalRow> {
+    for _ in 0..100 {
+        let rows = storage.receiver_intervals(receiver_id, 100).await.unwrap();
+        if rows.len() >= n {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("receiver {receiver_id} never reached {n} interval rows");
+}
+
+fn iv_status(center: u64, settled: bool, failed: bool, generation: u64) -> pb::NodeEvent {
+    pb::NodeEvent {
+        payload: Some(pb::node_event::Payload::Status(pb::ReceiverStatus {
+            receiver_id: "iv-1".into(),
+            receiver_generation: generation,
+            center_freq_hz: center,
+            sample_rate_hz: 2_400_000,
+            settled,
+            hardware_failed: failed,
+            ..Default::default()
+        })),
+    }
+}
+
+#[tokio::test]
+async fn phase3_receiver_intervals_coverage_maps_and_directory_geo_against_postgres() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir =
+        std::env::temp_dir().join(format!("sparks-phase3-{}", sparks_proto::new_uuid_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let retention = RetentionPolicy {
+        spectrum_days: 7,
+        observation_days: 30,
+        adsb_days: 7,
+    };
+    let maintainer = PartitionMaintainer::new(&storage, retention);
+    let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    maintainer.ensure_partitions(now).await.unwrap();
+
+    // --- directory_channels geo constraint -------------------------------------------------
+    sqlx::query(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES \
+         ('airband:kphx', 'PHX', '', 'legacy'), ('ham:phx_2m', 'PHX', '', 'legacy'), \
+         ('noaa:phx', 'PHX', '', 'legacy'), ('geo:test', NULL, '', 'legacy')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (lat, lon) in [
+        (Some(33.0), None),
+        (None, Some(-112.0)),
+        (Some(95.0), Some(0.0)),
+        (Some(0.0), Some(-181.0)),
+    ] {
+        let res = sqlx::query(
+            "INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, updated_by, lat, lon) \
+             VALUES ('geo:test', 100000000, 25000, 'nfm', 't', $1, $2)",
+        )
+        .bind(lat)
+        .bind(lon)
+        .execute(&pool)
+        .await;
+        assert!(res.is_err(), "CHECK must reject ({lat:?}, {lon:?})");
+    }
+
+    // --- 0007 seed: idempotent, NULL-only, fixed sites only ---------------------------------
+    sqlx::query(
+        "INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by, lat, lon) VALUES \
+         ('airband:kphx', 118700000, 25000, 'am', 'KPHX Tower South', 'legacy', NULL, NULL), \
+         ('airband:kphx', 121500000, 25000, 'am', 'Guard', 'legacy', NULL, NULL), \
+         ('ham:phx_2m', 146520000, 25000, 'nfm', '2m Calling', 'legacy', NULL, NULL), \
+         ('ham:phx_2m', 146940000, 25000, 'nfm', 'W7ARA', 'legacy', NULL, NULL), \
+         ('noaa:phx', 162550000, 25000, 'nfm', 'KEC94', 'legacy', 1.5, 2.5)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!(
+            "../migrations/0007_receiver_intervals_and_dir_geo.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let coords: Vec<(i64, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT freq_hz, lat, lon FROM directory_channels WHERE profile_name <> 'geo:test' ORDER BY freq_hz",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        coords,
+        vec![
+            (118_700_000, Some(33.4343), Some(-112.0116)),
+            (121_500_000, None, None),
+            (146_520_000, None, None),
+            (146_940_000, Some(33.3336), Some(-112.0628)),
+            (162_550_000, Some(1.5), Some(2.5)),
+        ]
+    );
+    let kphx = storage
+        .directory_get("airband:kphx")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kphx.channels[0].maidenhead.as_deref(), Some("DM33xk"));
+    assert!(kphx.channels[1].maidenhead.is_none());
+
+    // --- MCP directory parity -----------------------------------------------------------------
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let up = tool(
+        &state,
+        "manage_directory",
+        json!({"action": "upsert", "profile": {"name": "airband:kphx", "site_tag": "PHX", "channels": [
+            {"freq_hz": 118700000, "mode": "am", "label": "KPHX Tower South"},
+            {"freq_hz": 121500000, "mode": "am", "label": "Guard", "lat": 33.5, "lon": -112.1}
+        ]}}),
+    )
+    .await;
+    let chans = up["profile"]["channels"].as_array().unwrap();
+    assert_eq!(
+        chans[0]["lat"], 33.4343,
+        "omitted coordinates keep stored ones"
+    );
+    assert_eq!(chans[1]["lat"], 33.5);
+    assert_eq!(chans[1]["maidenhead"], "DM33wm");
+    let bad = tool_err(
+        &state,
+        "manage_directory",
+        json!({"action": "upsert", "profile": {"name": "geo:test", "channels": [
+            {"freq_hz": 100000000, "mode": "nfm", "lat": 33.5}
+        ]}}),
+    )
+    .await;
+    assert_eq!(bad["error_code"], "invalid_argument");
+    let found = tool(&state, "search_directory", json!({"freq_hz": 146940000})).await;
+    let w7ara = &found["profiles"][0]["channels"][0];
+    assert_eq!(w7ara["lat"], 33.3336);
+    assert_eq!(w7ara["lon"], -112.0628);
+    assert_eq!(w7ara["maidenhead"], "DM33xi");
+
+    // --- fresh Phoenix bootstrap carries the same coordinates ---------------------------------
+    sqlx::query("DELETE FROM directory_profiles")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let boot_state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    sparks_core::bootstrap::apply_bootstrap_profile(&boot_state, "phoenix")
+        .await
+        .unwrap();
+    let seeded: Vec<(i64, Option<f64>, Option<f64>)> =
+        sqlx::query_as("SELECT freq_hz, lat, lon FROM directory_channels ORDER BY freq_hz")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for (freq, lat, lon) in &seeded {
+        let expect = match freq {
+            118_700_000 | 119_200_000 | 120_900_000 => (Some(33.4343), Some(-112.0116)),
+            97_900_000 | 98_700_000 | 146_940_000 | 162_550_000 => (Some(33.3336), Some(-112.0628)),
+            _ => (None, None),
+        };
+        assert_eq!((*lat, *lon), expect, "{freq}");
+    }
+    assert_eq!(seeded.len(), 10);
+
+    // --- receiver interval lifecycle over the real gRPC control stream ------------------------
+    let mut client = grpc_client(&state).await;
+    let (event_tx, event_rx) = mpsc::channel::<pb::NodeEvent>(64);
+    event_tx
+        .send(pb::NodeEvent {
+            payload: Some(pb::node_event::Payload::Snapshot(pb::ReceiverSnapshot {
+                node_id: "node-iv".into(),
+                site_tag: "phx".into(),
+                timestamp_unix_ms: now.timestamp_millis(),
+                receivers: vec![pb::ReceiverCapabilities {
+                    receiver_id: "iv-1".into(),
+                    node_id: "node-iv".into(),
+                    site_tag: "phx".into(),
+                    lat: 33.4484,
+                    lon: -112.074,
+                    freq_min_hz: 24_000_000,
+                    freq_max_hz: 1_766_000_000,
+                    usable_bw_hz: 2_000_000,
+                    supported_bands: vec!["airband".into(), "2m".into(), "adsb".into()],
+                    ..Default::default()
+                }],
+                statuses: vec![pb::ReceiverStatus {
+                    receiver_id: "iv-1".into(),
+                    receiver_generation: 1,
+                    center_freq_hz: 119_200_000,
+                    sample_rate_hz: 2_400_000,
+                    settled: true,
+                    ..Default::default()
+                }],
+                spool_evictions: 0,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut commands = client
+        .control_stream(ReceiverStream::new(event_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    tokio::spawn(async move { while let Some(Ok(_)) = commands.next().await {} });
+    let rows = wait_intervals(&storage, "iv-1", 1).await;
+    assert_eq!(rows[0].state, "active_settled");
+    assert_eq!(rows[0].band.as_deref(), Some("airband"));
+    assert_eq!(rows[0].reason, "registered");
+    assert_eq!(rows[0].source, "physical");
+    assert_eq!(rows[0].usable_bw_hz, Some(2_000_000));
+    assert!(rows[0].ended_at.is_none());
+
+    for generation in 2..5 {
+        event_tx
+            .send(iv_status(119_200_000, true, false, generation))
+            .await
+            .unwrap();
+    }
+    event_tx
+        .send(iv_status(119_200_000, false, false, 5))
+        .await
+        .unwrap();
+    let rows = wait_intervals(&storage, "iv-1", 2).await;
+    assert_eq!(rows.len(), 2, "identical heartbeats coalesce: {rows:?}");
+    assert_eq!(
+        (rows[0].state.as_str(), rows[0].reason.as_str()),
+        ("unsettled", "unsettled")
+    );
+    event_tx
+        .send(iv_status(146_520_000, true, false, 6))
+        .await
+        .unwrap();
+    let rows = wait_intervals(&storage, "iv-1", 3).await;
+    assert_eq!(
+        (rows[0].band.as_deref(), rows[0].reason.as_str()),
+        (Some("2m"), "retuned")
+    );
+    assert_eq!(rows[0].center_freq_hz, Some(146_520_000));
+    event_tx
+        .send(iv_status(146_520_000, true, true, 7))
+        .await
+        .unwrap();
+    let rows = wait_intervals(&storage, "iv-1", 4).await;
+    assert_eq!(
+        (rows[0].state.as_str(), rows[0].reason.as_str()),
+        ("usb_down", "hardware_failed")
+    );
+    drop(event_tx);
+    let rows = wait_intervals(&storage, "iv-1", 5).await;
+    assert_eq!(
+        (rows[0].state.as_str(), rows[0].reason.as_str()),
+        ("offline", "disconnected")
+    );
+    assert_eq!(rows.iter().filter(|r| r.ended_at.is_none()).count(), 1);
+    for pair in rows.windows(2) {
+        assert_eq!(
+            pair[1].ended_at,
+            Some(pair[0].started_at),
+            "rows chain without gaps"
+        );
+    }
+
+    // A reconciler pass vouches for the (offline) open row, so the restart below keeps it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pass = state.reconcile_receiver_intervals().await.unwrap();
+    assert_eq!((pass.written, pass.failed, pass.touched), (0, 0, 1));
+    let (vouched_at,): (chrono::DateTime<Utc>,) = sqlx::query_as(
+        "SELECT last_seen_at FROM receiver_intervals WHERE receiver_id = 'iv-1' AND ended_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // --- Core restart closes open rows at last_seen_at, never at boot time --------------------
+    sqlx::query(
+        "INSERT INTO receiver_intervals (receiver_id, node_id, source, state, started_at, last_seen_at) \
+         VALUES ('orphan', 'n', 'virtual', 'active_settled', $1, $2)",
+    )
+    .bind(now - chrono::Duration::minutes(5))
+    .bind(now - chrono::Duration::minutes(4))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let closed = storage
+        .close_open_receiver_intervals(Utc::now(), "core_restart")
+        .await
+        .unwrap();
+    assert_eq!(closed, 2);
+    let orphan = storage.receiver_intervals("orphan", 5).await.unwrap();
+    assert_eq!(orphan[0].reason, "core_restart");
+    assert_eq!(
+        orphan[0].ended_at,
+        Some(now - chrono::Duration::minutes(4)),
+        "the unvouched minutes before the restart are not settled coverage"
+    );
+    let iv = storage.receiver_intervals("iv-1", 5).await.unwrap();
+    assert_eq!(iv[0].reason, "disconnected; core_restart");
+    assert_eq!(iv[0].ended_at, Some(vouched_at));
+
+    // --- retention prunes closed rows past spectrum retention only -----------------------------
+    sqlx::query(
+        "INSERT INTO receiver_intervals (receiver_id, node_id, state, started_at, ended_at) VALUES \
+         ('ancient', 'n', 'offline', $1, $2), ('ancient', 'n', 'offline', $2, NULL)",
+    )
+    .bind(now - chrono::Duration::days(12))
+    .bind(now - chrono::Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let report = maintainer.run_once(now).await.unwrap();
+    assert_eq!(report.intervals_pruned, 1);
+    let ancient = storage.receiver_intervals("ancient", 5).await.unwrap();
+    assert_eq!(ancient.len(), 1);
+    assert!(ancient[0].ended_at.is_none(), "open rows survive retention");
+    sqlx::query("DELETE FROM receiver_intervals WHERE receiver_id IN ('ancient', 'orphan')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // --- coverage: spectrum fallback before the first interval row ----------------------------
+    let legacy_base = now - chrono::Duration::minutes(40);
+    let mut tile_times: Vec<chrono::DateTime<Utc>> = (0..24)
+        .map(|i| legacy_base + chrono::Duration::seconds(5 * i))
+        .collect();
+    tile_times.extend((0..12).map(|i| legacy_base + chrono::Duration::seconds(175 + 5 * i)));
+    for ts in &tile_times {
+        storage
+            .insert_spectrum_tile(&psd_tile(*ts, "legacy-rx", "physical", &[]))
+            .await
+            .unwrap();
+    }
+    let iv_first = iv.last().unwrap().started_at;
+    for i in 0..12 {
+        let mut tile = psd_tile(
+            iv_first - chrono::Duration::minutes(10) + chrono::Duration::seconds(5 * i),
+            "iv-1",
+            "physical",
+            &[],
+        );
+        tile.band = "airband".into();
+        storage.insert_spectrum_tile(&tile).await.unwrap();
+    }
+    storage
+        .insert_spectrum_tile(&psd_tile(
+            now - chrono::Duration::minutes(30),
+            "sim-rx",
+            "virtual",
+            &[],
+        ))
+        .await
+        .unwrap();
+
+    let router = sparks_core::http_api::router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::new();
+    let get = |path: String| {
+        let http = http.clone();
+        async move {
+            let resp = http
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "{path}");
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+    let from =
+        (now - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let cov = get(format!(
+        "/api/v1/coverage?source=physical&band=airband&from={from}"
+    ))
+    .await;
+    assert_eq!(cov["source"], "physical");
+    assert_eq!(cov["band"], "airband");
+    assert_eq!(cov["origin"], "mixed");
+    assert_eq!(cov["intervals_truncated"], false);
+    let by_id = |id: &str| {
+        cov["receivers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["receiver_id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} missing from {cov}"))
+    };
+    assert!(
+        cov["receivers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["receiver_id"] != "sim-rx")
+    );
+    let legacy = by_id("legacy-rx");
+    assert_eq!(legacy["origin"], "spectrum_fallback");
+    let spans = legacy["intervals"].as_array().unwrap();
+    assert_eq!(
+        spans.len(),
+        2,
+        "a 55 s hole splits the derived runs: {spans:?}"
+    );
+    assert_eq!(spans[0]["duration_secs"], 120.0);
+    assert_eq!(spans[1]["duration_secs"], 60.0);
+    assert_eq!(
+        spans[0]["attribution"], "tuned_elsewhere",
+        "2m tiles vs airband filter"
+    );
+    assert_eq!(legacy["summary"]["settled_secs"], 180.0);
+    assert_eq!(legacy["gap_for_band"]["tuned_elsewhere_secs"], 180.0);
+    let ivc = by_id("iv-1");
+    assert_eq!(ivc["origin"], "mixed");
+    let kinds: Vec<&str> = ivc["intervals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["attribution"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "on_band",
+            "on_band",
+            "unsettled",
+            "tuned_elsewhere",
+            "usb_down",
+            "offline"
+        ]
+    );
+    assert_eq!(ivc["intervals"][0]["origin"], "spectrum_fallback");
+    assert!(ivc["summary"]["band_secs"]["airband"].as_f64().unwrap() >= 60.0);
+
+    let mcp = tool(
+        &state,
+        "receiver_coverage",
+        json!({"receiver_id": "iv-1", "band": "airband", "since_minutes": 60}),
+    )
+    .await;
+    assert_eq!(mcp["intervals_truncated"], false);
+    let rx = &mcp["receivers"][0];
+    assert_eq!(rx["receiver_id"], "iv-1");
+    assert_eq!(rx["origin"], "mixed");
+    let gap_kinds: Vec<&str> = rx["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["kind"].as_str().unwrap())
+        .collect();
+    for kind in [
+        "tuned_elsewhere",
+        "usb_down",
+        "offline",
+        "unknown",
+        "unsettled",
+    ] {
+        assert!(
+            gap_kinds.contains(&kind),
+            "{kind} missing from {gap_kinds:?}"
+        );
+    }
+    assert!(rx["current"].is_null(), "closed by the restart sweep");
+    let missing = tool_err(&state, "receiver_coverage", json!({"receiver_id": "nope"})).await;
+    assert_eq!(missing["error_code"], "not_found");
+
+    // --- upgraded ADS-B tracks: filters, striding and the measured envelope -------------------
+    let qth = (33.4484, -112.074);
+    for i in 0..60i64 {
+        let mut p = sparks_core::storage::AdsbTrackPoint {
+            ts: now - chrono::Duration::minutes(10) + chrono::Duration::seconds(i * 2),
+            icao_hex: "a1b2c3".into(),
+            callsign: Some("N623PD".into()),
+            receiver_id: "iv-1".into(),
+            site_tag: "phx".into(),
+            lat: qth.0 + 0.01 * i as f64,
+            lon: qth.1,
+            alt_baro_ft: Some(4_500),
+            track_deg: Some(0.0),
+            gs_kt: Some(120.0),
+            squawk: None,
+            on_ground: false,
+            source: "physical".into(),
+        };
+        storage.insert_adsb_point(&p).await.unwrap();
+        if i < 5 {
+            p.icao_hex = "c0ffee".into();
+            p.lat = 35.5;
+            p.lon = -111.0 + 0.001 * i as f64;
+            storage.insert_adsb_point(&p).await.unwrap();
+            p.icao_hex = "abc123".into();
+            p.receiver_id = "other-rx".into();
+            p.lat = qth.0;
+            p.lon = qth.1 + 0.01 * i as f64;
+            storage.insert_adsb_point(&p).await.unwrap();
+        }
+    }
+    let tracks = get(format!(
+        "/api/v1/adsb/tracks?receiver_id=iv-1&max_points_per_aircraft=10&bbox=-113,33,-111.5,34.5&from={from}"
+    ))
+    .await;
+    assert_eq!(tracks["gap_break_secs"], 120);
+    assert_eq!(
+        tracks["raw_points"], 60,
+        "bbox drops c0ffee, receiver filter drops other-rx"
+    );
+    assert_eq!(tracks["returned_points"], 10);
+    assert_eq!(tracks["sql_truncated"], false);
+    assert_eq!(tracks["points_downsampled"], true);
+    assert_eq!(
+        tracks["points_truncated"], true,
+        "striding 60 points down to 10 is reported as truncation"
+    );
+    let a = &tracks["aircraft"][0];
+    assert_eq!(a["icao_hex"], "a1b2c3");
+    assert_eq!(a["points"].as_array().unwrap().len(), 10);
+    assert!(a.get("callsign").is_none());
+    assert_eq!(a["untrusted_rf_content"][0]["text"], "N623PD");
+    let last_lat = a["points"][9]["lat"].as_f64().unwrap();
+    assert!(
+        (last_lat - (qth.0 + 0.59)).abs() < 1e-9,
+        "last point kept: {last_lat}"
+    );
+    let env = &tracks["coverage_envelopes"][0];
+    assert_eq!(env["receiver_id"], "iv-1");
+    assert_eq!(env["sectors"].as_array().unwrap().len(), 36);
+    assert_eq!(env["point_count"], 60);
+    let reach = env["max_range_km"].as_f64().unwrap();
+    assert!(
+        (reach - 65.6).abs() < 0.5,
+        "0.59 deg north ~ 65.6 km: {reach}"
+    );
+    assert!(env["sectors"][0]["max_km"].as_f64().unwrap() > 65.0);
+    let all = get(format!("/api/v1/adsb/tracks?from={from}")).await;
+    assert_eq!(all["raw_points"], 70);
+    assert_eq!(all["points_downsampled"], false);
+    assert_eq!(all["points_truncated"], false);
+    assert_eq!(all["aircraft"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        all["coverage_envelopes"].as_array().unwrap().len(),
+        1,
+        "other-rx has no known QTH"
+    );
+    let bad = reqwest::get(format!("http://{addr}/api/v1/adsb/tracks?bbox=1,2,3"))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // --- map overlays and directory API carry geo -----------------------------------------------
+    let overlays = get("/api/v1/map/overlays".into()).await;
+    let pins = overlays["directory_pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 7);
+    assert!(
+        pins.iter()
+            .all(|p| p["maidenhead"].as_str().is_some_and(|m| m.len() == 6))
+    );
+    let rx = &overlays["receivers"][0];
+    assert_eq!(rx["receiver_id"], "iv-1");
+    assert_eq!(rx["maidenhead"], "DM33xk");
+    assert_eq!(rx["connected"], false);
+    assert_eq!(overlays["aviation_overlays"]["type"], "FeatureCollection");
+    let dir = get("/api/v1/directory".into()).await;
+    let kphx = dir["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "airband:kphx")
+        .unwrap();
+    assert_eq!(kphx["channels"][0]["maidenhead"], "DM33xk");
+    let cfg = get("/api/v1/map/config".into()).await;
+    assert_eq!(cfg["style_mode"], "fallback");
+    assert_eq!(cfg["site_center"]["origin"], "receivers");
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
+
+fn rc_snapshot(
+    node_id: &str,
+    receiver_id: &str,
+    center: u64,
+    settled: bool,
+) -> pb::ReceiverSnapshot {
+    pb::ReceiverSnapshot {
+        node_id: node_id.into(),
+        site_tag: "phx".into(),
+        timestamp_unix_ms: Utc::now().timestamp_millis(),
+        receivers: vec![pb::ReceiverCapabilities {
+            receiver_id: receiver_id.into(),
+            node_id: node_id.into(),
+            site_tag: "phx".into(),
+            freq_min_hz: 24_000_000,
+            freq_max_hz: 1_766_000_000,
+            usable_bw_hz: 2_000_000,
+            supported_bands: vec!["airband".into(), "2m".into()],
+            ..Default::default()
+        }],
+        statuses: vec![pb::ReceiverStatus {
+            receiver_id: receiver_id.into(),
+            receiver_generation: 1,
+            center_freq_hz: center,
+            sample_rate_hz: 2_400_000,
+            settled,
+            ..Default::default()
+        }],
+        spool_evictions: 0,
+    }
+}
+
+async fn open_rows(pool: &PgPool, receiver_id: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT state, reason FROM receiver_intervals WHERE receiver_id = $1 ORDER BY started_at, id",
+    )
+    .bind(receiver_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn receiver_interval_reconciler_race_and_failed_writes_against_postgres() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir =
+        std::env::temp_dir().join(format!("sparks-reconcile-{}", sparks_proto::new_uuid_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let (tx, mut cmds) = mpsc::channel(256);
+    tokio::spawn(async move { while cmds.recv().await.is_some() {} });
+
+    // --- reconnect race: a disconnect task queued behind the interval lock reads the live fleet
+    let (conn1, _) = state.fleet.connect_node(
+        &rc_snapshot("node-a", "race-rx", 119_200_000, true),
+        tx.clone(),
+    );
+    state.sync_receiver_intervals(Some("node-a")).await;
+    assert_eq!(
+        open_rows(&pool, "race-rx").await,
+        [("active_settled".into(), "registered".into())]
+    );
+    // Stall the interval writer inside Postgres so the next syncs queue on the in-process lock.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('race-rx', 7))")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    state.fleet.apply_status_for_conn(
+        "node-a",
+        Some(conn1),
+        pb::ReceiverStatus {
+            receiver_id: "race-rx".into(),
+            receiver_generation: 1,
+            center_freq_hz: 119_200_000,
+            sample_rate_hz: 2_400_000,
+            settled: false,
+            ..Default::default()
+        },
+    );
+    let stalled = {
+        let s = state.clone();
+        tokio::spawn(async move { s.sync_receiver_intervals(Some("node-a")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    state.fleet.disconnect_node("node-a", conn1);
+    let disconnect_task = {
+        let s = state.clone();
+        tokio::spawn(async move { s.sync_receiver_intervals(Some("node-a")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_conn2, _) = state.fleet.connect_node(
+        &rc_snapshot("node-a", "race-rx", 119_200_000, true),
+        tx.clone(),
+    );
+    let reconnect_task = {
+        let s = state.clone();
+        tokio::spawn(async move { s.sync_receiver_intervals(Some("node-a")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    blocker.rollback().await.unwrap();
+    stalled.await.unwrap();
+    disconnect_task.await.unwrap();
+    reconnect_task.await.unwrap();
+    let rows = open_rows(&pool, "race-rx").await;
+    assert!(
+        rows.iter().all(|(state, _)| state != "offline"),
+        "the superseded disconnect never writes its stale snapshot: {rows:?}"
+    );
+    assert_eq!(rows.last().unwrap().0, "active_settled");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM receiver_intervals WHERE receiver_id = 'race-rx' AND ended_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1);
+
+    // --- a failed disconnect write is retried at the time the disconnect was seen ------------
+    let (conn_b, _) = state.fleet.connect_node(
+        &rc_snapshot("node-b", "fail-rx", 146_520_000, true),
+        tx.clone(),
+    );
+    state.sync_receiver_intervals(Some("node-b")).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION sparks_test_fail() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected outage'; END $$; \
+         CREATE TRIGGER sparks_test_fail BEFORE INSERT OR UPDATE ON receiver_intervals \
+         FOR EACH ROW EXECUTE FUNCTION sparks_test_fail();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let disconnected_at = Utc::now();
+    state.fleet.disconnect_node("node-b", conn_b);
+    state.sync_receiver_intervals(Some("node-b")).await;
+    let during = state.reconcile_receiver_intervals().await;
+    assert!(during.is_err(), "the touch also fails during the outage");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    sqlx::raw_sql(
+        "DROP TRIGGER sparks_test_fail ON receiver_intervals; DROP FUNCTION sparks_test_fail();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let reconciled_from = Utc::now();
+    let pass = state.reconcile_receiver_intervals().await.unwrap();
+    assert_eq!(pass.written, 1);
+    assert_eq!(pass.failed, 0);
+    let rows = storage.receiver_intervals("fail-rx", 5).await.unwrap();
+    assert_eq!(
+        (rows[0].state.as_str(), rows[0].reason.as_str()),
+        ("offline", "disconnected")
+    );
+    assert!(
+        rows[0].started_at >= disconnected_at && rows[0].started_at < reconciled_from,
+        "offline starts when the disconnect was seen, not when Postgres came back: {:?}",
+        rows[0].started_at
+    );
+    assert_eq!(rows[1].ended_at, Some(rows[0].started_at));
+
+    // --- open rows the fleet does not know move to offline at their last confirmation --------
+    let ghost_seen = chrono::DateTime::from_timestamp(Utc::now().timestamp() - 600, 0).unwrap();
+    sqlx::query(
+        "INSERT INTO receiver_intervals (receiver_id, node_id, site_tag, source, state, band, reason, started_at, last_seen_at) \
+         VALUES ('ghost', 'node-z', 'phx', 'physical', 'active_settled', 'airband', 'registered', $1, $2)",
+    )
+    .bind(ghost_seen - chrono::Duration::minutes(30))
+    .bind(ghost_seen)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let pass = state.reconcile_receiver_intervals().await.unwrap();
+    assert_eq!(pass.orphans_closed, 1);
+    assert_eq!(pass.written, 0, "known receivers already match Postgres");
+    let ghost = storage.receiver_intervals("ghost", 5).await.unwrap();
+    assert_eq!(ghost[0].state, "offline");
+    assert_eq!(ghost[0].started_at, ghost_seen);
+    assert_eq!(ghost[1].ended_at, Some(ghost_seen));
+    assert_eq!(
+        state
+            .reconcile_receiver_intervals()
+            .await
+            .unwrap()
+            .orphans_closed,
+        0,
+        "an offline orphan is left alone"
+    );
+
+    // --- touch keeps confirmed rows fresh; the restart close honours it ----------------------
+    let before: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT last_seen_at FROM receiver_intervals WHERE receiver_id = 'race-rx' AND ended_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let pass = state.reconcile_receiver_intervals().await.unwrap();
+    assert_eq!(pass.touched, 2, "race-rx (settled) and fail-rx (offline)");
+    let after: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT last_seen_at FROM receiver_intervals WHERE receiver_id = 'race-rx' AND ended_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(after > before);
+    let restart_at = after + chrono::Duration::hours(1);
+    storage
+        .close_open_receiver_intervals(restart_at, "core_restart")
+        .await
+        .unwrap();
+    let race = storage.receiver_intervals("race-rx", 1).await.unwrap();
+    assert_eq!(
+        race[0].ended_at,
+        Some(after),
+        "an hour of Core downtime is not active_settled coverage"
+    );
+    assert!(race[0].reason.ends_with("; core_restart"));
 
     pool.close().await;
     sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))

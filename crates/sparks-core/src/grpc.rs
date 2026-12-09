@@ -191,6 +191,7 @@ impl NodeControl for NodeControlService {
         tracing::info!(%node_id, receivers = snapshot.receivers.len(), "node connected");
         dispatch(outbound).await;
         self.persist_plans().await;
+        self.state.sync_receiver_intervals(Some(&node_id)).await;
         self.state.notify_fleet_changed("node_connected");
 
         let svc = self.clone();
@@ -237,6 +238,9 @@ impl NodeControl for NodeControlService {
                 if dispatched {
                     svc.persist_plans().await;
                 }
+                if matches!(reason, Some("snapshot" | "status")) {
+                    svc.state.sync_receiver_intervals(Some(&node_id)).await;
+                }
                 if let Some(r) = reason
                     && (dispatched || r != "status")
                 {
@@ -247,6 +251,7 @@ impl NodeControl for NodeControlService {
             tracing::info!(%node_id, "node disconnected");
             dispatch(outbound).await;
             svc.persist_plans().await;
+            svc.state.sync_receiver_intervals(Some(&node_id)).await;
             svc.state.notify_fleet_changed("node_disconnected");
         });
 

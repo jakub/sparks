@@ -13,9 +13,13 @@ use uuid::Uuid;
 use crate::asr::AsrClient;
 use crate::orbit::{OrbitDetector, TriggerEvent, TriggerKind, WebhookDispatcher, trigger_matches};
 use crate::scheduler::{
-    CaptureRecord, CoveragePlan, FleetState, Priority, Watch, WatchSpec, WatchStatus,
+    CaptureRecord, CoveragePlan, FleetState, Priority, ReceiverInfo, Watch, WatchSpec, WatchStatus,
+    band_for_freq,
 };
-use crate::storage::{CaptureRequestRecord, SourceClass, Storage, TriggerRecord, WatchRecord};
+use crate::storage::{
+    CaptureRequestRecord, CoverageQuery, CoverageReport, ReceiverIntervalKey, ReceiverTransition,
+    SourceClass, Storage, StorageError, TriggerRecord, WatchRecord,
+};
 use crate::views::UNTRUSTED_NOTICE;
 
 pub const TRIGGER_COOLDOWN: Duration = Duration::from_secs(600);
@@ -99,6 +103,7 @@ pub struct CoreConfig {
     pub mcp_token: Option<String>,
     pub node_token: Option<String>,
     pub web_dir: PathBuf,
+    pub map_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +135,9 @@ pub struct AppState {
     pub config: Arc<CoreConfig>,
     pub watch_lock: Arc<tokio::sync::Mutex<()>>,
     pub asr_queue: Arc<AsrQueue>,
+    /// Per-receiver interval state & lock; heartbeats that match never reach Postgres, and a slow
+    /// Postgres call on one receiver cannot stall control traffic for any other receiver.
+    interval_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<IntervalCacheEntry>>>>>,
     cooldowns: Arc<Mutex<HashMap<(Uuid, String), Instant>>>,
     sighting_notify: Arc<Mutex<HashMap<Uuid, Instant>>>,
     events: broadcast::Sender<StreamEvent>,
@@ -147,6 +155,33 @@ pub struct TriggerContext {
     pub dashboard_url: String,
 }
 
+pub const INTERVAL_RECONCILE_PERIOD: Duration = Duration::from_secs(30);
+const INTERVAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Default)]
+struct IntervalCacheEntry {
+    persisted: Option<ReceiverIntervalKey>,
+    /// Postgres may disagree with `persisted`; the next sync writes even when the key matches.
+    dirty: bool,
+    /// A transition whose write failed, kept with the time it was first seen so a retry after
+    /// a Postgres outage closes the old row when the change happened, not when Postgres returned.
+    pending: Option<(ReceiverIntervalKey, DateTime<Utc>)>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IntervalReconcileReport {
+    pub written: usize,
+    pub failed: usize,
+    pub orphans_closed: usize,
+    pub touched: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SyncOutcome {
+    written: usize,
+    failed: usize,
+}
+
 pub fn watch_to_record(watch: &Watch, plan: &CoveragePlan) -> WatchRecord {
     WatchRecord {
         id: watch.id,
@@ -159,6 +194,58 @@ pub fn watch_to_record(watch: &Watch, plan: &CoveragePlan) -> WatchRecord {
         coverage_plan: serde_json::to_value(plan).unwrap_or(Value::Null),
         created_at: watch.created_at,
         updated_at: Utc::now(),
+    }
+}
+
+/// The utilization state a receiver snapshot implies. Offline and faulted receivers carry no
+/// tuning, so a dongle that drops mid-scan does not split its outage per hop.
+pub fn receiver_interval_key(r: &ReceiverInfo) -> ReceiverIntervalKey {
+    let untuned = |state| ReceiverIntervalKey {
+        state,
+        band: None,
+        center_freq_hz: None,
+        allocation_id: None,
+    };
+    if !r.connected {
+        return untuned("offline");
+    }
+    if r.status.as_ref().is_some_and(|s| s.hardware_failed) {
+        return untuned("usb_down");
+    }
+    let Some(status) = r.status.as_ref() else {
+        return untuned("unsettled");
+    };
+    let center = (status.center_freq_hz > 0).then_some(status.center_freq_hz);
+    ReceiverIntervalKey {
+        state: if status.settled {
+            "active_settled"
+        } else {
+            "unsettled"
+        },
+        band: center.and_then(band_for_freq).map(|nb| nb.tag.to_string()),
+        center_freq_hz: center.and_then(|c| i64::try_from(c).ok()),
+        allocation_id: Uuid::parse_str(status.active_allocation_id.trim()).ok(),
+    }
+}
+
+pub fn interval_reason(
+    prev: Option<&ReceiverIntervalKey>,
+    next: &ReceiverIntervalKey,
+) -> &'static str {
+    match (prev, next.state) {
+        (_, "offline") => "disconnected",
+        (_, "usb_down") => "hardware_failed",
+        (None, _) => "registered",
+        (Some(p), _) if matches!(p.state, "offline" | "usb_down") => "recovered",
+        (Some(p), _)
+            if p.band != next.band
+                || p.center_freq_hz != next.center_freq_hz
+                || p.allocation_id != next.allocation_id =>
+        {
+            "retuned"
+        }
+        (Some(_), "active_settled") => "settled",
+        _ => "unsettled",
     }
 }
 
@@ -193,6 +280,7 @@ impl AppState {
             config: Arc::new(config),
             watch_lock: Arc::new(tokio::sync::Mutex::new(())),
             asr_queue: Arc::new(AsrQueue::new(ASR_QUEUE_DEPTH)),
+            interval_locks: Arc::new(Mutex::new(HashMap::new())),
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             sighting_notify: Arc::new(Mutex::new(HashMap::new())),
             events,
@@ -275,6 +363,232 @@ impl AppState {
             ok,
             ts: Utc::now(),
         });
+    }
+
+    fn interval_lock_for(&self, receiver_id: &str) -> Arc<tokio::sync::Mutex<IntervalCacheEntry>> {
+        let mut map = self
+            .interval_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(receiver_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(IntervalCacheEntry::default())))
+            .clone()
+    }
+
+    /// Persists any receiver state change for `node_id` (every node when `None`). Each receiver
+    /// has its own lock so a slow Postgres write on one receiver never blocks control traffic for
+    /// the rest of the fleet, and writes are time-bounded so a stalled DB falls back to the
+    /// reconciler.
+    pub async fn sync_receiver_intervals(&self, node_id: Option<&str>) {
+        let (_, receivers) = self.fleet.snapshot();
+        let rx_ids: Vec<String> = receivers
+            .into_iter()
+            .filter(|r| node_id.is_none_or(|n| r.node_id == n))
+            .map(|r| r.receiver_id)
+            .collect();
+        for rx_id in rx_ids {
+            let _ = self.sync_single_receiver(&rx_id, false).await;
+        }
+    }
+
+    async fn sync_single_receiver(&self, receiver_id: &str, force_dirty: bool) -> SyncOutcome {
+        let rx_lock = self.interval_lock_for(receiver_id);
+        let mut entry = rx_lock.lock().await;
+        if force_dirty {
+            entry.dirty = true;
+        }
+        // Read live fleet snapshot INSIDE the per-receiver lock so a disconnect task that lost the
+        // race to a reconnect can never write stale `offline` over the newer stream's state.
+        let (_, receivers) = self.fleet.snapshot();
+        let Some(r) = receivers.into_iter().find(|r| r.receiver_id == receiver_id) else {
+            return SyncOutcome::default();
+        };
+        let now = Utc::now();
+        let key = receiver_interval_key(&r);
+        if !entry.dirty && entry.pending.is_none() && entry.persisted.as_ref() == Some(&key) {
+            return SyncOutcome::default();
+        }
+        let (at, close_open_at) = match entry.pending.as_ref() {
+            Some((pending_key, pending_at)) if *pending_key == key => (*pending_at, None),
+            Some((_, pending_at)) => (now, Some(*pending_at)),
+            None => (now, None),
+        };
+        let transition = ReceiverTransition {
+            receiver_id: r.receiver_id.clone(),
+            node_id: r.node_id.clone(),
+            site_tag: r.site_tag.clone(),
+            source: crate::ingest::classify_source(&self.fleet, Some(&r.receiver_id)),
+            reason: interval_reason(entry.persisted.as_ref(), &key).to_string(),
+            usable_bw_hz: (key.state == "active_settled" || key.state == "unsettled")
+                .then(|| i32::try_from(r.usable_bw_hz).ok())
+                .flatten(),
+            key,
+        };
+        let mut out = SyncOutcome::default();
+        match tokio::time::timeout(
+            INTERVAL_WRITE_TIMEOUT,
+            self.storage
+                .record_receiver_transition_with_gap(&transition, at, close_open_at),
+        )
+        .await
+        {
+            Ok(Ok(wrote)) => {
+                *entry = IntervalCacheEntry {
+                    persisted: Some(transition.key),
+                    dirty: false,
+                    pending: None,
+                };
+                out.written += usize::from(wrote);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(receiver_id = %r.receiver_id, error = %err, "receiver interval write failed; reconciler will retry");
+                entry.dirty = true;
+                if entry.pending.is_none() {
+                    entry.pending = Some((transition.key, at));
+                }
+                out.failed += 1;
+            }
+            Err(_) => {
+                tracing::warn!(receiver_id = %r.receiver_id, "receiver interval write timed out; reconciler will retry");
+                entry.dirty = true;
+                if entry.pending.is_none() {
+                    entry.pending = Some((transition.key, at));
+                }
+                out.failed += 1;
+            }
+        }
+        out
+    }
+
+    /// One reconciler pass: compares every open Postgres row with the live fleet, rewrites the
+    /// receivers that disagree (retrying failed writes), moves rows of receivers the fleet no
+    /// longer knows to `offline`, then stamps `last_seen_at` on every row that is now confirmed.
+    pub async fn reconcile_receiver_intervals(
+        &self,
+    ) -> Result<IntervalReconcileReport, StorageError> {
+        let mut report = IntervalReconcileReport::default();
+
+        let open = self.storage.open_receiver_intervals().await?;
+        let open_by_rx: HashMap<&str, &crate::storage::OpenReceiverInterval> =
+            open.iter().map(|o| (o.receiver_id.as_str(), o)).collect();
+        let (_, receivers) = self.fleet.snapshot();
+        for r in &receivers {
+            let key = receiver_interval_key(r);
+            let disagrees = !open_by_rx
+                .get(r.receiver_id.as_str())
+                .is_some_and(|o| o.matches(&key));
+            let sync = self.sync_single_receiver(&r.receiver_id, disagrees).await;
+            report.written += sync.written;
+            report.failed += sync.failed;
+        }
+
+        let (_, receivers_after) = self.fleet.snapshot();
+        let known: HashSet<String> = receivers_after
+            .iter()
+            .map(|r| r.receiver_id.clone())
+            .collect();
+        let now = Utc::now();
+        for orphan in open
+            .iter()
+            .filter(|o| !known.contains(&o.receiver_id) && o.state != "offline")
+        {
+            let rx_lock = self.interval_lock_for(&orphan.receiver_id);
+            let _guard = rx_lock.lock().await;
+            let (_, live) = self.fleet.snapshot();
+            if live.iter().any(|r| r.receiver_id == orphan.receiver_id) {
+                continue;
+            }
+            let transition = ReceiverTransition {
+                receiver_id: orphan.receiver_id.clone(),
+                node_id: orphan.node_id.clone(),
+                site_tag: orphan.site_tag.clone(),
+                source: SourceClass::parse(&orphan.source).unwrap_or(SourceClass::Physical),
+                key: ReceiverIntervalKey {
+                    state: "offline",
+                    band: None,
+                    center_freq_hz: None,
+                    allocation_id: None,
+                },
+                usable_bw_hz: None,
+                reason: "disconnected".into(),
+            };
+            let at = orphan.last_seen_at.min(now);
+            match self
+                .storage
+                .record_receiver_transition(&transition, at)
+                .await
+            {
+                Ok(wrote) => report.orphans_closed += usize::from(wrote),
+                Err(err) => {
+                    tracing::warn!(receiver_id = %orphan.receiver_id, error = %err, "orphan receiver interval close failed");
+                    report.failed += 1;
+                }
+            }
+        }
+
+        let mut confirmed: Vec<String> = Vec::new();
+        for r in &receivers_after {
+            let rx_lock = self.interval_lock_for(&r.receiver_id);
+            let entry = rx_lock.lock().await;
+            if !entry.dirty
+                && entry.pending.is_none()
+                && entry.persisted.as_ref() == Some(&receiver_interval_key(r))
+            {
+                confirmed.push(r.receiver_id.clone());
+            }
+        }
+        report.touched = self
+            .storage
+            .touch_open_receiver_intervals(&confirmed, Utc::now())
+            .await?;
+        Ok(report)
+    }
+
+    /// Runs [`Self::reconcile_receiver_intervals`] every `period` until shutdown.
+    pub fn spawn_interval_reconciler(&self, period: Duration) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        let mut shutdown = self.shutdown_rx();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = shutdown.wait_for(|&stopped| stopped) => break,
+                }
+                match state.reconcile_receiver_intervals().await {
+                    Ok(r) if r.written > 0 || r.failed > 0 || r.orphans_closed > 0 => {
+                        tracing::info!(
+                            written = r.written,
+                            failed = r.failed,
+                            orphans_closed = r.orphans_closed,
+                            touched = r.touched,
+                            "receiver intervals reconciled"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(error = %err, "receiver interval reconcile failed"),
+                }
+            }
+        })
+    }
+
+    /// Coverage over stored intervals, listing every fleet receiver even when it has no rows.
+    pub async fn coverage(&self, q: &CoverageQuery) -> Result<CoverageReport, StorageError> {
+        let (_, receivers) = self.fleet.snapshot();
+        let known: Vec<(String, String, String)> = receivers
+            .iter()
+            .map(|r| {
+                (
+                    r.receiver_id.clone(),
+                    r.site_tag.clone(),
+                    crate::ingest::classify_source(&self.fleet, Some(&r.receiver_id))
+                        .as_str()
+                        .to_string(),
+                )
+            })
+            .collect();
+        self.storage.query_coverage(q, &known).await
     }
 
     pub fn orbit(&self) -> std::sync::MutexGuard<'_, OrbitDetector> {
@@ -436,5 +750,103 @@ impl AppState {
             triggers: fired,
             reflex_bundle_id,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::StatusView;
+
+    fn info(connected: bool, status: Option<StatusView>) -> ReceiverInfo {
+        ReceiverInfo {
+            receiver_id: "rx1".into(),
+            node_id: "node".into(),
+            serial: String::new(),
+            site_tag: "phx".into(),
+            lat: 0.0,
+            lon: 0.0,
+            tuner_model: String::new(),
+            antenna_desc: String::new(),
+            antenna_band_gain_db: Default::default(),
+            supported_bands: vec![],
+            filters: vec![],
+            freq_min_hz: 0,
+            freq_max_hz: 0,
+            usable_bw_hz: 2_000_000,
+            dc_notch_hz: 0,
+            bias_t_allowed: false,
+            is_virtual: false,
+            connected,
+            state: "dwell",
+            status,
+            assignment: None,
+            cover: None,
+            clip_alarm: false,
+            last_error: None,
+        }
+    }
+
+    fn status(center: u64, settled: bool, failed: bool, alloc: &str) -> StatusView {
+        StatusView {
+            receiver_generation: 1,
+            tune_epoch_id: 1,
+            active_allocation_id: alloc.into(),
+            center_freq_hz: center,
+            sample_rate_hz: 2_400_000,
+            gain_db: 0.0,
+            adc_clip_pct: 0.0,
+            noise_floor_dbfs: -40.0,
+            settled,
+            hold_id: String::new(),
+            dropped_samples: 0,
+            hardware_failed: failed,
+        }
+    }
+
+    #[test]
+    fn interval_keys_follow_status_and_reasons_explain_changes() {
+        let alloc = sparks_proto::new_uuid_v7().to_string();
+        let settled =
+            receiver_interval_key(&info(true, Some(status(119_200_000, true, false, &alloc))));
+        assert_eq!(settled.state, "active_settled");
+        assert_eq!(settled.band.as_deref(), Some("airband"));
+        assert_eq!(settled.center_freq_hz, Some(119_200_000));
+        assert_eq!(
+            settled.allocation_id.map(|u| u.to_string()),
+            Some(alloc.clone())
+        );
+
+        let unsettled =
+            receiver_interval_key(&info(true, Some(status(119_200_000, false, false, &alloc))));
+        assert_eq!(unsettled.state, "unsettled");
+        let no_alloc =
+            receiver_interval_key(&info(true, Some(status(119_200_000, true, false, "x"))));
+        assert_eq!(
+            no_alloc.allocation_id, None,
+            "non-UUID allocation ids are dropped"
+        );
+        let failed =
+            receiver_interval_key(&info(true, Some(status(119_200_000, true, true, &alloc))));
+        assert_eq!(failed.state, "usb_down");
+        assert_eq!(failed.band, None);
+        let offline =
+            receiver_interval_key(&info(false, Some(status(119_200_000, true, false, &alloc))));
+        assert_eq!(offline.state, "offline");
+        assert_eq!(receiver_interval_key(&info(true, None)).state, "unsettled");
+
+        let retuned =
+            receiver_interval_key(&info(true, Some(status(146_520_000, true, false, &alloc))));
+        assert_eq!(retuned.band.as_deref(), Some("2m"));
+
+        assert_eq!(interval_reason(None, &settled), "registered");
+        assert_eq!(interval_reason(None, &offline), "disconnected");
+        assert_eq!(interval_reason(Some(&settled), &unsettled), "unsettled");
+        assert_eq!(interval_reason(Some(&unsettled), &settled), "settled");
+        assert_eq!(interval_reason(Some(&settled), &retuned), "retuned");
+        assert_eq!(interval_reason(Some(&settled), &failed), "hardware_failed");
+        assert_eq!(interval_reason(Some(&failed), &settled), "recovered");
+        assert_eq!(interval_reason(Some(&offline), &unsettled), "recovered");
+        assert_eq!(interval_reason(Some(&settled), &offline), "disconnected");
     }
 }

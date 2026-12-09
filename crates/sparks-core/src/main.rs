@@ -33,6 +33,8 @@ struct Args {
     blob_dir: PathBuf,
     #[arg(long, env = "SPARKS_WEB_DIR", default_value = "./web")]
     web_dir: PathBuf,
+    #[arg(long, env = "SPARKS_MAP_DIR", default_value = "./data/maps")]
+    map_dir: PathBuf,
     #[arg(
         long,
         env = "SPARKS_PUBLIC_URL",
@@ -107,6 +109,12 @@ async fn main() -> anyhow::Result<()> {
     let storage = Storage::new(pool, BlobStore::new(&args.blob_dir)).with_retention(retention);
     storage.migrate().await.context("running migrations")?;
 
+    let closed = storage
+        .close_open_receiver_intervals(Utc::now(), "core_restart")
+        .await
+        .context("closing receiver intervals left open by the previous run")?;
+    tracing::info!(closed, "receiver intervals closed for restart");
+
     let maintainer = PartitionMaintainer::new(&storage, retention);
     let report = maintainer
         .run_once(Utc::now())
@@ -117,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
         detached = report.detached.len(),
         sightings_closed = report.sightings.closed,
         sightings_pruned = report.sightings.pruned,
+        intervals_pruned = report.intervals_pruned,
         "partitions ready"
     );
     maintainer.spawn(Duration::from_secs(3_600));
@@ -151,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
             mcp_token: args.mcp_token.clone().filter(|s| !s.trim().is_empty()),
             node_token: args.node_token.clone().filter(|s| !s.trim().is_empty()),
             web_dir: args.web_dir.clone(),
+            map_dir: args.map_dir.clone(),
         },
     );
     if state.asr.enabled() {
@@ -173,6 +183,8 @@ async fn main() -> anyhow::Result<()> {
         node_auth = state.config.node_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
         "sparks-core state ready"
     );
+
+    state.spawn_interval_reconciler(sparks_core::state::INTERVAL_RECONCILE_PERIOD);
 
     let ticker = state.clone();
     tokio::spawn(async move {

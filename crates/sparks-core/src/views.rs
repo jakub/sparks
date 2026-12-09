@@ -240,6 +240,65 @@ pub fn sighting_detail_view(
     }
 }
 
+/// 6-character Maidenhead locator (field, square, subsquare), e.g. `DM33xk` for central Phoenix.
+pub fn lat_lon_to_maidenhead(lat: f64, lon: f64) -> Option<String> {
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return None;
+    }
+    if !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let x = (lon + 180.0).min(360.0 - 1e-9);
+    let y = (lat + 90.0).min(180.0 - 1e-9);
+    let letter = |base: u8, v: f64| char::from(base + v.floor() as u8);
+    Some(
+        [
+            letter(b'A', x / 20.0),
+            letter(b'A', y / 10.0),
+            letter(b'0', (x % 20.0) / 2.0),
+            letter(b'0', y % 10.0),
+            letter(b'a', (x % 2.0) * 12.0),
+            letter(b'a', (y % 1.0) * 24.0),
+        ]
+        .iter()
+        .collect(),
+    )
+}
+
+pub const EARTH_RADIUS_KM: f64 = 6_371.008_8;
+
+/// Great-circle distance in kilometres.
+pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = p2 - p1;
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * EARTH_RADIUS_KM * a.sqrt().min(1.0).asin()
+}
+
+/// Initial true bearing from point 1 to point 2, in `[0, 360)` degrees.
+pub fn initial_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dl = (lon2 - lon1).to_radians();
+    let y = dl.sin() * p2.cos();
+    let x = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
+    y.atan2(x).to_degrees().rem_euclid(360.0)
+}
+
+/// Point reached by travelling `dist_km` from `(lat, lon)` along `bearing_deg`.
+pub fn destination_point(lat: f64, lon: f64, bearing_deg: f64, dist_km: f64) -> (f64, f64) {
+    let d = dist_km / EARTH_RADIUS_KM;
+    let b = bearing_deg.to_radians();
+    let p1 = lat.to_radians();
+    let l1 = lon.to_radians();
+    let p2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * b.cos()).asin();
+    let l2 = l1 + (b.sin() * d.sin() * p1.cos()).atan2(d.cos() - p1.sin() * p2.sin());
+    (
+        p2.to_degrees(),
+        (l2.to_degrees() + 540.0).rem_euclid(360.0) - 180.0,
+    )
+}
+
 pub fn rfc3339(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
@@ -357,6 +416,41 @@ mod tests {
             view.untrusted_rf_content[0].source_kind,
             "decoded_packet_text"
         );
+    }
+
+    #[test]
+    fn maidenhead_and_geodesy() {
+        assert_eq!(
+            lat_lon_to_maidenhead(33.4484, -112.074).as_deref(),
+            Some("DM33xk")
+        );
+        assert_eq!(
+            lat_lon_to_maidenhead(33.4343, -112.0116).as_deref(),
+            Some("DM33xk")
+        );
+        assert_eq!(
+            lat_lon_to_maidenhead(51.4779, -0.0015).as_deref(),
+            Some("IO91xl")
+        );
+        assert_eq!(
+            lat_lon_to_maidenhead(-90.0, -180.0).as_deref(),
+            Some("AA00aa")
+        );
+        assert_eq!(
+            lat_lon_to_maidenhead(90.0, 180.0).as_deref(),
+            Some("RR99xx")
+        );
+        assert!(lat_lon_to_maidenhead(91.0, 0.0).is_none());
+        assert!(lat_lon_to_maidenhead(0.0, f64::NAN).is_none());
+
+        let km = haversine_km(33.4343, -112.0116, 33.3336, -112.0628);
+        assert!((km - 12.2).abs() < 0.3, "{km}");
+        assert!((initial_bearing_deg(0.0, 0.0, 1.0, 0.0) - 0.0).abs() < 1e-9);
+        assert!((initial_bearing_deg(0.0, 0.0, 0.0, 1.0) - 90.0).abs() < 1e-9);
+        assert!((initial_bearing_deg(0.0, 0.0, -1.0, 0.0) - 180.0).abs() < 1e-9);
+        let (lat, lon) = destination_point(33.4484, -112.074, 45.0, 100.0);
+        assert!((haversine_km(33.4484, -112.074, lat, lon) - 100.0).abs() < 1e-6);
+        assert!((initial_bearing_deg(33.4484, -112.074, lat, lon) - 45.0).abs() < 1e-6);
     }
 
     #[test]

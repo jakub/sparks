@@ -6,7 +6,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -22,10 +22,12 @@ use uuid::Uuid;
 use crate::mcp;
 use crate::state::{AppState, StreamEvent};
 use crate::storage::{
-    AdsbTrackPoint, SightingQuery, StorageError, TakeQuery, source_filter, validate_blob_key,
+    AdsbPointQuery, AdsbTrackPoint, CoverageQuery, SightingQuery, StorageError, TakeQuery,
+    source_filter, validate_blob_key,
 };
 use crate::views::{
-    ObservationView, UNTRUSTED_NOTICE, observation_view, sighting_detail_view, sighting_view,
+    ObservationView, UNTRUSTED_NOTICE, destination_point, haversine_km, initial_bearing_deg,
+    lat_lon_to_maidenhead, observation_view, sighting_detail_view, sighting_view,
 };
 use sparks_proto::UntrustedRfContent;
 
@@ -281,12 +283,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sightings", get(sightings))
         .route("/api/v1/sightings/{id}", get(sighting_detail))
         .route("/api/v1/adsb/tracks", get(adsb_tracks))
+        .route("/api/v1/coverage", get(coverage))
+        .route("/api/v1/map/config", get(map_config))
+        .route("/api/v1/map/assets/{*path}", get(map_asset))
+        .route("/api/v1/map/overlays", get(map_overlays))
         .route("/api/v1/directory", get(directory))
         .route("/api/v1/artifacts/{*key}", get(artifact))
         .route("/api/v1/webhooks/local-sink", post(local_webhook_sink))
         .route("/mcp", get(mcp::mcp_get).post(mcp::mcp_post))
         .route("/", get(index))
         .route("/assets/{*path}", get(asset))
+        .route("/vendor/{*path}", get(vendor_asset))
+        .route("/data/{*path}", get(data_asset))
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -659,9 +667,156 @@ pub fn group_tracks(
     by_icao.into_values().collect()
 }
 
+pub const GAP_BREAK_SECS: i64 = 120;
+pub const DEFAULT_TRACK_POINTS_PER_AIRCRAFT: i64 = 500;
+/// Decodes past this distance from the receiver are beyond 1090 MHz line of sight and are
+/// treated as bad position decodes rather than reception range.
+pub const MAX_ADSB_RANGE_KM: f64 = 650.0;
+const ENVELOPE_SECTORS: usize = 36;
+pub const TRACK_POINT_LIMIT: usize = 200_000;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TrackParams {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub site_tag: Option<String>,
+    pub bbox: Option<String>,
+    pub max_points_per_aircraft: Option<i64>,
+}
+
+/// `minLon,minLat,maxLon,maxLat` in WGS84 degrees; antimeridian-crossing boxes are rejected.
+pub fn parse_bbox(raw: &str) -> ApiResult<(f64, f64, f64, f64)> {
+    let parts: Vec<f64> = raw
+        .split(',')
+        .map(|p| p.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad_request("bbox must be minLon,minLat,maxLon,maxLat"))?;
+    let [min_lon, min_lat, max_lon, max_lat] = parts[..] else {
+        return Err(bad_request("bbox must be minLon,minLat,maxLon,maxLat"));
+    };
+    let lon_ok = |v: f64| v.is_finite() && (-180.0..=180.0).contains(&v);
+    let lat_ok = |v: f64| v.is_finite() && (-90.0..=90.0).contains(&v);
+    if !(lon_ok(min_lon) && lon_ok(max_lon) && lat_ok(min_lat) && lat_ok(max_lat)) {
+        return Err(bad_request("bbox coordinates outside WGS84 bounds"));
+    }
+    if min_lon >= max_lon || min_lat >= max_lat {
+        return Err(bad_request("bbox min must be below max on both axes"));
+    }
+    Ok((min_lon, min_lat, max_lon, max_lat))
+}
+
+/// Keeps at most `max` items, evenly strided, always including the first and last.
+pub fn stride_evenly<T>(items: Vec<T>, max: usize) -> Vec<T> {
+    let n = items.len();
+    if n <= max || max < 2 {
+        return items;
+    }
+    let mut keep = vec![false; n];
+    for i in 0..max {
+        keep[i * (n - 1) / (max - 1)] = true;
+    }
+    items
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(item, k)| k.then_some(item))
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvelopeSector {
+    pub bearing_deg: f64,
+    pub max_km: f64,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Measured reception reach: the farthest decoded position per 10 degree bearing sector, drawn
+/// as a polygon vertex at the sector centre. Empty sectors collapse onto the QTH.
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverageEnvelope {
+    pub receiver_id: String,
+    pub site_tag: String,
+    pub source: String,
+    pub qth_lat: f64,
+    pub qth_lon: f64,
+    pub max_range_km: f64,
+    pub point_count: usize,
+    pub sectors: Vec<EnvelopeSector>,
+}
+
+pub fn coverage_envelopes(
+    points: &[AdsbTrackPoint],
+    qth: impl Fn(&str) -> Option<(f64, f64)>,
+) -> Vec<CoverageEnvelope> {
+    struct Acc {
+        site_tag: String,
+        source: String,
+        qth: (f64, f64),
+        count: usize,
+        max_km: [f64; ENVELOPE_SECTORS],
+    }
+    let mut by_rx: BTreeMap<String, Option<Acc>> = BTreeMap::new();
+    for p in points {
+        let entry = by_rx.entry(p.receiver_id.clone()).or_insert_with(|| {
+            qth(&p.receiver_id).map(|q| Acc {
+                site_tag: p.site_tag.clone(),
+                source: p.source.clone(),
+                qth: q,
+                count: 0,
+                max_km: [0.0; ENVELOPE_SECTORS],
+            })
+        });
+        let Some(acc) = entry else {
+            continue;
+        };
+        let km = haversine_km(acc.qth.0, acc.qth.1, p.lat, p.lon);
+        if !km.is_finite() || km > MAX_ADSB_RANGE_KM {
+            continue;
+        }
+        let bearing = initial_bearing_deg(acc.qth.0, acc.qth.1, p.lat, p.lon);
+        let sector = ((bearing / 10.0).floor() as usize).min(ENVELOPE_SECTORS - 1);
+        acc.max_km[sector] = acc.max_km[sector].max(km);
+        acc.count += 1;
+    }
+    by_rx
+        .into_iter()
+        .filter_map(|(receiver_id, acc)| {
+            let acc = acc.filter(|a| a.count > 0)?;
+            let sectors = acc
+                .max_km
+                .iter()
+                .enumerate()
+                .map(|(i, &km)| {
+                    let bearing_deg = i as f64 * 10.0 + 5.0;
+                    let (lat, lon) = destination_point(acc.qth.0, acc.qth.1, bearing_deg, km);
+                    EnvelopeSector {
+                        bearing_deg,
+                        max_km: (km * 100.0).round() / 100.0,
+                        lat,
+                        lon,
+                    }
+                })
+                .collect();
+            Some(CoverageEnvelope {
+                receiver_id,
+                site_tag: acc.site_tag,
+                source: acc.source,
+                qth_lat: acc.qth.0,
+                qth_lon: acc.qth.1,
+                max_range_km: (acc.max_km.iter().copied().fold(0.0, f64::max) * 100.0).round()
+                    / 100.0,
+                point_count: acc.count,
+                sectors,
+            })
+        })
+        .collect()
+}
+
 async fn adsb_tracks(
     State(state): State<AppState>,
-    Query(p): Query<WindowParams>,
+    Query(p): Query<TrackParams>,
 ) -> ApiResult<Json<Value>> {
     let (from, to) = window(
         p.from.as_deref(),
@@ -670,6 +825,13 @@ async fn adsb_tracks(
         Duration::hours(24),
     )?;
     let source = source_param(p.source.as_deref())?;
+    let receiver_id = non_empty(p.receiver_id);
+    let site_tag = non_empty(p.site_tag);
+    let bbox = non_empty(p.bbox).as_deref().map(parse_bbox).transpose()?;
+    let max_points = p
+        .max_points_per_aircraft
+        .unwrap_or(DEFAULT_TRACK_POINTS_PER_AIRCRAFT)
+        .clamp(10, 2_000) as usize;
     let anomalies = observation_views(
         &state,
         &TakeQuery {
@@ -678,6 +840,8 @@ async fn adsb_tracks(
             to: Some(to),
             limit: Some(1_000),
             source: source.clone(),
+            receiver_id: receiver_id.clone(),
+            site_tag: site_tag.clone(),
             ..Default::default()
         },
     )
@@ -694,15 +858,513 @@ async fn adsb_tracks(
         .collect();
     let points = state
         .storage
-        .adsb_points(from, to, source.as_deref(), 200_000)
+        .adsb_track_points(&AdsbPointQuery {
+            from,
+            to,
+            source: source.clone(),
+            receiver_id,
+            site_tag,
+            bbox,
+            limit: TRACK_POINT_LIMIT as i64 + 1,
+        })
         .await?;
+    let mut points = points;
+    let sql_truncated = points.len() > TRACK_POINT_LIMIT;
+    points.truncate(TRACK_POINT_LIMIT);
+    let raw_points = points.len();
+    let envelopes = coverage_envelopes(&points, |rx| state.fleet.receiver_location(rx));
+    let mut aircraft = group_tracks(points, &orbiting);
+    for a in &mut aircraft {
+        a.points = stride_evenly(std::mem::take(&mut a.points), max_points);
+    }
+    let returned_points: usize = aircraft.iter().map(|a| a.points.len()).sum();
     Ok(Json(json!({
         "untrusted_notice": UNTRUSTED_NOTICE,
         "from": from,
         "to": to,
         "source": source.as_deref().unwrap_or("all"),
-        "aircraft": group_tracks(points, &orbiting),
+        "aircraft": aircraft,
         "anomalies": anomalies,
+        "raw_points": raw_points,
+        "returned_points": returned_points,
+        "sql_truncated": sql_truncated,
+        "points_downsampled": returned_points < raw_points,
+        "points_truncated": sql_truncated || returned_points < raw_points,
+        "max_points_per_aircraft": max_points,
+        "gap_break_secs": GAP_BREAK_SECS,
+        "coverage_envelopes": envelopes,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CoverageParams {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub source: Option<String>,
+    pub receiver_id: Option<String>,
+    pub band: Option<String>,
+}
+
+pub fn coverage_query(p: CoverageParams, now: DateTime<Utc>) -> ApiResult<CoverageQuery> {
+    let (from, to) = window(
+        p.from.as_deref(),
+        p.to.as_deref(),
+        Duration::hours(6),
+        Duration::days(14),
+    )?;
+    let band = non_empty(p.band)
+        .map(|b| {
+            crate::scheduler::canonicalize_band(&b)
+                .map(String::from)
+                .ok_or_else(|| bad_request(format!("unknown band '{b}'")))
+        })
+        .transpose()?;
+    Ok(CoverageQuery {
+        from,
+        to,
+        now,
+        source: source_param(p.source.as_deref())?,
+        receiver_id: non_empty(p.receiver_id),
+        band,
+    })
+}
+
+async fn coverage(
+    State(state): State<AppState>,
+    Query(p): Query<CoverageParams>,
+) -> ApiResult<Json<Value>> {
+    let q = coverage_query(p, Utc::now())?;
+    let report = state.coverage(&q).await?;
+    Ok(Json(serde_json::to_value(report).unwrap_or(Value::Null)))
+}
+
+/// Phoenix city centre, used when no receiver reports a position.
+pub const DEFAULT_SITE_CENTER: (f64, f64) = (33.4484, -112.074);
+pub const DEFAULT_MAP_ZOOM: f64 = 9.5;
+const MAX_OVERLAY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_OVERLAY_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_OVERLAY_FILES: usize = 16;
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAP_ASSETS_PREFIX: &str = "/api/v1/map/assets";
+
+/// Mean position of receivers with a known QTH, preferring connected physical ones.
+fn site_center(state: &AppState) -> Value {
+    let (_, receivers) = state.fleet.snapshot();
+    let located: Vec<_> = receivers
+        .iter()
+        .filter(|r| r.lat.is_finite() && r.lon.is_finite() && (r.lat != 0.0 || r.lon != 0.0))
+        .collect();
+    let preferred: Vec<_> = located
+        .iter()
+        .filter(|r| r.connected && !r.is_virtual)
+        .copied()
+        .collect();
+    let pool = if preferred.is_empty() {
+        located
+    } else {
+        preferred
+    };
+    if pool.is_empty() {
+        return json!({
+            "lat": DEFAULT_SITE_CENTER.0,
+            "lon": DEFAULT_SITE_CENTER.1,
+            "origin": "default",
+            "receiver_count": 0,
+        });
+    }
+    let n = pool.len() as f64;
+    json!({
+        "lat": pool.iter().map(|r| r.lat).sum::<f64>() / n,
+        "lon": pool.iter().map(|r| r.lon).sum::<f64>() / n,
+        "origin": "receivers",
+        "receiver_count": pool.len(),
+    })
+}
+
+/// Resolves `rel` under `root` and requires the canonical result to stay inside the canonical
+/// root, so a symlink cannot point a request outside it. `None` for bad or missing paths.
+pub async fn resolve_within(root: &Path, rel: &str) -> Option<PathBuf> {
+    let joined = safe_join(root, rel)?;
+    let root = tokio::fs::canonicalize(root).await.ok()?;
+    let full = tokio::fs::canonicalize(&joined).await.ok()?;
+    full.starts_with(&root).then_some(full)
+}
+
+async fn resolve_file(root: &Path, rel: &str) -> Option<PathBuf> {
+    let full = resolve_within(root, rel).await?;
+    tokio::fs::metadata(&full)
+        .await
+        .is_ok_and(|m| m.is_file())
+        .then_some(full)
+}
+
+async fn resolve_dir(root: &Path, rel: &str) -> Option<PathBuf> {
+    let full = resolve_within(root, rel).await?;
+    tokio::fs::metadata(&full)
+        .await
+        .is_ok_and(|m| m.is_dir())
+        .then_some(full)
+}
+
+/// A sprite sheet is either `sprites.json` (+`.png`) at the root or the first `*.json` sheet
+/// inside `sprites/`. MapLibre appends `.json` / `.png` / `@2x` to the returned base URL.
+async fn sprite_base(map_dir: &Path) -> Option<String> {
+    if resolve_file(map_dir, "sprites.json").await.is_some() {
+        return Some(format!("{MAP_ASSETS_PREFIX}/sprites"));
+    }
+    let dir = resolve_dir(map_dir, "sprites").await?;
+    let mut entries = tokio::fs::read_dir(&dir).await.ok()?;
+    let mut stems = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(stem) = name.strip_suffix(".json")
+            && !stem.ends_with("@2x")
+            && !stem.starts_with('.')
+        {
+            stems.push(stem.to_string());
+        }
+    }
+    stems.sort();
+    stems
+        .into_iter()
+        .next()
+        .map(|stem| format!("{MAP_ASSETS_PREFIX}/sprites/{stem}"))
+}
+
+async fn read_json_capped(path: &Path, max: u64) -> Result<(Value, u64), String> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    if (bytes.len() as u64) > max {
+        return Err(format!("larger than {max} bytes"));
+    }
+    let val = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    Ok((val, bytes.len() as u64))
+}
+
+pub async fn map_config_value(state: &AppState) -> Value {
+    let dir = &state.config.map_dir;
+    let pmtiles = resolve_file(dir, "basemap.pmtiles").await.is_some();
+    let glyphs = resolve_dir(dir, "glyphs").await.is_some();
+    let sprites_url = sprite_base(dir).await;
+    let manifest = match resolve_file(dir, "manifest.json").await {
+        Some(path) => read_json_capped(&path, MAX_MANIFEST_BYTES)
+            .await
+            .ok()
+            .map(|(v, _)| v),
+        None => None,
+    };
+    json!({
+        "pmtiles_available": pmtiles,
+        "pmtiles_url": format!("{MAP_ASSETS_PREFIX}/basemap.pmtiles"),
+        "glyphs_available": glyphs,
+        "glyphs_url": format!("{MAP_ASSETS_PREFIX}/glyphs/{{fontstack}}/{{range}}.pbf"),
+        "sprites_available": sprites_url.is_some(),
+        "sprites_url": sprites_url,
+        "manifest": manifest,
+        "style_mode": if pmtiles { "pmtiles" } else { "fallback" },
+        "site_center": site_center(state),
+        "default_zoom": DEFAULT_MAP_ZOOM,
+    })
+}
+
+async fn map_config(State(state): State<AppState>) -> Json<Value> {
+    Json(map_config_value(&state).await)
+}
+
+/// MapLibre asks for comma-joined font stacks (`Noto Sans Regular,Arial Unicode MS Regular`);
+/// serve the first font of the stack that exists on disk. Every path in the `glyphs/` namespace
+/// must resolve inside the canonical `glyphs/` directory, not merely inside `map_dir`.
+async fn resolve_map_asset(map_dir: &Path, rel: &str) -> Option<PathBuf> {
+    if rel == "glyphs" || rel.starts_with("glyphs/") {
+        let glyphs_root = resolve_dir(map_dir, "glyphs").await?;
+        let confined = |found: PathBuf| found.starts_with(&glyphs_root).then_some(found);
+        if let Some(found) = resolve_file(map_dir, rel).await {
+            return confined(found);
+        }
+        let mut segs = rel.splitn(3, '/');
+        let (Some("glyphs"), Some(stack), Some(range)) = (segs.next(), segs.next(), segs.next())
+        else {
+            return None;
+        };
+        if !stack.contains(',') {
+            return None;
+        }
+        for font in stack.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+            if let Some(found) = resolve_file(map_dir, &format!("glyphs/{font}/{range}"))
+                .await
+                .and_then(confined)
+            {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    resolve_file(map_dir, rel).await
+}
+
+/// Builds a full or `206 Partial Content` file response for an optional `Range` header.
+/// `HEAD` ignores `Range` (RFC 9110 §14.2) and always describes the whole file.
+async fn ranged_file_response(
+    mut file: tokio::fs::File,
+    len: u64,
+    content_type: &'static str,
+    method: &Method,
+    req_headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let range = (method != Method::HEAD)
+        .then(|| req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()))
+        .flatten();
+    let (status, body, content_len, content_range) = if let Some(range_raw) = range {
+        let Some((start, end)) = parse_byte_range(range_raw, len) else {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            resp.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{len}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("bytes */0")),
+            );
+            resp.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            return Ok(resp);
+        };
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "seek failed".into()))?;
+        let count = end - start + 1;
+        (
+            StatusCode::PARTIAL_CONTENT,
+            Body::from_stream(ReaderStream::new(file.take(count))),
+            count,
+            Some(format!("bytes {start}-{end}/{len}")),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Body::from_stream(ReaderStream::new(file)),
+            len,
+            None,
+        )
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(cr) = content_range
+        && let Ok(v) = HeaderValue::from_str(&cr)
+    {
+        headers.insert(header::CONTENT_RANGE, v);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+async fn map_asset(
+    State(state): State<AppState>,
+    AxPath(path): AxPath<String>,
+    method: Method,
+    req_headers: HeaderMap,
+) -> ApiResult<Response> {
+    if safe_join(&state.config.map_dir, &path).is_none() {
+        return Err(bad_request("invalid map asset path"));
+    }
+    let full = resolve_map_asset(&state.config.map_dir, &path)
+        .await
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "map asset not found".into()))?;
+    let file = tokio::fs::File::open(&full)
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "map asset not found".into()))?;
+    let len = file
+        .metadata()
+        .await
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "map asset not found".into()))?
+        .len();
+    let mut resp =
+        ranged_file_response(file, len, content_type_for(&path), &method, &req_headers).await?;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    Ok(resp)
+}
+
+/// Merges every readable FeatureCollection/Feature into one FeatureCollection and reports what
+/// each file contributed; unreadable files are listed with their error, never fatal.
+async fn aviation_overlays(state: &AppState) -> (Value, Vec<Value>) {
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(bundled) = resolve_file(&state.config.web_dir, "data/aviation-phx.geojson").await {
+        candidates.push(("web:data/aviation-phx.geojson".into(), bundled));
+    }
+    let extra_limit = MAX_OVERLAY_FILES.saturating_sub(candidates.len());
+    if extra_limit > 0
+        && let Some(dir) = resolve_dir(&state.config.map_dir, "overlays").await
+        && let Ok(mut entries) = tokio::fs::read_dir(&dir).await
+    {
+        let mut names = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".geojson") && !name.starts_with('.') {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names.into_iter().take(extra_limit) {
+            if let Some(path) =
+                resolve_file(&state.config.map_dir, &format!("overlays/{name}")).await
+            {
+                candidates.push((format!("map:overlays/{name}"), path));
+            }
+        }
+    }
+    let mut features = Vec::new();
+    let mut files = Vec::new();
+    let mut budget_used: u64 = 0;
+    for (name, path) in candidates {
+        let remaining = MAX_OVERLAY_TOTAL_BYTES.saturating_sub(budget_used);
+        let parsed: Result<Value, String> = match tokio::fs::File::open(&path).await {
+            Err(err) => Err(err.to_string()),
+            Ok(file) => {
+                let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                if len > MAX_OVERLAY_FILE_BYTES {
+                    Err(format!("larger than {MAX_OVERLAY_FILE_BYTES} bytes"))
+                } else if len > remaining || remaining == 0 {
+                    Err("total overlay byte budget exceeded".to_string())
+                } else {
+                    let cap = MAX_OVERLAY_FILE_BYTES.min(remaining);
+                    let mut bytes = Vec::new();
+                    match file
+                        .take(cap.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .await
+                    {
+                        Err(err) => Err(err.to_string()),
+                        Ok(_) if (bytes.len() as u64) > MAX_OVERLAY_FILE_BYTES => {
+                            Err(format!("larger than {MAX_OVERLAY_FILE_BYTES} bytes"))
+                        }
+                        Ok(_) if (bytes.len() as u64) > remaining => {
+                            Err("total overlay byte budget exceeded".to_string())
+                        }
+                        Ok(_) => {
+                            budget_used = budget_used.saturating_add(bytes.len() as u64);
+                            serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+                        }
+                    }
+                }
+            }
+        };
+        let mut added = 0usize;
+        let error = match parsed {
+            Ok(v) => {
+                let items = match v.get("type").and_then(Value::as_str) {
+                    Some("FeatureCollection") => v
+                        .get("features")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    Some("Feature") => vec![v],
+                    _ => Vec::new(),
+                };
+                for mut f in items {
+                    if f.get("type").and_then(Value::as_str) != Some("Feature") {
+                        continue;
+                    }
+                    if !f.get("properties").is_some_and(Value::is_object) {
+                        f["properties"] = json!({});
+                    }
+                    f["properties"]["overlay_source"] = json!(name);
+                    features.push(f);
+                    added += 1;
+                }
+                (added == 0).then(|| "no GeoJSON features".to_string())
+            }
+            Err(e) => Some(e),
+        };
+        files.push(json!({ "name": name, "features": added, "error": error }));
+    }
+    (
+        json!({ "type": "FeatureCollection", "features": features }),
+        files,
+    )
+}
+
+async fn map_overlays(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let (_, fleet) = state.fleet.snapshot();
+    let receivers: Vec<Value> = fleet
+        .iter()
+        .map(|r| {
+            let located = r.lat.is_finite() && r.lon.is_finite() && (r.lat != 0.0 || r.lon != 0.0);
+            json!({
+                "receiver_id": r.receiver_id,
+                "node_id": r.node_id,
+                "site_tag": r.site_tag,
+                "lat": located.then_some(r.lat),
+                "lon": located.then_some(r.lon),
+                "maidenhead": located.then(|| lat_lon_to_maidenhead(r.lat, r.lon)).flatten(),
+                "antenna_desc": r.antenna_desc,
+                "is_virtual": r.is_virtual,
+                "source": crate::ingest::classify_source(&state.fleet, Some(&r.receiver_id)).as_str(),
+                "connected": r.connected,
+                "state": r.state,
+                "supported_bands": r.supported_bands,
+                "status": r.status,
+            })
+        })
+        .collect();
+    let directory_pins: Vec<Value> = state
+        .storage
+        .directory_list()
+        .await?
+        .into_iter()
+        .flat_map(|p| {
+            let site_tag = p.site_tag.clone();
+            p.channels.into_iter().filter_map(move |c| {
+                let (lat, lon) = c.lat.zip(c.lon)?;
+                Some(json!({
+                    "channel_id": c.id,
+                    "profile_name": c.profile_name,
+                    "site_tag": site_tag,
+                    "freq_hz": c.freq_hz,
+                    "bw_hz": c.bw_hz,
+                    "mode": c.mode,
+                    "label": c.label,
+                    "lat": lat,
+                    "lon": lon,
+                    "maidenhead": c.maidenhead,
+                    "verified_at": c.verified_at,
+                    "last_heard_snr_db": c.last_heard_snr_db,
+                }))
+            })
+        })
+        .collect();
+    let exclusion_polygons: Vec<Value> = state
+        .orbit()
+        .config()
+        .exclusions
+        .iter()
+        .map(|poly| {
+            json!({
+                "name": poly.name,
+                "vertices": poly.points.iter().map(|(lat, lon)| [*lon, *lat]).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let (aviation, files) = aviation_overlays(&state).await;
+    Ok(Json(json!({
+        "receivers": receivers,
+        "directory_pins": directory_pins,
+        "exclusion_polygons": exclusion_polygons,
+        "aviation_overlays": aviation,
+        "aviation_overlay_files": files,
     })))
 }
 
@@ -724,6 +1386,9 @@ pub fn content_type_for(path: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "svg" => "image/svg+xml",
         "json" => "application/json",
+        "geojson" => "application/geo+json",
+        "pbf" => "application/x-protobuf",
+        "pmtiles" => "application/octet-stream",
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -772,61 +1437,17 @@ fn parse_byte_range(raw: &str, len: u64) -> Option<(u64, u64)> {
 async fn artifact(
     State(state): State<AppState>,
     AxPath(key): AxPath<String>,
+    method: Method,
     req_headers: HeaderMap,
 ) -> ApiResult<Response> {
     validate_blob_key(&key).map_err(|_| bad_request("invalid artifact key"))?;
-    let (mut file, len) = state.storage.blobs().open(&key).await?;
+    let (file, len) = state.storage.blobs().open(&key).await?;
     let content_type = content_type_for(&key);
-
-    let (status, body, content_len, content_range) =
-        if let Some(range_raw) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-            let Some((start, end)) = parse_byte_range(range_raw, len) else {
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
-                resp.headers_mut().insert(
-                    header::CONTENT_RANGE,
-                    HeaderValue::from_str(&format!("bytes */{len}"))
-                        .unwrap_or_else(|_| HeaderValue::from_static("bytes */0")),
-                );
-                resp.headers_mut()
-                    .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                return Ok(resp);
-            };
-            file.seek(std::io::SeekFrom::Start(start))
-                .await
-                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "seek failed".into()))?;
-            let count = end - start + 1;
-            let stream = ReaderStream::new(file.take(count));
-            (
-                StatusCode::PARTIAL_CONTENT,
-                Body::from_stream(stream),
-                count,
-                Some(format!("bytes {start}-{end}/{len}")),
-            )
-        } else {
-            (
-                StatusCode::OK,
-                Body::from_stream(ReaderStream::new(file)),
-                len,
-                None,
-            )
-        };
-
-    let mut resp = Response::new(body);
-    *resp.status_mut() = status;
-    let headers = resp.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Some(cr) = content_range
-        && let Ok(v) = HeaderValue::from_str(&cr)
-    {
-        headers.insert(header::CONTENT_RANGE, v);
+    let mut resp = ranged_file_response(file, len, content_type, &method, &req_headers).await?;
+    if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        return Ok(resp);
     }
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
+    let headers = resp.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=31536000, immutable"),
@@ -870,7 +1491,7 @@ The API is live:</p><ul>
 <li><a href="/api/v1/adsb/tracks">/api/v1/adsb/tracks</a></li><li><a href="/api/v1/directory">/api/v1/directory</a></li>
 <li>MCP: <code>POST /mcp</code></li></ul></body></html>"#;
 
-const WEB_CSP: &str = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'";
+pub const WEB_CSP: &str = "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; worker-src 'self' blob:";
 
 async fn serve_index(web_dir: &Path) -> Response {
     match tokio::fs::read(web_dir.join("index.html")).await {
@@ -898,21 +1519,75 @@ async fn index(State(state): State<AppState>) -> Response {
     serve_index(&state.config.web_dir).await
 }
 
-async fn asset(State(state): State<AppState>, AxPath(path): AxPath<String>) -> Response {
-    let Some(full) = safe_join(&state.config.web_dir.join("assets"), &path) else {
+/// Extensions that are never pages: a miss is a 404, not the SPA shell, so a broken module
+/// import fails loudly instead of parsing `index.html` as JavaScript.
+pub fn is_asset_path(path: &str) -> bool {
+    let ext = path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "js" | "mjs"
+            | "css"
+            | "json"
+            | "geojson"
+            | "map"
+            | "pbf"
+            | "pmtiles"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "svg"
+            | "ico"
+            | "woff2"
+            | "wasm"
+            | "txt"
+    )
+}
+
+async fn static_file(root: &Path, rel: &str) -> Response {
+    if safe_join(root, rel).is_none() {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(full) = resolve_file(root, rel).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     match tokio::fs::read(&full).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, content_type_for(&path)),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => {
+            let ct = content_type_for(rel);
+            let mut resp = (
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                bytes,
+            )
+                .into_response();
+            if ct.starts_with("text/html") {
+                resp.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(WEB_CSP),
+                );
+            }
+            resp
+        }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn asset(State(state): State<AppState>, AxPath(path): AxPath<String>) -> Response {
+    static_file(&state.config.web_dir.join("assets"), &path).await
+}
+
+async fn vendor_asset(State(state): State<AppState>, AxPath(path): AxPath<String>) -> Response {
+    static_file(&state.config.web_dir.join("vendor"), &path).await
+}
+
+async fn data_asset(State(state): State<AppState>, AxPath(path): AxPath<String>) -> Response {
+    static_file(&state.config.web_dir.join("data"), &path).await
 }
 
 async fn fallback(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
@@ -921,29 +1596,11 @@ async fn fallback(State(state): State<AppState>, uri: axum::http::Uri) -> Respon
         return ApiError(StatusCode::NOT_FOUND, format!("no route for {path}")).into_response();
     }
     let rel = path.trim_start_matches('/');
-    if let Some(full) = safe_join(&state.config.web_dir, rel)
-        && let Ok(bytes) = tokio::fs::read(&full).await
-    {
-        let ct = content_type_for(rel);
-        if ct.starts_with("text/html") {
-            return (
-                [
-                    (header::CONTENT_TYPE, ct),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                    (header::CONTENT_SECURITY_POLICY, WEB_CSP),
-                ],
-                bytes,
-            )
-                .into_response();
-        }
-        return (
-            [
-                (header::CONTENT_TYPE, ct),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            bytes,
-        )
-            .into_response();
+    if resolve_file(&state.config.web_dir, rel).await.is_some() {
+        return static_file(&state.config.web_dir, rel).await;
+    }
+    if is_asset_path(rel) {
+        return StatusCode::NOT_FOUND.into_response();
     }
     serve_index(&state.config.web_dir).await
 }
@@ -1038,6 +1695,7 @@ mod tests {
         let ok = artifact(
             State(state.clone()),
             AxPath("obs/2026-12-07/abc/audio.wav".into()),
+            Method::GET,
             HeaderMap::new(),
         )
         .await
@@ -1053,6 +1711,7 @@ mod tests {
         let partial = artifact(
             State(state.clone()),
             AxPath("obs/2026-12-07/abc/audio.wav".into()),
+            Method::GET,
             rh,
         )
         .await
@@ -1064,15 +1723,21 @@ mod tests {
             b"RIFF"
         );
         for bad in ["../../etc/passwd", "obs/../x", "obs/.x.part"] {
-            let err = artifact(State(state.clone()), AxPath(bad.into()), HeaderMap::new())
-                .await
-                .err()
-                .unwrap();
+            let err = artifact(
+                State(state.clone()),
+                AxPath(bad.into()),
+                Method::GET,
+                HeaderMap::new(),
+            )
+            .await
+            .err()
+            .unwrap();
             assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad}");
         }
         let missing = artifact(
             State(state.clone()),
             AxPath("obs/2026-12-07/abc/none.png".into()),
+            Method::GET,
             HeaderMap::new(),
         )
         .await
@@ -1163,6 +1828,429 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=-0", 100), None);
         assert_eq!(parse_byte_range("bytes=0-5,10-15", 100), None);
         assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[test]
+    fn bbox_stride_and_csp() {
+        assert_eq!(
+            parse_bbox("-113.5, 32.5,-111,34").unwrap(),
+            (-113.5, 32.5, -111.0, 34.0)
+        );
+        for bad in [
+            "1,2,3",
+            "a,b,c,d",
+            "-111,32,-113,34",
+            "-113,34,-111,32",
+            "-200,0,0,1",
+            "0,0,1,95",
+        ] {
+            assert!(parse_bbox(bad).is_err(), "{bad}");
+        }
+        let v: Vec<u32> = (0..1_000).collect();
+        let s = stride_evenly(v.clone(), 10);
+        assert_eq!(s.len(), 10);
+        assert_eq!((s[0], s[9]), (0, 999), "endpoints kept");
+        assert!(
+            s.windows(2)
+                .all(|w| w[1] - w[0] >= 110 && w[1] - w[0] <= 111)
+        );
+        assert_eq!(stride_evenly(v[..5].to_vec(), 10).len(), 5);
+        assert!(WEB_CSP.contains("worker-src 'self' blob:"));
+        assert!(WEB_CSP.contains("img-src 'self' data: blob:"));
+        assert!(!WEB_CSP.contains("http"), "no external origins");
+        assert_eq!(
+            content_type_for("data/aviation-phx.geojson"),
+            "application/geo+json"
+        );
+        assert_eq!(
+            content_type_for("glyphs/a/0-255.pbf"),
+            "application/x-protobuf"
+        );
+        assert_eq!(
+            content_type_for("basemap.pmtiles"),
+            "application/octet-stream"
+        );
+        for asset in [
+            "state.js",
+            "vendor/x.css",
+            "a/b.geojson",
+            "x.map",
+            "g/0-255.pbf",
+        ] {
+            assert!(is_asset_path(asset), "{asset}");
+        }
+        for page in ["", "spectrum", "map/view", "v1.2/page"] {
+            assert!(!is_asset_path(page), "{page}");
+        }
+    }
+
+    #[test]
+    fn envelopes_bin_by_bearing_and_drop_impossible_ranges() {
+        let qth = (33.4484, -112.074);
+        let pt = |rx: &str, bearing: f64, km: f64| {
+            let (lat, lon) = destination_point(qth.0, qth.1, bearing, km);
+            AdsbTrackPoint {
+                ts: Utc::now(),
+                icao_hex: "a1b2c3".into(),
+                callsign: None,
+                receiver_id: rx.into(),
+                site_tag: "phx".into(),
+                lat,
+                lon,
+                alt_baro_ft: None,
+                track_deg: None,
+                gs_kt: None,
+                squawk: None,
+                on_ground: false,
+                source: "physical".into(),
+            }
+        };
+        let points = vec![
+            pt("rx", 2.0, 100.0),
+            pt("rx", 8.0, 150.0),
+            pt("rx", 95.0, 40.0),
+            pt("rx", 200.0, 900.0),
+            pt("no-qth", 10.0, 10.0),
+        ];
+        let env = coverage_envelopes(&points, |rx| (rx == "rx").then_some(qth));
+        assert_eq!(env.len(), 1, "receivers without a QTH get no envelope");
+        let e = &env[0];
+        assert_eq!(e.sectors.len(), 36);
+        assert_eq!(e.point_count, 3, "900 km decode dropped");
+        assert!((e.sectors[0].max_km - 150.0).abs() < 0.01);
+        assert_eq!(e.sectors[0].bearing_deg, 5.0);
+        assert!((e.sectors[9].max_km - 40.0).abs() < 0.01);
+        assert_eq!(e.sectors[20].max_km, 0.0);
+        assert!(
+            (e.sectors[20].lat - qth.0).abs() < 1e-9,
+            "empty sectors sit on the QTH"
+        );
+        assert!((e.max_range_km - 150.0).abs() < 0.01);
+        let reach = haversine_km(qth.0, qth.1, e.sectors[0].lat, e.sectors[0].lon);
+        assert!((reach - 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn coverage_params_validate() {
+        let now = Utc::now();
+        let q = coverage_query(
+            CoverageParams {
+                band: Some("ham:2m".into()),
+                source: Some("physical".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(q.band.as_deref(), Some("2m"));
+        assert_eq!(q.source.as_deref(), Some("physical"));
+        assert_eq!((q.to - q.from).num_hours(), 6);
+        for bad in [
+            CoverageParams {
+                band: Some("nope".into()),
+                ..Default::default()
+            },
+            CoverageParams {
+                source: Some("fake".into()),
+                ..Default::default()
+            },
+            CoverageParams {
+                from: Some("2026-11-01T00:00:00Z".into()),
+                to: Some("2026-11-20T00:00:00Z".into()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                coverage_query(bad, now).unwrap_err().0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    fn static_fixture() -> (std::path::PathBuf, AppState) {
+        let root =
+            std::env::temp_dir().join(format!("sparks-static-{}", sparks_proto::new_uuid_v7()));
+        let web = root.join("web");
+        let maps = root.join("maps");
+        for d in [
+            web.join("vendor"),
+            web.join("data"),
+            maps.join("glyphs/Noto Sans Regular"),
+            maps.join("sprites"),
+            maps.join("overlays"),
+            root.join("outside"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            web.join("index.html"),
+            "<!doctype html><title>shell</title>",
+        )
+        .unwrap();
+        std::fs::write(web.join("state.js"), "export const x = 1;").unwrap();
+        std::fs::write(web.join("vendor/maplibre-gl.js"), "/* vendored */").unwrap();
+        std::fs::write(
+            web.join("data/aviation-phx.geojson"),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"KPHX"},"geometry":{"type":"Point","coordinates":[-112.0116,33.4343]}}]}"#,
+        )
+        .unwrap();
+        let pm: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(maps.join("basemap.pmtiles"), &pm).unwrap();
+        std::fs::write(maps.join("glyphs/Noto Sans Regular/0-255.pbf"), b"glyphs").unwrap();
+        std::fs::write(maps.join("sprites/sprite.json"), "{}").unwrap();
+        std::fs::write(maps.join("sprites/sprite@2x.json"), "{}").unwrap();
+        std::fs::write(maps.join("manifest.json"), r#"{"region":"central-az"}"#).unwrap();
+        std::fs::write(
+            maps.join("overlays/custom.geojson"),
+            r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[-112,33]}}"#,
+        )
+        .unwrap();
+        std::fs::write(maps.join("overlays/broken.geojson"), "{nope").unwrap();
+        std::fs::write(root.join("outside/secret.txt"), "secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside/secret.txt"), maps.join("escape.pmtiles"))
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(maps.join("sprites"), maps.join("glyphs/Leak")).unwrap();
+        let mut state = test_state(None);
+        let mut cfg = (*state.config).clone();
+        cfg.web_dir = web;
+        cfg.map_dir = maps;
+        state.config = std::sync::Arc::new(cfg);
+        (root, state)
+    }
+
+    #[tokio::test]
+    async fn static_modules_vendor_data_and_map_assets_over_http() {
+        let (root, state) = static_fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let url = |p: &str| format!("http://{addr}{p}");
+
+        let js = http.get(url("/state.js")).send().await.unwrap();
+        assert_eq!(js.status(), 200);
+        assert_eq!(
+            js.headers()["content-type"],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(js.headers()["x-content-type-options"], "nosniff");
+        let missing = http.get(url("/timeline.js")).send().await.unwrap();
+        assert_eq!(
+            missing.status(),
+            404,
+            "missing modules never fall back to index.html"
+        );
+        assert_eq!(
+            http.get(url("/map.css")).send().await.unwrap().status(),
+            404
+        );
+        let shell = http.get(url("/spectrum")).send().await.unwrap();
+        assert_eq!(shell.status(), 200);
+        let csp = shell.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(csp.contains("worker-src 'self' blob:"), "{csp}");
+        assert!(shell.text().await.unwrap().contains("shell"));
+
+        let vendor = http
+            .get(url("/vendor/maplibre-gl.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(vendor.status(), 200);
+        assert_eq!(
+            vendor.headers()["content-type"],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            http.get(url("/vendor/nope.js"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        let data = http
+            .get(url("/data/aviation-phx.geojson"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(data.headers()["content-type"], "application/geo+json");
+
+        let ranged = http
+            .get(url("/api/v1/map/assets/basemap.pmtiles"))
+            .header("range", "bytes=0-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ranged.status(), 206);
+        assert_eq!(ranged.headers()["content-range"], "bytes 0-9/1024");
+        assert_eq!(ranged.headers()["accept-ranges"], "bytes");
+        assert_eq!(ranged.headers()["content-type"], "application/octet-stream");
+        assert_eq!(
+            ranged.bytes().await.unwrap().as_ref(),
+            &(0u8..10).collect::<Vec<_>>()[..]
+        );
+        let head = http
+            .head(url("/api/v1/map/assets/basemap.pmtiles"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers()["content-length"], "1024");
+        assert!(head.bytes().await.unwrap().is_empty());
+        let head_ranged = http
+            .head(url("/api/v1/map/assets/basemap.pmtiles"))
+            .header("range", "bytes=0-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head_ranged.status(), 200, "HEAD ignores Range");
+        assert_eq!(head_ranged.headers()["content-length"], "1024");
+        assert_eq!(head_ranged.headers()["accept-ranges"], "bytes");
+        assert!(head_ranged.headers().get("content-range").is_none());
+        let head_unsat = http
+            .head(url("/api/v1/map/assets/basemap.pmtiles"))
+            .header("range", "bytes=5000-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head_unsat.status(), 200, "HEAD never answers 416");
+        let unsat = http
+            .get(url("/api/v1/map/assets/basemap.pmtiles"))
+            .header("range", "bytes=5000-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsat.status(), 416);
+        let glyph = http
+            .get(url(
+                "/api/v1/map/assets/glyphs/Noto%20Sans%20Regular,Arial%20Unicode%20MS%20Regular/0-255.pbf",
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(glyph.status(), 200, "first font of a comma stack is served");
+        assert_eq!(glyph.headers()["content-type"], "application/x-protobuf");
+        let escape = http
+            .get(url("/api/v1/map/assets/escape.pmtiles"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(escape.status(), 404, "symlink outside map_dir is refused");
+        #[cfg(unix)]
+        for leak in [
+            "/api/v1/map/assets/glyphs/Missing,Leak/sprite.json",
+            "/api/v1/map/assets/glyphs/Leak/sprite.json",
+        ] {
+            let resp = http.get(url(leak)).send().await.unwrap();
+            assert_eq!(resp.status(), 404, "{leak} escapes glyphs/ via a symlink");
+        }
+        for bad in [
+            "../outside/secret.txt",
+            "glyphs/../../outside/secret.txt",
+            ".hidden",
+        ] {
+            let err = map_asset(
+                State(state.clone()),
+                AxPath(bad.into()),
+                Method::GET,
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        let cfg: Value = http
+            .get(url("/api/v1/map/config"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg["pmtiles_available"], true);
+        assert_eq!(cfg["pmtiles_url"], "/api/v1/map/assets/basemap.pmtiles");
+        assert_eq!(cfg["glyphs_available"], true);
+        assert_eq!(
+            cfg["glyphs_url"],
+            "/api/v1/map/assets/glyphs/{fontstack}/{range}.pbf"
+        );
+        assert_eq!(cfg["sprites_available"], true);
+        assert_eq!(cfg["sprites_url"], "/api/v1/map/assets/sprites/sprite");
+        assert_eq!(cfg["manifest"]["region"], "central-az");
+        assert_eq!(cfg["style_mode"], "pmtiles");
+        assert_eq!(cfg["site_center"]["origin"], "default");
+        assert_eq!(cfg["site_center"]["lat"], DEFAULT_SITE_CENTER.0);
+        assert_eq!(cfg["default_zoom"], DEFAULT_MAP_ZOOM);
+
+        let (aviation, files) = aviation_overlays(&state).await;
+        assert_eq!(aviation["type"], "FeatureCollection");
+        assert_eq!(aviation["features"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            aviation["features"][1]["properties"]["overlay_source"],
+            "map:overlays/custom.geojson"
+        );
+        assert_eq!(files.len(), 3);
+        assert!(
+            files
+                .iter()
+                .any(|f| f["name"] == "map:overlays/broken.geojson" && f["error"].is_string())
+        );
+
+        let mut empty = (*state.config).clone();
+        empty.map_dir = root.join("no-such-maps");
+        let mut bare = state.clone();
+        bare.config = std::sync::Arc::new(empty);
+        let cfg = map_config_value(&bare).await;
+        assert_eq!(cfg["style_mode"], "fallback");
+        assert_eq!(cfg["pmtiles_available"], false);
+        assert_eq!(cfg["sprites_url"], Value::Null);
+        let (aviation, _) = aviation_overlays(&bare).await;
+        assert_eq!(aviation["features"].as_array().unwrap().len(), 1);
+
+        let feature = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[-112,33]}}]}"#;
+        let padded = |bytes: usize| format!("{feature}{}", " ".repeat(bytes - feature.len()));
+        let overlays = state.config.map_dir.join("overlays");
+        for i in 0..5 {
+            std::fs::write(
+                overlays.join(format!("zz-big-{i}.geojson")),
+                padded(3_500_000),
+            )
+            .unwrap();
+        }
+        std::fs::write(overlays.join("zz-huge.geojson"), padded(5 * 1024 * 1024)).unwrap();
+        let (aviation, files) = aviation_overlays(&state).await;
+        let error_of = |name: &str| {
+            files
+                .iter()
+                .find(|f| f["name"] == format!("map:overlays/{name}"))
+                .map(|f| f["error"].clone())
+                .unwrap()
+        };
+        for i in 0..4 {
+            assert_eq!(error_of(&format!("zz-big-{i}.geojson")), Value::Null);
+        }
+        assert_eq!(
+            error_of("zz-big-4.geojson"),
+            "total overlay byte budget exceeded"
+        );
+        assert!(
+            error_of("zz-huge.geojson")
+                .as_str()
+                .unwrap()
+                .starts_with("larger than"),
+            "per-file cap applies before the total budget"
+        );
+        assert_eq!(aviation["features"].as_array().unwrap().len(), 2 + 4);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(state.storage.blobs().root());
     }
 
     #[test]
