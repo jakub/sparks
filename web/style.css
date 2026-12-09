@@ -658,6 +658,29 @@ td { font-size: 12px; }
 }
 .wire-flow { animation: wireFlow 1.8s linear infinite; }
 
+/* Coverage strip: overlay the label so the strip spans the full histogram width (same UTC x-axis). */
+#coverage-strip { margin-top: 4px; min-height: 26px; }
+#coverage-strip svg { height: 26px; border-bottom: 0; cursor: pointer; touch-action: auto; }
+#coverage-strip .cov-strip-label {
+  position: absolute;
+  left: 7px;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  pointer-events: none;
+  color: rgba(234, 241, 238, 0.78);
+  text-shadow: 0 0 3px #132024, 0 0 2px #132024;
+}
+#coverage-strip .cov-strip-empty .cov-strip-label { position: static; color: var(--dim); text-shadow: none; }
+
+/* Sighting detail MapLibre inset */
+.detail-geo { margin: 4px 0 2px; }
+.detail-geo:empty { height: 250px; background: #1d3036; border-radius: 3px; }
+
+/* Map tab is full-bleed under the masthead */
+body[data-view="map"] main { max-width: none; padding-bottom: 14px; }
+#map-view { margin-top: 16px; }
+
 @media (max-width: 1140px) {
   .topo-cols-head, .topo-grid { grid-template-columns: 300px 1fr 250px; }
   .fleet-two { grid-template-columns: 1fr; gap: 20px; }
