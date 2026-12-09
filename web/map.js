@@ -1,6 +1,6 @@
 import {
   esc, fetchJson, fmtMHz, fmtNum, fmtMode, fmtUtcSec, fmtUtcDateSec, fmtClockSec, fmtDateClock, aircraftCallsign,
-  voiceTranscriptDisplay, findAudioUrl, isSafeArtifactUrl,
+  voiceTranscriptDisplay, findAudioUrl, isSafeArtifactUrl, sourceBadgeHtml,
 } from './api.js';
 import {
   state, actions, getWindowIso, MAX_TRACK_WINDOW_MINS, MAX_ADSB_TRACK_WINDOW_MS, MODE_MAP,
@@ -11,6 +11,9 @@ import {
   haversineKm, kmToNm, initialBearingDeg, greatCirclePoints, latLonToMaidenhead, buildMaidenheadGridGeoJson,
   buildLosRingsGeoJson, buildMeasuredEnvelopeGeoJson, buildGraticuleGeoJson, normLon, lonDelta, unwrapLonCoords,
 } from './geo.js';
+import {
+  APRS_FREQ_HZ, APRS_KINDS, APRS_KIND_COLOR, buildAprsGeoJson, aprsStationPopupHtml, aprsArcPopupHtml, aprsStationCount,
+} from './rf_meta.js';
 
 // ── Constants ────────────────────────────────────────────────────────────
 const EMPTY_FC = Object.freeze({ type: 'FeatureCollection', features: [] });
@@ -59,6 +62,7 @@ const LAYER_DEFS = [
   { key: 'aircraft', label: 'Aircraft & Tracks', on: true },
   { key: 'receivers', label: 'Receivers (QTH)', on: true },
   { key: 'directory', label: 'Directory & Repeaters', on: true },
+  { key: 'aprs', label: 'APRS Stations & Hops', on: true },
   { key: 'coverage', label: 'Measured Coverage', on: true },
   { key: 'rings', label: 'LOS & Range Rings', on: true },
   { key: 'aviation', label: 'Aviation & Airspace', on: true },
@@ -69,6 +73,7 @@ const LAYER_GROUPS = {
   aircraft: ['trk-line', 'ac-focus', 'ac-circle', 'ac-arrow', 'ac-label'],
   receivers: ['rx-ring', 'rx-dot', 'rx-label'],
   directory: ['dir-pulse', 'dir-dot', 'dir-label'],
+  aprs: ['aprs-track-line', 'aprs-arc-line', 'aprs-dot', 'aprs-label'],
   coverage: ['cov-fill', 'cov-line'],
   rings: ['ring-line', 'ring-label'],
   aviation: ['asp-fill', 'asp-line', 'excl-fill', 'excl-line', 'rwy-line', 'apt-dot', 'apt-label', 'orbit-line', 'orbit-label'],
@@ -77,7 +82,8 @@ const LAYER_GROUPS = {
 
 const OVERLAY_SOURCES = [
   'ov-coverage', 'ov-aviation', 'ov-exclusion', 'ov-grid', 'ov-rings', 'ov-orbits', 'ov-tracks',
-  'ov-directory', 'ov-receivers', 'ov-aircraft', 'ov-ruler', 'ov-primary', 'ov-primary-head',
+  'ov-directory', 'ov-aprs-tracks', 'ov-aprs-arcs', 'ov-aprs-stations', 'ov-receivers', 'ov-aircraft', 'ov-ruler',
+  'ov-primary', 'ov-primary-head',
 ];
 
 // ── Shared config, overlays & protocol ───────────────────────────────────
@@ -348,6 +354,33 @@ function overlayLayers(withGlyphs, variant) {
       id: 'dir-label', type: 'symbol', source: 'ov-directory', minzoom: 9.5,
       layout: { ...vis('directory'), 'text-field': ['get', 'short'], 'text-font': FONT_REGULAR, 'text-size': 10, 'text-offset': [0, 1], 'text-anchor': 'top', 'text-optional': true },
       paint: { 'text-color': DIR_COLOR, 'text-halo-color': '#0e181b', 'text-halo-width': 1.2 },
+    }),
+    {
+      id: 'aprs-track-line', type: 'line', source: 'ov-aprs-tracks', layout: { ...vis('aprs'), 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#34d399', 'line-width': 1.1, 'line-opacity': 0.45 },
+    },
+    {
+      id: 'aprs-arc-line', type: 'line', source: 'ov-aprs-arcs', layout: { ...vis('aprs'), 'line-cap': 'butt', 'line-join': 'round' },
+      paint: {
+        'line-color': ['case', ['>', ['get', 'hops'], 0], '#e6c35a', '#4fd1c5'],
+        'line-width': ['interpolate', ['linear'], ['zoom'], 6, 1.2, 12, 2.2],
+        'line-opacity': 0.8,
+        'line-dasharray': [3, 2],
+      },
+    },
+    {
+      id: 'aprs-dot', type: 'circle', source: 'ov-aprs-stations', layout: vis('aprs'),
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 7, 3.5, 13, 6],
+        'circle-color': APRS_KIND_COLOR,
+        'circle-stroke-color': '#0e181b',
+        'circle-stroke-width': 1.4,
+      },
+    },
+    sym({
+      id: 'aprs-label', type: 'symbol', source: 'ov-aprs-stations', minzoom: 8.5,
+      layout: { ...vis('aprs'), 'text-field': ['get', 'label'], 'text-font': FONT_REGULAR, 'text-size': 10, 'text-offset': [0.9, 0], 'text-anchor': 'left', 'text-optional': true },
+      paint: { 'text-color': APRS_KIND_COLOR, 'text-halo-color': '#0e181b', 'text-halo-width': 1.2 },
     }),
     {
       id: 'rx-ring', type: 'circle', source: 'ov-receivers', layout: vis('receivers'),
@@ -760,7 +793,8 @@ function popupEl(html, buttons = []) {
     btn.className = b.className ? `mx-pop-btn ${b.className}` : 'mx-pop-btn';
     btn.textContent = b.label;
     if (b.title) btn.title = b.title;
-    btn.onclick = b.onClick;
+    if (b.disabled) btn.disabled = true;
+    else btn.onclick = b.onClick;
     el.appendChild(btn);
   }
   return el;
@@ -908,6 +942,30 @@ function aviationPopup(props) {
   return popupEl(`<div class="mx-pop-h"><strong>${esc(props.name || 'Exclusion zone')}</strong><span>exclusion</span></div>`);
 }
 
+function aprsStationPopup(st) {
+  const freqHz = Number(st.freq_hz) > 0 ? Number(st.freq_hz) : APRS_FREQ_HZ;
+  // The station's own provenance gates the tap: a replay station never listens live under Source: All.
+  const source = st.source ? recordSource(st) : state.source;
+  const cover = findCoveringReceiver(freqHz, state.fleet, { mode: 'nfm', source });
+  const dossierCall = st.base_callsign || st.callsign || '';
+  const el = popupEl(
+    aprsStationPopupHtml(st, { sourceBadge: sourceBadgeHtml(st.source, { showPhysical: true, dark: true }) }),
+    [
+      { label: 'Station Dossier ↗', onClick: () => actions.openStationDossier({ callsign: dossierCall, freqHz }) },
+      cover
+        ? {
+            label: `Listen Live ${fmtMHz(freqHz, 3)}`,
+            className: 'mx-pop-ll',
+            title: `Passive tap on ${cover.receiverId} · never retunes`,
+            onClick: () => actions.startLiveAudio({ receiverId: cover.receiverId, freqHz, mode: 'nfm', label: `APRS · ${st.callsign || ''}` }),
+          }
+        : { label: `Listen Live ${fmtMHz(freqHz, 3)}`, className: 'mx-pop-ll', disabled: true, title: 'No connected receiver span covers this frequency' },
+    ]
+  );
+  el.classList.add('mx-pop-aprs');
+  return el;
+}
+
 // ── Main Map tab state ───────────────────────────────────────────────────
 const M = {
   built: false,
@@ -923,6 +981,9 @@ const M = {
   liveTrails: null,
   tracksSeq: 0,
   tracksAbort: null,
+  aprs: null,
+  aprsSeq: 0,
+  aprsAbort: null,
   overlaysSeq: 0,
   tracksAt: 0,
   tracksErr: null,
@@ -942,6 +1003,7 @@ const M = {
   layers: loadLayerPrefs(),
   popup: null,
   hoverPopup: null,
+  hoverOwner: null,
   pulseTimer: null,
   ruler: { active: false, a: null, b: null, hover: null },
   voice: { fromMs: null, toMs: null, items: [], seq: 0, timer: null, abort: null, inflight: false, err: null, errAt: 0 },
@@ -1056,6 +1118,7 @@ function renderLayerPanel() {
   M.els.layers.querySelectorAll('input[data-layer]').forEach(inp => {
     inp.onchange = () => {
       M.layers[inp.dataset.layer] = inp.checked;
+      if (!inp.checked) closeMapPopups();
       try {
         localStorage.setItem(LAYER_PREF_KEY, JSON.stringify(M.layers));
       } catch (_) {}
@@ -1074,6 +1137,7 @@ function layerCounts() {
     aircraft: M.tracks ? `${active}/${M.model.length}` : '',
     receivers: ov ? String(receiverFeatures(ov).length) : '',
     directory: ov ? String((ov.directory_pins || []).filter(p => Number.isFinite(p.lat)).length) : '',
+    aprs: aprsStationCount(M.aprs) > 0 ? String(aprsStationCount(M.aprs)) : '',
     coverage: M.tracks ? String((M.tracks.coverage_envelopes || []).length) : '',
     rings: '6',
     aviation: ov ? String((ov.aviation_overlays?.features || []).length + (ov.exclusion_polygons || []).length) : '',
@@ -1086,7 +1150,30 @@ function renderLegend() {
     `<div class="mx-legend-h">Altitude</div>` +
     ALT_BANDS.map(b => `<span class="mx-key"><i style="background:${b.color}"></i>${esc(b.label)}</span>`).join('') +
     `<div class="mx-legend-h">Directory band</div>` +
-    [...DIR_BANDS, { label: 'Other', color: DIR_OTHER_COLOR }].map(b => `<span class="mx-key"><i class="dot" style="background:${b.color}"></i>${esc(b.label)}</span>`).join('');
+    [...DIR_BANDS, { label: 'Other', color: DIR_OTHER_COLOR }].map(b => `<span class="mx-key"><i class="dot" style="background:${b.color}"></i>${esc(b.label)}</span>`).join('') +
+    `<div class="mx-legend-h">APRS</div>` +
+    APRS_KINDS.map(k => `<span class="mx-key"><i class="dot" style="background:${k.color}"></i>${esc(k.label)}</span>`).join('') +
+    `<span class="mx-key"><i class="dash" style="--c:#4fd1c5"></i>Direct</span>` +
+    `<span class="mx-key"><i class="dash" style="--c:#e6c35a"></i>Digipeated</span>`;
+}
+
+function hideHover(owner) {
+  if (owner && M.hoverOwner !== owner) return;
+  M.hoverPopup?.remove();
+  M.hoverOwner = null;
+}
+
+function showHover(owner, lngLat, el) {
+  if (!M.hoverPopup) {
+    M.hoverPopup = new window.maplibregl.Popup({ closeButton: false, closeOnClick: false, className: 'mx-popup mx-hover', maxWidth: '260px', offset: 12 });
+  }
+  M.hoverOwner = owner;
+  M.hoverPopup.setLngLat(lngLat).setDOMContent(el).addTo(M.map);
+}
+
+function closeMapPopups() {
+  M.popup?.remove();
+  hideHover();
 }
 
 function applyLayerVisibility() {
@@ -1212,10 +1299,20 @@ function pushAll() {
     setSource(map, 'ov-coverage', env);
     setSource(map, 'ov-orbits', { type: 'FeatureCollection', features: orbitFeatures(M.tracks.anomalies) });
   }
+  pushAprs();
   updateGrid();
   renderRuler();
   renderFrame(true);
   syncPulse();
+}
+
+function pushAprs() {
+  const map = M.map;
+  if (!map || !M.ready) return;
+  const g = buildAprsGeoJson(M.aprs);
+  setSource(map, 'ov-aprs-stations', g.stations);
+  setSource(map, 'ov-aprs-tracks', g.tracks);
+  setSource(map, 'ov-aprs-arcs', g.arcs);
 }
 
 function updateGrid() {
@@ -1269,6 +1366,13 @@ function invalidateMapRequests() {
   M.tracksAbort = null;
   M.tracksAt = 0;
   M.overlaysSeq++;
+  M.aprsSeq++;
+  M.aprsAbort?.abort();
+  M.aprsAbort = null;
+  M.aprs = null;
+  pushAprs();
+  closeMapPopups();
+  if (M.els?.layers) renderLayerPanel();
   resetVoice();
 }
 
@@ -1287,12 +1391,38 @@ function resetVoice() {
   v.errAt = 0;
 }
 
+// APRS rides alongside the ADS-B refresh but fails soft: a 404 (backend without APRS) or an
+// error just empties the layer.
+async function loadAprs(win) {
+  const seq = ++M.aprsSeq;
+  M.aprsAbort?.abort();
+  const ctl = new AbortController();
+  M.aprsAbort = ctl;
+  const qs = new URLSearchParams({
+    from: new Date(win.fromMs).toISOString(),
+    to: new Date(win.toMs).toISOString(),
+    source: state.source,
+  });
+  let res = null;
+  try {
+    res = await fetchJson('/api/v1/map/aprs?' + qs.toString(), { signal: ctl.signal });
+  } catch (err) {
+    if (seq !== M.aprsSeq || isAbort(err)) return;
+  }
+  if (seq !== M.aprsSeq) return;
+  M.aprsAbort = null;
+  M.aprs = res && typeof res === 'object' && Array.isArray(res.stations) ? res : null;
+  pushAprs();
+  renderLayerPanel();
+}
+
 async function loadTracks() {
   const seq = ++M.tracksSeq;
   M.tracksAbort?.abort();
   const ctl = new AbortController();
   M.tracksAbort = ctl;
   const win = currentWindow();
+  loadAprs(win);
   const span = win.toMs - win.fromMs;
   const maxPts = span <= 2 * 3600_000 ? 2000 : span <= 6 * 3600_000 ? 1000 : 500;
   const qs = new URLSearchParams({
@@ -1744,7 +1874,7 @@ function openPopup(map, lngLat, el) {
 }
 
 function bindMapInteractions(map) {
-  const clickable = ['ac-arrow', 'ac-circle', 'trk-line', 'rx-dot', 'dir-dot', 'apt-dot', 'rwy-line', 'asp-fill', 'excl-fill'];
+  const clickable = ['ac-arrow', 'ac-circle', 'trk-line', 'rx-dot', 'dir-dot', 'aprs-dot', 'aprs-arc-line', 'apt-dot', 'rwy-line', 'asp-fill', 'excl-fill'];
   map.on('click', ev => {
     if (M.ruler.active) {
       rulerClick(ev);
@@ -1767,6 +1897,13 @@ function bindMapInteractions(map) {
       const pins = (M.overlays?.directory_pins || []).filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lon));
       const pin = pins[f.properties.idx];
       if (pin) openPopup(map, ev.lngLat, directoryPopup(pin));
+    } else if (lid === 'aprs-dot') {
+      const st = M.aprs?.stations?.[f.properties.idx];
+      if (st) openPopup(map, ev.lngLat, aprsStationPopup(st));
+    } else if (lid === 'aprs-arc-line') {
+      const arc = M.aprs?.hop_arcs?.[f.properties.idx];
+      hideHover();
+      if (arc) openPopup(map, ev.lngLat, popupEl(aprsArcPopupHtml(arc)));
     } else {
       openPopup(map, ev.lngLat, aviationPopup(f.properties));
     }
@@ -1779,8 +1916,10 @@ function bindMapInteractions(map) {
       if (!M.ruler.active) map.getCanvas().style.cursor = '';
     });
   }
+  // One hover popup is shared: an APRS arc drawn inside a coverage polygon owns it while hovered.
   map.on('mousemove', 'cov-fill', ev => {
-    if (M.ruler.active) return;
+    if (M.ruler.active || M.popup?.isOpen?.()) return;
+    if (map.getLayer('aprs-arc-line') && map.queryRenderedFeatures(ev.point, { layers: ['aprs-arc-line'] }).length) return;
     const f = ev.features?.[0];
     if (!f) return;
     const p = f.properties;
@@ -1791,14 +1930,16 @@ function bindMapInteractions(map) {
         ['ADS-B points', Number(p.point_count).toLocaleString()],
         ['Sectors reached', `${p.sectors_reached}/36`],
       ]);
-    if (!M.hoverPopup) {
-      M.hoverPopup = new window.maplibregl.Popup({ closeButton: false, closeOnClick: false, className: 'mx-popup mx-hover', maxWidth: '260px', offset: 12 });
-    }
-    M.hoverPopup.setLngLat(ev.lngLat).setDOMContent(popupEl(html)).addTo(map);
+    showHover('cov', ev.lngLat, popupEl(html));
   });
-  map.on('mouseleave', 'cov-fill', () => {
-    M.hoverPopup?.remove();
+  map.on('mouseleave', 'cov-fill', () => hideHover('cov'));
+  map.on('mousemove', 'aprs-arc-line', ev => {
+    if (M.ruler.active || M.popup?.isOpen?.()) return;
+    const arc = M.aprs?.hop_arcs?.[ev.features?.[0]?.properties?.idx];
+    if (!arc) return;
+    showHover('aprs-arc', ev.lngLat, popupEl(aprsArcPopupHtml(arc)));
   });
+  map.on('mouseleave', 'aprs-arc-line', () => hideHover('aprs-arc'));
   map.on('mousemove', ev => {
     if (!M.ruler.active || !M.ruler.a || M.ruler.b) return;
     M.ruler.hover = { lat: ev.lngLat.lat, lon: ev.lngLat.lng };
@@ -1811,7 +1952,7 @@ function setRuler(on) {
   M.els.ruler.classList.toggle('on', M.ruler.active);
   M.els.ruler.setAttribute('aria-pressed', String(M.ruler.active));
   if (M.map) M.map.getCanvas().style.cursor = M.ruler.active ? 'crosshair' : '';
-  M.popup?.remove();
+  closeMapPopups();
   renderRuler();
 }
 
@@ -1919,8 +2060,7 @@ export function hideMapTab() {
     renderFrame(false);
   }
   stopAutoAudio();
-  M.popup?.remove();
-  M.hoverPopup?.remove();
+  closeMapPopups();
   clearInterval(M.pulseTimer);
   M.pulseTimer = null;
 }
@@ -1967,8 +2107,11 @@ export function openOnMap({ fromMs, toMs, icao, cursorMs } = {}) {
   invalidateMapRequests();
   M.tracks = null;
   renderFocusChip();
+  // Entering the tab runs showMapTab, which loads the (now stale) window itself; only an
+  // already-visible map needs the explicit reload.
+  const wasVisible = isMapVisible();
   actions.switchTab(MODE_MAP);
-  if (M.map) loadTracks();
+  if (wasVisible && M.map) loadTracks();
 }
 
 // Centre the live map on a geolocated station (Stations & Directory "View on Map").

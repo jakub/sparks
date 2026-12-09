@@ -255,17 +255,7 @@ pub const PROFILE_GENERIC_R820T2: ReceiverProfile = ReceiverProfile {
 
 /// Canonical band tags (matching Core's scheduler `NAMED_BANDS`) with their RF edges; nested
 /// bands come before the band that contains them.
-pub const CANONICAL_BANDS: &[(&str, u64, u64)] = &[
-    ("fm", 87_500_000, 108_000_000),
-    ("airband", 118_000_000, 137_000_000),
-    ("2m", 144_000_000, 148_000_000),
-    ("marine", 156_000_000, 162_025_000),
-    ("noaa", 162_400_000, 162_550_000),
-    ("ism433", 433_050_000, 434_790_000),
-    ("70cm", 420_000_000, 450_000_000),
-    ("ism915", 902_000_000, 928_000_000),
-    ("adsb", 1_089_000_000, 1_091_000_000),
-];
+pub const CANONICAL_BANDS: &[(&str, u64, u64)] = sparks_proto::CANONICAL_BAND_EDGES;
 
 const FM_BROADCAST_HZ: (u64, u64) = (87_500_000, 108_000_000);
 
@@ -1338,7 +1328,24 @@ pub mod tests {
         assert_eq!(band_for_freq(50_000_000), None);
         assert_eq!(band_for_freq(433_920_000), Some("ism433"));
         assert_eq!(band_for_freq(446_000_000), Some("70cm"));
+        assert_eq!(band_for_freq(14_074_000), Some("hf"));
+        assert_eq!(band_for_freq(87_500_000), Some("fm"));
         assert!(is_ism_band("ism_433") && is_ism_band("ism915") && !is_ism_band("fm"));
+    }
+
+    #[test]
+    fn band_table_agrees_with_proto_every_50khz() {
+        let mut f = 500_000u64;
+        while f <= 1_766_000_000 {
+            assert_eq!(
+                band_for_freq(f),
+                sparks_proto::canonical_band_for_freq(f),
+                "{f} Hz"
+            );
+            f += 50_000;
+        }
+        assert!(CANONICAL_BANDS.contains(&("hf", 500_000, 30_000_000)));
+        assert!(CANONICAL_BANDS.contains(&("fm", 87_500_000, 108_000_000)));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod aprs;
 mod bench;
 mod capture;
 mod config;

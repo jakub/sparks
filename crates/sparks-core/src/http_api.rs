@@ -24,12 +24,13 @@ use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use uuid::Uuid;
 
+use crate::aprs;
 use crate::mcp;
 use crate::state::{AppState, StreamEvent};
 use crate::storage::{
-    AdsbPointQuery, AdsbTrackPoint, CoverageQuery, DirectoryChannel, FccSearch, RfiSpurQuery,
-    SightingQuery, SpectrumTile, StorageError, TakeQuery, fcc_status_filter, source_filter,
-    validate_blob_key,
+    APRS_OBSERVATION_LIMIT, AdsbPointQuery, AdsbTrackPoint, CoverageQuery, DirectoryChannel,
+    FccSearch, RfiSpurQuery, SightingQuery, SpectrumTile, StorageError, TakeQuery,
+    fcc_status_filter, source_filter, validate_blob_key,
 };
 use crate::views::{
     ObservationView, UNTRUSTED_NOTICE, destination_point, haversine_km, initial_bearing_deg,
@@ -294,6 +295,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/map/config", get(map_config))
         .route("/api/v1/map/assets/{*path}", get(map_asset))
         .route("/api/v1/map/overlays", get(map_overlays))
+        .route("/api/v1/map/aprs", get(aprs_map))
         .route("/api/v1/directory", get(directory))
         .route(
             "/api/v1/directory/export.chirp.csv",
@@ -1097,6 +1099,67 @@ async fn adsb_tracks(
         "max_points_per_aircraft": max_points,
         "gap_break_secs": GAP_BREAK_SECS,
         "coverage_envelopes": envelopes,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AprsMapParams {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub source: Option<String>,
+}
+
+/// APRS stations heard in the window (default last 6 h), their movement tracks and the
+/// station -> digipeater -> receiver arcs of their latest packets. Callsigns and paths are
+/// validated tokens; comments stay inside `untrusted_comment` envelopes.
+async fn aprs_map(
+    State(state): State<AppState>,
+    Query(p): Query<AprsMapParams>,
+) -> ApiResult<Json<Value>> {
+    let (from, to) = window(
+        p.from.as_deref(),
+        p.to.as_deref(),
+        Duration::hours(6),
+        Duration::hours(24),
+    )?;
+    let source = source_param(p.source.as_deref())?;
+    let mut rows = state
+        .storage
+        .list_aprs_observations(from, to, source.as_deref(), APRS_OBSERVATION_LIMIT + 1)
+        .await?;
+    let truncated = aprs::cap_observations(&mut rows, APRS_OBSERVATION_LIMIT as usize);
+    let total_packets = rows.len();
+    let mut stations = aprs::aggregate_stations(&rows);
+    let bases: Vec<String> = stations
+        .iter()
+        .filter_map(|s| s.base_callsign.clone())
+        .collect();
+    let licenses = state.storage.fcc_lookup_batch(&bases).await?;
+    aprs::enrich_fcc(&mut stations, &licenses);
+    let directory = state
+        .storage
+        .directory_callsign_positions(&aprs::digipeater_names(&stations))
+        .await?;
+    let tracks = aprs::tracks(&stations);
+    let hop_arcs = aprs::hop_arcs(&stations, &directory, |rx| {
+        state.fleet.receiver_location(rx)
+    });
+    let positioned = stations.iter().filter(|s| s.lat.is_some()).count();
+    Ok(Json(json!({
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "from": from,
+        "to": to,
+        "source": source.as_deref().unwrap_or("all"),
+        "truncated": truncated,
+        "stats": {
+            "total_packets": total_packets,
+            "unique_stations": stations.len(),
+            "positioned_stations": positioned,
+            "hop_arcs": hop_arcs.len(),
+        },
+        "stations": stations,
+        "tracks": tracks,
+        "hop_arcs": hop_arcs,
     })))
 }
 
@@ -2387,6 +2450,12 @@ mod tests {
         })
         .unwrap();
         assert!(q.from.is_none() && q.to.is_none());
+        let aprs = sighting_query(SightingParams {
+            kind: Some("aprs".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(aprs.kind.as_deref(), Some("aprs"));
         for bad in [
             SightingParams {
                 kind: Some("voice".into()),

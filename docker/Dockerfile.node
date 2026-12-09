@@ -3,15 +3,18 @@ WORKDIR /src
 
 ARG RTLSDR_BLOG_REV=67d4a4ed54e964be128a69c05bf95625a16c52d2
 ARG REDSEA_REV=b16943e17f6b954c87a70a35307691fc1bf5b735
+ARG MBELIB_REV=34adf9f054bc5650ace162a4917dcbc2cfa6102e
+ARG DSDFME_REV=cb579258e11d489693005683388384a7de24896b
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       protobuf-compiler cmake git pkg-config libusb-1.0-0-dev \
       meson ninja-build g++ libliquid-dev libsndfile1-dev nlohmann-json3-dev \
+      libncurses-dev libpulse-dev libcodec2-dev \
     && rm -rf /var/lib/apt/lists/* \
     && git init /tmp/rtl-sdr-blog \
     && git -C /tmp/rtl-sdr-blog fetch --depth 1 https://github.com/rtlsdrblog/rtl-sdr-blog.git "$RTLSDR_BLOG_REV" \
     && git -C /tmp/rtl-sdr-blog checkout --detach FETCH_HEAD \
-    && cmake -S /tmp/rtl-sdr-blog -B /tmp/rtl-sdr-blog/build -DDETACH_KERNEL_DRIVER=ON -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+    && cmake -S /tmp/rtl-sdr-blog -B /tmp/rtl-sdr-blog/build -DCMAKE_BUILD_TYPE=Release -DDETACH_KERNEL_DRIVER=ON -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
     && cmake --build /tmp/rtl-sdr-blog/build -j"$(nproc)" \
     && cmake --install /tmp/rtl-sdr-blog/build \
     && rm -rf /tmp/rtl-sdr-blog \
@@ -23,6 +26,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ninja -C /tmp/redsea/build install \
     && ldconfig \
     && rm -rf /tmp/redsea
+
+RUN git init /tmp/mbelib \
+    && git -C /tmp/mbelib fetch --depth 1 https://github.com/lwvmobile/mbelib.git "$MBELIB_REV" \
+    && git -C /tmp/mbelib checkout --detach FETCH_HEAD \
+    && cmake -S /tmp/mbelib -B /tmp/mbelib/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+    && cmake --build /tmp/mbelib/build -j"$(nproc)" \
+    && cmake --install /tmp/mbelib/build \
+    && ldconfig \
+    && rm -rf /tmp/mbelib \
+    && git init /tmp/dsd-fme \
+    && git -C /tmp/dsd-fme fetch --depth 1 https://github.com/lwvmobile/dsd-fme.git "$DSDFME_REV" \
+    && git -C /tmp/dsd-fme checkout --detach FETCH_HEAD \
+    && cmake -S /tmp/dsd-fme -B /tmp/dsd-fme/build -DCMAKE_BUILD_TYPE=Release -DCOLORS=OFF -DCOLORSLOGS=OFF -DCMAKE_INSTALL_PREFIX=/usr/local \
+    && cmake --build /tmp/dsd-fme/build -j"$(nproc)" \
+    && cmake --install /tmp/dsd-fme/build \
+    && test -x /usr/local/bin/dsd-fme \
+    && rm -rf /tmp/dsd-fme
 
 FROM native-deps AS builder
 ARG TARGETARCH
@@ -37,13 +57,18 @@ RUN --mount=type=cache,id=sparks-cargo-reg,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libusb-1.0-0 rtl-433 libliquid1 libsndfile1 \
+      direwolf libncursesw6 libpulse0 libcodec2-1.0 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m sparks \
-    && mkdir -p /app \
+    && mkdir -p /app /etc/sparks \
+    && printf 'AGWPORT 0\nKISSPORT 0\nADEVICE stdin null\nACHANNELS 1\nARATE 48000\nMODEM 1200\n' > /etc/sparks/direwolf.conf \
+    && chmod 0644 /etc/sparks/direwolf.conf \
     && chown -R sparks:sparks /app
 
 COPY --from=builder /usr/local/lib/librtlsdr.so* /usr/local/lib/
+COPY --from=builder /usr/local/lib/libmbe.so* /usr/local/lib/
 COPY --from=builder /usr/local/bin/redsea /usr/local/bin/redsea
+COPY --from=builder /usr/local/bin/dsd-fme /usr/local/bin/dsd-fme
 RUN ldconfig
 
 WORKDIR /app

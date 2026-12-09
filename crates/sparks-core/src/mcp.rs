@@ -53,9 +53,11 @@ pub const OBSERVATION_KINDS: &[&str] = &[
     "ism",
     "rds",
     "weather_station",
+    "aprs",
+    "digital_voice",
     "gap",
 ];
-pub const DEMOD_MODES: &[&str] = &["am", "nfm", "wfm", "wfm_mpx", "raw_adsb", "raw_iq"];
+pub const DEMOD_MODES: &[&str] = crate::storage::DIRECTORY_MODES;
 pub const SOURCES: &[&str] = &["physical", "virtual", "replay", "all"];
 pub const ASR_STATUSES: &[&str] = &[
     "pending",
@@ -730,16 +732,22 @@ pub fn tool_definitions() -> Vec<Value> {
             "Search identity",
             "Emitters and their identity-judgment history, by text, kind, site_tag, emitter_id, observation_id or sighting_id \
              (judgments on any member observation). A callsign (or a query that is one) adds its offline FCC ULS license and \
-             the directory channels carrying it; FCC data is operator-imported reference data, not RF.",
+             the directory channels carrying it; FCC data is operator-imported reference data, not RF. A callsign, talkgroup \
+             or radio_id also returns the last 30 days of APRS packets and digital voice heard from it in rf_identity \
+             (talkgroup and radio_id together must both match; source defaults to physical; site_tag also narrows it); \
+             their comments and transcripts appear only inside untrusted_rf_content.",
             READ,
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
-                "callsign": { "type": "string", "description": "amateur/GMRS callsign to enrich from the offline FCC ULS and directory" },
+                "callsign": { "type": "string", "description": "amateur/GMRS callsign (an APRS -SSID is stripped) to enrich from the offline FCC ULS, directory and APRS packets heard" },
+                "talkgroup": { "type": "integer", "minimum": 0, "description": "DMR/P25/NXDN talkgroup heard in digital voice" },
+                "radio_id": { "type": "integer", "minimum": 0, "description": "DMR/P25/NXDN source radio ID heard in digital voice" },
                 "kind": { "type": "string" },
                 "site_tag": { "type": "string" },
                 "emitter_id": { "type": "string", "format": "uuid" },
                 "observation_id": { "type": "string", "format": "uuid" },
                 "sighting_id": { "type": "string", "format": "uuid" },
+                "source": source_schema(),
                 "limit": { "type": "integer", "default": 25, "maximum": MAX_TAKE_LIMIT }
             } }),
         ),
@@ -4259,6 +4267,7 @@ async fn search_identity(state: &AppState, args: &Value) -> ToolResult {
     let emitter_id = arg_uuid(args, "emitter_id")?;
     let observation_id = arg_uuid(args, "observation_id")?;
     let sighting_id = arg_uuid(args, "sighting_id")?;
+    let source = arg_source(args)?;
     let limit = arg_i64(args, "limit")?
         .unwrap_or(25)
         .clamp(1, MAX_TAKE_LIMIT);
@@ -4319,17 +4328,69 @@ async fn search_identity(state: &AppState, args: &Value) -> ToolResult {
         }
         emitter_rows.push(v);
     }
-    let callsign = match arg_str(args, "callsign")? {
-        Some(raw) => Some(crate::ham::sanitize_callsign(raw).ok_or_else(|| {
-            invalid("callsign must be an amateur or GMRS callsign").with("field", "callsign")
-        })?),
-        None => query.and_then(crate::ham::sanitize_callsign),
+    let as_callsign = |raw: &str| {
+        crate::ham::sanitize_callsign(raw)
+            .or_else(|| crate::aprs::station_id(raw).and_then(|id| crate::aprs::base_callsign(&id)))
     };
+    let callsign = match arg_str(args, "callsign")? {
+        Some(raw) => Some(as_callsign(raw).ok_or_else(|| {
+            invalid("callsign must be an amateur or GMRS callsign (an APRS -SSID is allowed)")
+                .with("field", "callsign")
+        })?),
+        None => query.and_then(as_callsign),
+    };
+    let digital_id = |key: &str| -> Result<Option<u32>, ToolError> {
+        arg_i64(args, key)?
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    invalid(format!("{key} must be within 0..=4294967295")).with("field", key)
+                })
+            })
+            .transpose()
+    };
+    let talkgroup = digital_id("talkgroup")?;
+    let radio_id = digital_id("radio_id")?;
     let mut body = json!({
         "count": emitter_rows.len(),
         "emitters": emitter_rows,
         "judgments": judgments,
     });
+    let rf_rows = state
+        .storage
+        .rf_identity_hits(
+            callsign.as_deref(),
+            talkgroup,
+            radio_id,
+            source.filter().as_deref(),
+            site_tag,
+            Utc::now() - Duration::days(30),
+            limit,
+        )
+        .await?;
+    let rf_hits = rf_rows.len();
+    if callsign.is_some() || talkgroup.is_some() || radio_id.is_some() {
+        let ids: Vec<Uuid> = rf_rows.iter().map(|r| r.id).collect();
+        let mut rf_judgments = state.storage.judgments_for(&ids).await?;
+        let base = state.config.public_url.clone();
+        let rf: Vec<Value> = rf_rows
+            .into_iter()
+            .map(|r| {
+                shape_observation(
+                    observation_view(r, &mut rf_judgments, &base),
+                    Verbosity::Summary,
+                )
+            })
+            .collect();
+        body["untrusted_notice"] = json!(MCP_UNTRUSTED_NOTICE);
+        body["rf_identity"] = json!({
+            "talkgroup": talkgroup,
+            "radio_id": radio_id,
+            "source_filter": source.label(),
+            "window_days": 30,
+            "count": rf_hits,
+            "observations": rf,
+        });
+    }
     if let Some(cs) = &callsign {
         let license = state.storage.fcc_get(cs).await?;
         let channels = state
@@ -4342,7 +4403,7 @@ async fn search_identity(state: &AppState, args: &Value) -> ToolResult {
         body["directory_channels"] = json!(channels);
     }
     let summary = format!(
-        "{} emitters, {} judgments{}",
+        "{} emitters, {} judgments, {rf_hits} APRS/digital voice hits{}",
         emitter_rows.len(),
         judgments.len(),
         callsign
@@ -5286,6 +5347,65 @@ pub(crate) mod tests {
         assert_eq!(sc["band"], "airband");
         assert_eq!(sc["plan"]["report"]["continuous_pct"], 100.0);
         assert_eq!(sc["plan"]["windows"][0]["receiver_id"], "v4");
+    }
+
+    #[tokio::test]
+    async fn create_watch_dry_run_accepts_aprs_and_digital_voice_modes() {
+        let state = test_state(None);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        state.fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "n1".into(),
+                receivers: vec![pb::ReceiverCapabilities {
+                    receiver_id: "v4".into(),
+                    freq_min_hz: 24_000_000,
+                    freq_max_hz: 1_766_000_000,
+                    usable_bw_hz: 2_000_000,
+                    supported_bands: vec!["2m".into(), "70cm".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            tx,
+        );
+        for (freq, mode) in [
+            (sparks_proto::APRS_NA_FREQ_HZ, "aprs"),
+            (446_000_000, "dmr"),
+            (441_000_000, "p25"),
+            (145_000_000, "ysf"),
+            (440_500_000, "nxdn"),
+            (446_500_000, "digital_voice"),
+        ] {
+            let args = json!({"name": format!("{mode} watch"), "kind": "pinned", "dry_run": true,
+                              "targets": [{"freq_hz": freq, "bw_hz": 12_500, "mode": mode}]});
+            let resp = handle_rpc(
+                &state,
+                rpc(
+                    "tools/call",
+                    json!({"name": "create_watch", "arguments": args}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{mode}: {resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["status"], "ok",
+                "{mode}"
+            );
+        }
+        let args = json!({"name": "bad", "kind": "pinned", "dry_run": true,
+                          "targets": [{"freq_hz": 145_000_000, "mode": "dstar"}]});
+        let resp = handle_rpc(
+            &state,
+            rpc(
+                "tools/call",
+                json!({"name": "create_watch", "arguments": args}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert!(resp.to_string().contains("digital_voice"), "{resp}");
     }
 
     #[tokio::test]

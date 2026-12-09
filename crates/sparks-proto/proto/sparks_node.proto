@@ -32,6 +32,12 @@ enum DemodMode {
   DEMOD_MODE_WFM_MPX = 3;
   DEMOD_MODE_RAW_ADSB = 4;
   DEMOD_MODE_RAW_IQ = 5;
+  DEMOD_MODE_APRS = 6;
+  DEMOD_MODE_DIGITAL_VOICE = 7;
+  DEMOD_MODE_DMR = 8;
+  DEMOD_MODE_P25 = 9;
+  DEMOD_MODE_YSF = 10;
+  DEMOD_MODE_NXDN = 11;
 }
 
 message ReceiverCapabilities {
@@ -242,6 +248,11 @@ message VoiceClipEvent {
   string reflex_bundle_id = 18;
   optional float ctcss_hz = 19;
   optional float ctcss_confidence = 20;
+  optional string digital_protocol = 21;
+  optional uint32 digital_talkgroup = 22;
+  optional uint32 digital_source_id = 23;
+  optional uint32 digital_color_code = 24;
+  optional uint32 digital_slot = 25;
 }
 
 message AdsbFrameEvent {

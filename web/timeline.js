@@ -10,6 +10,11 @@ import {
 } from './state.js';
 import { mountDetailMap, destroyDetailMap, resizeDetailMap } from './map.js';
 import { drawPsdWaterfall, renderCoverageStrip } from './spectrum.js';
+import { findCoveringReceiver } from './live_audio.js';
+import {
+  APRS_FREQ_HZ, digitalInfo, digitalPillsHtml, aprsInfo, aprsPillsHtml, aprsMetaLine, aprsPathHtml, weatherPillsHtml,
+  untrustedCommentHtml, isAprsSighting, effectiveKind,
+} from './rf_meta.js';
 
 const ICONS = {
   episode: '<circle cx="7" cy="7" r="4"/><circle cx="13" cy="13" r="4"/>',
@@ -17,6 +22,7 @@ const ICONS = {
   conversation: '<path d="M2 10h2l2-5 3 11 3-13 3 10 2-3h2"/>',
   triage: '<path d="M2 16h16M3 13l4-2 3-8 3 8 4 2"/>',
   telemetry: '<path d="M3 16h14M5 13V9m4 4V5m4 8V7m4 6V3"/>',
+  aprs: '<path d="M10 18V8M6 4a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8"/><circle cx="10" cy="7" r="1.6"/>',
 };
 
 const DETAIL_CACHE_MAX = 48;
@@ -167,12 +173,44 @@ function sightingMetaLine(s) {
     const mod = sum.modulation_hint || sum.iq_features?.modulation_hint || sum.coarse_triage?.modulation_hint || '';
     return [stage, mod].filter(Boolean).join(' · ');
   }
+  if (isAprsSighting(s)) return aprsMetaLine(s);
   if (s.kind === 'telemetry') {
     const freq = s.freq_hz ? fmtMHz(s.freq_hz) : s.band;
     const dec = sum.decoder || 'decoder';
     return `${freq} · ${dec} · ${s.item_count} burst${s.item_count === 1 ? '' : 's'}`;
   }
   return `${s.band || 'RF'} · ${s.item_count || 0} items`;
+}
+
+// Rows are <button>s, so these pills stay phrasing content (no nested buttons or blocks).
+function sightingRowPills(s) {
+  if (hasEmergencyOrQuarantine(s)) return '';
+  let html = digitalPillsHtml(digitalInfo(s));
+  if (isAprsSighting(s)) html += aprsPillsHtml(aprsInfo(s), { inline: true });
+  return html;
+}
+
+// source is the record's own provenance: a replay sighting never binds a live tap, even under Source: All.
+function liveListenHtml(freqHz, mode, label, source) {
+  const f = Number(freqHz);
+  if (!(f > 0)) return '';
+  const cover = findCoveringReceiver(f, state.fleet, { mode, source: source || state.source });
+  const txt = `Listen Live · ${fmtMHz(f, 3)}`;
+  return cover
+    ? `<button type="button" class="ll-btn" data-ll-freq="${esc(Math.round(f))}" data-ll-mode="${esc(mode)}" data-ll-rx="${esc(cover.receiverId)}" data-ll-label="${esc(label || '')}" title="${esc(`Passive tap on ${cover.receiverId} · never retunes`)}">${esc(txt)}</button>`
+    : `<button type="button" class="ll-btn" disabled title="No connected receiver span covers this frequency (passive tap never retunes)">${esc(txt)}</button>`;
+}
+
+function mergedAprsInfo(s, obs) {
+  const base = aprsInfo(s);
+  for (const o of obs) {
+    for (const [k, v] of Object.entries(aprsInfo(o))) {
+      const empty = v == null || v === '' || (Array.isArray(v) && !v.length);
+      if (!empty) base[k] = v;
+    }
+  }
+  if (!base.receiverId) base.receiverId = s.receiver_id || '';
+  return base;
 }
 
 // ── Data loading ─────────────────────────────────────────────────────────
@@ -630,7 +668,7 @@ export function renderTimeline(forceReloadDetail = false, preserveSelectedId = n
   }
 
   const list = candidates.filter(s => {
-    if (state.kindFilter && s.kind !== state.kindFilter) return false;
+    if (state.kindFilter && effectiveKind(s) !== state.kindFilter) return false;
     if (state.brush) {
       const a = new Date(s.started_at).getTime();
       const z = s.status === 'active' ? nowMs : Math.max(a, new Date(s.last_seen_at).getTime());
@@ -669,8 +707,8 @@ export function renderTimeline(forceReloadDetail = false, preserveSelectedId = n
       return (
         `<button type="button" class="row ${linked ? 'linked ' : ''}${selected ? 'selected' : ''}" data-id="${esc(s.id)}" aria-pressed="${selected}">` +
           `<time>${esc(fmtClock(s.started_at))}<small>${esc(endTxt)}</small></time>` +
-          `<span class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">${ICONS[s.kind] || ICONS.triage}</svg></span>` +
-          `<span><strong>${esc(s.title)}${srcTag}</strong><small class="${warn ? 'warn' : ''}">${esc(sightingMetaLine(s))}</small></span>` +
+          `<span class="icon"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4">${ICONS[effectiveKind(s)] || ICONS.triage}</svg></span>` +
+          `<span><strong>${esc(s.title)}${srcTag}</strong><small class="${warn ? 'warn' : ''}">${esc(sightingMetaLine(s))}</small>${sightingRowPills(s)}</span>` +
           `<span>${selected ? '↗' : ''}</span>` +
         `</button>`
       );
@@ -1348,6 +1386,10 @@ function renderDetail(detail) {
     desc = `${sightingMetaLine(s)} · ${fmtDur(s.duration_secs)}${snr}`;
     const tones = [...new Set([ctcssHz(sum), ...obs.map(o => ctcssHz(o.metadata))].filter(v => v != null).map(v => Math.round(v * 10) / 10))];
     if (s.freq_hz) body += stationLineHtml(s.freq_hz, tones);
+    const dv = digitalInfo(s) || obs.map(digitalInfo).find(Boolean) || null;
+    if (dv) {
+      body += `<div class="dv-line">${digitalPillsHtml(dv)}${s.freq_hz ? liveListenHtml(s.freq_hz, dv.proto, `${dv.label} · ${fmtMHz(s.freq_hz)}`, sSource) : ''}</div>`;
+    }
     body += `<canvas class="water" id="detail-wf" width="640" height="110" aria-label="Channel waterfall"></canvas>`;
     wfConfig = { band: s.band || '', freqHz: s.freq_hz || null, source: state.source !== 'all' ? state.source : sSource };
     if (hasEmergencyOrQuarantine(s)) {
@@ -1366,7 +1408,7 @@ function renderDetail(detail) {
           const srcBadge = oSrc !== sSource || oSrc !== 'physical' ? sourceBadgeHtml(oSrc) : '';
           return (
             `<div class="turn">` +
-              `<div class="line"><span><strong>${esc(label)}</strong>${plBadge(o.metadata)}${srcBadge}</span><time>${esc(fmtClockSec(o.ts))} · SNR ${fmtNum(o.snr_db, 1)} dB</time></div>` +
+              `<div class="line"><span><strong>${esc(label)}</strong>${plBadge(o.metadata)}${digitalPillsHtml(digitalInfo(o))}${srcBadge}</span><time>${esc(fmtClockSec(o.ts))} · SNR ${fmtNum(o.snr_db, 1)} dB</time></div>` +
               (aUrl ? renderAudioPlayer(aUrl, o.id, o.metadata?.duration_ms) : '') +
               `<div class="untrusted-box ${disp.warn ? 'warn-box' : ''}"><blockquote class="${disp.cls}">${esc(disp.text)}</blockquote></div>` +
             `</div>`
@@ -1409,9 +1451,56 @@ function renderDetail(detail) {
       ),
       renderCompletenessBadge(obs.length, obsTotal, 'captures')
     );
+  } else if (isAprsSighting(s)) {
+    const info = mergedAprsInfo(s, obs);
+    const freqHz = Number(s.freq_hz) > 0 ? Number(s.freq_hz) : APRS_FREQ_HZ;
+    desc = aprsMetaLine(s);
+    body +=
+      `<div class="aprs-line">` +
+        aprsPillsHtml(info, { comment: false, weather: false }) +
+        dossierButton({ callsign: info.baseCallsign || info.callsign.replace(/-\d+$/, ''), freqHz, label: 'Station dossier ↗' }) +
+        liveListenHtml(freqHz, 'aprs', `APRS · ${info.callsign}`, sSource) +
+      `</div>`;
+    if (hasEmergencyOrQuarantine(s)) {
+      body += '<p class="alert">Untrusted RF payload contains command-like text · quarantined as data · verify MCP audit log</p>';
+    }
+    body += renderTable(
+      ['Untrusted RF callsign', 'Station', 'Position', 'Receiver'],
+      [[
+        esc(info.callsign || '—'),
+        esc(info.stationKind || '—'),
+        esc(info.lat != null && info.lon != null ? `${fmtNum(info.lat, 4)}, ${fmtNum(info.lon, 4)}` : '—'),
+        esc(info.receiverId || '—'),
+      ]]
+    );
+    body += weatherPillsHtml(info.weather);
+    body += untrustedCommentHtml(info.comment);
+    const pkts = obs.slice(-30).reverse();
+    if (pkts.length) {
+      body += renderSection(
+        'Packet log (Untrusted RF)',
+        renderTable(
+          ['Received', 'Type', 'Path', 'Comment'],
+          pkts.map(o => {
+            const i = aprsInfo(o);
+            return [
+              esc(fmtClockSec(o.ts)),
+              esc(i.packetType || '—'),
+              aprsPathHtml({ path: i.path, usedHops: i.usedHops, receiverId: o.receiver_id || '' }) || '—',
+              esc(i.comment ? i.comment.slice(0, 140) : '—'),
+            ];
+          })
+        ),
+        renderCompletenessBadge(pkts.length, obsTotal, 'packets')
+      );
+    }
   } else if (s.kind === 'telemetry') {
     const dec = sum.decoder || 'decoder';
     desc = `${fmtMHz(s.freq_hz)} · ${dec} · ${s.item_count} bursts`;
+    const dv = digitalInfo(s) || obs.map(digitalInfo).find(Boolean) || null;
+    if (dv) {
+      body += `<div class="dv-line">${digitalPillsHtml(dv)}${s.freq_hz ? liveListenHtml(s.freq_hz, dv.proto, `${dv.label} · ${fmtMHz(s.freq_hz)}`, sSource) : ''}</div>`;
+    }
     const pkts = parseTelemetryPackets(obs);
     const isRds = dec.includes('redsea') || pkts.some(p => p.data.pi || p.data.ps || p.data.radiotext || p.data.callsign || p.data.prog_type);
     if (isRds) {
@@ -1486,7 +1575,7 @@ function renderDetail(detail) {
   if (!geoConfig) destroyDetailMap();
   $('#detail').innerHTML =
     `<div class="line">` +
-      `<span class="sub">${esc(KIND_LABELS[s.kind] || s.kind)} &nbsp; / &nbsp; ${esc(s.id.slice(0, 8))}${headerBadges ? ' &nbsp; ' + headerBadges : ''}</span>` +
+      `<span class="sub">${esc(KIND_LABELS[effectiveKind(s)] || effectiveKind(s))} &nbsp; / &nbsp; ${esc(s.id.slice(0, 8))}${headerBadges ? ' &nbsp; ' + headerBadges : ''}</span>` +
       `<span class="sub">${esc(fmtClock(s.started_at))} – ${esc(endTxt)}</span>` +
     `</div>` +
     `<h2>${esc(s.title)}</h2>` +
@@ -1498,6 +1587,14 @@ function renderDetail(detail) {
   });
   $$('#detail [data-dossier-call], #detail [data-dossier-freq]').forEach(btn => {
     btn.onclick = () => actions.openStationDossier({ callsign: btn.dataset.dossierCall, freqHz: btn.dataset.dossierFreq });
+  });
+  $$('#detail [data-ll-freq]').forEach(btn => {
+    btn.onclick = () => actions.startLiveAudio({
+      receiverId: btn.dataset.llRx,
+      freqHz: Number(btn.dataset.llFreq),
+      mode: btn.dataset.llMode,
+      label: btn.dataset.llLabel,
+    });
   });
 
   const epToggle = $('#toggle-ep-voice');

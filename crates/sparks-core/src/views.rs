@@ -44,7 +44,9 @@ pub struct ObservationView {
 pub fn text_source_kind(kind: &str) -> &'static str {
     match kind {
         "voice" => "voice_transcript",
-        "packet" | "ism" | "rds" | "weather_station" => "decoded_packet_text",
+        "packet" | "ism" | "rds" | "weather_station" | "aprs" | "digital_voice" => {
+            "decoded_packet_text"
+        }
         "adsb_anomaly" => "adsb_derived_text",
         "capture" => "capture_metadata_text",
         _ => "rf_derived_text",

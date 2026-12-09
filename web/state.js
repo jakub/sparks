@@ -28,6 +28,7 @@ export const KINDS = [
   { key: 'conversation', label: 'Conversations' },
   { key: 'triage', label: 'Triage' },
   { key: 'telemetry', label: 'Telemetry' },
+  { key: 'aprs', label: 'APRS' },
 ];
 
 export const KIND_LABELS = {
@@ -36,6 +37,7 @@ export const KIND_LABELS = {
   conversation: 'Conversation',
   triage: 'Triage',
   telemetry: 'Telemetry',
+  aprs: 'APRS',
 };
 
 export const HEATMAP_LAYERS = ['p95', 'p50', 'max', 'occ'];
@@ -260,6 +262,7 @@ const KIND_PARAM_MAP = {
   ism: 'telemetry',
   rds: 'telemetry',
   packet: 'telemetry',
+  aprs: 'aprs',
 };
 
 export function applyUrlParams() {

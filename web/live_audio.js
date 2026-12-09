@@ -140,7 +140,7 @@ export function liveModeFor(mode, freqHz) {
   const f = Number(freqHz);
   const broadcast = f >= 88e6 && f < 108e6;
   if (m === 'fm') return broadcast ? 'wfm' : 'nfm';
-  if (m === 'dmr' || m === 'p25' || m === 'nxdn') return 'nfm';
+  if (/^(dmr|p25(p[12])?|nxdn(48|96)?|ysf|dstar|digital_?voice|aprs)$/.test(m)) return 'nfm';
   if (broadcast) return 'wfm';
   if (f >= 108e6 && f < 137e6) return 'am';
   return 'nfm';

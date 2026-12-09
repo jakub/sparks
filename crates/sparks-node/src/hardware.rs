@@ -19,8 +19,9 @@ use crate::control::{
     is_ism_band, normalize_band,
 };
 use crate::decoders::{
-    AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
-    decoder_program,
+    APRS_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
+    DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe,
+    Rtl433Pipe, decoder_program,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -209,6 +210,8 @@ struct TapSupervisor {
     adsb: Option<AdsbPipeline>,
     ism: Option<Rtl433Pipe>,
     rds: Vec<RdsPipe>,
+    aprs: Option<DirewolfAprsPipe>,
+    digital_voice: Vec<DsdFmePipe>,
 }
 
 impl TapSupervisor {
@@ -217,6 +220,8 @@ impl TapSupervisor {
             || self.adsb.is_some()
             || self.ism.is_some()
             || !self.rds.is_empty()
+            || self.aprs.is_some()
+            || !self.digital_voice.is_empty()
     }
 }
 
@@ -685,17 +690,22 @@ impl Dongle {
         }
         self.drain_samples(&mut taps, state, &mut out);
         self.update_hold(&mut taps, state, now, &mut out);
+        let aprs = taps.aprs.as_mut().map(|p| p.drain(now));
         let packets = taps
             .ism
             .as_mut()
             .map(|p| p.drain(now))
             .into_iter()
+            .chain(aprs)
             .chain(taps.rds.iter_mut().map(|p| p.drain(now)))
             .flatten();
         out.extend(
             packets
                 .map(|p| Emission::Telemetry(Box::new(pb::telemetry_item::Item::DecodedPacket(p)))),
         );
+        for pipe in &mut taps.digital_voice {
+            Self::emit_digital(pipe.drain(now), state, &mut out);
+        }
 
         for tap in &mut taps.periodic {
             let due = now - tap.armed_at_ms >= PERIODIC_FIRST_DELAY_MS
@@ -777,7 +787,30 @@ impl Dongle {
             for rds in &mut taps.rds {
                 rds.feed(cu8);
             }
+            if let Some(aprs) = taps.aprs.as_mut() {
+                aprs.feed(cu8);
+            }
+            for dv in &mut taps.digital_voice {
+                dv.feed(cu8);
+            }
         }
+    }
+
+    fn emit_digital(
+        output: crate::decoders::DsdFmeOutput,
+        state: &ReceiverState,
+        out: &mut Vec<Emission>,
+    ) {
+        out.extend(
+            output
+                .packets
+                .into_iter()
+                .map(|p| Emission::Telemetry(Box::new(pb::telemetry_item::Item::DecodedPacket(p)))),
+        );
+        out.extend(output.clips.into_iter().map(|mut clip| {
+            clip.adc_clip_pct = state.adc_clip_pct;
+            Emission::Telemetry(Box::new(pb::telemetry_item::Item::VoiceClip(clip)))
+        }));
     }
 
     fn emit_clips(
@@ -803,10 +836,11 @@ impl Dongle {
     }
 
     fn finish_taps(&self, taps: &mut TapSupervisor, now: i64, out: &mut Vec<Emission>) {
-        if let Some(state) = taps.state.take() {
-            self.drain_samples(taps, &state, out);
+        let state = taps.state.take();
+        if let Some(state) = &state {
+            self.drain_samples(taps, state, out);
             if let Some(voice) = &mut taps.voice {
-                self.emit_clips(voice.flush(), &state, taps.sample_end_ms, out);
+                self.emit_clips(voice.flush(), state, taps.sample_end_ms, out);
             }
         }
         Self::release_hold(taps, now, out);
@@ -820,6 +854,17 @@ impl Dongle {
             let (freq, history, final_packets) = pipe.finish_live(timeout, now);
             lock(&self.rds_history).insert(freq, history);
             packets.extend(final_packets);
+        }
+        if let Some(aprs) = taps.aprs.take() {
+            packets.extend(aprs.finish(timeout, now));
+        }
+        for mut pipe in taps.digital_voice.drain(..) {
+            let output = pipe.drain(now);
+            if let Some(state) = &state {
+                Self::emit_digital(output, state, out);
+            } else {
+                packets.extend(output.packets);
+            }
         }
         out.extend(
             packets
@@ -883,7 +928,7 @@ impl Dongle {
             last_clip_ms: None,
         };
         let Some(allocation) = &state.allocation else {
-            return TapSupervisor {
+            let mut plan = TapSupervisor {
                 periodic: if center == DEFAULT_CENTER_HZ {
                     vec![periodic(default_tap())]
                 } else {
@@ -891,6 +936,8 @@ impl Dongle {
                 },
                 ..Default::default()
             };
+            self.attach_contract_decoders(&mut plan, state, &[]);
+            return plan;
         };
         let band = normalize_band(&infer_allocation_band(allocation, ""));
         let mut plan = TapSupervisor::default();
@@ -954,6 +1001,7 @@ impl Dongle {
                 _ => {}
             }
         }
+        self.attach_contract_decoders(&mut plan, state, &allocation.taps);
         if band == "adsb" && plan.adsb.is_none() {
             plan.adsb = Some(AdsbPipeline::new(
                 self.lat,
@@ -963,6 +1011,48 @@ impl Dongle {
             ));
         }
         plan
+    }
+
+    /// Attaches the contract-driven decoders (APRS, digital voice) whose triggers match this
+    /// receiver's span and scheduled taps.
+    fn attach_contract_decoders(
+        &self,
+        plan: &mut TapSupervisor,
+        state: &ReceiverState,
+        taps: &[pb::TapSpec],
+    ) {
+        let center = state.tuning.center_freq_hz;
+        let rate = state.tuning.sample_rate_hz;
+        let ctx = |freq_hz: u64, watch_id: &str| DecoderContext {
+            receiver_id: self.receiver_id.clone(),
+            site_tag: self.site_tag.clone(),
+            watch_id: watch_id.to_string(),
+            band: state.band.clone(),
+            freq_hz,
+            gain_db: state.tuning.gain_db,
+        };
+        let offset = |freq_hz: u64| freq_hz as f64 - center as f64;
+        if let Some(target) = APRS_CONTRACT.targets(center, rate, taps).into_iter().next() {
+            let watch_id = target.tap.as_ref().map_or("", |t| t.watch_id.as_str());
+            plan.aprs = DirewolfAprsPipe::spawn(
+                &decoder_program(DIREWOLF_BIN_ENV, "direwolf"),
+                rate,
+                offset(target.freq_hz),
+                ctx(target.freq_hz, watch_id),
+            );
+        }
+        for target in DSD_FME_CONTRACT.targets(center, rate, taps) {
+            let Some(tap) = &target.tap else { continue };
+            if let Some(pipe) = DsdFmePipe::spawn(
+                &decoder_program(DSDFME_BIN_ENV, "dsd-fme"),
+                rate,
+                offset(target.freq_hz),
+                tap,
+                ctx(target.freq_hz, &tap.watch_id),
+            ) {
+                plan.digital_voice.push(pipe);
+            }
+        }
     }
 
     fn clip_emission(
@@ -995,6 +1085,7 @@ impl Dongle {
                 reflex_bundle_id: String::new(),
                 ctcss_hz: ctcss.map(|c| c.hz),
                 ctcss_confidence: ctcss.map(|c| c.confidence),
+                ..Default::default()
             },
         )))
     }
@@ -2182,6 +2273,61 @@ mod tests {
         assert!(matches!(d.tick(&plane, 1).as_slice(),
             [Emission::Status(s)] if !s.hardware_failed && s.tune_epoch_id == epoch.epoch_id + 1));
         assert!(d.tick(&plane, 2).is_empty());
+    }
+
+    #[test]
+    fn digital_and_aprs_taps_plan_without_voice_side_effects() {
+        let mut rx = crate::control::tests::state();
+        let rate = 240_000;
+        let center = sparks_proto::APRS_NA_FREQ_HZ;
+        rx.tuning = Tuning {
+            center_freq_hz: center,
+            sample_rate_hz: rate,
+            gain_db: 29.7,
+        };
+        rx.band = "2m".into();
+        let modes = [
+            pb::DemodMode::Aprs,
+            pb::DemodMode::DigitalVoice,
+            pb::DemodMode::Dmr,
+            pb::DemodMode::P25,
+            pb::DemodMode::Ysf,
+            pb::DemodMode::Nxdn,
+        ];
+        rx.allocation = Some(pb::AllocationSpec {
+            center_freq_hz: center,
+            band: rx.band.clone(),
+            taps: modes
+                .iter()
+                .enumerate()
+                .map(|(i, mode)| pb::TapSpec {
+                    tap_id: format!("t{i}"),
+                    watch_id: "w".into(),
+                    freq_hz: center + 12_500 * i as u64,
+                    mode: *mode as i32,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let d = test_dongle(&rx);
+        let tune = TuneParams {
+            center_freq_hz: center,
+            sample_rate_hz: rate,
+            gain_db: 29.7,
+        };
+        lock(&d.ring).begin_epoch(tune, 1000, 0).unwrap();
+        let chunk = VirtualIq::new(rate, 11)
+            .tone(12_500.0, -25.0)
+            .next_cu8(rate as usize / 2);
+        lock(&d.ring).push_samples(&chunk, 1000).unwrap();
+        let out = d.run_taps(&rx, 1600, None);
+        assert!(!out.iter().any(|e| matches!(e, Emission::HoldChange(_))));
+        assert!(!out.iter().any(|e| matches!(e, Emission::Telemetry(item)
+            if matches!(item.as_ref(), pb::telemetry_item::Item::VoiceClip(_)))));
+        let taps = lock(&d.taps);
+        assert!(taps.voice.as_ref().is_none_or(VoiceTaps::is_empty));
+        assert!(taps.digital_voice.len() <= DSD_FME_CONTRACT.max_instances);
     }
 
     #[test]

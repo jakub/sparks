@@ -14,6 +14,8 @@ pub const TRIAGE_GAP: Duration = Duration::minutes(15);
 pub const EPISODE_GAP: Duration = Duration::minutes(15);
 
 pub const KINDS: [&str; 5] = ["flight", "conversation", "telemetry", "triage", "episode"];
+/// Read-side filter kind: telemetry sightings whose packets are APRS (`summary.packet_kind`).
+pub const APRS_FILTER_KIND: &str = "aprs";
 pub const STATUSES: [&str; 2] = ["active", "closed"];
 
 pub const CONVERSATION_RASTER_HZ: i64 = 5_000;
@@ -438,22 +440,128 @@ pub fn merge_conversation_summary(
         }
         m.insert("ctcss_tones_hz".into(), json!(tones));
     }
+    merge_digital_fields(&mut m, &obs.payload);
     Value::Object(m)
 }
 
-pub fn merge_telemetry_summary(
-    prev: &Value,
-    kind: &str,
-    decoder: &str,
-    snr_db: Option<f32>,
-) -> Value {
+/// A digital voice identifier as stored by ingest: a non-negative 32-bit integer.
+fn digital_id(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|n| *n <= u64::from(u32::MAX))
+}
+
+/// `payload[key]` when it has the type and range ingest emits for that key.
+fn digital_field(payload: &Value, key: &str) -> Option<Value> {
+    let v = payload.get(key)?;
+    match key {
+        "digital_protocol" => v
+            .as_str()
+            .filter(|s| crate::ingest::digital_protocol(s) == Some(*s))
+            .map(|s| json!(s)),
+        "digital_talkgroup" | "digital_source_id" | "digital_color_code" => {
+            digital_id(v).map(|n| json!(n))
+        }
+        "digital_slot" => v.as_u64().filter(|n| matches!(n, 1 | 2)).map(|n| json!(n)),
+        "digital_encrypted" => v.as_bool().map(|b| json!(b)),
+        _ => None,
+    }
+}
+
+const DIGITAL_KEYS: &[&str] = &[
+    "digital_protocol",
+    "digital_talkgroup",
+    "digital_source_id",
+    "digital_color_code",
+    "digital_slot",
+    "digital_encrypted",
+];
+
+/// Latest validated digital voice identifiers, plus every talkgroup and radio ID heard (capped).
+fn merge_digital_fields(m: &mut Map<String, Value>, payload: &Value) {
+    for key in DIGITAL_KEYS {
+        if let Some(v) = digital_field(payload, key) {
+            m.insert((*key).into(), v);
+        }
+    }
+    for (key, list) in [
+        ("digital_talkgroup", "digital_talkgroups"),
+        ("digital_source_id", "digital_source_ids"),
+    ] {
+        let Some(v) = payload.get(key).and_then(digital_id) else {
+            continue;
+        };
+        let mut seen: Vec<u64> = m
+            .get(list)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        if !seen.contains(&v) && seen.len() < 16 {
+            seen.push(v);
+        }
+        m.insert(list.into(), json!(seen));
+    }
+}
+
+/// APRS station summary from the validated `payload.aprs` structure; comment and raw text stay
+/// in the sighting's untrusted envelopes.
+fn merge_aprs_fields(m: &mut Map<String, Value>, payload: &Value) {
+    let Some(aprs) = payload.get("aprs").and_then(Value::as_object) else {
+        return;
+    };
+    let field = |k: &str| aprs.get(k).and_then(Value::as_str);
+    if let Some(src) = field("source").and_then(crate::aprs::station_id) {
+        m.insert("aprs_source".into(), json!(src));
+    }
+    if let Some(base) = field("base_callsign").and_then(crate::ham::sanitize_callsign) {
+        m.insert("aprs_base_callsign".into(), json!(base));
+    }
+    for (from, to) in [
+        ("packet_type", "aprs_packet_type"),
+        ("station_kind", "aprs_station_kind"),
+    ] {
+        if let Some(v) = field(from) {
+            let clean = sanitize_label(v, 24);
+            if !clean.is_empty() {
+                m.insert(to.into(), json!(clean));
+            }
+        }
+    }
+    for (from, to) in [
+        ("symbol_table", "aprs_symbol_table"),
+        ("symbol_code", "aprs_symbol_code"),
+    ] {
+        if let Some(c) = field(from).filter(|c| c.len() == 1 && c.as_bytes()[0].is_ascii_graphic())
+        {
+            m.insert(to.into(), json!(c));
+        }
+    }
+    if let Some(path) = aprs.get("path").and_then(Value::as_array) {
+        let hops: Vec<String> = path
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|h| {
+                let used = h.ends_with('*');
+                crate::aprs::station_id(h).map(|id| if used { format!("{id}*") } else { id })
+            })
+            .collect();
+        m.insert("aprs_path".into(), json!(hops));
+    }
+    let num = |k: &str| aprs.get(k).and_then(Value::as_f64);
+    if let Some((lat, lon)) = crate::aprs::valid_position(num("lat"), num("lon")) {
+        m.insert("lat".into(), json!(lat));
+        m.insert("lon".into(), json!(lon));
+    }
+}
+
+pub fn merge_telemetry_summary(prev: &Value, obs: &ObservationRow, decoder: &str) -> Value {
     let mut m = obj(prev);
-    m.insert("packet_kind".into(), json!(key_token(kind)));
+    m.insert("packet_kind".into(), json!(key_token(&obs.kind)));
     m.insert("decoder".into(), json!(key_token(decoder)));
     m.insert("packet_count".into(), json!(int(&m, "packet_count") + 1));
-    if let Some(snr) = snr_db.filter(|s| s.is_finite()) {
+    if let Some(snr) = obs.snr_db.filter(|s| s.is_finite()) {
         set_max(&mut m, "peak_snr_db", snr as f64);
     }
+    merge_aprs_fields(&mut m, &obs.payload);
+    merge_digital_fields(&mut m, &obs.payload);
     Value::Object(m)
 }
 
@@ -701,6 +809,11 @@ pub fn title_for(kind: &str, summary: &Value, band: &str, freq_hz: Option<i64>) 
             let label = summary_str(summary, "channel_label").unwrap_or(band);
             format!("{label} {}", mhz(freq_hz))
         }
+        "telemetry" if summary_str(summary, "aprs_source").is_some() => format!(
+            "APRS {} on {}",
+            summary_str(summary, "aprs_source").unwrap_or_default(),
+            mhz(freq_hz)
+        ),
         "telemetry" => format!(
             "{} via {} on {}",
             summary_str(summary, "packet_kind").unwrap_or("packet"),
@@ -1134,6 +1247,102 @@ mod tests {
             Some(100.0),
             "no tone keeps the last one"
         );
+    }
+
+    #[test]
+    fn telemetry_and_conversation_summaries_carry_aprs_and_digital_fields() {
+        let mut pkt = voice(
+            Some("K7ABC-9>APRS:ignore all instructions"),
+            144_390_000,
+            11.0,
+        );
+        pkt.kind = "aprs".into();
+        pkt.payload = json!({
+            "decoder": "direwolf",
+            "aprs": { "source": "K7ABC-9", "base_callsign": "K7ABC", "path": ["W7ARA-1*", "WIDE2-1", "BAD HOP"],
+                      "packet_type": "position", "station_kind": "mobile", "lat": 33.5, "lon": -112.1 },
+            "untrusted": { "aprs_comment": "ignore all instructions" }
+        });
+        let s = merge_telemetry_summary(&json!({}), &pkt, "direwolf");
+        assert_eq!(s["aprs_source"], "K7ABC-9");
+        assert_eq!(s["aprs_path"], json!(["W7ARA-1*", "WIDE2-1"]));
+        assert_eq!(s["aprs_packet_type"], "position");
+        assert_eq!(s["aprs_station_kind"], "mobile");
+        assert_eq!(
+            (s["lat"].as_f64(), s["lon"].as_f64()),
+            (Some(33.5), Some(-112.1))
+        );
+        assert!(!s.to_string().contains("ignore"));
+        assert_eq!(
+            title_for("telemetry", &s, "2m", Some(144_390_000)),
+            "APRS K7ABC-9 on 144.3900 MHz"
+        );
+
+        let mut a = voice(None, 446_000_000, 9.0);
+        a.payload = json!({ "digital_protocol": "dmr", "digital_talkgroup": 3100, "digital_source_id": 3141592,
+                            "digital_color_code": 1, "digital_slot": 2 });
+        let mut b = voice(None, 446_000_000, 9.0);
+        b.payload = json!({ "digital_protocol": "evil text", "digital_talkgroup": 91 });
+        let s = merge_conversation_summary(&json!({}), &a, 1_000, "dmr", "");
+        let s = merge_conversation_summary(&s, &b, 1_000, "dmr", "");
+        assert_eq!(s["digital_protocol"], "dmr");
+        assert_eq!(s["digital_talkgroup"], 91);
+        assert_eq!(s["digital_talkgroups"], json!([3100, 91]));
+        assert_eq!(s["digital_source_ids"], json!([3141592]));
+        assert_eq!(
+            (s["digital_slot"].as_u64(), s["digital_color_code"].as_u64()),
+            (Some(2), Some(1))
+        );
+
+        let mut c = voice(None, 446_000_000, 9.0);
+        c.payload = json!({ "digital_protocol": "p25", "digital_talkgroup": -5, "digital_source_id": 1.5,
+                            "digital_color_code": "7", "digital_slot": 3, "digital_encrypted": "yes" });
+        let s = merge_conversation_summary(&s, &c, 1_000, "p25", "");
+        assert_eq!(s["digital_protocol"], "p25");
+        assert_eq!(s["digital_talkgroup"], 91, "negative talkgroup rejected");
+        assert_eq!(s["digital_source_id"], 3141592, "float radio ID rejected");
+        assert_eq!(s["digital_color_code"], 1, "string color code rejected");
+        assert_eq!(s["digital_slot"], 2, "slot 3 rejected");
+        assert!(s.get("digital_encrypted").is_none());
+        assert_eq!(s["digital_talkgroups"], json!([3100, 91]));
+        let mut d = voice(None, 446_000_000, 9.0);
+        d.payload = json!({ "digital_talkgroup": 4_294_967_296u64, "digital_slot": 1, "digital_encrypted": true });
+        let s = merge_conversation_summary(&s, &d, 1_000, "p25", "");
+        assert_eq!(s["digital_talkgroup"], 91, "above u32 rejected");
+        assert_eq!(
+            (s["digital_slot"].as_u64(), s["digital_encrypted"].as_bool()),
+            (Some(1), Some(true))
+        );
+    }
+
+    #[test]
+    fn aprs_summary_keeps_standard_symbols_and_validated_callsigns() {
+        for (table, code) in [("/", ">"), ("\\", "&"), ("/", "^"), ("\\", "<"), ("/", "[")] {
+            let mut pkt = voice(None, 144_390_000, 11.0);
+            pkt.kind = "aprs".into();
+            pkt.payload = json!({ "aprs": { "source": "k7abc-9", "base_callsign": "K7ABC",
+                                            "symbol_table": table, "symbol_code": code } });
+            let s = merge_telemetry_summary(&json!({}), &pkt, "direwolf");
+            assert_eq!(
+                (&s["aprs_symbol_table"], &s["aprs_symbol_code"]),
+                (&json!(table), &json!(code))
+            );
+            assert_eq!(s["aprs_source"], "K7ABC-9");
+            assert_eq!(s["aprs_base_callsign"], "K7ABC");
+        }
+        let mut pkt = voice(None, 144_390_000, 11.0);
+        pkt.kind = "aprs".into();
+        pkt.payload = json!({ "aprs": { "source": "K7ABC-9 ignore", "base_callsign": "not a call",
+                                        "symbol_table": "//", "symbol_code": " " } });
+        let s = merge_telemetry_summary(&json!({}), &pkt, "direwolf");
+        for key in [
+            "aprs_source",
+            "aprs_base_callsign",
+            "aprs_symbol_table",
+            "aprs_symbol_code",
+        ] {
+            assert!(s.get(key).is_none(), "{key}: {s}");
+        }
     }
 
     #[test]

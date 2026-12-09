@@ -357,7 +357,7 @@ fn chirp_mode(mode: &str, bw_hz: i32) -> Option<&'static str> {
     match mode {
         "am" => Some("AM"),
         "nfm" if bw_hz <= 12_500 => Some("NFM"),
-        "nfm" => Some("FM"),
+        "nfm" | "aprs" => Some("FM"),
         "wfm" | "wfm_mpx" => Some("WFM"),
         _ => None,
     }

@@ -117,11 +117,33 @@ pub enum TapMode {
     WfmMpx,
     RawAdsb,
     RawIq,
+    Aprs,
+    DigitalVoice,
+    Dmr,
+    P25,
+    Ysf,
+    Nxdn,
 }
 
 impl TapMode {
     pub fn parse(s: &str) -> Option<Self> {
-        serde_json::from_value(serde_json::Value::String(s.to_ascii_lowercase())).ok()
+        serde_json::from_value(serde_json::Value::String(s.trim().to_ascii_lowercase())).ok()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Am => "am",
+            Self::Nfm => "nfm",
+            Self::WfmMpx => "wfm_mpx",
+            Self::RawAdsb => "raw_adsb",
+            Self::RawIq => "raw_iq",
+            Self::Aprs => "aprs",
+            Self::DigitalVoice => "digital_voice",
+            Self::Dmr => "dmr",
+            Self::P25 => "p25",
+            Self::Ysf => "ysf",
+            Self::Nxdn => "nxdn",
+        }
     }
 
     pub fn to_pb(self) -> pb::DemodMode {
@@ -131,7 +153,20 @@ impl TapMode {
             Self::WfmMpx => pb::DemodMode::WfmMpx,
             Self::RawAdsb => pb::DemodMode::RawAdsb,
             Self::RawIq => pb::DemodMode::RawIq,
+            Self::Aprs => pb::DemodMode::Aprs,
+            Self::DigitalVoice => pb::DemodMode::DigitalVoice,
+            Self::Dmr => pb::DemodMode::Dmr,
+            Self::P25 => pb::DemodMode::P25,
+            Self::Ysf => pb::DemodMode::Ysf,
+            Self::Nxdn => pb::DemodMode::Nxdn,
         }
+    }
+
+    pub fn is_digital_voice(self) -> bool {
+        matches!(
+            self,
+            Self::DigitalVoice | Self::Dmr | Self::P25 | Self::Ysf | Self::Nxdn
+        )
     }
 
     pub fn notch_tolerant(self) -> bool {
@@ -217,7 +252,7 @@ pub const NAMED_BANDS: &[NamedBand] = &[
     NamedBand {
         name: "fm",
         tag: "fm",
-        start_hz: 88_000_000,
+        start_hz: 87_500_000,
         end_hz: 108_000_000,
         mode: TapMode::WfmMpx,
         channel_bw_hz: 200_000,
@@ -3663,6 +3698,68 @@ mod tests {
         assert_eq!(named_band("HAM-2M").unwrap().tag, "2m");
         assert_eq!(named_band("ism 433").unwrap().tag, "ism433");
         assert_eq!(band_for_freq(1_090_000_000).unwrap().tag, "adsb");
+    }
+
+    #[test]
+    fn band_table_matches_canonical_edges_every_50_khz() {
+        for (tag, lo, hi) in sparks_proto::CANONICAL_BAND_EDGES {
+            let nb = named_band(tag).unwrap_or_else(|| panic!("{tag} missing from NAMED_BANDS"));
+            assert_eq!((nb.start_hz, nb.end_hz), (*lo, *hi), "{tag}");
+        }
+        assert_eq!(NAMED_BANDS.len(), sparks_proto::CANONICAL_BAND_EDGES.len());
+        for f in (500_000u64..=1_766_000_000).step_by(50_000) {
+            assert_eq!(
+                band_for_freq(f).map(|b| b.tag),
+                sparks_proto::canonical_band_for_freq(f),
+                "{f} Hz"
+            );
+        }
+        assert_eq!(band_for_freq(87_500_000).map(|b| b.tag), Some("fm"));
+        assert_eq!(
+            band_for_freq(sparks_proto::APRS_NA_FREQ_HZ).map(|b| b.tag),
+            Some("2m")
+        );
+    }
+
+    #[test]
+    fn tap_modes_round_trip_including_aprs_and_digital_voice() {
+        for (raw, mode, pb_mode) in [
+            ("am", TapMode::Am, pb::DemodMode::Am),
+            ("nfm", TapMode::Nfm, pb::DemodMode::Nfm),
+            ("wfm_mpx", TapMode::WfmMpx, pb::DemodMode::WfmMpx),
+            ("raw_adsb", TapMode::RawAdsb, pb::DemodMode::RawAdsb),
+            ("raw_iq", TapMode::RawIq, pb::DemodMode::RawIq),
+            ("aprs", TapMode::Aprs, pb::DemodMode::Aprs),
+            (
+                "digital_voice",
+                TapMode::DigitalVoice,
+                pb::DemodMode::DigitalVoice,
+            ),
+            ("dmr", TapMode::Dmr, pb::DemodMode::Dmr),
+            ("p25", TapMode::P25, pb::DemodMode::P25),
+            ("ysf", TapMode::Ysf, pb::DemodMode::Ysf),
+            ("nxdn", TapMode::Nxdn, pb::DemodMode::Nxdn),
+        ] {
+            assert_eq!(TapMode::parse(raw), Some(mode), "{raw}");
+            assert_eq!(TapMode::parse(&raw.to_ascii_uppercase()), Some(mode));
+            assert_eq!(mode.as_str(), raw);
+            assert_eq!(mode.to_pb(), pb_mode);
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(raw));
+            assert!(!mode.notch_tolerant() || matches!(mode, TapMode::RawAdsb | TapMode::RawIq));
+            assert_eq!(
+                mode.is_digital_voice(),
+                matches!(
+                    mode,
+                    TapMode::DigitalVoice
+                        | TapMode::Dmr
+                        | TapMode::P25
+                        | TapMode::Ysf
+                        | TapMode::Nxdn
+                )
+            );
+        }
+        assert_eq!(TapMode::parse("wfm"), Some(TapMode::WfmMpx));
+        assert_eq!(TapMode::parse("dstar"), None);
     }
 
     fn watch(

@@ -78,8 +78,18 @@ fn phoenix_directory_profiles() -> Vec<DirectoryProfileInput> {
         DirectoryProfileInput {
             name: "ham:phx_2m".into(),
             site_tag: Some("PHX".into()),
-            description: "Phoenix metro 2-meter FM simplex calling and W7ARA repeater".into(),
+            description: "Phoenix metro 2-meter FM simplex calling, W7ARA repeater and APRS".into(),
             channels: vec![
+                DirectoryChannelInput {
+                    freq_hz: sparks_proto::APRS_NA_FREQ_HZ as i64,
+                    bw_hz: 25_000,
+                    mode: "aprs".into(),
+                    label: "APRS 144.390 (North America)".into(),
+                    source_uri: Some("aprs:na".into()),
+                    lat: None,
+                    lon: None,
+                    ..Default::default()
+                },
                 DirectoryChannelInput {
                     freq_hz: 146_520_000,
                     bw_hz: 25_000,
@@ -414,6 +424,17 @@ mod tests {
                 _ => assert_eq!((*lat, *lon), (None, None), "{freq} stays unpinned"),
             }
         }
+        let aprs: Vec<_> = phoenix_directory_profiles()
+            .into_iter()
+            .flat_map(|p| p.channels)
+            .filter(|c| c.mode == "aprs")
+            .collect();
+        assert_eq!(aprs.len(), 1);
+        assert_eq!(aprs[0].freq_hz, sparks_proto::APRS_NA_FREQ_HZ as i64);
+        assert_eq!(
+            crate::scheduler::TapMode::parse(&aprs[0].mode),
+            Some(crate::scheduler::TapMode::Aprs)
+        );
         for p in phoenix_directory_profiles() {
             for c in p
                 .channels

@@ -370,6 +370,183 @@ pub fn encode_wav_16k(audio: &[f32]) -> anyhow::Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
+/// Deviation that [`FmDiscriminator`] maps to full scale. ±5 kHz FM lands near 42% of the s16
+/// range, which leaves room for AFSK-1200 and C4FM/4FSK overshoot without clipping.
+pub const FM_DISCRIMINATOR_FULL_SCALE_HZ: f64 = 12_000.0;
+
+/// Streaming polar discriminator `arg(z[n] * conj(z[n-1]))` with no filtering or de-emphasis,
+/// for decoders that need raw FM discriminator audio (AFSK, C4FM, 4FSK).
+#[derive(Debug, Clone)]
+pub struct FmDiscriminator {
+    prev: Complex32,
+    gain: f32,
+}
+
+impl FmDiscriminator {
+    /// `full_scale_deviation_hz` maps to ±1.0 (±`i16::MAX` in the s16 outputs).
+    pub fn new(sample_rate_hz: u32, full_scale_deviation_hz: f64) -> anyhow::Result<Self> {
+        ensure!(sample_rate_hz > 0, "sample rate must be non-zero");
+        ensure!(
+            full_scale_deviation_hz.is_finite()
+                && full_scale_deviation_hz > 0.0
+                && full_scale_deviation_hz <= f64::from(sample_rate_hz) / 2.0,
+            "full-scale deviation {full_scale_deviation_hz} Hz outside (0, {}]",
+            f64::from(sample_rate_hz) / 2.0
+        );
+        Ok(Self {
+            prev: Complex32::default(),
+            gain: (f64::from(sample_rate_hz) / (TAU * full_scale_deviation_hz)) as f32,
+        })
+    }
+
+    pub fn process(&mut self, baseband: &[Complex32]) -> Vec<f32> {
+        baseband
+            .iter()
+            .map(|&s| {
+                let s = if s.re.is_finite() && s.im.is_finite() {
+                    s
+                } else {
+                    Complex32::default()
+                };
+                let prev = self.prev;
+                self.prev = s;
+                if s == Complex32::default() || prev == Complex32::default() {
+                    return 0.0;
+                }
+                let (a, b) = (f64::from(s.re), f64::from(s.im));
+                let (c, e) = (f64::from(prev.re), f64::from(prev.im));
+                let (re, im) = (a * c + b * e, b * c - a * e);
+                if re == 0.0 && im == 0.0 {
+                    return 0.0;
+                }
+                let d = (im.atan2(re) * f64::from(self.gain)) as f32;
+                if d.is_finite() { d } else { 0.0 }
+            })
+            .collect()
+    }
+
+    pub fn process_i16(&mut self, baseband: &[Complex32]) -> Vec<i16> {
+        self.process(baseband)
+            .into_iter()
+            .map(|x| (x * f32::from(i16::MAX)).round().clamp(-32_768.0, 32_767.0) as i16)
+            .collect()
+    }
+
+    pub fn process_s16le(&mut self, baseband: &[Complex32]) -> Vec<u8> {
+        self.process_i16(baseband)
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect()
+    }
+}
+
+const UPSAMPLE_HALF_TAPS: i64 = 16;
+
+/// 2x interpolation (8 kHz to 16 kHz) with a Blackman-windowed half-band sinc: even outputs are
+/// the input samples, odd outputs are band-limited midpoints. Edges hold the end samples.
+pub fn upsample_8k_to_16k(samples: &[f32]) -> Vec<f32> {
+    let n = UPSAMPLE_HALF_TAPS;
+    let raw: Vec<(i64, f64)> = (1 - n..=n)
+        .map(|j| {
+            let x = j as f64 - 0.5;
+            let sinc = (PI * x).sin() / (PI * x);
+            let r = x / n as f64;
+            let window = 0.42 + 0.5 * (PI * r).cos() + 0.08 * (TAU * r).cos();
+            (j, sinc * window)
+        })
+        .collect();
+    let sum: f64 = raw.iter().map(|(_, h)| h).sum();
+    let last = samples.len() as i64 - 1;
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for i in 0..samples.len() as i64 {
+        out.push(samples[i as usize]);
+        let mid: f64 = raw
+            .iter()
+            .map(|&(j, h)| h * f64::from(samples[(i + j).clamp(0, last) as usize]))
+            .sum();
+        out.push((mid / sum) as f32);
+    }
+    out
+}
+
+/// Largest WAV [`decode_wav_pcm_mono`] accepts.
+pub const MAX_WAV_BYTES: usize = 16 * 1024 * 1024;
+
+fn le_u16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// Parses a RIFF/WAVE PCM16 mono file into `(sample_rate_hz, samples in [-1, 1))`, rejecting
+/// any other layout and any chunk that overruns the buffer.
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+pub fn decode_wav_pcm_mono(bytes: &[u8]) -> anyhow::Result<(u32, Vec<f32>)> {
+    ensure!(
+        bytes.len() <= MAX_WAV_BYTES,
+        "WAV of {} bytes exceeds {MAX_WAV_BYTES}",
+        bytes.len()
+    );
+    ensure!(
+        bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "not a RIFF/WAVE file"
+    );
+    let mut pos = 12usize;
+    let mut rate = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = le_u32(bytes, pos + 4) as usize;
+        let body = pos + 8;
+        let avail = bytes.len() - body;
+        match id {
+            b"fmt " => {
+                ensure!((16..=avail).contains(&size), "malformed fmt chunk");
+                let format = le_u16(bytes, body);
+                let channels = le_u16(bytes, body + 2);
+                let sample_rate = le_u32(bytes, body + 4);
+                let block_align = le_u16(bytes, body + 12);
+                let bits = le_u16(bytes, body + 14);
+                let pcm = format == 1
+                    || (format == 0xFFFE
+                        && size >= 40
+                        && le_u16(bytes, body + 16) >= 22
+                        && le_u16(bytes, body + 18) == 16
+                        && bytes[body + 24..body + 40] == KSDATAFORMAT_SUBTYPE_PCM);
+                ensure!(pcm, "WAV format {format:#06x} is not PCM");
+                ensure!(channels == 1, "WAV has {channels} channels, want mono");
+                ensure!(
+                    bits == 16 && block_align == 2,
+                    "WAV is {bits}-bit, want 16-bit"
+                );
+                ensure!(
+                    (1..=192_000).contains(&sample_rate),
+                    "WAV sample rate {sample_rate} Hz out of range"
+                );
+                rate = Some(sample_rate);
+            }
+            b"data" => {
+                let Some(rate) = rate else {
+                    anyhow::bail!("WAV data chunk precedes fmt chunk");
+                };
+                ensure!(size <= avail, "WAV data chunk overruns the file");
+                let samples = bytes[body..body + (size & !1)]
+                    .chunks_exact(2)
+                    .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32_768.0)
+                    .collect();
+                return Ok((rate, samples));
+            }
+            _ => ensure!(size <= avail, "WAV chunk overruns the file"),
+        }
+        pos = body + size + (size & 1);
+    }
+    anyhow::bail!("WAV has no data chunk")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SquelchConfig {
     pub open_snr_db: f32,
@@ -1918,5 +2095,241 @@ mod tests {
             FEATURE_CENTER_HZ,
         );
         assert_hint(&short_cw, ModulationHint::CwCarrier);
+    }
+
+    fn fm_baseband(rate: u32, tone_hz: f64, deviation_hz: f64, n: usize) -> Vec<Complex32> {
+        let mut phase = 0.0f64;
+        (0..n)
+            .map(|i| {
+                let t = i as f64 / f64::from(rate);
+                phase += TAU * deviation_hz * (TAU * tone_hz * t).sin() / f64::from(rate);
+                Complex32::new(phase.cos() as f32, phase.sin() as f32)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fm_discriminator_recovers_tone_deviation_continuously() {
+        let rate = BASEBAND_RATE_HZ;
+        let iq = fm_baseband(rate, 1_200.0, 5_000.0, 48_000);
+        let mut whole = FmDiscriminator::new(rate, FM_DISCRIMINATOR_FULL_SCALE_HZ).unwrap();
+        let reference = whole.process(&iq);
+        let mut chunked = FmDiscriminator::new(rate, FM_DISCRIMINATOR_FULL_SCALE_HZ).unwrap();
+        let mut pieces = Vec::new();
+        for chunk in iq.chunks(997) {
+            pieces.extend(chunked.process(chunk));
+        }
+        assert_eq!(pieces, reference, "chunk boundaries are phase continuous");
+
+        let settled = &reference[1..];
+        let peak = settled.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let want = (5_000.0 / FM_DISCRIMINATOR_FULL_SCALE_HZ) as f32;
+        assert!((peak - want).abs() < 0.01, "peak {peak} want {want}");
+        // tone_purity assumes AUDIO_RATE_HZ; 400 Hz there is 1.2 kHz at the 48 kHz baseband.
+        assert!(tone_purity(settled, 400.0) > 0.99);
+
+        let s16 = FmDiscriminator::new(rate, FM_DISCRIMINATOR_FULL_SCALE_HZ)
+            .unwrap()
+            .process_i16(&iq);
+        let s16_peak = s16.iter().map(|v| v.unsigned_abs()).max().unwrap();
+        assert!((13_000..=14_300).contains(&s16_peak), "{s16_peak}");
+        let bytes = FmDiscriminator::new(rate, FM_DISCRIMINATOR_FULL_SCALE_HZ)
+            .unwrap()
+            .process_s16le(&iq);
+        assert_eq!(bytes.len(), iq.len() * 2);
+        assert_eq!(i16::from_le_bytes([bytes[200], bytes[201]]), s16[100]);
+
+        let carrier: Vec<Complex32> = (0..480)
+            .map(|i| {
+                let p = TAU * 3_000.0 * i as f64 / f64::from(rate);
+                Complex32::new(p.cos() as f32, p.sin() as f32)
+            })
+            .collect();
+        let offset = FmDiscriminator::new(rate, 12_000.0)
+            .unwrap()
+            .process(&carrier);
+        assert!(offset[1..].iter().all(|v| (v - 0.25).abs() < 1e-3));
+    }
+
+    #[test]
+    fn fm_discriminator_is_finite_on_zero_and_garbage_iq() {
+        let mut d = FmDiscriminator::new(BASEBAND_RATE_HZ, FM_DISCRIMINATOR_FULL_SCALE_HZ).unwrap();
+        let zeros = d.process(&[Complex32::default(); 256]);
+        assert!(zeros.iter().all(|v| *v == 0.0));
+        let junk = [
+            Complex32::new(f32::NAN, 1.0),
+            Complex32::new(f32::INFINITY, 0.0),
+            Complex32::new(1.0, 0.0),
+            Complex32::default(),
+        ];
+        assert!(d.process(&junk).iter().all(|v| v.is_finite()));
+        assert!(d.process_i16(&junk).iter().all(|v| *v > i16::MIN));
+        let mut q3 =
+            FmDiscriminator::new(BASEBAND_RATE_HZ, FM_DISCRIMINATOR_FULL_SCALE_HZ).unwrap();
+        assert_eq!(
+            q3.process_i16(&[Complex32::new(-0.5, -0.5)]),
+            [0],
+            "first sample after a zero prev is not a rail spike"
+        );
+        assert_eq!(q3.process(&[Complex32::new(0.0, 0.0)]), [0.0]);
+        assert_eq!(q3.process(&[Complex32::new(-0.0, -0.0)]), [0.0]);
+        let mut big =
+            FmDiscriminator::new(BASEBAND_RATE_HZ, FM_DISCRIMINATOR_FULL_SCALE_HZ).unwrap();
+        let huge = big.process(&[
+            Complex32::new(1e25, 1e25),
+            Complex32::new(-1e25, 1e25),
+            Complex32::new(f32::MAX, -f32::MAX),
+        ]);
+        assert!(huge.iter().all(|v| v.is_finite()), "{huge:?}");
+        assert!(
+            huge[1] > 0.0,
+            "quarter turn survives large magnitudes: {huge:?}"
+        );
+        assert!(FmDiscriminator::new(0, 5_000.0).is_err());
+        assert!(FmDiscriminator::new(48_000, 0.0).is_err());
+        assert!(FmDiscriminator::new(48_000, 30_000.0).is_err());
+    }
+
+    #[test]
+    fn upsample_8k_to_16k_interpolates_band_limited_midpoints() {
+        let tone = |rate: f64, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (TAU * 1_000.0 * i as f64 / rate).sin() as f32 * 0.5)
+                .collect()
+        };
+        let input = tone(8_000.0, 800);
+        let out = upsample_8k_to_16k(&input);
+        assert_eq!(out.len(), 1_600);
+        assert!(out.iter().step_by(2).zip(&input).all(|(a, b)| a == b));
+        let ideal = tone(16_000.0, 1_600);
+        let worst = out[64..1_536]
+            .iter()
+            .zip(&ideal[64..1_536])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 2e-3, "max error {worst}");
+        assert!(upsample_8k_to_16k(&[]).is_empty());
+        assert_eq!(upsample_8k_to_16k(&[0.25]), vec![0.25, 0.25]);
+    }
+
+    fn pcm16_wav(rate: u32, samples: &[i16]) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for &s in samples {
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn decode_wav_pcm_mono_round_trips_pcm16() {
+        let samples: Vec<i16> = (0..400)
+            .map(|i| ((i * 97) % 2_000 - 1_000) as i16)
+            .collect();
+        let (rate, decoded) = decode_wav_pcm_mono(&pcm16_wav(8_000, &samples)).unwrap();
+        assert_eq!(rate, 8_000);
+        assert_eq!(decoded.len(), samples.len());
+        assert!(
+            decoded
+                .iter()
+                .zip(&samples)
+                .all(|(d, s)| (d * 32_768.0).round() as i16 == *s)
+        );
+
+        let wav = encode_wav_16k(&[0.0, 0.5, -0.5, 0.25]).unwrap();
+        let (rate, decoded) = decode_wav_pcm_mono(&wav).unwrap();
+        assert_eq!((rate, decoded.len()), (16_000, 4));
+        assert!(decoded[1] > 0.9 && decoded[2] < -0.9);
+    }
+
+    #[test]
+    fn decode_wav_pcm_mono_rejects_malformed_files() {
+        let good = pcm16_wav(8_000, &[1, 2, 3, 4]);
+        let stereo = {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 8_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut cursor = Cursor::new(Vec::new());
+            let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for s in [1i16, 2, 3, 4] {
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+            cursor.into_inner()
+        };
+        let eight_bit = {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 8_000,
+                bits_per_sample: 8,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut cursor = Cursor::new(Vec::new());
+            let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            w.write_sample(1i8).unwrap();
+            w.finalize().unwrap();
+            cursor.into_inner()
+        };
+        let mut overrun = good.clone();
+        overrun.truncate(good.len() - 2);
+        let mut no_fmt = good.clone();
+        no_fmt[12..16].copy_from_slice(b"junk");
+        let mut zero_rate = good.clone();
+        zero_rate[24..28].copy_from_slice(&0u32.to_le_bytes());
+        let extensible = |tweak: fn(&mut [u8])| {
+            let mut fmt = vec![0u8; 40];
+            fmt[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+            fmt[2..4].copy_from_slice(&1u16.to_le_bytes());
+            fmt[4..8].copy_from_slice(&8_000u32.to_le_bytes());
+            fmt[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+            fmt[12..14].copy_from_slice(&2u16.to_le_bytes());
+            fmt[14..16].copy_from_slice(&16u16.to_le_bytes());
+            fmt[16..18].copy_from_slice(&22u16.to_le_bytes());
+            fmt[18..20].copy_from_slice(&16u16.to_le_bytes());
+            fmt[20..24].copy_from_slice(&4u32.to_le_bytes());
+            fmt[24..40].copy_from_slice(&KSDATAFORMAT_SUBTYPE_PCM);
+            tweak(&mut fmt);
+            let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+            wav.extend_from_slice(&40u32.to_le_bytes());
+            wav.extend_from_slice(&fmt);
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&4u32.to_le_bytes());
+            wav.extend_from_slice(&[1, 0, 2, 0]);
+            wav
+        };
+        let mut huge_chunk = good.clone();
+        huge_chunk[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("not riff", b"RIFX\0\0\0\0WAVEfmt ".to_vec()),
+            ("header only", good[..12].to_vec()),
+            ("stereo", stereo),
+            ("8-bit", eight_bit),
+            ("data overrun", overrun),
+            ("data before fmt", no_fmt),
+            ("zero rate", zero_rate),
+            ("fmt overrun", huge_chunk),
+            ("no data", good[..36].to_vec()),
+            ("oversize", vec![0u8; MAX_WAV_BYTES + 1]),
+            ("extensible cbSize", extensible(|f| f[16] = 0)),
+            ("extensible valid bits", extensible(|f| f[18] = 12)),
+            ("extensible float guid", extensible(|f| f[24] = 3)),
+            ("extensible guid tail", extensible(|f| f[39] = 0)),
+        ];
+        assert!(decode_wav_pcm_mono(&extensible(|_| {})).is_ok());
+        for (name, bytes) in cases {
+            assert!(decode_wav_pcm_mono(&bytes).is_err(), "{name} accepted");
+        }
+        assert!(decode_wav_pcm_mono(&good).is_ok());
     }
 }

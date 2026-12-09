@@ -173,6 +173,7 @@ fn voice_event(
         reflex_bundle_id: String::new(),
         ctcss_hz: ctcss.map(|c| c.hz),
         ctcss_confidence: ctcss.map(|c| c.confidence),
+        ..Default::default()
     })
 }
 

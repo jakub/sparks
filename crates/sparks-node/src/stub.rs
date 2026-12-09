@@ -328,6 +328,7 @@ impl Stub {
             reflex_bundle_id: String::new(),
             ctcss_hz: clip.ctcss.map(|c| c.hz),
             ctcss_confidence: clip.ctcss.map(|c| c.confidence),
+            ..Default::default()
         }
     }
 

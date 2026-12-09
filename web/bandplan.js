@@ -60,7 +60,9 @@ export const BANDPLAN = Object.freeze([
   seg(435.0, 438.0, '70cm Satellite', 'ARRL', 'NFM'),
   seg(442.0, 445.0, '70cm Repeater inputs/outputs (local coord)', 'ARRL', 'NFM'),
   seg(445.0, 447.0, '70cm Shared (Simplex / Auxiliary / Repeater)', 'ARRL', 'NFM'),
+  spot(441.0, 6.25, 'DMR Simplex Calling 441.000 (CC1 · TS1 · TG99)', 'ARRL', 'DMR'),
   spot(446.0, 6.25, '70cm National Simplex 446.000', 'ARRL', 'NFM'),
+  spot(446.5, 6.25, 'DMR Simplex 446.500 (CC1 · TS1 · TG99)', 'ARRL', 'DMR'),
   seg(447.0, 450.0, '70cm Repeater inputs/outputs (local coord)', 'ARRL', 'NFM'),
 
   seg(462.55, 462.725, 'FRS / GMRS', 'FCC', 'NFM', 'band'),

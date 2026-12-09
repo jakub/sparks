@@ -731,7 +731,20 @@ impl AdsbTrackPoint {
     }
 }
 
-pub const DIRECTORY_MODES: &[&str] = &["am", "nfm", "wfm", "wfm_mpx", "raw_adsb", "raw_iq"];
+pub const DIRECTORY_MODES: &[&str] = &[
+    "am",
+    "nfm",
+    "wfm",
+    "wfm_mpx",
+    "raw_adsb",
+    "raw_iq",
+    "aprs",
+    "digital_voice",
+    "dmr",
+    "p25",
+    "ysf",
+    "nxdn",
+];
 
 const DIRECTORY_CHANNEL_COLUMNS: &str = "id, profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by, \
      verified_at, last_heard_snr_db, lat, lon, offset_hz, tone_mode, \
@@ -2590,10 +2603,12 @@ impl SightingQuery {
     pub fn validate(&self) -> Result<()> {
         if let Some(kind) = self.kind.as_deref().filter(|k| !k.is_empty())
             && !sightings::KINDS.contains(&kind)
+            && kind != sightings::APRS_FILTER_KIND
         {
             return Err(StorageError::Invalid(format!(
-                "sighting kind must be one of {:?}",
-                sightings::KINDS
+                "sighting kind must be one of {:?} or {:?}",
+                sightings::KINDS,
+                sightings::APRS_FILTER_KIND
             )));
         }
         if let Some(status) = self.status.as_deref().filter(|s| !s.is_empty())
@@ -2690,8 +2705,15 @@ fn push_sighting_filters(
     q: &SightingQuery,
     with_source: bool,
 ) -> Result<()> {
-    if let Some(kind) = q.kind.as_deref().filter(|k| !k.is_empty()) {
-        qb.push(" AND kind = ").push_bind(kind.to_string());
+    match q.kind.as_deref().filter(|k| !k.is_empty()) {
+        Some(sightings::APRS_FILTER_KIND) => {
+            qb.push(" AND kind = 'telemetry' AND summary->>'packet_kind' = ")
+                .push_bind(sightings::APRS_FILTER_KIND);
+        }
+        Some(kind) => {
+            qb.push(" AND kind = ").push_bind(kind.to_string());
+        }
+        None => {}
     }
     push_band_filter(qb, "band", q.band.as_deref());
     if with_source {
@@ -3245,7 +3267,7 @@ impl Storage {
                 count_without_member: false,
                 untrusted,
             },
-            |prev| sightings::merge_telemetry_summary(prev, &obs.kind, decoder, obs.snr_db),
+            |prev| sightings::merge_telemetry_summary(prev, obs, decoder),
         )
         .await
     }
@@ -5941,6 +5963,7 @@ pub struct RfiSpurScan {
 }
 
 pub const RFI_SCAN_TILE_LIMIT: i64 = 5_000;
+pub const APRS_OBSERVATION_LIMIT: i64 = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, FromRow)]
 pub struct FccLicense {
@@ -6212,6 +6235,119 @@ impl Storage {
         .bind(cs)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    /// Licenses keyed by callsign for every valid callsign in `callsigns`, in one query.
+    pub async fn fcc_lookup_batch(
+        &self,
+        callsigns: &[String],
+    ) -> Result<HashMap<String, FccLicense>> {
+        let mut wanted: Vec<String> = callsigns
+            .iter()
+            .filter_map(|c| crate::ham::sanitize_callsign(c))
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        Ok(self
+            .fcc_get_many(&wanted)
+            .await?
+            .into_iter()
+            .map(|l| (l.callsign.clone(), l))
+            .collect())
+    }
+
+    /// APRS packets in `[from, to)`, oldest first: the newest `limit` (at most
+    /// `APRS_OBSERVATION_LIMIT + 1`, so callers can detect overflow) when the window holds more.
+    pub async fn list_aprs_observations(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        source_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ObservationRow>> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT * FROM (SELECT {OBSERVATION_COLUMNS} FROM observations o \
+             WHERE o.kind = 'aprs' AND o.ts >= "
+        ));
+        qb.push_bind(from).push(" AND o.ts < ").push_bind(to);
+        push_source_filter(&mut qb, "o.source", source_filter)?;
+        qb.push(" ORDER BY o.ts DESC, o.id DESC LIMIT ")
+            .push_bind(limit.clamp(1, APRS_OBSERVATION_LIMIT + 1))
+            .push(") newest ORDER BY ts ASC, id ASC");
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// `(UPPER(callsign), lat, lon)` of positioned directory channels carrying any of
+    /// `callsigns`, verified channels first.
+    pub async fn directory_callsign_positions(
+        &self,
+        callsigns: &[String],
+    ) -> Result<Vec<(String, f64, f64)>> {
+        if callsigns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<String> = callsigns.iter().map(|c| c.to_ascii_uppercase()).collect();
+        Ok(sqlx::query_as(
+            "SELECT upper(callsign), lat, lon FROM directory_channels \
+             WHERE callsign <> '' AND upper(callsign) = ANY($1) \
+               AND lat IS NOT NULL AND lon IS NOT NULL \
+             ORDER BY (verified_at IS NULL), id",
+        )
+        .bind(&wanted)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Recent APRS packets from `callsign` (any SSID) and digital voice clips/packets carrying
+    /// `talkgroup` and/or `radio_id` (both must match when both are given), newest first, within
+    /// `since`, limited to one source class and site when given.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rf_identity_hits(
+        &self,
+        callsign: Option<&str>,
+        talkgroup: Option<u32>,
+        radio_id: Option<u32>,
+        source: Option<&str>,
+        site_tag: Option<&str>,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<ObservationRow>> {
+        if callsign.is_none() && talkgroup.is_none() && radio_id.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT {OBSERVATION_COLUMNS} FROM observations o WHERE o.ts >= "
+        ));
+        qb.push_bind(since);
+        push_source_filter(&mut qb, "o.source", source)?;
+        if let Some(site) = non_empty(site_tag) {
+            qb.push(" AND lower(o.site_tag) = lower(")
+                .push_bind(site.to_string())
+                .push(")");
+        }
+        qb.push(" AND (FALSE");
+        if let Some(cs) = callsign {
+            qb.push(" OR (o.kind = 'aprs' AND o.payload @> jsonb_build_object('aprs', jsonb_build_object('base_callsign', ")
+                .push_bind(cs.to_string())
+                .push("::text)))");
+        }
+        if talkgroup.is_some() || radio_id.is_some() {
+            qb.push(" OR (TRUE");
+            if let Some(tg) = talkgroup {
+                qb.push(" AND o.payload @> jsonb_build_object('digital_talkgroup', ")
+                    .push_bind(i64::from(tg))
+                    .push("::bigint)");
+            }
+            if let Some(id) = radio_id {
+                qb.push(" AND o.payload @> jsonb_build_object('digital_source_id', ")
+                    .push_bind(i64::from(id))
+                    .push("::bigint)");
+            }
+            qb.push(")");
+        }
+        qb.push(") ORDER BY o.ts DESC, o.id DESC LIMIT ")
+            .push_bind(limit.clamp(1, 200));
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
     pub async fn fcc_get_many(&self, callsigns: &[String]) -> Result<Vec<FccLicense>> {

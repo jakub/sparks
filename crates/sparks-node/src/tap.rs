@@ -769,6 +769,19 @@ mod tests {
     #[test]
     fn non_voice_modes_are_refused() {
         assert!(SquelchTap::new(spec(CENTER, pb::DemodMode::RawIq), CENTER, RATE).is_err());
+        for digital in [
+            pb::DemodMode::Aprs,
+            pb::DemodMode::DigitalVoice,
+            pb::DemodMode::Dmr,
+            pb::DemodMode::P25,
+            pb::DemodMode::Ysf,
+            pb::DemodMode::Nxdn,
+        ] {
+            assert!(!is_voice(digital));
+            assert!(SquelchTap::new(spec(CENTER, digital), CENTER, RATE).is_err());
+            assert!(demodulate(&[], digital).is_err());
+            assert!(VoiceTaps::new(&[spec(CENTER, digital)], CENTER, RATE).is_empty());
+        }
         assert!(SquelchTap::new(spec(CENTER, pb::DemodMode::WfmMpx), CENTER, RATE).is_err());
     }
 

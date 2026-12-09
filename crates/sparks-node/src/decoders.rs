@@ -1,20 +1,28 @@
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{Map, Value};
 use sparks_dsp::{
-    AdsbDecoder, DecodedAdsbFrame, WFM_MPX_RATE_HZ, WfmMpxDemodulator, mpx_to_s16le,
-    pilot_19khz_snr_db,
+    AUDIO_RATE_HZ, AdsbDecoder, BASEBAND_RATE_HZ, ChannelizerConfig, DecodedAdsbFrame,
+    FM_DISCRIMINATOR_FULL_SCALE_HZ, FmDiscriminator, NcoFirChannelizer, WFM_MPX_RATE_HZ,
+    WfmMpxDemodulator, decode_wav_pcm_mono, encode_wav_16k, mpx_to_s16le, pilot_19khz_snr_db,
+    upsample_8k_to_16k,
 };
-use sparks_proto::pb;
+use sparks_proto::{APRS_NA_FREQ_HZ, pb};
 use tracing::{info, warn};
 
-use crate::util::event_id;
+use crate::aprs::{AprsDedup, AprsPacket, parse_aprs_tnc2_line};
+use crate::control::usable_half_span_hz;
+use crate::util::{event_id, now_unix_ms};
 
 pub const RTL433_BIN_ENV: &str = "SPARKS_RTL433_BIN";
 pub const REDSEA_BIN_ENV: &str = "SPARKS_REDSEA_BIN";
@@ -100,6 +108,54 @@ impl AdsbPipeline {
     }
 }
 
+/// Splits `stdout` into lines of raw bytes, never trusting the child to emit UTF-8 (direwolf
+/// passes Latin-1 comment bytes straight through). A line longer than [`MAX_LINE_BYTES`] is
+/// discarded up to its newline without being buffered. Stops when `emit` returns `false`.
+fn read_lossy_lines(mut stdout: impl Read, mut emit: impl FnMut(String) -> bool) {
+    let mut buf = [0u8; 8 * 1024];
+    let mut line = Vec::new();
+    let mut oversized = false;
+    let mut finish = |line: &mut Vec<u8>, oversized: bool| {
+        while matches!(line.last(), Some(b'\r')) {
+            line.pop();
+        }
+        let keep = oversized || emit(String::from_utf8_lossy(line).into_owned());
+        line.clear();
+        keep
+    };
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        for piece in buf[..n].split_inclusive(|b| *b == b'\n') {
+            let (body, ended) = match piece.split_last() {
+                Some((b'\n', body)) => (body, true),
+                _ => (piece, false),
+            };
+            if !oversized {
+                if line.len() + body.len() > MAX_LINE_BYTES {
+                    oversized = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(body);
+                }
+            }
+            if ended {
+                if !finish(&mut line, oversized) {
+                    return;
+                }
+                oversized = false;
+            }
+        }
+    }
+    if !line.is_empty() || oversized {
+        finish(&mut line, oversized);
+    }
+}
+
 fn warn_missing_once(name: &str, program: &str) {
     static WARNED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let mut warned = crate::util::lock(WARNED.get_or_init(|| Mutex::new(Vec::new())));
@@ -130,12 +186,26 @@ struct SupervisedChild {
 
 impl SupervisedChild {
     fn spawn(name: &'static str, program: &str, args: &[String]) -> Option<Self> {
-        let spawned = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+        let start = || {
+            Command::new(program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        let mut spawned = start();
+        // A freshly written script can be briefly ETXTBSY while another thread's fork still
+        // holds its write fd.
+        for _ in 0..5 {
+            match &spawned {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    spawned = start();
+                }
+                _ => break,
+            }
+        }
         let mut child = match spawned {
             Ok(child) => child,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -172,22 +242,17 @@ impl SupervisedChild {
             .name(format!("sparks-{name}-out"))
             .spawn(move || {
                 let mut dropped = 0u64;
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
-                    if line.len() > MAX_LINE_BYTES {
-                        continue;
-                    }
-                    match line_tx.try_send(line) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            dropped += 1;
-                            if dropped.is_power_of_two() {
-                                warn!(decoder = name, dropped, "decoder output queue full");
-                            }
+                read_lossy_lines(stdout, |line| match line_tx.try_send(line) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full(_)) => {
+                        dropped += 1;
+                        if dropped.is_power_of_two() {
+                            warn!(decoder = name, dropped, "decoder output queue full");
                         }
-                        Err(TrySendError::Disconnected(_)) => break,
+                        true
                     }
-                }
+                    Err(TrySendError::Disconnected(_)) => false,
+                });
             })
             .inspect_err(reap_on_error)
             .ok()?;
@@ -234,7 +299,9 @@ impl SupervisedChild {
     fn take_lines(&mut self) -> Vec<String> {
         let mut lines: Vec<_> = self.lines.try_iter().collect();
         if !self.lossless
-            && (matches!(self.child.try_wait(), Ok(Some(_))) || self.input.is_none())
+            && (matches!(self.child.try_wait(), Ok(Some(_)))
+                || self.input.is_none()
+                || self.reader.as_ref().is_some_and(JoinHandle::is_finished))
             && Instant::now() >= self.next_restart
         {
             self.reap();
@@ -250,6 +317,10 @@ impl SupervisedChild {
 
     /// Closes stdin and collects output until the child exits or `timeout` passes.
     fn finish(mut self, timeout: Duration) -> Vec<String> {
+        self.finish_in_place(timeout)
+    }
+
+    fn finish_in_place(&mut self, timeout: Duration) -> Vec<String> {
         self.input = None;
         let deadline = Instant::now() + timeout;
         let mut out = Vec::new();
@@ -783,6 +854,1038 @@ impl RdsPipe {
     }
 }
 
+pub const DIREWOLF_BIN_ENV: &str = "SPARKS_DIREWOLF_BIN";
+pub const DIREWOLF_CONF_ENV: &str = "SPARKS_DIREWOLF_CONF";
+pub const DIREWOLF_DEFAULT_CONF: &str = "/etc/sparks/direwolf.conf";
+pub const DIREWOLF_CONF: &str =
+    "AGWPORT 0\nKISSPORT 0\nADEVICE stdin null\nACHANNELS 1\nARATE 48000\nMODEM 1200\n";
+pub const DSDFME_BIN_ENV: &str = "SPARKS_DSDFME_BIN";
+/// One-sided channel cutoff for the narrow FM decoders (15 kHz two-sided).
+const NARROW_FM_CUTOFF_HZ: f64 = 7_500.0;
+const NARROW_FM_BW_HZ: u32 = 12_500;
+const DSD_FEED_QUEUE_CHUNKS: usize = 32;
+const DSD_RECENT_EVENTS: usize = 256;
+const DSD_ENCRYPTED_CALLS: usize = 1_024;
+const DSD_ENCRYPTED_RETAIN_MS: i64 = 10 * 60 * 1_000;
+/// How far a logged event may sit outside a WAV's estimated call span and still belong to it.
+const DSD_CALL_SLACK_MS: i64 = 5_000;
+/// How long a WAV waits for its call to show up in the event log before it is dropped.
+const DSD_EVENT_GRACE_MS: u128 = 2_000;
+const DSD_MAX_WAV_BYTES: u64 = 2 * 1024 * 1024;
+const DSD_WAV_SETTLE_MS: u128 = 300;
+const DSD_WAVS_PER_POLL: usize = 8;
+const DSD_MIN_CLIP_MS: usize = 250;
+const DSD_MIN_RMS: f32 = 1e-4;
+const DSD_LOG_READ_BYTES: u64 = 64 * 1024;
+const DSD_LOG_TICK_BYTES: usize = 1 << 20;
+/// Front-end input per channelizer call, so a backlog drain never sizes its scratch buffers to
+/// the whole backlog.
+const FRONT_END_BLOCK_BYTES: usize = 1 << 20;
+
+/// What a decoder child reads on its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderInputFormat {
+    /// Raw (unfiltered, no de-emphasis) FM discriminator audio, s16le mono.
+    FmDiscriminatorS16le,
+}
+
+/// When a decoder attaches to a receiver, keyed by frequency or explicit tap mode, never by band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderTrigger {
+    /// The window `center_hz ± half_bw_hz` lies inside the receiver's usable span.
+    FreqWindowHz { center_hz: u64, half_bw_hz: u64 },
+    /// A scheduled tap in span asks for one of these modes.
+    ExplicitModes(&'static [pb::DemodMode]),
+    /// Any listed trigger matches; earlier entries win when instances are capped.
+    AnyOf(&'static [DecoderTrigger]),
+}
+
+/// The declarative input contract of one external decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderContract {
+    pub name: &'static str,
+    pub input: DecoderInputFormat,
+    pub sample_rate_hz: u32,
+    pub trigger: DecoderTrigger,
+    pub max_instances: usize,
+}
+
+pub const APRS_CONTRACT: DecoderContract = DecoderContract {
+    name: "direwolf",
+    input: DecoderInputFormat::FmDiscriminatorS16le,
+    sample_rate_hz: BASEBAND_RATE_HZ,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::Aprs]),
+        DecoderTrigger::FreqWindowHz {
+            center_hz: APRS_NA_FREQ_HZ,
+            half_bw_hz: NARROW_FM_CUTOFF_HZ as u64,
+        },
+    ]),
+    max_instances: 1,
+};
+
+pub const DSD_FME_CONTRACT: DecoderContract = DecoderContract {
+    name: "dsd-fme",
+    input: DecoderInputFormat::FmDiscriminatorS16le,
+    sample_rate_hz: BASEBAND_RATE_HZ,
+    trigger: DecoderTrigger::ExplicitModes(&[
+        pb::DemodMode::DigitalVoice,
+        pb::DemodMode::Dmr,
+        pb::DemodMode::P25,
+        pb::DemodMode::Ysf,
+        pb::DemodMode::Nxdn,
+    ]),
+    max_instances: 2,
+};
+
+/// A frequency a contract wants decoded, and the tap that asked for it when there is one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoderTarget {
+    pub freq_hz: u64,
+    pub tap: Option<pb::TapSpec>,
+}
+
+impl DecoderContract {
+    /// Frequencies this contract decodes on a receiver at `center_hz` / `sample_rate_hz` with
+    /// `taps` scheduled, deduplicated and capped at `max_instances`.
+    pub fn targets(
+        &self,
+        center_hz: u64,
+        sample_rate_hz: u32,
+        taps: &[pb::TapSpec],
+    ) -> Vec<DecoderTarget> {
+        if sample_rate_hz == 0 || !sample_rate_hz.is_multiple_of(self.sample_rate_hz) {
+            return Vec::new();
+        }
+        let half_span = usable_half_span_hz(sample_rate_hz);
+        let mut out = Vec::new();
+        collect_targets(&self.trigger, center_hz, half_span, taps, &mut out);
+        let mut seen = Vec::new();
+        out.retain(|t: &DecoderTarget| {
+            let fresh = !seen.contains(&t.freq_hz);
+            seen.push(t.freq_hz);
+            fresh
+        });
+        out.truncate(self.max_instances);
+        out
+    }
+}
+
+fn collect_targets(
+    trigger: &DecoderTrigger,
+    center_hz: u64,
+    half_span: u64,
+    taps: &[pb::TapSpec],
+    out: &mut Vec<DecoderTarget>,
+) {
+    match trigger {
+        DecoderTrigger::FreqWindowHz {
+            center_hz: freq,
+            half_bw_hz,
+        } => {
+            if freq.abs_diff(center_hz) + half_bw_hz <= half_span {
+                out.push(DecoderTarget {
+                    freq_hz: *freq,
+                    tap: None,
+                });
+            }
+        }
+        DecoderTrigger::ExplicitModes(modes) => out.extend(
+            taps.iter()
+                .filter(|t| modes.contains(&t.mode()) && t.freq_hz.abs_diff(center_hz) <= half_span)
+                .map(|t| DecoderTarget {
+                    freq_hz: t.freq_hz,
+                    tap: Some(t.clone()),
+                }),
+        ),
+        DecoderTrigger::AnyOf(triggers) => {
+            for t in *triggers {
+                collect_targets(t, center_hz, half_span, taps, out);
+            }
+        }
+    }
+}
+
+/// NCO + FIR down to 48 kHz with a 15 kHz channel, then the raw discriminator: the shared front
+/// end of every [`DecoderInputFormat::FmDiscriminatorS16le`] decoder.
+struct NarrowFmFrontEnd {
+    channelizer: NcoFirChannelizer,
+    discriminator: FmDiscriminator,
+}
+
+impl NarrowFmFrontEnd {
+    fn new(contract: &DecoderContract, sample_rate_hz: u32, offset_hz: f64) -> Option<Self> {
+        let built = NcoFirChannelizer::new(ChannelizerConfig {
+            input_rate_hz: sample_rate_hz,
+            offset_hz,
+            output_rate_hz: contract.sample_rate_hz,
+            cutoff_hz: NARROW_FM_CUTOFF_HZ,
+        })
+        .and_then(|channelizer| {
+            Ok(Self {
+                channelizer,
+                discriminator: FmDiscriminator::new(
+                    contract.sample_rate_hz,
+                    FM_DISCRIMINATOR_FULL_SCALE_HZ,
+                )?,
+            })
+        });
+        built
+            .inspect_err(|error| warn!(decoder = contract.name, "front end not built: {error:#}"))
+            .ok()
+    }
+
+    fn s16le(&mut self, cu8: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for block in cu8[..cu8.len() & !1].chunks(FRONT_END_BLOCK_BYTES) {
+            let baseband = self.channelizer.process_cu8(block);
+            out.extend(self.discriminator.process_s16le(&baseband));
+        }
+        out
+    }
+}
+
+fn unique_temp_path(prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{prefix}-{}", sparks_proto::new_uuid_v7().simple()))
+}
+
+pub fn aprs_event(
+    packet: &AprsPacket,
+    ctx: &DecoderContext,
+    now_ms: i64,
+) -> pb::DecodedPacketEvent {
+    let summary = format!(
+        "{} {} {}",
+        packet.source, packet.packet_type, packet.comment
+    );
+    pb::DecodedPacketEvent {
+        event_id: event_id(),
+        ts_unix_ms: now_ms,
+        receiver_id: ctx.receiver_id.clone(),
+        site_tag: ctx.site_tag.clone(),
+        watch_id: ctx.watch_id.clone(),
+        band: ctx.band.clone(),
+        freq_hz: ctx.freq_hz,
+        bw_hz: NARROW_FM_BW_HZ,
+        snr_db: 0.0,
+        gain_db: ctx.gain_db,
+        kind: "aprs".into(),
+        decoder: "direwolf".into(),
+        untrusted_text: truncate_chars(summary.trim(), MAX_UNTRUSTED_TEXT),
+        payload_json: serde_json::to_string(packet).unwrap_or_default(),
+    }
+}
+
+/// `direwolf` decoding AFSK-1200 APRS from 48 kHz discriminator audio on stdin.
+pub struct DirewolfAprsPipe {
+    front: NarrowFmFrontEnd,
+    child: SupervisedChild,
+    ctx: DecoderContext,
+    dedup: AprsDedup,
+    temp_conf: Option<PathBuf>,
+}
+
+impl DirewolfAprsPipe {
+    pub fn args(conf: &Path) -> Vec<String> {
+        let rate = APRS_CONTRACT.sample_rate_hz.to_string();
+        [
+            "-c",
+            &conf.to_string_lossy(),
+            "-r",
+            &rate,
+            "-n",
+            "1",
+            "-b",
+            "16",
+            "-B",
+            "1200",
+            "-t",
+            "0",
+            "-a",
+            "0",
+            "-q",
+            "d",
+            "-",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+    }
+
+    /// The configured config file, or a private temp copy of [`DIREWOLF_CONF`] when it is absent.
+    fn conf() -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+        let configured = PathBuf::from(decoder_program(DIREWOLF_CONF_ENV, DIREWOLF_DEFAULT_CONF));
+        if configured.is_file() {
+            return Ok((configured, None));
+        }
+        let temp = unique_temp_path("sparks-direwolf").with_extension("conf");
+        std::fs::write(&temp, DIREWOLF_CONF)?;
+        Ok((temp.clone(), Some(temp)))
+    }
+
+    pub fn spawn(
+        program: &str,
+        sample_rate_hz: u32,
+        offset_hz: f64,
+        ctx: DecoderContext,
+    ) -> Option<Self> {
+        let front = NarrowFmFrontEnd::new(&APRS_CONTRACT, sample_rate_hz, offset_hz)?;
+        let (conf, temp_conf) = Self::conf()
+            .inspect_err(|error| warn!("direwolf config not written: {error}"))
+            .ok()?;
+        let Some(child) = SupervisedChild::spawn("direwolf", program, &Self::args(&conf)) else {
+            if let Some(temp) = temp_conf {
+                let _ = std::fs::remove_file(temp);
+            }
+            return None;
+        };
+        Some(Self {
+            front,
+            child,
+            ctx,
+            dedup: AprsDedup::default(),
+            temp_conf,
+        })
+    }
+
+    pub fn feed(&mut self, cu8: &[u8]) {
+        let audio = self.front.s16le(cu8);
+        if !audio.is_empty() {
+            self.child.feed(audio);
+        }
+    }
+
+    fn accept_lines(&mut self, lines: &[String], now_ms: i64) -> Vec<pb::DecodedPacketEvent> {
+        lines
+            .iter()
+            .filter_map(|l| parse_aprs_tnc2_line(l))
+            .filter(|p| self.dedup.accept(p, now_ms))
+            .map(|p| aprs_event(&p, &self.ctx, now_ms))
+            .collect()
+    }
+
+    pub fn drain(&mut self, now_ms: i64) -> Vec<pb::DecodedPacketEvent> {
+        let lines = self.child.take_lines();
+        self.accept_lines(&lines, now_ms)
+    }
+
+    pub fn finish(mut self, timeout: Duration, now_ms: i64) -> Vec<pb::DecodedPacketEvent> {
+        let lines = self.child.finish_in_place(timeout);
+        self.accept_lines(&lines, now_ms)
+    }
+}
+
+impl Drop for DirewolfAprsPipe {
+    fn drop(&mut self) {
+        self.child.reap();
+        if let Some(temp) = self.temp_conf.take() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
+/// Call metadata from one `dsd-fme` event-log line or per-call WAV file name.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DsdFmeEvent {
+    pub protocol: String,
+    pub talkgroup: Option<u32>,
+    pub source_id: Option<u32>,
+    pub color_code: Option<u32>,
+    pub slot: Option<u32>,
+    pub encrypted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_text: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub raw: String,
+}
+
+pub fn dsdfme_flag(mode: pb::DemodMode) -> Option<&'static str> {
+    match mode {
+        pb::DemodMode::DigitalVoice => Some("-ft"),
+        pb::DemodMode::Dmr => Some("-fs"),
+        pb::DemodMode::P25 => Some("-f1"),
+        pb::DemodMode::Ysf => Some("-fy"),
+        pb::DemodMode::Nxdn => Some("-fi"),
+        _ => None,
+    }
+}
+
+fn protocol_for_mode(mode: pb::DemodMode) -> &'static str {
+    match mode {
+        pb::DemodMode::Dmr => "dmr",
+        pb::DemodMode::P25 => "p25p1",
+        pb::DemodMode::Ysf => "ysf",
+        pb::DemodMode::Nxdn => "nxdn48",
+        _ => "digital_voice",
+    }
+}
+
+fn protocol_token(token: &str) -> Option<&'static str> {
+    match token.to_ascii_uppercase().as_str() {
+        "DMR" => Some("dmr"),
+        "P25P1" | "P25" => Some("p25p1"),
+        "P25P2" => Some("p25p2"),
+        "YSF" => Some("ysf"),
+        "NXDN" | "NXDN48" => Some("nxdn48"),
+        "NXDN96" => Some("nxdn96"),
+        _ => None,
+    }
+}
+
+/// The text after `key` (which must start a word) up to the next `;` or `KEY:` token.
+fn event_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(at) = line[from..].find(key).map(|i| i + from) {
+        let starts_word = line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c == ' ' || c == ';');
+        if starts_word {
+            let value = line[at + key.len()..].split(';').next().unwrap_or("");
+            let end = value
+                .split_whitespace()
+                .find(|t| t.ends_with(':'))
+                .and_then(|t| value.find(t))
+                .unwrap_or(value.len());
+            return Some(value[..end].trim());
+        }
+        from = at + key.len();
+    }
+    None
+}
+
+fn leading_number(text: &str, radix: u32) -> Option<u32> {
+    let digits: String = text.chars().take_while(|c| c.is_digit(radix)).collect();
+    u32::from_str_radix(&digits, radix).ok()
+}
+
+/// Parses one `dsd-fme` call event (`-J` log or console), e.g.
+/// `2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 01234567; CC: 01; ENC; Group;  Slot 1;`.
+/// Lines without a known protocol and a TGT or SRC field yield `None`.
+pub fn parse_dsdfme_event_line(line: &str) -> Option<DsdFmeEvent> {
+    let line = line.trim();
+    if line.len() > MAX_LINE_BYTES {
+        return None;
+    }
+    let protocol = line
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .find_map(protocol_token)?;
+    let tgt = event_field(line, "TGT:");
+    let src = event_field(line, "SRC:");
+    if tgt.is_none() && src.is_none() {
+        return None;
+    }
+    let p25 = protocol.starts_with("p25");
+    let alg = event_field(line, "ALG:").and_then(|a| leading_number(a, 16));
+    let encrypted = line
+        .split(';')
+        .any(|piece| piece.split_whitespace().any(|w| w == "ENC"))
+        || alg.is_some_and(|a| a != 0 && !(p25 && a == 0x80));
+    let color_code = event_field(line, "CC:")
+        .and_then(|v| leading_number(v, 10))
+        .or_else(|| event_field(line, "RAN:").and_then(|v| leading_number(v, 10)))
+        .or_else(|| event_field(line, "NAC:").and_then(|v| leading_number(v, 16)));
+    let slot = line
+        .split(';')
+        .find_map(|piece| piece.trim().strip_prefix("Slot "))
+        .and_then(|v| leading_number(v.trim(), 10));
+    let text = |v: Option<&str>| {
+        v.map(|s| truncate_chars(s, 32))
+            .filter(|s| !s.is_empty() && s.parse::<u32>().is_err())
+    };
+    Some(DsdFmeEvent {
+        protocol: protocol.into(),
+        talkgroup: tgt.and_then(|v| v.parse().ok()),
+        source_id: src.and_then(|v| v.parse().ok()),
+        color_code,
+        slot,
+        encrypted,
+        target_text: text(tgt),
+        source_text: text(src),
+        raw: truncate_chars(line, MAX_UNTRUSTED_TEXT * 2),
+    })
+}
+
+/// Metadata encoded in a finished per-call WAV name:
+/// `{date}_{time}_{rand}_{sysid}_{GROUP|PRIVATE}_TGT_{tg}_SRC_{src}.wav`.
+pub fn parse_dsdfme_wav_name(name: &str) -> DsdFmeEvent {
+    let stem = name.strip_suffix(".wav").unwrap_or(name);
+    let after = |key: &str, radix: u32| {
+        stem.find(key)
+            .and_then(|i| leading_number(&stem[i + key.len()..], radix))
+    };
+    let tokens: Vec<&str> = stem.split('_').collect();
+    let protocol = tokens
+        .iter()
+        .find_map(|t| protocol_token(t))
+        .unwrap_or_default();
+    let nac = tokens
+        .iter()
+        .position(|t| *t == "P25")
+        .and_then(|i| tokens.get(i + 1))
+        .filter(|t| t.is_ascii() && (t.len() == 3 || t.len() == 11))
+        .and_then(|t| u32::from_str_radix(&t[t.len() - 3..], 16).ok());
+    DsdFmeEvent {
+        protocol: protocol.into(),
+        talkgroup: after("_TGT_", 10),
+        source_id: after("_SRC_", 10),
+        color_code: after("_CC_", 10).or_else(|| after("_RAN_", 10)).or(nac),
+        ..Default::default()
+    }
+}
+
+/// The `dsd-fme` wall-clock stamp leading an event line (`2026-12-07 10:00:00 ...`), in seconds.
+fn dsdfme_event_call_s(line: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(line.get(..19)?, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|t| t.and_utc().timestamp())
+}
+
+/// The call start stamp leading a per-call WAV name (`20261207_100000_...`), in seconds on the
+/// same clock as [`dsdfme_event_call_s`].
+fn dsdfme_wav_call_s(name: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(name.get(..15)?, "%Y%m%d_%H%M%S")
+        .ok()
+        .map(|t| t.and_utc().timestamp())
+}
+
+/// Opens `path` only if it is still the regular file `expected` described, and reads at most
+/// [`DSD_MAX_WAV_BYTES`].
+fn read_settled_wav(path: &Path, expected: &std::fs::Metadata) -> anyhow::Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.dev() == expected.dev() && meta.ino() == expected.ino(),
+        "WAV replaced before it was opened"
+    );
+    let mut bytes = Vec::new();
+    file.take(DSD_MAX_WAV_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= DSD_MAX_WAV_BYTES,
+        "WAV grew past {DSD_MAX_WAV_BYTES} bytes"
+    );
+    Ok(bytes)
+}
+
+fn same_call_key(named: &DsdFmeEvent, logged: &DsdFmeEvent) -> bool {
+    (named.talkgroup.is_some() || named.source_id.is_some())
+        && named
+            .talkgroup
+            .is_none_or(|tg| logged.talkgroup == Some(tg))
+        && named
+            .source_id
+            .is_none_or(|src| logged.source_id == Some(src))
+}
+
+fn dsd_event_summary(event: &DsdFmeEvent) -> String {
+    let mut parts = vec![event.protocol.to_uppercase()];
+    if let Some(tg) = event.talkgroup {
+        parts.push(format!("TG {tg}"));
+    } else if let Some(t) = &event.target_text {
+        parts.push(format!("TGT {t}"));
+    }
+    if let Some(src) = event.source_id {
+        parts.push(format!("SRC {src}"));
+    } else if let Some(s) = &event.source_text {
+        parts.push(format!("SRC {s}"));
+    }
+    if let Some(cc) = event.color_code {
+        parts.push(format!("CC {cc}"));
+    }
+    if let Some(slot) = event.slot {
+        parts.push(format!("slot {slot}"));
+    }
+    if event.encrypted {
+        parts.push("encrypted".into());
+    }
+    truncate_chars(&parts.join(" "), MAX_UNTRUSTED_TEXT)
+}
+
+/// A call event with when it was read (wall clock) and the call stamp `dsd-fme` logged.
+#[derive(Debug, Clone)]
+struct LoggedEvent {
+    event: DsdFmeEvent,
+    seen_ms: i64,
+    call_s: Option<i64>,
+}
+
+/// The span of one finished per-call WAV, on both clocks it can be matched against.
+#[derive(Debug, Clone, Copy)]
+struct CallSpan {
+    start_ms: i64,
+    duration_ms: i64,
+    call_s: Option<i64>,
+}
+
+impl CallSpan {
+    fn contains(&self, logged: &LoggedEvent) -> bool {
+        let by_stamp = self.call_s.zip(logged.call_s).is_some_and(|(wav, ev)| {
+            let slack = DSD_CALL_SLACK_MS / 1_000;
+            (wav - slack..=wav + self.duration_ms / 1_000 + slack).contains(&ev)
+        });
+        by_stamp || logged.seen_ms >= self.start_ms - DSD_CALL_SLACK_MS
+    }
+}
+
+/// Packets and finished call clips drained from one [`DsdFmePipe`].
+#[derive(Debug, Default)]
+pub struct DsdFmeOutput {
+    pub packets: Vec<pb::DecodedPacketEvent>,
+    pub clips: Vec<pb::VoiceClipEvent>,
+}
+
+/// Serves bounded discriminator chunks to the `dsd-fme` TCP client. Never blocks the caller:
+/// [`DsdFmePipe::feed`] drops chunks when the queue is full, and the feeder discards input while
+/// no client is connected.
+fn spawn_tcp_feeder(
+    listener: TcpListener,
+    chunks: Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<JoinHandle<()>> {
+    listener.set_nonblocking(true)?;
+    std::thread::Builder::new()
+        .name("sparks-dsd-fme-tcp".into())
+        .spawn(move || {
+            let mut client: Option<TcpStream> = None;
+            while !stop.load(Ordering::Acquire) {
+                if client.is_none()
+                    && let Ok((stream, _)) = listener.accept()
+                {
+                    let ready = stream.set_nonblocking(false).is_ok()
+                        && stream
+                            .set_write_timeout(Some(Duration::from_millis(500)))
+                            .is_ok();
+                    let _ = stream.set_nodelay(true);
+                    client = ready.then_some(stream);
+                }
+                match chunks.recv_timeout(Duration::from_millis(50)) {
+                    Ok(chunk) => {
+                        if let Some(stream) = client.as_mut()
+                            && stream.write_all(&chunk).is_err()
+                        {
+                            client = None;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+}
+
+/// `dsd-fme` decoding DMR / P25 / YSF / NXDN from 48 kHz discriminator audio served over a
+/// loopback TCP socket, cutting per-call 8 kHz WAVs into a private temp dir.
+pub struct DsdFmePipe {
+    front: NarrowFmFrontEnd,
+    child: SupervisedChild,
+    chunks: Option<SyncSender<Vec<u8>>>,
+    feeder: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    dir: PathBuf,
+    event_log: PathBuf,
+    log_offset: u64,
+    log_partial: Vec<u8>,
+    recent: VecDeque<LoggedEvent>,
+    encrypted: VecDeque<LoggedEvent>,
+    tap: pb::TapSpec,
+    ctx: DecoderContext,
+    dropped_chunks: u64,
+}
+
+impl DsdFmePipe {
+    pub fn args(flag: &str, port: u16, dir: &Path, event_log: &Path) -> Vec<String> {
+        vec![
+            flag.into(),
+            "-i".into(),
+            format!("tcp:127.0.0.1:{port}"),
+            "-o".into(),
+            "null".into(),
+            "-7".into(),
+            dir.to_string_lossy().into_owned(),
+            "-P".into(),
+            "-J".into(),
+            event_log.to_string_lossy().into_owned(),
+        ]
+    }
+
+    pub fn spawn(
+        program: &str,
+        sample_rate_hz: u32,
+        offset_hz: f64,
+        tap: &pb::TapSpec,
+        ctx: DecoderContext,
+    ) -> Option<Self> {
+        let flag = dsdfme_flag(tap.mode())?;
+        let front = NarrowFmFrontEnd::new(&DSD_FME_CONTRACT, sample_rate_hz, offset_hz)?;
+        let dir = unique_temp_path("sparks-dsdfme");
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .inspect_err(|error| warn!("dsd-fme temp dir not created: {error}"))
+                .ok()?;
+        }
+        let cleanup = |dir: &Path| {
+            let _ = std::fs::remove_dir_all(dir);
+        };
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(error) => {
+                warn!("dsd-fme loopback listener failed: {error}");
+                cleanup(&dir);
+                return None;
+            }
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (chunks, chunk_rx) = sync_channel(DSD_FEED_QUEUE_CHUNKS);
+        let feeder = match spawn_tcp_feeder(listener, chunk_rx, stop.clone()) {
+            Ok(handle) => handle,
+            Err(error) => {
+                warn!("dsd-fme feeder failed: {error}");
+                cleanup(&dir);
+                return None;
+            }
+        };
+        let event_log = dir.join("events.log");
+        let Some(child) = SupervisedChild::spawn(
+            "dsd-fme",
+            program,
+            &Self::args(flag, port, &dir, &event_log),
+        ) else {
+            stop.store(true, Ordering::Release);
+            drop(chunks);
+            let _ = feeder.join();
+            cleanup(&dir);
+            return None;
+        };
+        Some(Self {
+            front,
+            child,
+            chunks: Some(chunks),
+            feeder: Some(feeder),
+            stop,
+            dir,
+            event_log,
+            log_offset: 0,
+            log_partial: Vec::new(),
+            recent: VecDeque::new(),
+            encrypted: VecDeque::new(),
+            tap: tap.clone(),
+            ctx,
+            dropped_chunks: 0,
+        })
+    }
+
+    pub fn feed(&mut self, cu8: &[u8]) {
+        let audio = self.front.s16le(cu8);
+        let Some(chunks) = &self.chunks else { return };
+        if audio.is_empty() {
+            return;
+        }
+        match chunks.try_send(audio) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.dropped_chunks += 1;
+                if self.dropped_chunks.is_power_of_two() {
+                    warn!(
+                        decoder = "dsd-fme",
+                        dropped = self.dropped_chunks,
+                        "dsd-fme feed queue full; dropping input"
+                    );
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => self.chunks = None,
+        }
+    }
+
+    /// New event-log lines, and whether the log was read to its end. A burst past
+    /// [`DSD_LOG_TICK_BYTES`] finishes on a later tick.
+    fn read_event_log(&mut self) -> (Vec<String>, bool) {
+        let Ok(mut file) = std::fs::File::open(&self.event_log) else {
+            return (Vec::new(), true);
+        };
+        let len = file.metadata().map_or(0, |m| m.len());
+        if len < self.log_offset {
+            self.log_offset = 0;
+            self.log_partial.clear();
+        }
+        if file.seek(SeekFrom::Start(self.log_offset)).is_err() {
+            return (Vec::new(), false);
+        }
+        let mut lines = Vec::new();
+        let mut taken = 0;
+        let mut buf = Vec::new();
+        let at_eof = loop {
+            if taken >= DSD_LOG_TICK_BYTES {
+                break false;
+            }
+            buf.clear();
+            let Ok(read) = (&mut file).take(DSD_LOG_READ_BYTES).read_to_end(&mut buf) else {
+                break false;
+            };
+            if read == 0 {
+                break true;
+            }
+            taken += read;
+            self.log_offset += read as u64;
+            self.log_partial.extend_from_slice(&buf);
+            while let Some(end) = self.log_partial.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.log_partial.drain(..=end).collect();
+                lines.push(String::from_utf8_lossy(&line).into_owned());
+            }
+            if self.log_partial.len() > MAX_LINE_BYTES {
+                self.log_partial.clear();
+            }
+        };
+        (lines, at_eof)
+    }
+
+    fn accept_events(&mut self, lines: &[String], now_ms: i64, out: &mut DsdFmeOutput) {
+        let seen_ms = now_unix_ms();
+        self.encrypted
+            .retain(|e| seen_ms.saturating_sub(e.seen_ms) < DSD_ENCRYPTED_RETAIN_MS);
+        for event in lines.iter().filter_map(|l| parse_dsdfme_event_line(l)) {
+            if self.recent.iter().any(|e| e.event.raw == event.raw) {
+                continue;
+            }
+            out.packets.push(pb::DecodedPacketEvent {
+                event_id: event_id(),
+                ts_unix_ms: now_ms,
+                receiver_id: self.ctx.receiver_id.clone(),
+                site_tag: self.ctx.site_tag.clone(),
+                watch_id: self.ctx.watch_id.clone(),
+                band: self.ctx.band.clone(),
+                freq_hz: self.ctx.freq_hz,
+                bw_hz: self.bw_hz(),
+                snr_db: 0.0,
+                gain_db: self.ctx.gain_db,
+                kind: "digital_voice".into(),
+                decoder: "dsd-fme".into(),
+                untrusted_text: dsd_event_summary(&event),
+                payload_json: serde_json::to_string(&event).unwrap_or_default(),
+            });
+            let logged = LoggedEvent {
+                call_s: dsdfme_event_call_s(&event.raw),
+                event,
+                seen_ms,
+            };
+            if logged.event.encrypted {
+                if self.encrypted.len() >= DSD_ENCRYPTED_CALLS {
+                    self.encrypted.pop_front();
+                }
+                self.encrypted.push_back(logged.clone());
+            }
+            if self.recent.len() >= DSD_RECENT_EVENTS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(logged);
+        }
+    }
+
+    /// Whether any logged event, inside a call span or not, carries this WAV's numeric keys.
+    fn has_logged_key(&self, named: &DsdFmeEvent) -> bool {
+        self.recent
+            .iter()
+            .chain(&self.encrypted)
+            .any(|e| same_call_key(named, &e.event))
+    }
+
+    fn bw_hz(&self) -> u32 {
+        if self.tap.bw_hz > 0 {
+            self.tap.bw_hz
+        } else {
+            NARROW_FM_BW_HZ
+        }
+    }
+
+    /// Merges a WAV name's metadata with the newest logged event for the same call. `None` when
+    /// the call may be encrypted: an encrypted event for its talkgroup / source lies inside its
+    /// span, or the WAV names a numeric call the log never mentioned inside that span.
+    fn call_meta(&self, name: &str, span: CallSpan) -> Option<DsdFmeEvent> {
+        let named = parse_dsdfme_wav_name(name);
+        let keyed = named.talkgroup.is_some() || named.source_id.is_some();
+        let in_call = |e: &&LoggedEvent| same_call_key(&named, &e.event) && span.contains(e);
+        if self.encrypted.iter().any(|e| in_call(&e)) {
+            return None;
+        }
+        let logged = self.recent.iter().rev().find(in_call).map(|e| &e.event);
+        if keyed && logged.is_none() {
+            return None;
+        }
+        let protocol = [named.protocol.as_str(), logged.map_or("", |e| &e.protocol)]
+            .into_iter()
+            .rev()
+            .find(|p| !p.is_empty())
+            .unwrap_or_else(|| protocol_for_mode(self.tap.mode()))
+            .to_string();
+        let encrypted = logged.is_some_and(|e| e.encrypted);
+        (!encrypted).then(|| DsdFmeEvent {
+            protocol,
+            talkgroup: named.talkgroup.or(logged.and_then(|e| e.talkgroup)),
+            source_id: named.source_id.or(logged.and_then(|e| e.source_id)),
+            color_code: logged.and_then(|e| e.color_code).or(named.color_code),
+            slot: logged.and_then(|e| e.slot),
+            ..Default::default()
+        })
+    }
+
+    fn finished_wavs(&self) -> Vec<(PathBuf, String, std::fs::Metadata)> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut wavs: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_string();
+                if !name.ends_with(".wav") || name.starts_with("TEMP_") {
+                    return None;
+                }
+                let meta = entry.path().symlink_metadata().ok()?;
+                meta.is_file().then(|| (entry.path(), name, meta))
+            })
+            .collect();
+        wavs.sort_by(|a, b| a.1.cmp(&b.1));
+        wavs
+    }
+
+    fn poll_wavs(&mut self, out: &mut DsdFmeOutput) {
+        let mut taken = 0;
+        for (path, name, meta) in self.finished_wavs() {
+            if taken >= DSD_WAVS_PER_POLL {
+                break;
+            }
+            if meta.len() > DSD_MAX_WAV_BYTES {
+                warn!(
+                    file = name,
+                    bytes = meta.len(),
+                    "dsd-fme call WAV too large; dropped"
+                );
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let modified = meta.modified().ok();
+            let age_ms = modified
+                .and_then(|m| m.elapsed().ok())
+                .map_or(u128::MAX, |d| d.as_millis());
+            if age_ms < DSD_WAV_SETTLE_MS {
+                continue;
+            }
+            let named = parse_dsdfme_wav_name(&name);
+            let keyed = named.talkgroup.is_some() || named.source_id.is_some();
+            if keyed && age_ms < DSD_EVENT_GRACE_MS && !self.has_logged_key(&named) {
+                continue;
+            }
+            taken += 1;
+            let bytes = read_settled_wav(&path, &meta);
+            let _ = std::fs::remove_file(&path);
+            let end_ms = modified
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or_else(now_unix_ms, |d| d.as_millis() as i64);
+            match bytes.and_then(|b| decode_wav_pcm_mono(&b)) {
+                Ok((rate, samples)) => {
+                    if let Some(clip) = self.clip_event(&name, rate, &samples, end_ms) {
+                        out.clips.push(clip);
+                    }
+                }
+                Err(error) => warn!(file = name, "dsd-fme call WAV unreadable: {error:#}"),
+            }
+        }
+    }
+
+    fn clip_event(
+        &self,
+        name: &str,
+        rate: u32,
+        samples: &[f32],
+        end_ms: i64,
+    ) -> Option<pb::VoiceClipEvent> {
+        if rate == 0 || samples.len() * 1000 / (rate as usize) < DSD_MIN_CLIP_MS {
+            return None;
+        }
+        let duration_ms = (samples.len() as u64 * 1000 / u64::from(rate)) as i64;
+        let span = CallSpan {
+            start_ms: end_ms - duration_ms,
+            duration_ms,
+            call_s: dsdfme_wav_call_s(name),
+        };
+        let Some(meta) = self.call_meta(name, span) else {
+            info!(
+                file = name,
+                "dsd-fme call may be encrypted or unlogged; clip suppressed"
+            );
+            return None;
+        };
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        if rms.is_nan() || rms < DSD_MIN_RMS {
+            return None;
+        }
+        let audio = match rate {
+            8_000 => upsample_8k_to_16k(samples),
+            AUDIO_RATE_HZ => samples.to_vec(),
+            other => {
+                warn!(rate = other, "dsd-fme call WAV at unexpected rate; dropped");
+                return None;
+            }
+        };
+        let wav = encode_wav_16k(&audio)
+            .inspect_err(|error| warn!("dsd-fme clip encode failed: {error:#}"))
+            .ok()?;
+        Some(pb::VoiceClipEvent {
+            event_id: event_id(),
+            start_unix_ms: end_ms - duration_ms,
+            end_unix_ms: end_ms,
+            receiver_id: self.ctx.receiver_id.clone(),
+            site_tag: self.ctx.site_tag.clone(),
+            watch_id: self.ctx.watch_id.clone(),
+            band: self.ctx.band.clone(),
+            freq_hz: self.ctx.freq_hz,
+            bw_hz: self.bw_hz(),
+            mode: self.tap.mode,
+            snr_db: 0.0,
+            gain_db: self.ctx.gain_db,
+            adc_clip_pct: 0.0,
+            audio_format: "wav".into(),
+            audio_bytes: wav,
+            label: self.tap.label.clone(),
+            digital_protocol: Some(meta.protocol),
+            digital_talkgroup: meta.talkgroup,
+            digital_source_id: meta.source_id,
+            digital_color_code: meta.color_code,
+            digital_slot: meta.slot,
+            ..Default::default()
+        })
+    }
+
+    pub fn drain(&mut self, now_ms: i64) -> DsdFmeOutput {
+        let mut out = DsdFmeOutput::default();
+        let mut lines = self.child.take_lines();
+        let (logged, log_complete) = self.read_event_log();
+        lines.extend(logged);
+        self.accept_events(&lines, now_ms, &mut out);
+        if log_complete {
+            self.poll_wavs(&mut out);
+        }
+        out
+    }
+}
+
+impl Drop for DsdFmePipe {
+    fn drop(&mut self) {
+        self.child.reap();
+        self.stop.store(true, Ordering::Release);
+        self.chunks = None;
+        if let Some(feeder) = self.feeder.take() {
+            let _ = feeder.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1217,5 +2320,681 @@ cat > /dev/null"#,
             "child reaped"
         );
         std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+    }
+
+    fn tap(id: &str, freq_hz: u64, mode: pb::DemodMode) -> pb::TapSpec {
+        pb::TapSpec {
+            tap_id: id.into(),
+            watch_id: format!("watch-{id}"),
+            freq_hz,
+            mode: mode as i32,
+            label: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn aprs_contract_triggers_by_hz_in_span_or_explicit_tap() {
+        let at = |center: u64, rate: u32, taps: &[pb::TapSpec]| {
+            APRS_CONTRACT
+                .targets(center, rate, taps)
+                .into_iter()
+                .map(|t| (t.freq_hz, t.tap.map(|t| t.tap_id)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(APRS_NA_FREQ_HZ, 240_000, &[]), [(APRS_NA_FREQ_HZ, None)]);
+        assert_eq!(at(145_000_000, 2_400_000, &[]), [(APRS_NA_FREQ_HZ, None)]);
+        assert!(at(146_520_000, 240_000, &[]).is_empty(), "out of span");
+        assert!(
+            at(144_485_000, 240_000, &[]).is_empty(),
+            "window crosses the edge margin"
+        );
+        assert_eq!(at(144_480_000, 240_000, &[]).len(), 1);
+        assert!(
+            at(APRS_NA_FREQ_HZ, 250_000, &[]).is_empty(),
+            "rate not a 48 kHz multiple"
+        );
+        let iss = tap("iss", 145_825_000, pb::DemodMode::Aprs);
+        assert_eq!(
+            at(145_800_000, 240_000, std::slice::from_ref(&iss)),
+            [(145_825_000, Some("iss".to_string()))]
+        );
+        let local = tap("local", APRS_NA_FREQ_HZ + 20_000, pb::DemodMode::Aprs);
+        assert_eq!(
+            at(APRS_NA_FREQ_HZ, 240_000, &[local]),
+            [(APRS_NA_FREQ_HZ + 20_000, Some("local".to_string()))],
+            "explicit tap wins, one instance"
+        );
+        assert!(
+            at(
+                145_800_000,
+                240_000,
+                &[tap("far", 146_000_000, pb::DemodMode::Aprs)]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn dsd_fme_contract_needs_explicit_digital_taps_and_caps_instances() {
+        let center = 446_000_000;
+        let taps = [
+            tap("voice", center + 10_000, pb::DemodMode::Nfm),
+            tap("dmr1", center + 12_500, pb::DemodMode::Dmr),
+            tap("p25", center - 25_000, pb::DemodMode::P25),
+            tap("ysf", center + 50_000, pb::DemodMode::Ysf),
+            tap("far", center + 900_000, pb::DemodMode::Nxdn),
+        ];
+        let targets = DSD_FME_CONTRACT.targets(center, 240_000, &taps);
+        let ids: Vec<_> = targets
+            .iter()
+            .map(|t| t.tap.as_ref().unwrap().tap_id.as_str())
+            .collect();
+        assert_eq!(ids, ["dmr1", "p25"]);
+        assert!(
+            DSD_FME_CONTRACT
+                .targets(center, 240_000, &taps[..1])
+                .is_empty()
+        );
+        for (mode, flag) in [
+            (pb::DemodMode::DigitalVoice, "-ft"),
+            (pb::DemodMode::Dmr, "-fs"),
+            (pb::DemodMode::P25, "-f1"),
+            (pb::DemodMode::Ysf, "-fy"),
+            (pb::DemodMode::Nxdn, "-fi"),
+        ] {
+            assert_eq!(dsdfme_flag(mode), Some(flag));
+            assert!(
+                DSD_FME_CONTRACT
+                    .targets(center, 240_000, &[tap("x", center, mode)])
+                    .len()
+                    == 1
+            );
+        }
+        assert_eq!(dsdfme_flag(pb::DemodMode::Aprs), None);
+        assert_eq!(dsdfme_flag(pb::DemodMode::Nfm), None);
+    }
+
+    #[test]
+    fn dsdfme_event_lines_parse_per_protocol() {
+        let dmr = parse_dsdfme_event_line(
+            "2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 01234567; CC: 01; ENC; ALG: 21; KID: 01; Group;  Slot 2; ",
+        )
+        .unwrap();
+        assert_eq!(dmr.protocol, "dmr");
+        assert_eq!(
+            (
+                dmr.talkgroup,
+                dmr.source_id,
+                dmr.color_code,
+                dmr.slot,
+                dmr.encrypted
+            ),
+            (Some(123), Some(1_234_567), Some(1), Some(2), true)
+        );
+        let clear = parse_dsdfme_event_line(
+            "2026-12-07 10:00:00 DMR TGT: 00003100; SRC: 00000042; CC: 07; SYS: 1A; Group;  Slot 1;",
+        )
+        .unwrap();
+        assert_eq!((clear.color_code, clear.encrypted), (Some(7), false));
+
+        let p25 = parse_dsdfme_event_line(
+            "2026-12-07 10:00:00 P25p1 TGT: 00010101; SRC: 01000001; NAC: 293; Group; ",
+        )
+        .unwrap();
+        assert_eq!(p25.protocol, "p25p1");
+        assert_eq!(
+            (p25.talkgroup, p25.source_id, p25.color_code, p25.encrypted),
+            (Some(10_101), Some(1_000_001), Some(0x293), false)
+        );
+        let p25_enc = parse_dsdfme_event_line(
+            "2026-12-07 10:00:00 P25p2 TGT: 00000001; SRC: 00000002; NAC: 1F2; ENC; ALG: 84; KID: 0001; ",
+        )
+        .unwrap();
+        assert_eq!(
+            (p25_enc.protocol.as_str(), p25_enc.encrypted),
+            ("p25p2", true)
+        );
+        let p25_clear_alg =
+            parse_dsdfme_event_line("P25p1 TGT: 00000001; SRC: 00000002; NAC: 1F2; ALG: 80;")
+                .unwrap();
+        assert!(!p25_clear_alg.encrypted, "ALG 0x80 is clear on P25");
+
+        let ysf =
+            parse_dsdfme_event_line("2026-12-07 10:00:00 YSF TGT: ALL        SRC: N0CALL     ")
+                .unwrap();
+        assert_eq!(ysf.protocol, "ysf");
+        assert_eq!((ysf.talkgroup, ysf.source_id), (None, None));
+        assert_eq!(ysf.source_text.as_deref(), Some("N0CALL"));
+        assert_eq!(ysf.target_text.as_deref(), Some("ALL"));
+
+        let nxdn = parse_dsdfme_event_line(
+            "2026-12-07 10:00:00 NXDN TGT: 00000101; SRC: 00000202; RAN: 05; Group; ",
+        )
+        .unwrap();
+        assert_eq!(nxdn.protocol, "nxdn48");
+        assert_eq!(
+            (nxdn.talkgroup, nxdn.source_id, nxdn.color_code),
+            (Some(101), Some(202), Some(5))
+        );
+
+        for bad in [
+            "",
+            "Per Call Wav File Enabled.",
+            " Sync: +DMR   [slot1]  slot2  | Color Code=01 | CSBK",
+            "2026-12-07 10:00:00 FOO TGT: 1; SRC: 2;",
+            "TCP Connection Success!",
+            "2026-12-09 19:50:58 DSD-FME Started and Event History Initialized; ",
+            "2026-12-09 19:50:58 Any decoded voice calls or data calls display here; ",
+        ] {
+            assert!(parse_dsdfme_event_line(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dsdfme_wav_names_carry_call_metadata() {
+        let dmr =
+            parse_dsdfme_wav_name("20261207_100000_00042_DMR_CC_1_GROUP_TGT_123_SRC_4567.wav");
+        assert_eq!(
+            (
+                dmr.protocol.as_str(),
+                dmr.talkgroup,
+                dmr.source_id,
+                dmr.color_code
+            ),
+            ("dmr", Some(123), Some(4567), Some(1))
+        );
+        let p25 = parse_dsdfme_wav_name("20261207_100000_00042_P25_293_GROUP_TGT_10101_SRC_1.wav");
+        assert_eq!(
+            (p25.protocol.as_str(), p25.color_code),
+            ("p25p1", Some(0x293))
+        );
+        let nxdn = parse_dsdfme_wav_name("20261207_100000_00042_NXDN_RAN_5_GROUP_TGT_1_SRC_2.wav");
+        assert_eq!(
+            (nxdn.protocol.as_str(), nxdn.color_code),
+            ("nxdn48", Some(5))
+        );
+        let ysf = parse_dsdfme_wav_name("20261207_100000_00042_YSF__TGT_ALL_SRC_N0CALL.wav");
+        assert_eq!(
+            (ysf.protocol.as_str(), ysf.talkgroup, ysf.source_id),
+            ("ysf", None, None)
+        );
+    }
+
+    fn fake_script(name: &str, shebang: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sparks-decoders-{}-{name}-{}",
+            std::process::id(),
+            sparks_proto::new_uuid_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!{shebang}\n{body}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn direwolf_pipe_feeds_discriminator_audio_and_dedups_packets() {
+        let script = fake_script(
+            "direwolf",
+            "/bin/sh",
+            r#"here="$(dirname "$0")"
+echo "$@" > "$here/args"
+cp "$2" "$here/conf"
+head -c 9600 > /dev/null
+echo 'Dire Wolf version 1.7'
+echo '[0.4] K7ABC-9>APDR16,WIDE1-1:=3327.00N/11204.20W>090/045/A=001500 Driving'
+echo '[0.4] K7ABC-9>APDR16,W7DIG*,WIDE1:=3327.00N/11204.20W>090/045/A=001500 Driving'
+echo '[0.4] N0BAD>APRS:!0000.00N/00000.00E-null'
+cat > /dev/null"#,
+        );
+        let mut c = ctx("2m", APRS_NA_FREQ_HZ);
+        c.watch_id = String::new();
+        let rate = 960_000;
+        let mut pipe =
+            DirewolfAprsPipe::spawn(script.to_str().unwrap(), rate, 20_000.0, c).unwrap();
+        let temp_conf = pipe.temp_conf.clone();
+        pipe.feed(
+            &sparks_dsp::VirtualIq::new(rate, 5)
+                .noise_floor_dbfs(-50.0)
+                .nfm(
+                    20_000.0,
+                    -20.0,
+                    3_000.0,
+                    sparks_dsp::AudioSource::Tone { freq_hz: 1_200.0 },
+                )
+                .next_cu8(rate as usize / 4),
+        );
+        let events = pipe.finish(Duration::from_secs(5), 99);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let ev = &events[0];
+        assert_eq!(
+            (
+                ev.kind.as_str(),
+                ev.decoder.as_str(),
+                ev.freq_hz,
+                ev.ts_unix_ms
+            ),
+            ("aprs", "direwolf", APRS_NA_FREQ_HZ, 99)
+        );
+        assert_eq!(ev.untrusted_text, "K7ABC-9 position /A=001500 Driving");
+        let payload: Value = serde_json::from_str(&ev.payload_json).unwrap();
+        assert_eq!(payload["source"], "K7ABC-9");
+        assert_eq!(payload["station_kind"], "mobile");
+        assert_eq!(payload["alt_ft"], 1_500.0);
+        assert_eq!(payload["path"], serde_json::json!(["WIDE1-1"]));
+
+        let here = script.parent().unwrap();
+        let args = std::fs::read_to_string(here.join("args")).unwrap();
+        let (conf, rest) = args
+            .trim()
+            .strip_prefix("-c ")
+            .unwrap()
+            .split_once(' ')
+            .unwrap();
+        assert_eq!(rest, "-r 48000 -n 1 -b 16 -B 1200 -t 0 -a 0 -q d -");
+        if let Some(temp) = &temp_conf {
+            assert_eq!(conf, temp.to_str().unwrap());
+            assert_eq!(
+                std::fs::read_to_string(here.join("conf")).unwrap(),
+                DIREWOLF_CONF
+            );
+            assert!(!temp.exists(), "temp config removed on drop");
+        }
+        std::fs::remove_dir_all(here).unwrap();
+    }
+
+    fn pcm16_wav(rate: u32, seconds: f32, amplitude: f32) -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut w = hound::WavWriter::new(&mut cursor, spec).unwrap();
+        for i in 0..(rate as f32 * seconds) as usize {
+            let x = (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin() * amplitude;
+            w.write_sample((x * 32_767.0) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn dsdfme_pipe_serves_tcp_audio_and_emits_clips_and_events() {
+        let script = fake_script(
+            "dsd-fme",
+            "/bin/bash",
+            r#"here="$(dirname "$0")"
+echo "$@" > "$here/args"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i) port="${2##*:}"; shift ;;
+    -7) dir="$2"; shift ;;
+    -J) log="$2"; shift ;;
+  esac
+  shift
+done
+exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+head -c 4800 <&3 | wc -c > "$here/received"
+echo "2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 00004567; CC: 01; Group;  Slot 1; " >> "$log"
+echo "2026-12-07 10:00:05 DMR TGT: 00000999; SRC: 00000042; CC: 01; ENC; ALG: 21; KID: 01; Group;  Slot 2; " >> "$log"
+echo "2026-12-07 10:00:06 DMR TGT: 00000007; SRC: 00000008; CC: 01; Group;  Slot 1; " >> "$log"
+echo "2026-12-07 10:00:07 DMR TGT: 00000008; SRC: 00000009; CC: 01; Group;  Slot 1; " >> "$log"
+cp "$here/clear.wav" "$dir/TEMP_20261207_100000_1A2B"
+mv "$dir/TEMP_20261207_100000_1A2B" "$dir/20261207_100000_00042_DMR_CC_1_GROUP_TGT_123_SRC_4567.wav"
+cp "$here/clear.wav" "$dir/20261207_100005_00043_DMR_CC_1_GROUP_TGT_999_SRC_42.wav"
+cp "$here/short.wav" "$dir/20261207_100006_00044_DMR_CC_1_GROUP_TGT_7_SRC_8.wav"
+cp "$here/silent.wav" "$dir/20261207_100007_00045_DMR_CC_1_GROUP_TGT_8_SRC_9.wav"
+exec cat <&3 > /dev/null"#,
+        );
+        let here = script.parent().unwrap().to_path_buf();
+        std::fs::write(here.join("clear.wav"), pcm16_wav(8_000, 1.0, 0.3)).unwrap();
+        std::fs::write(here.join("short.wav"), pcm16_wav(8_000, 0.1, 0.3)).unwrap();
+        std::fs::write(here.join("silent.wav"), pcm16_wav(8_000, 1.0, 0.0)).unwrap();
+
+        let rate = 240_000;
+        let center = 446_000_000;
+        let spec = tap("dmr", center + 25_000, pb::DemodMode::Dmr);
+        let mut pipe = DsdFmePipe::spawn(
+            script.to_str().unwrap(),
+            rate,
+            25_000.0,
+            &spec,
+            ctx("70cm", spec.freq_hz),
+        )
+        .unwrap();
+        let dir = pipe.dir.clone();
+        assert!(dir.is_dir());
+        let pid = pipe.child.child.id();
+        let mut iq = sparks_dsp::VirtualIq::new(rate, 9).noise_floor_dbfs(-40.0);
+        let mut out = DsdFmeOutput::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && (out.clips.is_empty() || out.packets.len() < 4) {
+            pipe.feed(&iq.next_cu8(rate as usize / 10));
+            std::thread::sleep(Duration::from_millis(50));
+            let next = pipe.drain(1_234);
+            out.packets.extend(next.packets);
+            out.clips.extend(next.clips);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let tail = pipe.drain(1_235);
+        out.packets.extend(tail.packets);
+        out.clips.extend(tail.clips);
+
+        assert_eq!(
+            std::fs::read_to_string(here.join("received"))
+                .unwrap()
+                .trim(),
+            "4800"
+        );
+        let args = std::fs::read_to_string(here.join("args")).unwrap();
+        let port = args.split_whitespace().nth(2).unwrap();
+        assert!(port.starts_with("tcp:127.0.0.1:"));
+        assert_eq!(
+            args.trim(),
+            format!(
+                "-fs -i {port} -o null -7 {d} -P -J {d}/events.log",
+                d = dir.display()
+            )
+        );
+
+        assert_eq!(out.packets.len(), 4, "{:?}", out.packets);
+        assert!(
+            out.packets
+                .iter()
+                .all(|p| p.kind == "digital_voice" && p.decoder == "dsd-fme")
+        );
+        assert_eq!(
+            out.packets[0].untrusted_text,
+            "DMR TG 123 SRC 4567 CC 1 slot 1"
+        );
+        assert!(out.packets[1].untrusted_text.ends_with("encrypted"));
+        let payload: Value = serde_json::from_str(&out.packets[1].payload_json).unwrap();
+        assert_eq!(
+            (
+                payload["talkgroup"].as_u64(),
+                payload["encrypted"].as_bool()
+            ),
+            (Some(999), Some(true))
+        );
+
+        assert_eq!(
+            out.clips.len(),
+            1,
+            "encrypted, short and silent calls are skipped"
+        );
+        let clip = &out.clips[0];
+        assert_eq!(clip.digital_protocol.as_deref(), Some("dmr"));
+        assert_eq!(
+            (
+                clip.digital_talkgroup,
+                clip.digital_source_id,
+                clip.digital_color_code,
+                clip.digital_slot
+            ),
+            (Some(123), Some(4567), Some(1), Some(1))
+        );
+        assert_eq!(
+            (clip.mode, clip.freq_hz, clip.watch_id.as_str()),
+            (pb::DemodMode::Dmr as i32, spec.freq_hz, "watch-1")
+        );
+        assert_eq!(clip.end_unix_ms - clip.start_unix_ms, 1_000);
+        let (wav_rate, samples) = sparks_dsp::decode_wav_pcm_mono(&clip.audio_bytes).unwrap();
+        assert_eq!((wav_rate, samples.len()), (16_000, 16_000));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".wav"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "consumed WAVs are deleted: {leftovers:?}"
+        );
+
+        drop(pipe);
+        assert!(!dir.exists(), "temp dir removed on drop");
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "child reaped"
+        );
+        std::fs::remove_dir_all(here).unwrap();
+    }
+
+    fn idle_dsd_pipe() -> (DsdFmePipe, PathBuf) {
+        let script = fake_script("dsd-fme", "/bin/sh", "exec sleep 30");
+        let spec = tap("dmr", 446_025_000, pb::DemodMode::Dmr);
+        let pipe = DsdFmePipe::spawn(
+            script.to_str().unwrap(),
+            240_000,
+            25_000.0,
+            &spec,
+            ctx("70cm", spec.freq_hz),
+        )
+        .unwrap();
+        (pipe, script.parent().unwrap().to_path_buf())
+    }
+
+    fn settled_wav(dir: &Path, name: &str, age: Duration) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, pcm16_wav(8_000, 1.0, 0.3)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        path
+    }
+
+    const ENC_999: &str = "2026-12-07 10:00:05 DMR TGT: 00000999; SRC: 00000042; CC: 01; ENC; ALG: 21; KID: 01; Group;  Slot 2; ";
+    const CLEAR_999: &str =
+        "2026-12-07 10:00:05 DMR TGT: 00000999; SRC: 00000042; CC: 01; Group;  Slot 2; ";
+    const WAV_999: &str = "20261207_100005_00043_DMR_CC_1_GROUP_TGT_999_SRC_42.wav";
+
+    #[test]
+    fn dsdfme_clear_event_after_encrypted_one_does_not_unlock_the_wav() {
+        let (mut pipe, here) = idle_dsd_pipe();
+        let mut out = DsdFmeOutput::default();
+        pipe.accept_events(&[ENC_999.into()], 1, &mut out);
+        std::thread::sleep(Duration::from_millis(100));
+        pipe.accept_events(
+            &[
+                CLEAR_999.into(),
+                "2026-12-07 10:00:05 DMR TGT: 00000123; SRC: 00004567; CC: 01; Group;  Slot 1; "
+                    .into(),
+            ],
+            2,
+            &mut out,
+        );
+        assert_eq!(out.packets.len(), 3);
+        let second = Duration::from_secs(1);
+        let enc = settled_wav(&pipe.dir, WAV_999, second);
+        settled_wav(
+            &pipe.dir,
+            "20261207_100005_00044_DMR_CC_1_GROUP_TGT_123_SRC_4567.wav",
+            second,
+        );
+        let unlogged = settled_wav(
+            &pipe.dir,
+            "20261207_100005_00045_DMR_CC_1_GROUP_TGT_555_SRC_1.wav",
+            second,
+        );
+        pipe.poll_wavs(&mut out);
+        assert_eq!(out.clips.len(), 1, "only the clear call is transcribed");
+        assert_eq!(out.clips[0].digital_talkgroup, Some(123));
+        assert!(!enc.exists(), "encrypted WAV is dropped");
+        assert!(unlogged.exists(), "an unlogged call waits for its event");
+
+        std::fs::File::options()
+            .write(true)
+            .open(&unlogged)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3))
+            .unwrap();
+        pipe.poll_wavs(&mut out);
+        assert_eq!(out.clips.len(), 1, "a call never logged fails closed");
+        assert!(!unlogged.exists());
+        drop(pipe);
+        std::fs::remove_dir_all(here).unwrap();
+    }
+
+    fn filler(bytes: usize) -> String {
+        let line = "Sync: +DMR   [slot1]  slot2  | Color Code=01 | CSBK\n";
+        line.repeat(bytes / line.len() + 1)
+    }
+
+    #[test]
+    fn dsdfme_log_burst_is_drained_before_wavs_are_judged() {
+        let (mut pipe, here) = idle_dsd_pipe();
+        std::fs::write(
+            &pipe.event_log,
+            format!("{CLEAR_999}\n{}{ENC_999}\n", filler(70 * 1024)),
+        )
+        .unwrap();
+        let wav = settled_wav(&pipe.dir, WAV_999, Duration::from_secs(1));
+        let out = pipe.drain(1);
+        assert_eq!(out.packets.len(), 2);
+        assert!(
+            out.clips.is_empty(),
+            "ENC past the first 64 KiB still counts"
+        );
+        assert!(!wav.exists());
+        drop(pipe);
+        std::fs::remove_dir_all(here).unwrap();
+    }
+
+    #[test]
+    fn dsdfme_log_burst_past_the_tick_cap_defers_wavs() {
+        let (mut pipe, here) = idle_dsd_pipe();
+        std::fs::write(
+            &pipe.event_log,
+            format!(
+                "{CLEAR_999}\n{}{ENC_999}\n",
+                filler(DSD_LOG_TICK_BYTES + 1024)
+            ),
+        )
+        .unwrap();
+        let wav = settled_wav(&pipe.dir, WAV_999, Duration::from_secs(1));
+        let first = pipe.drain(1);
+        assert!(first.clips.is_empty());
+        assert!(wav.exists(), "WAVs wait until the log is read to its end");
+        let second = pipe.drain(2);
+        assert_eq!(first.packets.len() + second.packets.len(), 2);
+        assert!(second.clips.is_empty());
+        assert!(!wav.exists());
+        drop(pipe);
+        std::fs::remove_dir_all(here).unwrap();
+    }
+
+    #[test]
+    fn dsdfme_wav_names_with_multibyte_tokens_do_not_panic() {
+        for name in [
+            "20261207_100000_00042_P25_\u{e9}1_GROUP_TGT_1_SRC_2.wav",
+            "20261207_100000_00042_P25_\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}1_GROUP_TGT_1_SRC_2.wav",
+        ] {
+            let meta = parse_dsdfme_wav_name(name);
+            assert_eq!((meta.protocol.as_str(), meta.color_code), ("p25p1", None));
+        }
+        assert_eq!(
+            protocol_for_mode(pb::DemodMode::DigitalVoice),
+            "digital_voice"
+        );
+    }
+
+    #[test]
+    fn child_output_survives_latin1_and_oversized_lines() {
+        let script = fake_script(
+            "noisy",
+            "/bin/sh",
+            r#"head -c 40000 /dev/zero | tr '\0' x
+printf '\nok\r\n\260tail'"#,
+        );
+        let child = SupervisedChild::spawn("test", script.to_str().unwrap(), &[]).unwrap();
+        let lines = child.finish(Duration::from_secs(5));
+        assert_eq!(lines, ["ok", "\u{FFFD}tail"]);
+        std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn direwolf_latin1_comment_does_not_kill_the_reader() {
+        let script = fake_script(
+            "direwolf",
+            "/bin/sh",
+            r#"printf '[0.4] K7WX>APRS:!3327.00N/11204.20W-Temp 72\260F\n'
+printf '[0.4] K7ABC>APRS:>after the degree sign\n'
+cat > /dev/null"#,
+        );
+        let pipe =
+            DirewolfAprsPipe::spawn(script.to_str().unwrap(), 240_000, 0.0, ctx("2m", 0)).unwrap();
+        let events = pipe.finish(Duration::from_secs(5), 1);
+        let texts: Vec<_> = events.iter().map(|e| e.untrusted_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "K7WX position Temp 72\u{FFFD}F",
+                "K7ABC status after the degree sign"
+            ]
+        );
+        std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn decoder_restarts_when_its_stdout_closes() {
+        let script = fake_script("mute", "/bin/sh", "exec >&-\nexec sleep 30");
+        let mut child = SupervisedChild::spawn("test", script.to_str().unwrap(), &[]).unwrap();
+        let pid = child.child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !child.reader.as_ref().unwrap().is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(child.child.try_wait(), Ok(None)),
+            "child still alive"
+        );
+        child.next_restart = Instant::now();
+        child.take_lines();
+        assert_ne!(child.child.id(), pid, "dead reader restarts the decoder");
+        drop(child);
+        std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn front_end_chunks_a_large_backlog() {
+        let mut front = NarrowFmFrontEnd::new(&APRS_CONTRACT, 2_400_000, 0.0).unwrap();
+        let backlog = vec![127u8; (5 << 19) + 1];
+        let audio = front.s16le(&backlog);
+        let want = (5 << 18) / 50 * 2;
+        assert!(audio.len().abs_diff(want) <= 4, "{} vs {want}", audio.len());
+    }
+
+    #[test]
+    fn missing_digital_decoders_degrade_to_none() {
+        let spec = tap("dmr", 446_025_000, pb::DemodMode::Dmr);
+        assert!(
+            DsdFmePipe::spawn(
+                "/nonexistent/sparks-test-dsd-fme",
+                240_000,
+                25_000.0,
+                &spec,
+                ctx("70cm", 0)
+            )
+            .is_none()
+        );
+        let nfm = tap("nfm", 446_025_000, pb::DemodMode::Nfm);
+        assert!(DsdFmePipe::spawn("/bin/cat", 240_000, 25_000.0, &nfm, ctx("70cm", 0)).is_none());
+        assert!(
+            DirewolfAprsPipe::spawn(
+                "/nonexistent/sparks-test-direwolf",
+                240_000,
+                0.0,
+                ctx("2m", 0)
+            )
+            .is_none()
+        );
+        assert!(DirewolfAprsPipe::spawn("/bin/cat", 250_000, 0.0, ctx("2m", 0)).is_none());
     }
 }

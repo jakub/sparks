@@ -1,3 +1,4 @@
+pub mod aprs;
 pub mod asr;
 pub mod bootstrap;
 pub mod grpc;

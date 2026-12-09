@@ -16,9 +16,11 @@ pub use channelizer::{ChannelSpec, OverlapSaveChannelizer};
 pub use ctcss::{CTCSS_TONES_HZ, CtcssDetection, CtcssDetector, MAINS_HUM_HZ};
 
 pub use demod::{
-    AUDIO_RATE_HZ, BASEBAND_RATE_HZ, ChannelizerConfig, ClipSegment, ModulationHint,
+    AUDIO_RATE_HZ, BASEBAND_RATE_HZ, ChannelizerConfig, ClipSegment,
+    FM_DISCRIMINATOR_FULL_SCALE_HZ, FmDiscriminator, MAX_WAV_BYTES, ModulationHint,
     NcoFirChannelizer, NfmDemodulator, RfFeatures, SquelchConfig, SquelchGate, am_demod,
-    encode_wav_16k, extract_channel_rf_features, extract_rf_features, nfm_demod,
+    decode_wav_pcm_mono, encode_wav_16k, extract_channel_rf_features, extract_rf_features,
+    nfm_demod, upsample_8k_to_16k,
 };
 pub use live::{
     LIVE_FRAME_SAMPLES, LiveDemodConfig, LiveDemodulator, LiveFrame, LiveMode, LiveTelemetry,

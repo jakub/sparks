@@ -9,6 +9,34 @@ pub mod pb {
 
 pub const UNTRUSTED_RF_TRUST_MARKER: &str = "untrusted_over_the_air_rf";
 
+/// North American 2m APRS packet channel frequency (Hz).
+pub const APRS_NA_FREQ_HZ: u64 = 144_390_000;
+
+/// Single source of truth for canonical RF band edges shared by Core and Node.
+/// Nested bands (e.g. `ism433` inside `70cm`) precede their enclosing band so first-match
+/// and narrowest-span lookups agree identically across `500 kHz ..= 1766 MHz`.
+pub const CANONICAL_BAND_EDGES: &[(&str, u64, u64)] = &[
+    ("hf", 500_000, 30_000_000),
+    ("fm", 87_500_000, 108_000_000),
+    ("airband", 118_000_000, 137_000_000),
+    ("2m", 144_000_000, 148_000_000),
+    ("marine", 156_000_000, 162_025_000),
+    ("noaa", 162_400_000, 162_550_000),
+    ("ism433", 433_050_000, 434_790_000),
+    ("70cm", 420_000_000, 450_000_000),
+    ("ism915", 902_000_000, 928_000_000),
+    ("adsb", 1_089_000_000, 1_091_000_000),
+];
+
+/// Returns the canonical band tag for `freq_hz` (choosing the narrowest enclosing band).
+pub fn canonical_band_for_freq(freq_hz: u64) -> Option<&'static str> {
+    CANONICAL_BAND_EDGES
+        .iter()
+        .filter(|(_, lo, hi)| (*lo..=*hi).contains(&freq_hz))
+        .min_by_key(|(_, lo, hi)| hi.saturating_sub(*lo))
+        .map(|(tag, _, _)| *tag)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UntrustedRfContent {
     pub data_trust: String,

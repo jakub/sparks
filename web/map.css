@@ -301,3 +301,35 @@
 .mapx-panel.collapsed > :not(.mapx-panel-h) { display: none; }
 .mapx-panel.collapsed { width: auto; }
 .mapx-panel.collapsed .mapx-panel-h { margin-bottom: 0; gap: 10px; }
+
+/* APRS stations & digipeater hops */
+.mx-key i.dash { width: 14px; height: 0; border-top: 2px dashed var(--c); border-radius: 0; background: none; }
+.mx-pop-btn + .mx-pop-btn { margin-left: 6px; }
+.mx-pop-btn:disabled { color: var(--canvas-dim); border-color: var(--canvas-rule); cursor: not-allowed; background: none; }
+.mx-pop .aprs-kind {
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid currentColor;
+  font: 10px ui-monospace, SFMono-Regular, Menlo, monospace;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.mx-pop .aprs-kind.k-digi { color: #e6a844; }
+.mx-pop .aprs-kind.k-weather { color: #5fb8f0; }
+.mx-pop .aprs-kind.k-mobile { color: #34d399; }
+.mx-pop .aprs-kind.k-fixed { color: #5fd3d3; }
+.aprs-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 4px; font: 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--canvas-dim); }
+.aprs-sub .src-tag { margin-left: 0; }
+.mx-pop .aprs-lbl { display: block; color: var(--canvas-dim); font-size: 10.5px; margin-bottom: 2px; }
+.mx-pop .aprs-path-row { margin: 6px 0 2px; }
+.mx-pop .aprs-path .aprs-hop { color: var(--canvas-ink); background: rgba(255, 255, 255, 0.05); border-color: var(--canvas-rule); }
+.mx-pop .aprs-path .aprs-hop.used { color: #f6d08a; border-color: rgba(230, 195, 90, 0.55); background: rgba(230, 195, 90, 0.1); }
+.mx-pop .aprs-path .aprs-hop.rx { color: var(--wire-active); border-color: rgba(79, 209, 165, 0.45); }
+.mx-pop .aprs-path i { color: var(--canvas-dim); }
+.mx-pop .aprs-lic { margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--canvas-rule); }
+.mx-pop .rf-pills.wx { margin: 6px 0 2px; }
+.mx-pop .rf-pill.wx { color: #bfe3f7; border-color: rgba(95, 184, 240, 0.45); background: rgba(95, 184, 240, 0.1); }
+.mx-pop .rf-untrusted { background: rgba(230, 168, 68, 0.07); border-left-color: var(--wire-hold); }
+.mx-pop .rf-untrusted-h { color: var(--wire-hold); }
+.mx-pop .rf-untrusted blockquote { color: var(--canvas-ink); }
+.mx-pop.mx-pop-aprs { max-height: min(300px, 45vh); overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
