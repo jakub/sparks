@@ -1,5 +1,8 @@
 /target/
-/data/
+/data/*
+!/data/maps/
+/data/maps/*
+!/data/maps/.gitkeep
 *.iq
 *.cu8
 *.cf32

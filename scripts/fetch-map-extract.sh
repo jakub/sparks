@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run from the repo root. Override OUT_DIR, BBOX, MAXZOOM, BUILD_URL or PMTILES_VERSION in the environment.
 set -euo pipefail
+umask 022
 out=${OUT_DIR:-./data/maps}
 bbox=${BBOX:--113.2,32.5,-111.0,34.4}
 maxzoom=${MAXZOOM:-14}
@@ -10,20 +11,21 @@ version=${version#v}
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/sparks/pmtiles
 
 die() { echo "$*" >&2; exit 1; }
-fetch() { curl --fail --silent --show-error --location --retry 3 "$@"; }
+fetch() { curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$@"; }
 checksum() { printf '%s  %s\n' "$1" "$2" | sha256sum --check --status || die "checksum mismatch: $2"; }
 
 bounds=$(jq -cen --arg bbox "$bbox" '$bbox | split(",") | map(tonumber) |
     select(length == 4 and -180 <= .[0] and .[0] < .[2] and .[2] <= 180
            and -85.051129 <= .[1] and .[1] < .[3] and .[3] <= 85.051129)') || die "invalid BBOX: $bbox"
-[[ $maxzoom =~ ^([0-9]|1[0-9]|2[0-6])$ ]] || die "invalid MAXZOOM: $maxzoom"
+[[ $maxzoom =~ ^([0-9]|1[0-5])$ ]] || die "invalid MAXZOOM (supported: 0-15): $maxzoom"
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid PMTILES_VERSION: $version"
 
 mkdir -p "$out" "$cache"
 exec 9<"$out"
 flock -x 9
+cache_tmp=''
 stage=$(mktemp -d "$out/.extract.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+trap 'rm -rf -- "$stage" ${cache_tmp:+"$cache_tmp"}' EXIT
 
 case $(uname -sm) in
     'Linux x86_64') arch=x86_64 ;;
@@ -47,6 +49,7 @@ if [[ ! -x $cli ]]; then
     cache_tmp=$(mktemp "${cli%/*}/.pmtiles.XXXXXXXX")
     install -m 755 "$stage/pmtiles" "$cache_tmp"
     mv -f "$cache_tmp" "$cli"
+    cache_tmp=''
 fi
 
 if [[ -z $build ]]; then
@@ -96,7 +99,9 @@ jq -n --arg date "$(date -u +%FT%TZ)" --argjson bbox "$bounds" --argjson zoom "$
     '{generated_at:$date,bbox:$bbox,maxzoom:$zoom,build_url:$build,sha256:$sha,
       size_bytes:$bytes,vector_layers:$layers,fonts:$ARGS.positional}' "${fonts[@]}" > "$stage/manifest.json"
 
+chmod -R a+rX "$stage"
 mkdir -p "$out/glyphs"
+chmod a+rX "$out" "$out/glyphs"
 for font in "${fonts[@]}"; do
     if [[ -d "$out/glyphs/$font" ]]; then
         mv -f "$glyphs/$font/"* "$out/glyphs/$font/"
@@ -107,4 +112,5 @@ done
 mv -f "$glyphs/OFL.txt" "$out/glyphs/"
 mv -f "$archive" "$out/basemap.pmtiles"
 mv -f "$stage/manifest.json" "$out/manifest.json"
+chmod a+r "$out/basemap.pmtiles" "$out/manifest.json"
 cat "$out/manifest.json"
