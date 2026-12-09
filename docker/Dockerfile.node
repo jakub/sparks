@@ -25,10 +25,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /tmp/redsea
 
 FROM native-deps AS builder
+ARG TARGETARCH
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN RUSTFLAGS="-L /usr/local/lib" cargo build --release -p sparks-node
+RUN --mount=type=cache,id=sparks-cargo-reg,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=sparks-node-target-${TARGETARCH},target=/src/target \
+    RUSTFLAGS="-L /usr/local/lib" cargo build --release -p sparks-node \
+    && cp /src/target/release/sparks-node /usr/local/bin/sparks-node
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -43,7 +47,7 @@ COPY --from=builder /usr/local/bin/redsea /usr/local/bin/redsea
 RUN ldconfig
 
 WORKDIR /app
-COPY --from=builder /src/target/release/sparks-node /app/sparks-node
+COPY --from=builder /usr/local/bin/sparks-node /app/sparks-node
 
 USER sparks
 ENTRYPOINT ["/app/sparks-node"]

@@ -14,6 +14,7 @@ const DEFAULT_KEY: &str = "default";
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiverOverride {
+    pub disabled: Option<bool>,
     pub receiver_id: Option<String>,
     pub antenna_desc: Option<String>,
     pub filters: Option<Vec<String>>,
@@ -34,6 +35,7 @@ impl ReceiverOverride {
             )*};
         }
         take!(
+            disabled,
             receiver_id,
             antenna_desc,
             filters,
@@ -231,5 +233,21 @@ mod tests {
         let roof = pi_cfg.resolve("PHXROOF01", "phx-rtl-PHXROOF01");
         assert_eq!(roof.receiver_id.as_deref(), Some("phx-roof-01"));
         assert_eq!(roof.antenna_band_gain_db.as_ref().unwrap()["adsb"], 8.0);
+    }
+
+    #[test]
+    fn disabled_override_merges_per_serial() {
+        let cfg = ReceiverConfig::from_json(
+            r#"{
+                "default": {"antenna_desc": "Wideband"},
+                "77771111153705700": {"disabled": true, "receiver_id": "phx-pi-spare-01"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.resolve("00001000", "rx-1").disabled, None);
+        assert_eq!(
+            cfg.resolve("77771111153705700", "rx-2").disabled,
+            Some(true)
+        );
     }
 }

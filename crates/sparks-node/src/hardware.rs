@@ -315,6 +315,14 @@ impl HardwareNode {
             let overrides = options
                 .receiver_config
                 .resolve(&descriptor.serial, &default_id);
+            if overrides.disabled == Some(true) {
+                info!(
+                    serial = %descriptor.serial,
+                    index = descriptor.index,
+                    "RTL-SDR disabled by receiver config; skipping"
+                );
+                continue;
+            }
             let base_id = overrides
                 .receiver_id
                 .as_deref()
@@ -375,6 +383,9 @@ impl HardwareNode {
                 (lat, lon),
                 initial,
             )?);
+        }
+        if receivers.is_empty() && options.virtual_stubs == 0 {
+            bail!("all RTL-SDR devices are disabled by receiver config");
         }
         Ok(Self::assemble(options, receivers, dongles))
     }
