@@ -68,6 +68,7 @@ services:
       SPARKS_HTTP_ADDR: 0.0.0.0:8080
       SPARKS_GRPC_ADDR: 0.0.0.0:50051
       SPARKS_BLOB_DIR: /data/blobs
+      SPARKS_MAP_DIR: /data/maps
       SPARKS_WEB_DIR: /app/web
       SPARKS_PUBLIC_URL: "${SPARKS_PUBLIC_URL:-http://127.0.0.1:8080}"
       SPARKS_ASR_URL: http://sparks-asr:8081
@@ -87,6 +88,7 @@ services:
       - "${SPARKS_GRPC_BIND:-127.0.0.1}:50051:50051"
     volumes:
       - blobs:/data/blobs
+      - ./data/maps:/data/maps:ro
 
   sparks-node:
     logging: *logging

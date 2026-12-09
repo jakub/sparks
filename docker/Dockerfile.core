@@ -11,7 +11,7 @@ RUN cargo build --release -p sparks-core
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m sparks \
-    && mkdir -p /data/blobs /app/web \
+    && mkdir -p /data/blobs /data/maps /app/web \
     && chown -R sparks:sparks /data /app
 
 WORKDIR /app
