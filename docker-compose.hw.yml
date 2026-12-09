@@ -1,13 +1,17 @@
-# Non-privileged USB passthrough + multi-node hybrid overlay for live RTL-SDR hardware.
+# Non-privileged USB passthrough overlay for live 100% RTL-SDR hardware.
 # Runs:
-#   - sparks-node          (node-phx-local):    physical Blog V4 (phx-v4-01) + 1 local discone stub (phx-sim-01)
-#   - sparks-node-roof-sim (node-phx-roof-sim): second independent node simulating a remote Raspberry Pi roof
-#                                               1090 MHz collinear (phx-roof-sim-01). Stop this service once your
-#                                               real Raspberry Pi connects via deploy/pi-node/docker-compose.pi.yml.
+#   - sparks-node          (node-phx-local): physical RTL-SDR dongle(s) only by default
+#                                            (set SPARKS_LOCAL_STUBS=1 to also attach a local stub)
+#   - sparks-node-roof-sim (profile: sim):   opt-in simulated remote Raspberry Pi roof 1090 MHz
+#                                            collinear (phx-roof-sim-01). Enable only via `--profile sim`.
 #
-# Usage:
+# Usage (100% hardware):
 #   RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 #     docker compose -f docker-compose.yml -f docker-compose.hw.yml up --build -d
+#
+# Usage (hardware + opt-in simulated roof Pi):
+#   RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
+#     docker compose -f docker-compose.yml -f docker-compose.hw.yml --profile sim up -d
 #
 # To accept remote Raspberry Pi nodes over LAN/Tailscale:
 #   SPARKS_GRPC_BIND=0.0.0.0 SPARKS_NODE_TOKEN=<secret> RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
@@ -40,7 +44,7 @@ services:
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
-      SPARKS_VIRTUAL_STUBS: "${SPARKS_LOCAL_STUBS:-1}"
+      SPARKS_VIRTUAL_STUBS: "${SPARKS_LOCAL_STUBS:-0}"
       SPARKS_RECEIVER_CONFIG: /etc/sparks/receivers.json
       SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"
       SPARKS_SITE_LON: "${SPARKS_SITE_LON:--112.0740}"
@@ -57,6 +61,8 @@ services:
       - --gain-db=29.7
 
   sparks-node-roof-sim:
+    profiles:
+      - sim
     logging: *logging
     mem_limit: 512m
     build:

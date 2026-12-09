@@ -46,8 +46,8 @@ docker compose -f docker-compose.pi.yml up -d --build
 
 Verify in the web dashboard (`Missions & Fleet` → **Edge nodes** and **Dongle routing**): `node-phx-roof-pi` and `phx-roof-01` will appear automatically and begin receiving live leases.
 
-If you were running the simulated roof node (`sparks-node-roof-sim`) on the Core host, you can now stop it:
+If you previously started the opt-in simulated roof node (`sparks-node-roof-sim`, under `--profile sim`) on the Core host, you can stop and remove it:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.hw.yml stop sparks-node-roof-sim
+docker compose -f docker-compose.yml -f docker-compose.hw.yml --profile sim rm -sf sparks-node-roof-sim
 ```
