@@ -1276,6 +1276,42 @@ impl Ingestor {
                 h.duration_ms.max(20) as f32,
                 obs.ts,
             );
+            // Resolve optional identity prior from the 4A ham directory before clustering.
+            let dir_prior = self
+                .state
+                .storage
+                .directory_channels_matching(None, Some(h.freq_hz as i64), 5_000)
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .map(|r| {
+                    if !r.callsign.is_empty() {
+                        format!("{} ({})", r.callsign, r.label)
+                    } else {
+                        r.label
+                    }
+                });
+            self.state
+                .fleet
+                .record_emission(crate::emissions::EmissionInput {
+                    observation_id: id,
+                    site_tag: h.site_tag.clone(),
+                    receiver_id: h.receiver_id.clone(),
+                    freq_hz: h.freq_hz,
+                    bw_hz: h.bw_hz,
+                    band: obs.band.clone(),
+                    modulation_hint: h.modulation_hint.clone(),
+                    confidence: h.confidence,
+                    symbol_rate_sps: None,
+                    deviation_hz: None,
+                    ctcss_hz: None,
+                    burst_duration_ms: (h.duration_ms > 0).then_some(h.duration_ms as f32),
+                    snr_db: h.snr_db,
+                    peak_power_dbfs: h.peak_power_dbfs,
+                    identity_label: dir_prior,
+                    identity_source: Some("ham_directory".into()),
+                    ts: obs.ts,
+                });
         }
         Ok(())
     }

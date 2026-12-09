@@ -447,6 +447,7 @@ pub fn supports_band(supported: &[String], band: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub fn is_ism_band(band: &str) -> bool {
     matches!(normalize_band(band).as_str(), "ism433" | "ism915")
 }

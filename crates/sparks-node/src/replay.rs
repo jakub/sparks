@@ -9,10 +9,10 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{info, warn};
 
-use crate::control::{band_for_freq, is_ism_band, normalize_band};
+use crate::control::{band_for_freq, normalize_band};
 use crate::decoders::{
-    AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
-    decoder_program,
+    ADSB_CONTRACT, AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
+    RTL433_CONTRACT, RdsPipe, Rtl433Pipe, decoder_program,
 };
 use crate::tap::{VoiceTaps, channel_wav};
 use crate::util::event_id;
@@ -249,7 +249,19 @@ pub fn replay_capture(
         hf_frontend_mode: crate::control::HF_FRONTEND_DIRECT.into(),
     };
 
-    if band == "adsb" {
+    let fm_taps: Vec<pb::TapSpec> = if band == "fm" {
+        let target_freq = entry.target_freq_hz.unwrap_or(center);
+        vec![pb::TapSpec {
+            tap_id: "replay:fm".into(),
+            freq_hz: target_freq,
+            mode: pb::DemodMode::WfmMpx as i32,
+            ..Default::default()
+        }]
+    } else {
+        Vec::new()
+    };
+
+    if !ADSB_CONTRACT.targets(center, rate, &[]).is_empty() {
         let mut adsb = AdsbPipeline::new(lat, lon, &ctx.receiver_id, &ctx.site_tag);
         for (k, chunk) in chunks.iter().enumerate() {
             out.extend(
@@ -258,11 +270,14 @@ pub fn replay_capture(
                     .map(pb::telemetry_item::Item::AdsbFrame),
             );
         }
-    } else if band == "fm" {
-        let target_freq = entry.target_freq_hz.unwrap_or(center);
-        let offset_hz = target_freq as f64 - center as f64;
+    } else if let Some(target) = REDSEA_CONTRACT
+        .targets(center, rate, &fm_taps)
+        .into_iter()
+        .next()
+    {
+        let offset_hz = target.freq_hz as f64 - center as f64;
         let mut fm_ctx = decoder_ctx;
-        fm_ctx.freq_hz = target_freq;
+        fm_ctx.freq_hz = target.freq_hz;
         if let Some(mut rds) = RdsPipe::spawn(
             &decoder_program(REDSEA_BIN_ENV, "redsea"),
             rate,
@@ -287,7 +302,7 @@ pub fn replay_capture(
                     .map(pb::telemetry_item::Item::DecodedPacket),
             );
         }
-    } else if is_ism_band(&band) {
+    } else if !RTL433_CONTRACT.targets(center, rate, &[]).is_empty() {
         if let Some(mut ism) = Rtl433Pipe::spawn(
             &decoder_program(RTL433_BIN_ENV, "rtl_433"),
             rate,

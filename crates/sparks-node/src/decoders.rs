@@ -902,13 +902,24 @@ pub enum DecoderInputFormat {
     FmDiscriminatorS16le,
     /// Linear (no AGC) USB audio `200..3100 Hz` above the dial frequency, s16le mono.
     UsbAudioS16Le,
+    /// Raw wideband unsigned-8 IQ (`cu8`) straight from the receiver stream (e.g. `adsb`, `rtl_433`).
+    RawCu8,
+    /// Wideband FM multiplex (`WFM_MPX_RATE_HZ`, 240 kHz s16le mono) for `redsea` RDS decoding.
+    WfmMpx,
+    /// Channelized complex baseband IQ (`BASEBAND_RATE_HZ`, 48 kHz complex f32).
+    #[allow(dead_code)]
+    ChannelIq,
 }
 
 impl DecoderInputFormat {
-    /// Rate the shared channelizer front end produces; the receiver rate must be a multiple.
-    pub fn front_end_rate_hz(self) -> u32 {
+    /// Rate the shared channelizer front end produces (`None` for raw native-rate streams).
+    pub fn front_end_rate_hz(self) -> Option<u32> {
         match self {
-            Self::FmDiscriminatorS16le | Self::UsbAudioS16Le => BASEBAND_RATE_HZ,
+            Self::FmDiscriminatorS16le | Self::UsbAudioS16Le | Self::ChannelIq => {
+                Some(BASEBAND_RATE_HZ)
+            }
+            Self::WfmMpx => Some(WFM_MPX_RATE_HZ),
+            Self::RawCu8 => None,
         }
     }
 }
@@ -918,6 +929,8 @@ impl DecoderInputFormat {
 pub enum DecoderTrigger {
     /// The window `center_hz ± half_bw_hz` lies inside the receiver's usable span.
     FreqWindowHz { center_hz: u64, half_bw_hz: u64 },
+    /// The receiver's usable span overlaps any listed `(start_hz, end_hz)` RF range.
+    FreqRangesHz(&'static [(u64, u64)]),
     /// Each USB dial frequency whose audio window `dial + audio_lo_hz ..= dial + audio_hi_hz` lies
     /// inside the receiver's usable span.
     DialFreqsHz {
@@ -1055,6 +1068,151 @@ pub const DSD_FME_CONTRACT: DecoderContract = DecoderContract {
     max_instances: 2,
 };
 
+/// Native Mode-S / ADS-B 1090 ES decoder contract (wideband `RawCu8`, >= 2.0 MS/s).
+pub const ADSB_CONTRACT: DecoderContract = DecoderContract {
+    name: "adsb",
+    input: DecoderInputFormat::RawCu8,
+    sample_rate_hz: 2_000_000,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::RawAdsb]),
+        DecoderTrigger::FreqWindowHz {
+            center_hz: 1_090_000_000,
+            half_bw_hz: 500_000,
+        },
+    ]),
+    max_instances: 1,
+};
+
+/// Unlicensed ISM / telemetry ranges monitored automatically by `rtl_433` (including 315 MHz!).
+pub const RTL433_ISM_RANGES_HZ: &[(u64, u64)] = &[
+    (314_000_000, 316_000_000),
+    (433_050_000, 434_790_000),
+    (868_000_000, 868_600_000),
+    (902_000_000, 928_000_000),
+];
+
+/// `rtl_433` ISM / OOK / FSK sensor decoder contract (wideband `RawCu8`, Hz-keyed across 315/433/868/915 MHz).
+pub const RTL433_CONTRACT: DecoderContract = DecoderContract {
+    name: "rtl_433",
+    input: DecoderInputFormat::RawCu8,
+    sample_rate_hz: 240_000,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::RawIq]),
+        DecoderTrigger::FreqRangesHz(RTL433_ISM_RANGES_HZ),
+    ]),
+    max_instances: 1,
+};
+
+/// `redsea` FM Broadcast RDS decoder contract (`WfmMpx` 240 kHz multiplex).
+pub const REDSEA_CONTRACT: DecoderContract = DecoderContract {
+    name: "redsea",
+    input: DecoderInputFormat::WfmMpx,
+    sample_rate_hz: WFM_MPX_RATE_HZ,
+    trigger: DecoderTrigger::ExplicitModes(&[pb::DemodMode::WfmMpx]),
+    max_instances: 4,
+};
+
+/// Returns the complete unified decoder registry for `region`, covering every native and
+/// external decoder under one declarative `DecoderContract`.
+#[allow(dead_code)]
+pub fn unified_decoder_registry(region: sparks_proto::ItuRegion) -> Vec<&'static DecoderContract> {
+    vec![
+        &ADSB_CONTRACT,
+        &RTL433_CONTRACT,
+        &REDSEA_CONTRACT,
+        aprs_contract_for_region(region),
+        &DSD_FME_CONTRACT,
+        &FT8_CONTRACT,
+        &FT4_CONTRACT,
+        &WSPR_CONTRACT,
+    ]
+}
+
+/// Emission-driven trial-decode cascade: combines band-plan prior and measured RF features
+/// (`ModulationHint`, occupied bandwidth, burst flag) to recommend candidate decoders without
+/// requiring an explicit operator tap mode (e.g., `rtl_433` on 315 MHz ISM bursts and automatic
+/// `dsd-fme` on narrowband digital-voice-like FSK emissions).
+#[allow(dead_code)]
+pub fn trial_decoders_for_emission(
+    freq_hz: u64,
+    bw_hz: u32,
+    hint: sparks_dsp::ModulationHint,
+    is_burst: bool,
+    region: sparks_proto::ItuRegion,
+) -> Vec<&'static DecoderContract> {
+    use sparks_dsp::ModulationHint;
+    let mut out: Vec<&'static DecoderContract> = Vec::new();
+    let mut push_unique = |c: &'static DecoderContract| {
+        if !out.iter().any(|e| e.name == c.name) {
+            out.push(c);
+        }
+    };
+
+    // 1. Exact Hz-keyed protocol anchors (ADS-B, APRS, HF weak-signal dials, FM broadcast).
+    if freq_hz.abs_diff(1_090_000_000) <= 500_000 {
+        push_unique(&ADSB_CONTRACT);
+    }
+    let aprs = aprs_contract_for_region(region);
+    let aprs_freq = match region {
+        sparks_proto::ItuRegion::Region1 => sparks_proto::APRS_REGION1_FREQ_HZ,
+        sparks_proto::ItuRegion::Region2 => APRS_NA_FREQ_HZ,
+        sparks_proto::ItuRegion::Region3 => sparks_proto::APRS_REGION3_FREQ_HZ,
+    };
+    if freq_hz.abs_diff(aprs_freq) <= 15_000 {
+        push_unique(aprs);
+    }
+    if (87_500_000..=108_000_000).contains(&freq_hz)
+        && (hint == ModulationHint::Fm || bw_hz >= 100_000)
+    {
+        push_unique(&REDSEA_CONTRACT);
+    }
+    if FT8_DIAL_FREQS_HZ
+        .iter()
+        .any(|&d| freq_hz >= d && freq_hz <= d + 4_000)
+    {
+        push_unique(&FT8_CONTRACT);
+    }
+    if FT4_DIAL_FREQS_HZ
+        .iter()
+        .any(|&d| freq_hz >= d && freq_hz <= d + 4_000)
+    {
+        push_unique(&FT4_CONTRACT);
+    }
+    if WSPR_DIAL_FREQS_HZ
+        .iter()
+        .any(|&d| freq_hz >= d && freq_hz <= d + 4_000)
+    {
+        push_unique(&WSPR_CONTRACT);
+    }
+
+    // 2. ISM/SRD bursts (315/433/868/915 MHz or OOK bursts anywhere in VHF/UHF): try rtl_433.
+    let in_ism_range = RTL433_ISM_RANGES_HZ
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&freq_hz));
+    if in_ism_range
+        || (is_burst
+            && matches!(hint, ModulationHint::OokAsk | ModulationHint::Fsk)
+            && (290_000_000..=960_000_000).contains(&freq_hz))
+    {
+        push_unique(&RTL433_CONTRACT);
+    }
+
+    // 3. Automatic dsd-fme trial decode on narrowband digital-voice-like FSK emissions
+    // (6..16 kHz BW in VHF/UHF LMR/ham/public-safety bands) without an explicit tap mode.
+    let plan = sparks_proto::BandPlan::for_region(region);
+    let is_voice_band = plan
+        .band_for_freq(freq_hz)
+        .is_some_and(|b| matches!(b.tag, "2m" | "70cm" | "gmrs" | "frs" | "marine"))
+        || (138_000_000..=174_000_000).contains(&freq_hz)
+        || (406_000_000..=512_000_000).contains(&freq_hz)
+        || (763_000_000..=824_000_000).contains(&freq_hz);
+    if is_voice_band && hint == ModulationHint::Fsk && (4_000..=18_000).contains(&bw_hz) {
+        push_unique(&DSD_FME_CONTRACT);
+    }
+
+    out
+}
+
 /// A frequency a contract wants decoded, and the tap that asked for it when there is one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecoderTarget {
@@ -1071,9 +1229,17 @@ impl DecoderContract {
         sample_rate_hz: u32,
         taps: &[pb::TapSpec],
     ) -> Vec<DecoderTarget> {
-        let front_end_rate = self.input.front_end_rate_hz();
-        if !sparks_dsp::supports_decimation_rate(sample_rate_hz, front_end_rate) {
-            return Vec::new();
+        match self.input.front_end_rate_hz() {
+            Some(front_end_rate) => {
+                if !sparks_dsp::supports_decimation_rate(sample_rate_hz, front_end_rate) {
+                    return Vec::new();
+                }
+            }
+            None => {
+                if sample_rate_hz < self.sample_rate_hz {
+                    return Vec::new();
+                }
+            }
         }
         let half_span = usable_half_span_hz(sample_rate_hz);
         let mut out = Vec::new();
@@ -1106,6 +1272,18 @@ fn collect_targets(
                     freq_hz: *freq,
                     tap: None,
                 });
+            }
+        }
+        DecoderTrigger::FreqRangesHz(ranges) => {
+            let (lo, hi) = (center_hz.saturating_sub(half_span), center_hz + half_span);
+            for &(r_lo, r_hi) in *ranges {
+                if hi >= r_lo && lo <= r_hi {
+                    let target_hz = center_hz.clamp(r_lo, r_hi);
+                    out.push(DecoderTarget {
+                        freq_hz: target_hz,
+                        tap: None,
+                    });
+                }
             }
         }
         DecoderTrigger::DialFreqsHz {
@@ -3205,5 +3383,54 @@ cat > /dev/null"#,
             .is_none()
         );
         assert!(DirewolfAprsPipe::spawn("/bin/cat", 999_999, 0.0, ctx("2m", 0)).is_none());
+    }
+
+    #[test]
+    fn unified_registry_triggers_rtl433_on_315_mhz_and_trial_decodes_dsd_fme() {
+        let reg = unified_decoder_registry(sparks_proto::ItuRegion::Region2);
+        let names: Vec<_> = reg.iter().map(|c| c.name).collect();
+        assert!(names.contains(&"adsb"));
+        assert!(names.contains(&"rtl_433"));
+        assert!(names.contains(&"redsea"));
+        assert!(names.contains(&"direwolf"));
+        assert!(names.contains(&"dsd-fme"));
+        assert!(names.contains(&"ft8_lib"));
+        assert!(names.contains(&"wsprd"));
+
+        // 315 MHz ISM burst triggers RTL433_CONTRACT automatically without an ism433/ism915 tag!
+        let targets_315 = RTL433_CONTRACT.targets(315_000_000, 2_400_000, &[]);
+        assert_eq!(targets_315.len(), 1);
+        assert_eq!(targets_315[0].freq_hz, 315_000_000);
+
+        // ADSB_CONTRACT triggers at 1090 MHz for >= 2.0 MS/s and rejects 960 kS/s.
+        assert_eq!(
+            ADSB_CONTRACT.targets(1_090_000_000, 2_000_000, &[]).len(),
+            1
+        );
+        assert!(
+            ADSB_CONTRACT
+                .targets(1_090_000_000, 960_000, &[])
+                .is_empty()
+        );
+
+        // Emission-driven cascade selects rtl_433 on 315 MHz OOK burst.
+        let c315 = trial_decoders_for_emission(
+            315_000_000,
+            25_000,
+            sparks_dsp::ModulationHint::OokAsk,
+            true,
+            sparks_proto::ItuRegion::Region2,
+        );
+        assert!(c315.iter().any(|c| c.name == "rtl_433"));
+
+        // Automatic dsd-fme trial decode on narrowband FSK in 70cm/LMR without an explicit tap.
+        let cdmr = trial_decoders_for_emission(
+            446_025_000,
+            12_500,
+            sparks_dsp::ModulationHint::Fsk,
+            false,
+            sparks_proto::ItuRegion::Region2,
+        );
+        assert!(cdmr.iter().any(|c| c.name == "dsd-fme"));
     }
 }

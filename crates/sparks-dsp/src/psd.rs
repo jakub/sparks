@@ -363,8 +363,24 @@ impl PsdTileBuilder {
         self.clipped_bytes += f64::from(adc_clip_pct(cu8)) * cu8.len() as f64 / 100.0;
         self.total_bytes += cu8.len() as u64;
         self.samples += cu8.len() as u64 / 2;
-        let samples = self.dc_blocker.process_cu8(cu8);
-        self.pending.extend(samples);
+        let mut samples = crate::cu8_to_complex(cu8);
+        if self.dc_blocker.is_seeded() {
+            self.dc_blocker.process_in_place(&mut samples);
+            self.pending.extend(samples);
+        } else {
+            self.pending.extend(samples);
+            if self.pending.len() >= PSD_FFT_LEN {
+                let (mut sum_re, mut sum_im) = (0.0f64, 0.0f64);
+                for s in &self.pending[..PSD_FFT_LEN] {
+                    sum_re += f64::from(s.re);
+                    sum_im += f64::from(s.im);
+                }
+                let inv = 1.0 / PSD_FFT_LEN as f64;
+                self.dc_blocker
+                    .seed(Complex32::new((sum_re * inv) as f32, (sum_im * inv) as f32));
+                self.dc_blocker.process_in_place(&mut self.pending);
+            }
+        }
         let hop = PSD_FFT_LEN / 2;
         let mut start = 0;
         while start + PSD_FFT_LEN <= self.pending.len() {
@@ -398,10 +414,18 @@ impl PsdTileBuilder {
         let slice_idx = self.slice_count;
         let edge = PSD_FFT_LEN / 12;
         let n = PSD_FFT_LEN;
+        // Maintain constant false-alarm rate across sample rates: low-rate slices average fewer
+        // Welch frames and therefore have heavier Rayleigh/Gamma tails above the OS-CFAR floor.
+        let dof_margin_db = if self.slice_frames >= 24 {
+            0.0
+        } else {
+            (18.0 / (self.slice_frames.max(1) as f32).sqrt() - 3.67).max(0.0)
+        };
+        let eff_threshold_db = self.burst_threshold_db + dof_margin_db;
         let mut candidates: Vec<(usize, f32, f32)> = Vec::new();
         for i in edge..(n - edge) {
             let snr = slice_db[i] - floor[i];
-            if snr >= self.burst_threshold_db
+            if snr >= eff_threshold_db
                 && slice_db[i] >= slice_db[i - 1]
                 && slice_db[i] > slice_db[i + 1]
                 && !is_dc_bin_freq(

@@ -1842,6 +1842,7 @@ struct FleetInner {
     birdie_masks: HashMap<String, Vec<pb::BirdieMask>>,
     merit: crate::merit::MeritStore,
     activity: crate::activity::ActivityMap,
+    emissions: crate::emissions::EmissionStore,
 }
 
 /// Masks of `receiver_id` overlapping the tuned span `center +/- rate/2`, sorted by frequency.
@@ -3626,9 +3627,39 @@ impl FleetState {
         }
     }
 
-    /// Returns all active automated receiver health findings (floor outliers, antenna changes).
+    /// Returns all active automated receiver health findings (floor outliers, antenna changes,
+    /// and cross-receiver power drift).
     pub fn health_findings(&self) -> Vec<crate::merit::HealthFinding> {
-        self.read().merit.findings()
+        let inner = self.read();
+        let mut out = inner.merit.findings();
+        out.extend(inner.emissions.drift_findings());
+        out.sort_by(|a, b| a.receiver_id.cmp(&b.receiver_id).then(a.kind.cmp(&b.kind)));
+        out
+    }
+
+    /// Records an RF observation into the fleet emissions ledger and unknown-emitter clusters.
+    pub fn record_emission(&self, input: crate::emissions::EmissionInput) -> Uuid {
+        self.write().emissions.record(input)
+    }
+
+    /// Applies an authoritative `record_judgment` identity label to an emission.
+    pub fn judge_emission(&self, emission_id: Uuid, label: &str) -> bool {
+        self.write().emissions.apply_judgment(emission_id, label)
+    }
+
+    /// Lists recent emissions.
+    pub fn emissions(&self, limit: usize) -> Vec<crate::emissions::EmissionRecord> {
+        self.read().emissions.list(limit)
+    }
+
+    /// Lists clustered unknown emissions with SigMF metadata for triage.
+    pub fn unknown_emissions(&self, limit: usize) -> Vec<crate::emissions::UnknownCluster> {
+        self.read().emissions.unknown_clusters(limit)
+    }
+
+    /// Returns learned cross-receiver relative power calibrations.
+    pub fn power_calibrations(&self) -> Vec<crate::emissions::PowerCalibration> {
+        self.read().emissions.calibrations()
     }
 
     /// Returns the learned 12-sector ADS-B range pattern for `receiver_id`, if any.

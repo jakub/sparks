@@ -2,6 +2,7 @@ pub mod activity;
 pub mod aprs;
 pub mod asr;
 pub mod bootstrap;
+pub mod emissions;
 pub mod grpc;
 pub mod ham;
 pub mod http_api;

@@ -178,6 +178,7 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
     let mut steady_details = Vec::new();
     let mut ppm_details = Vec::new();
     let mut ppm_ok = true;
+    let mut recurring_162_719_interval: Option<(usize, f32)> = None;
 
     for tc in &truth.captures {
         let Some(mc) = manifest.captures.iter().find(|c| c.file == tc.file) else {
@@ -362,6 +363,40 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
             }
         }
 
+        // 6b. Recurring 162.719 MHz emitter clustering check on phx_noaa_162550_2400k.cu8.
+        if tc.file == "phx_noaa_162550_2400k.cu8" {
+            let chunk_bytes = (mc.sample_rate_hz as usize / 2) * 2; // 0.5 s slices
+            let mut burst_times_ms: Vec<i64> = Vec::new();
+            for (idx, slice) in cu8.chunks(chunk_bytes).enumerate() {
+                if slice.len() < sparks_dsp::PSD_FFT_LEN * 2 {
+                    continue;
+                }
+                let mut b = PsdTileBuilder::new(mc.sample_rate_hz, mc.center_freq_hz, mc.gain_db);
+                b.push_cu8(slice);
+                let s = b.finish();
+                if let Some(hit) = s
+                    .rf_hits
+                    .iter()
+                    .find(|h| !h.is_static_spur && h.freq_hz.abs_diff(162_719_500) <= 5_000)
+                {
+                    let t_ms = (idx as i64) * 500 + i64::from(hit.start_offset_ms);
+                    // Deduplicate a burst straddling a 500 ms boundary.
+                    if burst_times_ms.last().is_none_or(|&prev| t_ms - prev >= 400) {
+                        burst_times_ms.push(t_ms);
+                    }
+                }
+            }
+            if burst_times_ms.len() >= 3 {
+                let mut diffs: Vec<f32> = burst_times_ms
+                    .windows(2)
+                    .map(|w| (w[1] - w[0]) as f32 / 1000.0)
+                    .collect();
+                diffs.sort_by(f32::total_cmp);
+                let median_s = diffs[diffs.len() / 2];
+                recurring_162_719_interval = Some((burst_times_ms.len(), median_s));
+            }
+        }
+
         // 7. ADS-B unlocated global decode check.
         if let (Some(min_f), Some(max_f)) =
             (tc.expected_adsb_frames_min, tc.expected_adsb_frames_max)
@@ -502,4 +537,208 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
             })(),
         );
     }
+
+    sc.record(
+        "corpus",
+        "corpus.recurring_emitter_162_719",
+        started,
+        (|| -> Result<Outcome> {
+            let (count, median_s) = recurring_162_719_interval
+                .ok_or_else(|| anyhow::anyhow!("162.719 MHz recurring bursts not observed"))?;
+            ensure!(
+                (median_s - 1.0).abs() <= 0.15,
+                "162.719 MHz median interval {median_s:.3}s outside 1.00±0.15s ({count} bursts)"
+            );
+            Ok(Outcome::new(format!(
+                "1 recurring emitter @ 162.719 MHz: {count} bursts, median interval {median_s:.3}s"
+            ))
+            .metric("burst_count", count as f64)
+            .metric("median_interval_s", f64::from(median_s)))
+        })(),
+    );
+
+    let mod_started = std::time::Instant::now();
+    sc.record(
+        "corpus",
+        "corpus.modulation_50_capture_eval",
+        mod_started,
+        run_modulation_50_eval(),
+    );
+}
+
+fn run_modulation_50_eval() -> Result<Outcome> {
+    use sparks_dsp::{AudioSource, ModulationHint, VirtualIq, extract_channel_rf_features};
+
+    let rate = 240_000u32;
+    let center = 146_000_000u64;
+    let n_samples = rate as usize / 2; // 0.5 s each
+
+    let mut labelled_total = 0usize;
+    let mut labelled_correct = 0usize;
+    let mut artifacts_total = 0usize;
+    let mut artifacts_false_signals = 0usize;
+
+    // 10 CwCarrier captures
+    for i in 0..10u64 {
+        let offset = 15_000.0 + (i as f64) * 5_000.0;
+        let cu8 = VirtualIq::new(rate, 100 + i)
+            .noise_floor_dbfs(-55.0)
+            .tone(offset, -25.0 - (i as f32) * 1.0)
+            .next_cu8(n_samples);
+        let f = extract_channel_rf_features(
+            &cu8,
+            rate,
+            center,
+            Some(center + offset as u64),
+            Some(12_500),
+        );
+        labelled_total += 1;
+        if f.modulation_hint == ModulationHint::CwCarrier {
+            labelled_correct += 1;
+        }
+    }
+
+    // 10 AM captures
+    for i in 0..10u64 {
+        let offset = 20_000.0 + (i as f64) * 4_000.0;
+        let cu8 = VirtualIq::new(rate, 200 + i)
+            .noise_floor_dbfs(-55.0)
+            .am(
+                offset,
+                -22.0,
+                0.75,
+                AudioSource::Tone {
+                    freq_hz: 700.0 + (i as f64) * 80.0,
+                },
+            )
+            .next_cu8(n_samples);
+        let f = extract_channel_rf_features(
+            &cu8,
+            rate,
+            center,
+            Some(center + offset as u64),
+            Some(12_500),
+        );
+        labelled_total += 1;
+        if f.modulation_hint == ModulationHint::Am {
+            labelled_correct += 1;
+        }
+    }
+
+    // 10 NFM captures
+    for i in 0..10u64 {
+        let offset = -20_000.0 - (i as f64) * 4_000.0;
+        let cu8 = VirtualIq::new(rate, 300 + i)
+            .noise_floor_dbfs(-55.0)
+            .nfm(
+                offset,
+                -22.0,
+                3_000.0 + (i as f64) * 150.0,
+                AudioSource::Tone {
+                    freq_hz: 800.0 + (i as f64) * 70.0,
+                },
+            )
+            .next_cu8(n_samples);
+        let f = extract_channel_rf_features(
+            &cu8,
+            rate,
+            center,
+            Some((center as i64 + offset as i64) as u64),
+            Some(15_000),
+        );
+        labelled_total += 1;
+        if f.modulation_hint == ModulationHint::Fm {
+            labelled_correct += 1;
+        }
+    }
+
+    // 8 FSK captures
+    for i in 0..8u64 {
+        let offset = 25_000.0 + (i as f64) * 4_000.0;
+        let cu8 = VirtualIq::new(rate, 400 + i)
+            .noise_floor_dbfs(-55.0)
+            .fsk(offset, -22.0, 2_400.0 + (i as f64) * 200.0, 1_200.0)
+            .next_cu8(n_samples);
+        let f = extract_channel_rf_features(
+            &cu8,
+            rate,
+            center,
+            Some(center + offset as u64),
+            Some(15_000),
+        );
+        labelled_total += 1;
+        if matches!(f.modulation_hint, ModulationHint::Fsk | ModulationHint::Fm) {
+            labelled_correct += 1;
+        }
+    }
+
+    // 7 OOK/ASK captures (250..600 baud, 35% duty cycle)
+    for i in 0..7u64 {
+        let offset = 25_000.0 + (i as f64) * 5_000.0;
+        let cu8 = VirtualIq::new(rate, 500 + i)
+            .noise_floor_dbfs(-55.0)
+            .ook(offset, -20.0, 250.0 + (i as f64) * 50.0, 0.35)
+            .next_cu8(n_samples);
+        let f = extract_channel_rf_features(
+            &cu8,
+            rate,
+            center,
+            Some(center + offset as u64),
+            Some(20_000),
+        );
+        labelled_total += 1;
+        if f.modulation_hint == ModulationHint::OokAsk {
+            labelled_correct += 1;
+        }
+    }
+
+    // 5 pure-noise / DC-offset artifact controls (must produce 0 signal detections!).
+    for i in 0..5u64 {
+        let mut cu8 = VirtualIq::new(rate, 600 + i)
+            .noise_floor_dbfs(-55.0)
+            .next_cu8(n_samples);
+        // Inject a strong DC bias artifact (+8 LSB on I, -6 LSB on Q).
+        for pair in cu8.chunks_exact_mut(2) {
+            pair[0] = pair[0].saturating_add(8);
+            pair[1] = pair[1].saturating_sub(6);
+        }
+        let mut b = PsdTileBuilder::new(rate, center, 29.7);
+        b.push_cu8(&cu8);
+        let s = b.finish();
+        let peaks = detect_energy_peaks_with_floor(
+            &s.spectrum_dbfs,
+            &s.floor_dbfs,
+            rate,
+            center,
+            10.0,
+            12_500.0,
+            |_| true,
+        );
+        let active_hits = s.rf_hits.iter().filter(|h| !h.is_static_spur).count();
+        artifacts_total += 1;
+        if !peaks.is_empty() || active_hits > 0 {
+            artifacts_false_signals += 1;
+        }
+    }
+
+    let total_captures = labelled_total + artifacts_total;
+    let accuracy_pct = 100.0 * labelled_correct as f64 / labelled_total.max(1) as f64;
+    ensure!(
+        total_captures >= 50,
+        "expected >= 50 captures, ran {total_captures}"
+    );
+    ensure!(
+        accuracy_pct >= 90.0,
+        "modulation accuracy {accuracy_pct:.1}% ({labelled_correct}/{labelled_total}) below 90%"
+    );
+    ensure!(
+        artifacts_false_signals == 0,
+        "{artifacts_false_signals}/{artifacts_total} artifacts classified as signals"
+    );
+    Ok(Outcome::new(format!(
+        "{total_captures} captures: {labelled_correct}/{labelled_total} ({accuracy_pct:.1}%) modulations right, 0/{artifacts_total} artifacts as signals"
+    ))
+    .metric("captures", total_captures as f64)
+    .metric("accuracy_pct", accuracy_pct)
+    .metric("artifact_false_signals", artifacts_false_signals as f64))
 }

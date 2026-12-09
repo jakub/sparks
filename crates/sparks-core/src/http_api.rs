@@ -285,6 +285,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/bandplan", get(bandplan))
         .route("/api/v1/health/findings", get(health_findings))
         .route("/api/v1/activity", get(activity_map))
+        .route("/api/v1/emissions", get(list_emissions))
+        .route("/api/v1/emissions/unknowns", get(list_unknown_emissions))
+        .route("/api/v1/calibration/power", get(power_calibrations))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/live-audio", get(live_audio))
         .route("/api/v1/audit", get(audit))
@@ -467,6 +470,24 @@ async fn health_findings(State(state): State<AppState>) -> Json<Value> {
 async fn activity_map(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "activity": state.fleet.activity_summary(100),
+    }))
+}
+
+async fn list_emissions(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "emissions": state.fleet.emissions(200),
+    }))
+}
+
+async fn list_unknown_emissions(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "unknowns": state.fleet.unknown_emissions(100),
+    }))
+}
+
+async fn power_calibrations(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "calibrations": state.fleet.power_calibrations(),
     }))
 }
 

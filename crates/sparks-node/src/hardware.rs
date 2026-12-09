@@ -18,12 +18,12 @@ use crate::control::{
     ControlPlane, Driver, HF_FRONTEND_DIRECT_SAMPLING_I, HF_FRONTEND_DIRECT_SAMPLING_Q,
     PROFILE_BLOG_V4, PROFILE_GENERIC_R820T2, ReceiverIdentity, ReceiverState,
     SUPPORTED_SAMPLE_RATE_HZ, Tuning, band_for_freq, effective_sample_rate, infer_allocation_band,
-    is_ism_band, normalize_band, resolve_hf_tuning,
+    normalize_band, resolve_hf_tuning,
 };
 use crate::decoders::{
-    AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV, DecoderContext,
-    DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, RTL433_BIN_ENV, RdsPipe, Rtl433Pipe,
-    aprs_contract_for_region, decoder_program,
+    ADSB_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
+    DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
+    RTL433_CONTRACT, RdsPipe, Rtl433Pipe, aprs_contract_for_region, decoder_program,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -1275,67 +1275,12 @@ impl Dongle {
                     .with_birdie_masks(&allocation.birdie_masks),
             );
         }
-        let ctx = |tap: &pb::TapSpec| {
-            Self::decoder_ctx(
-                &self.receiver_id,
-                &self.site_tag,
-                state,
-                tap.freq_hz,
-                &tap.watch_id,
-            )
-        };
-        for tap in &allocation.taps {
-            match tap.mode() {
-                pb::DemodMode::RawAdsb if plan.adsb.is_none() => {
-                    plan.adsb = Some(AdsbPipeline::new(
-                        self.lat,
-                        self.lon,
-                        &self.receiver_id,
-                        &self.site_tag,
-                    ));
-                }
-                pb::DemodMode::RawIq
-                    if plan.ism.is_none()
-                        && (is_ism_band(&band)
-                            || band_for_freq(tap.freq_hz).is_some_and(is_ism_band)) =>
-                {
-                    plan.ism = Rtl433Pipe::spawn(
-                        &decoder_program(RTL433_BIN_ENV, "rtl_433"),
-                        rate,
-                        center,
-                        ctx(tap),
-                    );
-                }
-                pb::DemodMode::WfmMpx => {
-                    if let Some(mut pipe) = RdsPipe::spawn(
-                        &decoder_program(REDSEA_BIN_ENV, "redsea"),
-                        rate,
-                        tap.freq_hz as f64 - center as f64,
-                        ctx(tap),
-                    ) {
-                        if let Some(history) = lock(&self.rds_history).remove(&tap.freq_hz) {
-                            pipe.restore(history);
-                        }
-                        plan.rds.push(pipe);
-                    }
-                }
-                _ => {}
-            }
-        }
         self.attach_contract_decoders(&mut plan, state, &allocation.taps);
-        if band == "adsb" && plan.adsb.is_none() {
-            plan.adsb = Some(AdsbPipeline::new(
-                self.lat,
-                self.lon,
-                &self.receiver_id,
-                &self.site_tag,
-            ));
-        }
         plan
     }
 
-    /// Attaches the contract-driven decoders (APRS, digital voice, FT8/FT4/WSPR) whose triggers
-    /// match this receiver's span and scheduled taps.
+    /// Attaches all unified `DecoderContract` decoders (ADS-B, rtl_433, redsea, APRS, digital
+    /// voice, FT8/FT4/WSPR) whose Hz-keyed or explicit-tap triggers match this receiver's span.
     fn attach_contract_decoders(
         &self,
         plan: &mut TapSupervisor,
@@ -1348,6 +1293,41 @@ impl Dongle {
             Self::decoder_ctx(&self.receiver_id, &self.site_tag, state, freq_hz, watch_id)
         };
         let offset = |freq_hz: u64| freq_hz as f64 - center as f64;
+        if !ADSB_CONTRACT.targets(center, rate, taps).is_empty() {
+            plan.adsb = Some(AdsbPipeline::new(
+                self.lat,
+                self.lon,
+                &self.receiver_id,
+                &self.site_tag,
+            ));
+        }
+        if let Some(target) = RTL433_CONTRACT
+            .targets(center, rate, taps)
+            .into_iter()
+            .next()
+        {
+            let watch_id = target.tap.as_ref().map_or("", |t| t.watch_id.as_str());
+            plan.ism = Rtl433Pipe::spawn(
+                &decoder_program(RTL433_BIN_ENV, "rtl_433"),
+                rate,
+                center,
+                ctx(target.freq_hz, watch_id),
+            );
+        }
+        for target in REDSEA_CONTRACT.targets(center, rate, taps) {
+            let watch_id = target.tap.as_ref().map_or("", |t| t.watch_id.as_str());
+            if let Some(mut pipe) = RdsPipe::spawn(
+                &decoder_program(REDSEA_BIN_ENV, "redsea"),
+                rate,
+                offset(target.freq_hz),
+                ctx(target.freq_hz, watch_id),
+            ) {
+                if let Some(history) = lock(&self.rds_history).remove(&target.freq_hz) {
+                    pipe.restore(history);
+                }
+                plan.rds.push(pipe);
+            }
+        }
         let aprs_contract = aprs_contract_for_region(sparks_proto::ItuRegion::from_env());
         if let Some(target) = aprs_contract.targets(center, rate, taps).into_iter().next() {
             let watch_id = target.tap.as_ref().map_or("", |t| t.watch_id.as_str());

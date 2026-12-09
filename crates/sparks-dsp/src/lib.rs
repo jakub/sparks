@@ -134,6 +134,15 @@ impl DcBlocker {
         self.seeded = false;
     }
 
+    pub fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    pub fn seed(&mut self, mean: Complex32) {
+        self.mean = mean;
+        self.seeded = true;
+    }
+
     pub fn process_in_place(&mut self, samples: &mut [Complex32]) {
         if samples.is_empty() {
             return;
