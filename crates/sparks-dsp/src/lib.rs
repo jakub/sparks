@@ -6,6 +6,7 @@ pub mod live;
 pub mod psd;
 pub mod ring;
 pub mod spectrogram;
+pub mod ssb;
 pub mod virtual_iq;
 pub mod wfm;
 
@@ -33,6 +34,11 @@ pub use psd::{
 pub use ring::{DrainWindow, PreRoll, RewindResult, RingError, TuneEpochHeader, TuneEpochRing};
 pub use rustfft::num_complex::Complex32;
 pub use spectrogram::render_spectrogram_png;
+pub use ssb::{
+    CW_PITCH_HZ, DEFAULT_CW_BW_HZ, DEFAULT_SSB_BW_HZ, MIN_CW_BW_HZ, SSB_LOW_CUT_HZ,
+    SsbCwDemodulator, SsbMode, WEAK_SIGNAL_AUDIO_HI_HZ, WEAK_SIGNAL_AUDIO_LO_HZ,
+    WEAK_SIGNAL_RATE_HZ, encode_wav_12k, ssb_bw_hz, ssb_passband_hz,
+};
 pub use virtual_iq::{AudioSource, VirtualIq};
 pub use wfm::{
     WFM_CHANNEL_HALF_WIDTH_HZ, WFM_DEEMPHASIS_TAU_S, WFM_MPX_RATE_HZ, WFM_MPX_SCALE,

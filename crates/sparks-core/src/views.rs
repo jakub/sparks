@@ -47,6 +47,9 @@ pub fn text_source_kind(kind: &str) -> &'static str {
         "packet" | "ism" | "rds" | "weather_station" | "aprs" | "digital_voice" => {
             "decoded_packet_text"
         }
+        "ft8" => "ft8",
+        "ft4" => "ft4",
+        "wspr" => "wspr",
         "adsb_anomaly" => "adsb_derived_text",
         "capture" => "capture_metadata_text",
         _ => "rf_derived_text",
@@ -76,7 +79,10 @@ pub fn split_untrusted(
         }
         if let Some(Value::Object(untrusted)) = map.remove(UNTRUSTED_PAYLOAD_KEY) {
             for (k, v) in untrusted {
-                envelopes.push(UntrustedRfContent::new(k, value_text(&v)));
+                let env = UntrustedRfContent::new(k, value_text(&v));
+                if !envelopes.contains(&env) {
+                    envelopes.push(env);
+                }
             }
         }
     }
@@ -284,7 +290,14 @@ pub fn initial_bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dl = (lon2 - lon1).to_radians();
     let y = dl.sin() * p2.cos();
     let x = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos();
-    y.atan2(x).to_degrees().rem_euclid(360.0)
+    normalize_bearing_deg(y.atan2(x).to_degrees())
+}
+
+/// `deg` folded into `[0, 360)`; `rem_euclid` of a tiny negative angle and rounding both land on
+/// `360.0`, which is north, as is `-0.0`.
+pub fn normalize_bearing_deg(deg: f64) -> f64 {
+    let b = deg.rem_euclid(360.0);
+    if b >= 360.0 || b == 0.0 { 0.0 } else { b }
 }
 
 /// Point reached by travelling `dist_km` from `(lat, lon)` along `bearing_deg`.
@@ -448,6 +461,11 @@ mod tests {
         let km = haversine_km(33.4343, -112.0116, 33.3336, -112.0628);
         assert!((km - 12.2).abs() < 0.3, "{km}");
         assert!((initial_bearing_deg(0.0, 0.0, 1.0, 0.0) - 0.0).abs() < 1e-9);
+        for deg in [-1e-14, -0.0, 360.0, 720.0] {
+            let b = normalize_bearing_deg(deg);
+            assert!(b == 0.0 && b.is_sign_positive(), "{deg} -> {b}");
+        }
+        assert_eq!(normalize_bearing_deg(-90.0), 270.0);
         assert!((initial_bearing_deg(0.0, 0.0, 0.0, 1.0) - 90.0).abs() < 1e-9);
         assert!((initial_bearing_deg(0.0, 0.0, -1.0, 0.0) - 180.0).abs() < 1e-9);
         let (lat, lon) = destination_point(33.4484, -112.074, 45.0, 100.0);

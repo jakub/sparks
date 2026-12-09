@@ -95,6 +95,49 @@ pub fn sanitize_callsign(raw: &str) -> Option<String> {
     (is_amateur(b) || is_gmrs(b)).then_some(base)
 }
 
+/// Longest compound callsign (`VP2E/KD7ABCD/QRP`) [`compound_callsign`] accepts.
+pub const MAX_COMPOUND_CALLSIGN_LEN: usize = 16;
+
+/// Operating-condition suffixes that are never the base callsign of a compound call.
+const PORTABLE_SUFFIXES: &[&str] = &[
+    "P", "M", "MM", "AM", "QRP", "A", "B", "R", "T", "AG", "AE", "KT", "LH",
+];
+
+fn is_portable_suffix(seg: &str) -> bool {
+    PORTABLE_SUFFIXES.contains(&seg) || (seg.len() == 1 && seg.as_bytes()[0].is_ascii_digit())
+}
+
+fn is_base_amateur(seg: &str) -> bool {
+    (3..=7).contains(&seg.len()) && is_amateur(seg.as_bytes())
+}
+
+/// `(full, base)` of an upper-cased amateur callsign in plain (`W7ARA`), suffix (`W7ARA/P`),
+/// prefix (`VE3/W7ARA`, `VP2E/W1AW`) or prefix+suffix (`VE3/W7ARA/P`) form. When both halves of
+/// `A/B` look like amateur calls the right one is the base, unless it is a portable suffix.
+pub fn compound_callsign(raw: &str) -> Option<(String, String)> {
+    let full = raw.trim().to_ascii_uppercase();
+    if full.is_empty()
+        || full.len() > MAX_COMPOUND_CALLSIGN_LEN
+        || !full.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'/')
+    {
+        return None;
+    }
+    let segs: Vec<&str> = full.split('/').collect();
+    if segs.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    let prefix_ok = |s: &str| s.len() <= 5 || is_base_amateur(s);
+    let suffix_ok = |s: &str| s.len() <= 4;
+    let base = match segs.as_slice() {
+        [one] => sanitize_callsign(one)?,
+        [a, b] if is_base_amateur(b) && !is_portable_suffix(b) && prefix_ok(a) => b.to_string(),
+        [a, b] if suffix_ok(b) => sanitize_callsign(a)?,
+        [p, b, s] if is_base_amateur(b) && p.len() <= 5 && suffix_ok(s) => b.to_string(),
+        _ => return None,
+    };
+    Some((full, base))
+}
+
 fn is_amateur(b: &[u8]) -> bool {
     let suffix = b
         .iter()
@@ -359,6 +402,9 @@ fn chirp_mode(mode: &str, bw_hz: i32) -> Option<&'static str> {
         "nfm" if bw_hz <= 12_500 => Some("NFM"),
         "nfm" | "aprs" => Some("FM"),
         "wfm" | "wfm_mpx" => Some("WFM"),
+        "usb" | "ft8" | "ft4" | "wspr" => Some("USB"),
+        "lsb" => Some("LSB"),
+        "cw" => Some("CW"),
         _ => None,
     }
 }
@@ -1026,6 +1072,45 @@ mod tests {
     }
 
     #[test]
+    fn compound_callsigns_resolve_prefix_suffix_and_both() {
+        for (raw, full, base) in [
+            ("VE3/W7ARA", "VE3/W7ARA", "W7ARA"),
+            ("dl/k1abc", "DL/K1ABC", "K1ABC"),
+            ("G/W7ARA", "G/W7ARA", "W7ARA"),
+            ("VP2E/W1AW", "VP2E/W1AW", "W1AW"),
+            ("VP2M/W1AW", "VP2M/W1AW", "W1AW"),
+            ("VE3/W7ARA/P", "VE3/W7ARA/P", "W7ARA"),
+            ("W7ARA/P", "W7ARA/P", "W7ARA"),
+            ("W7ARA/QRP", "W7ARA/QRP", "W7ARA"),
+            ("W7ARA/7", "W7ARA/7", "W7ARA"),
+            (" w7ara ", "W7ARA", "W7ARA"),
+            ("VP2E/KD7ABCD/QRP", "VP2E/KD7ABCD/QRP", "KD7ABCD"),
+        ] {
+            assert_eq!(
+                compound_callsign(raw),
+                Some((full.to_string(), base.to_string())),
+                "{raw}"
+            );
+        }
+        for bad in [
+            "",
+            "/W7ARA",
+            "W7ARA/",
+            "VE3//W7ARA",
+            "W7ARA/P/M",
+            "VE3/W7ARA/P/M",
+            "W7ARA/ROVER",
+            "LONGPFX/W7ARA",
+            "VE3/W7ARA;DROP",
+            "VE3/REPEATER",
+            "VP2E/KD7ABCD/QRPXX",
+            "DM33",
+        ] {
+            assert!(compound_callsign(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn clean_text_caps_utf8_bytes_on_char_boundaries() {
         let ja = "東京".repeat(40);
         let out = clean_text(&ja, 128);
@@ -1208,6 +1293,21 @@ mod tests {
         }
         assert_eq!(guard_formula("W7ARA Repeater"), "W7ARA Repeater");
         assert_eq!(csv_field("a,\"b\""), "\"a,\"\"b\"\"\"");
+    }
+
+    #[test]
+    fn chirp_modes_cover_hf_sideband_cw_and_weak_signal() {
+        for (mode, want) in [
+            ("usb", "USB"),
+            ("lsb", "LSB"),
+            ("cw", "CW"),
+            ("ft8", "USB"),
+            ("ft4", "USB"),
+            ("wspr", "USB"),
+        ] {
+            assert_eq!(chirp_mode(mode, 2_800), Some(want), "{mode}");
+        }
+        assert_eq!(chirp_mode("raw_iq", 250_000), None);
     }
 
     #[test]

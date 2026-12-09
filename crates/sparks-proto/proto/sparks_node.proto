@@ -38,6 +38,12 @@ enum DemodMode {
   DEMOD_MODE_P25 = 9;
   DEMOD_MODE_YSF = 10;
   DEMOD_MODE_NXDN = 11;
+  DEMOD_MODE_USB = 12;
+  DEMOD_MODE_LSB = 13;
+  DEMOD_MODE_CW = 14;
+  DEMOD_MODE_FT8 = 15;
+  DEMOD_MODE_FT4 = 16;
+  DEMOD_MODE_WSPR = 17;
 }
 
 message ReceiverCapabilities {
@@ -67,6 +73,7 @@ message ReceiverCapabilities {
   bool rtl_agc_enabled = 22;
   uint32 direct_sampling_mode = 23;
   repeated uint32 supported_sample_rates_hz = 24;
+  int64 upconverter_offset_hz = 25;
 }
 
 message TapSpec {
@@ -118,6 +125,8 @@ message ReceiverStatus {
   string hold_id = 11;
   uint64 dropped_samples = 12;
   bool hardware_failed = 13;
+  optional uint64 tuner_freq_hz = 14;
+  string hf_frontend_mode = 15;
 }
 
 message ReceiverSnapshot {

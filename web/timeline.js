@@ -13,7 +13,8 @@ import { drawPsdWaterfall, renderCoverageStrip } from './spectrum.js';
 import { findCoveringReceiver } from './live_audio.js';
 import {
   APRS_FREQ_HZ, digitalInfo, digitalPillsHtml, aprsInfo, aprsPillsHtml, aprsMetaLine, aprsPathHtml, weatherPillsHtml,
-  untrustedCommentHtml, isAprsSighting, effectiveKind,
+  untrustedCommentHtml, isAprsSighting, effectiveKind, isWeakSignalSighting, mergedWeakSignalInfo, weakSignalInfo,
+  weakSignalPillsHtml, weakSignalMetaLine, weakSignalListenHtml, hfFrontendLabel, propBandColor,
 } from './rf_meta.js';
 
 const ICONS = {
@@ -23,6 +24,7 @@ const ICONS = {
   triage: '<path d="M2 16h16M3 13l4-2 3-8 3 8 4 2"/>',
   telemetry: '<path d="M3 16h14M5 13V9m4 4V5m4 8V7m4 6V3"/>',
   aprs: '<path d="M10 18V8M6 4a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8"/><circle cx="10" cy="7" r="1.6"/>',
+  weak_signal: '<path d="M2 15c3-9 13-9 16 0"/><path d="M6 15c2-4 6-4 8 0"/><circle cx="10" cy="15" r="1.4"/>',
 };
 
 const DETAIL_CACHE_MAX = 48;
@@ -174,6 +176,7 @@ function sightingMetaLine(s) {
     return [stage, mod].filter(Boolean).join(' · ');
   }
   if (isAprsSighting(s)) return aprsMetaLine(s);
+  if (isWeakSignalSighting(s)) return weakSignalMetaLine(s);
   if (s.kind === 'telemetry') {
     const freq = s.freq_hz ? fmtMHz(s.freq_hz) : s.band;
     const dec = sum.decoder || 'decoder';
@@ -187,6 +190,7 @@ function sightingRowPills(s) {
   if (hasEmergencyOrQuarantine(s)) return '';
   let html = digitalPillsHtml(digitalInfo(s));
   if (isAprsSighting(s)) html += aprsPillsHtml(aprsInfo(s), { inline: true });
+  if (isWeakSignalSighting(s)) html += weakSignalPillsHtml(weakSignalInfo(s), { inline: true });
   return html;
 }
 
@@ -1492,6 +1496,69 @@ function renderDetail(detail) {
           })
         ),
         renderCompletenessBadge(pkts.length, obsTotal, 'packets')
+      );
+    }
+  } else if (isWeakSignalSighting(s)) {
+    const info = mergedWeakSignalInfo(s, obs);
+    desc = weakSignalMetaLine(s);
+    const dossierCall = cleanCallsign(info.txCallsign);
+    const listenFreq = info.dialFreqHz || info.rfFreqHz || s.freq_hz;
+    body +=
+      `<div class="aprs-line ws-line">` +
+        weakSignalPillsHtml(info, { message: false }) +
+        (dossierCall ? dossierButton({ callsign: dossierCall, freqHz: listenFreq, label: 'Station dossier ↗' }) : '') +
+        weakSignalListenHtml(info, s) +
+      `</div>`;
+    if (hasEmergencyOrQuarantine(s)) {
+      body += '<p class="alert">Untrusted RF payload contains command-like text · quarantined as data · verify MCP audit log</p>';
+    }
+    const freqRows = [
+      ['RF frequency', info.rfFreqHz ? fmtMHz(info.rfFreqHz, 6) : '—'],
+      ['USB dial + audio offset', info.dialFreqHz ? `${fmtMHz(info.dialFreqHz, 4)}${info.audioOffsetHz != null ? ` + ${Math.round(info.audioOffsetHz)} Hz` : ''}` : '—'],
+      ['HF frontend', info.hfFrontendMode ? hfFrontendLabel(info.hfFrontendMode, { long: true }) : '—'],
+      ['Tuner LO', info.tunerFreqHz ? `${fmtMHz(info.tunerFreqHz, 4)}${info.rfFreqHz && info.tunerFreqHz !== info.rfFreqHz ? ' (upconverted)' : ''}` : '—'],
+    ];
+    body += `<div class="ws-detail-grid">` +
+      renderTable(
+        ['Untrusted RF callsign', 'Maidenhead grid', 'Mode / band', 'Receiver'],
+        [[
+          esc(info.txCallsign || '—'),
+          esc(info.txGrid || '—'),
+          `${esc(info.mode ? info.mode.toUpperCase() : '—')}${info.band ? ` <span class="ws-band-chip" style="--c:${esc(propBandColor(info.band))}"><i aria-hidden="true"></i>${esc(info.band)}</span>` : ''}`,
+          esc(info.receiverId || '—'),
+        ]]
+      ) +
+      renderTable(
+        ['SNR', 'dT', 'TX power', 'Distance', 'Bearing'],
+        [[
+          esc(info.snrDb != null ? `${fmtNum(info.snrDb, 0)} dB` : '—'),
+          esc(info.dtSec != null ? `${fmtNum(info.dtSec, 1)} s` : '—'),
+          esc(info.powerDbm != null ? `${fmtNum(info.powerDbm, 0)} dBm` : '—'),
+          esc(info.distanceKm != null ? `${fmtNum(info.distanceKm, 0)} km` : '—'),
+          esc(info.bearingDeg != null ? `${Math.round(info.bearingDeg)}°` : '—'),
+        ]]
+      ) +
+      renderTable(freqRows.map(r => r[0]), [freqRows.map(r => esc(r[1]))]) +
+    `</div>`;
+    body += untrustedCommentHtml(info.message);
+    const decodes = obs.slice(-30).reverse();
+    if (decodes.length) {
+      body += renderSection(
+        'Decode log (Untrusted RF)',
+        renderTable(
+          ['Received', 'SNR', 'dT', 'RF freq', 'Message'],
+          decodes.map(o => {
+            const i = weakSignalInfo(o) || {};
+            return [
+              esc(fmtClockSec(o.ts)),
+              esc(i.snrDb != null ? `${fmtNum(i.snrDb, 0)} dB` : '—'),
+              esc(i.dtSec != null ? `${fmtNum(i.dtSec, 1)} s` : '—'),
+              esc(i.rfFreqHz ? fmtMHz(i.rfFreqHz, 6) : '—'),
+              esc(i.message ? i.message.slice(0, 140) : '—'),
+            ];
+          })
+        ),
+        renderCompletenessBadge(decodes.length, obsTotal, 'decodes')
       );
     }
   } else if (s.kind === 'telemetry') {

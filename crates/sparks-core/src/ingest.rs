@@ -65,6 +65,12 @@ pub fn demod_mode_str(mode: i32) -> &'static str {
         Ok(pb::DemodMode::P25) => "p25",
         Ok(pb::DemodMode::Ysf) => "ysf",
         Ok(pb::DemodMode::Nxdn) => "nxdn",
+        Ok(pb::DemodMode::Usb) => "usb",
+        Ok(pb::DemodMode::Lsb) => "lsb",
+        Ok(pb::DemodMode::Cw) => "cw",
+        Ok(pb::DemodMode::Ft8) => "ft8",
+        Ok(pb::DemodMode::Ft4) => "ft4",
+        Ok(pb::DemodMode::Wspr) => "wspr",
         _ => "",
     }
 }
@@ -1110,25 +1116,62 @@ impl Ingestor {
                 "decoded packet exceeds size limits".into(),
             ));
         }
-        let decoded = opt_str(&p.payload_json)
-            .map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw)));
-        let (payload, hint) = packet_payload(&kind, &p.decoder, decoded);
+        let receiver_id = opt_str(&p.receiver_id);
+        let weak_signal = crate::propagation::is_weak_signal_kind(&kind).then(|| {
+            let mut ws = crate::propagation::sanitize_weak_signal_packet(
+                &kind,
+                &p.payload_json,
+                &p.untrusted_text,
+                p.freq_hz,
+            );
+            ws.set_receiver_position(
+                receiver_id
+                    .as_deref()
+                    .and_then(|rx| self.state.fleet.receiver_location(rx)),
+            );
+            ws
+        });
+        let (payload, hint) = match &weak_signal {
+            Some(ws) => (ws.payload(&p.decoder), ws.device_hint().unwrap_or_default()),
+            None => {
+                let decoded = opt_str(&p.payload_json)
+                    .map(|raw| serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw)));
+                packet_payload(&kind, &p.decoder, decoded)
+            }
+        };
+        let freq_hz = weak_signal
+            .as_ref()
+            .and_then(|ws| ws.rf_freq_hz)
+            .unwrap_or(p.freq_hz);
         let mut obs = NewObservation::new(id, validate_event_ts(p.ts_unix_ms)?, kind);
-        obs.band = band_or_infer(&p.band, p.freq_hz);
-        obs.freq_hz = Some(p.freq_hz as i64);
+        obs.band = match &weak_signal {
+            Some(_) => sparks_proto::canonical_band_for_freq(freq_hz)
+                .map(String::from)
+                .unwrap_or_else(|| band_or_infer(&p.band, freq_hz)),
+            None => band_or_infer(&p.band, freq_hz),
+        };
+        obs.freq_hz = Some(freq_hz as i64);
         obs.bw_hz = Some(p.bw_hz as i32);
-        obs.snr_db = Some(p.snr_db);
+        obs.snr_db = Some(
+            weak_signal
+                .as_ref()
+                .and_then(|ws| ws.snr_db)
+                .map_or(p.snr_db, |v| v as f32),
+        );
         obs.gain_db = Some(p.gain_db);
-        obs.receiver_id = opt_str(&p.receiver_id);
+        obs.receiver_id = receiver_id;
         obs.site_tag = opt_str(&p.site_tag);
         obs.watch_id = opt_uuid(&p.watch_id);
         let source = self.source_of(obs.receiver_id.as_deref());
         obs.source = source.as_str().into();
-        obs.untrusted_rf_text = opt_str(&p.untrusted_text).or_else(|| {
-            ["aprs_raw_tnc2", "aprs_comment"]
-                .iter()
-                .find_map(|k| payload["untrusted"][k].as_str().map(String::from))
-        });
+        obs.untrusted_rf_text = match &weak_signal {
+            Some(ws) => ws.untrusted.as_ref().map(|u| u.text.clone()),
+            None => opt_str(&p.untrusted_text).or_else(|| {
+                ["aprs_raw_tnc2", "aprs_comment"]
+                    .iter()
+                    .find_map(|k| payload["untrusted"][k].as_str().map(String::from))
+            }),
+        };
         obs.payload = payload;
         self.state.storage.insert_observation(&obs).await?;
         let sighting_id = self
@@ -1138,14 +1181,10 @@ impl Ingestor {
             .await?;
         self.state.notify_sighting_updated(sighting_id, "telemetry");
         if source == SourceClass::Physical
-            && self.should_verify_throttled(
-                p.freq_hz as i64,
-                obs.site_tag.as_deref(),
-                Instant::now(),
-            )
+            && self.should_verify_throttled(freq_hz as i64, obs.site_tag.as_deref(), Instant::now())
         {
             let snr = (p.snr_db.is_finite() && p.snr_db != 0.0).then_some(p.snr_db);
-            self.mark_directory_verified(source, p.freq_hz as i64, snr, obs.site_tag.as_deref())
+            self.mark_directory_verified(source, freq_hz as i64, snr, obs.site_tag.as_deref())
                 .await;
         }
         Ok(())
@@ -1452,10 +1491,17 @@ mod tests {
             pb::DemodMode::P25,
             pb::DemodMode::Ysf,
             pb::DemodMode::Nxdn,
+            pb::DemodMode::Usb,
+            pb::DemodMode::Lsb,
+            pb::DemodMode::Cw,
+            pb::DemodMode::Ft8,
+            pb::DemodMode::Ft4,
+            pb::DemodMode::Wspr,
         ] {
             let name = demod_mode_str(mode as i32);
             let tap = crate::scheduler::TapMode::parse(name).unwrap();
             assert_eq!(tap.to_pb(), mode, "{name}");
+            assert!(crate::storage::DIRECTORY_MODES.contains(&name), "{name}");
         }
         assert_eq!(demod_mode_str(0), "");
         assert_eq!(demod_mode_str(99), "");

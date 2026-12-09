@@ -8,6 +8,7 @@ pub mod ingest;
 pub mod live_audio;
 pub mod mcp;
 pub mod orbit;
+pub mod propagation;
 pub mod scheduler;
 pub mod sightings;
 pub mod spectrogram;

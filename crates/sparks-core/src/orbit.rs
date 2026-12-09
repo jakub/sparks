@@ -581,7 +581,7 @@ pub fn trigger_matches(kind: TriggerKind, filter: &Value, event: &TriggerEvent<'
             if filter
                 .get("band")
                 .and_then(Value::as_str)
-                .is_some_and(|b| canon(b) != canon(band))
+                .is_some_and(|b| !crate::scheduler::band_tag_covers(&canon(b), &canon(band)))
             {
                 return false;
             }
@@ -1089,6 +1089,22 @@ mod tests {
             &serde_json::json!({"keywords": ["fail"]}),
             &text
         ));
+        let hf = TriggerEvent::Transcript {
+            band: "20m",
+            freq_hz: 14_300_000,
+            text: "mayday mayday",
+        };
+        for (band, want) in [("hf", true), ("HF", true), ("20m", true), ("40m", false)] {
+            assert_eq!(
+                trigger_matches(
+                    TriggerKind::Keyword,
+                    &serde_json::json!({"keywords": ["mayday"], "band": band}),
+                    &hf
+                ),
+                want,
+                "{band}"
+            );
+        }
         assert!(
             validate_trigger_filter(
                 TriggerKind::CallsignMatch,

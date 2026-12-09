@@ -1,9 +1,10 @@
 use std::sync::Mutex;
 
-use sparks_proto::{BandPolicy, pb};
+use sparks_proto::{BLOG_V4_HF_CUTOFF_HZ, BLOG_V4_UPCONVERTER_OFFSET_HZ, BandPolicy, pb};
 
 use crate::capture::CapturedIq;
 use crate::live::LiveIqSource;
+use crate::rtlsdr::BoardVariant;
 use crate::uplink::Uplink;
 use crate::util::{lock, now_unix_ms};
 
@@ -20,6 +21,82 @@ const MIN_ADSB_SAMPLE_RATE_HZ: u32 = 2_000_000;
 /// 100 kHz (20 kHz at 240 kS/s, 80 kHz at 960 kS/s, 100 kHz at 2.4 MS/s).
 pub fn edge_margin_hz(sample_rate_hz: u32) -> u64 {
     (u64::from(sample_rate_hz) / 12).min(100_000)
+}
+
+pub const HF_FRONTEND_DIRECT: &str = "direct";
+pub const HF_FRONTEND_V4_UPCONVERTER: &str = "v4_upconverter";
+pub const HF_FRONTEND_EXTERNAL_UPCONVERTER: &str = "external_upconverter";
+pub const HF_FRONTEND_DIRECT_SAMPLING_I: &str = "direct_sampling_i";
+pub const HF_FRONTEND_DIRECT_SAMPLING_Q: &str = "direct_sampling_q";
+
+/// Maps a true RF frequency to `(hw_set_freq_hz, tuner_freq_hz, hf_frontend_mode)`: the value
+/// handed to `rtlsdr_set_center_freq`, the tuner LO actually used, and the HF front-end path.
+///
+/// The `rtl-sdr-blog` librtlsdr adds the V4's 28.8 MHz upconversion itself, so below the cutoff
+/// the V4 is still set to the RF frequency while its tuner runs 28.8 MHz higher.
+pub fn resolve_hf_tuning(
+    rf_freq_hz: u64,
+    board_variant: BoardVariant,
+    direct_sampling_mode: u32,
+    upconverter_offset_hz: i64,
+) -> anyhow::Result<(u64, u64, &'static str)> {
+    if upconverter_offset_hz != 0 {
+        let hw = i64::try_from(rf_freq_hz)
+            .ok()
+            .and_then(|rf| rf.checked_add(upconverter_offset_hz))
+            .filter(|hw| *hw > 0 && *hw <= i64::from(u32::MAX))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "RF {rf_freq_hz} Hz with upconverter offset {upconverter_offset_hz} Hz leaves the tuner range"
+                )
+            })? as u64;
+        let tuner = if board_variant == BoardVariant::RtlSdrBlogV4
+            && direct_sampling_mode == 0
+            && hw < BLOG_V4_HF_CUTOFF_HZ
+        {
+            hw + BLOG_V4_UPCONVERTER_OFFSET_HZ
+        } else {
+            hw
+        };
+        return Ok((hw, tuner, HF_FRONTEND_EXTERNAL_UPCONVERTER));
+    }
+    anyhow::ensure!(
+        rf_freq_hz <= u64::from(u32::MAX),
+        "RF {rf_freq_hz} Hz exceeds the tuner range"
+    );
+    let hf = rf_freq_hz < BLOG_V4_HF_CUTOFF_HZ;
+    Ok(match (board_variant, direct_sampling_mode) {
+        (BoardVariant::RtlSdrBlogV4, 0) if hf => (
+            rf_freq_hz,
+            rf_freq_hz + BLOG_V4_UPCONVERTER_OFFSET_HZ,
+            HF_FRONTEND_V4_UPCONVERTER,
+        ),
+        (_, 1) if hf => (rf_freq_hz, rf_freq_hz, HF_FRONTEND_DIRECT_SAMPLING_I),
+        (_, 2) if hf => (rf_freq_hz, rf_freq_hz, HF_FRONTEND_DIRECT_SAMPLING_Q),
+        _ => (rf_freq_hz, rf_freq_hz, HF_FRONTEND_DIRECT),
+    })
+}
+
+/// The board a receiver's capabilities describe; virtual receivers have no HF front end.
+pub fn board_for_caps(caps: &pb::ReceiverCapabilities) -> BoardVariant {
+    if !caps.is_virtual && caps.tuner_model == PROFILE_BLOG_V4.tuner_model {
+        BoardVariant::RtlSdrBlogV4
+    } else {
+        BoardVariant::Generic
+    }
+}
+
+/// [`resolve_hf_tuning`] for a receiver described by `caps`.
+pub fn resolve_caps_tuning(
+    caps: &pb::ReceiverCapabilities,
+    rf_freq_hz: u64,
+) -> anyhow::Result<(u64, u64, &'static str)> {
+    resolve_hf_tuning(
+        rf_freq_hz,
+        board_for_caps(caps),
+        caps.direct_sampling_mode,
+        caps.upconverter_offset_hz,
+    )
 }
 
 /// Largest tap offset from center that stays clear of [`edge_margin_hz`].
@@ -79,7 +156,15 @@ impl ReceiverState {
         }
     }
 
+    /// `(tuner_freq_hz, hf_frontend_mode)` behind the current RF center, if it is tunable.
+    pub fn hf_frontend(&self) -> Option<(u64, &'static str)> {
+        resolve_caps_tuning(&self.caps, self.tuning.center_freq_hz)
+            .ok()
+            .map(|(_, tuner, mode)| (tuner, mode))
+    }
+
     pub fn status(&self) -> pb::ReceiverStatus {
+        let frontend = self.hf_frontend();
         pb::ReceiverStatus {
             receiver_id: self.caps.receiver_id.clone(),
             receiver_generation: self.generation,
@@ -102,6 +187,8 @@ impl ReceiverState {
             hold_id: self.hold_id.clone(),
             dropped_samples: self.dropped_samples,
             hardware_failed: self.hardware_failed,
+            tuner_freq_hz: frontend.map(|(tuner, _)| tuner),
+            hf_frontend_mode: frontend.map_or("", |(_, mode)| mode).to_string(),
         }
     }
 
@@ -184,6 +271,7 @@ impl ReceiverProfile {
             tuner_bw_hz: 0,
             rtl_agc_enabled: false,
             direct_sampling_mode: 0,
+            upconverter_offset_hz: 0,
             supported_sample_rates_hz: if id.is_virtual {
                 vec![SUPPORTED_SAMPLE_RATE_HZ]
             } else {
@@ -316,11 +404,17 @@ pub fn band_for_freq(freq_hz: u64) -> Option<&'static str> {
         .map(|(tag, _, _)| *tag)
 }
 
+/// A receiver that supports `hf` also supports every HF amateur subband (`160m`..`10m`).
 pub fn supports_band(supported: &[String], band: &str) -> bool {
     let want = normalize_band(band);
-    supported
-        .iter()
-        .any(|s| s == "*" || s.eq_ignore_ascii_case("wideband") || normalize_band(s) == want)
+    let hf_subband = want != "hf" && sparks_proto::is_hf_band_tag(&want);
+    supported.iter().any(|s| {
+        let have = normalize_band(s);
+        s == "*"
+            || s.eq_ignore_ascii_case("wideband")
+            || have == want
+            || (hf_subband && have == "hf")
+    })
 }
 
 pub fn is_ism_band(band: &str) -> bool {
@@ -398,6 +492,7 @@ pub fn validate_allocation(
             spec.center_freq_hz, caps.freq_min_hz, caps.freq_max_hz
         ));
     }
+    resolve_caps_tuning(caps, spec.center_freq_hz).map_err(|e| format!("{e:#}"))?;
     if !spec.band.is_empty() && !supports_band(&caps.supported_bands, &spec.band) {
         return Err(format!(
             "receiver '{}' does not support band '{}'",
@@ -1328,24 +1423,189 @@ pub mod tests {
         assert_eq!(band_for_freq(50_000_000), None);
         assert_eq!(band_for_freq(433_920_000), Some("ism433"));
         assert_eq!(band_for_freq(446_000_000), Some("70cm"));
-        assert_eq!(band_for_freq(14_074_000), Some("hf"));
+        assert_eq!(band_for_freq(14_074_000), Some("20m"));
+        assert_eq!(band_for_freq(9_000_000), Some("hf"));
         assert_eq!(band_for_freq(87_500_000), Some("fm"));
         assert!(is_ism_band("ism_433") && is_ism_band("ism915") && !is_ism_band("fm"));
     }
 
     #[test]
-    fn band_table_agrees_with_proto_every_50khz() {
-        let mut f = 500_000u64;
-        while f <= 1_766_000_000 {
+    fn band_table_agrees_with_proto_every_25khz_and_at_every_edge() {
+        let edges = CANONICAL_BANDS
+            .iter()
+            .flat_map(|&(_, lo, hi)| [lo.saturating_sub(1), lo, lo + 1, hi - 1, hi, hi + 1]);
+        let sweep = (500_000u64..=1_766_000_000).step_by(25_000);
+        let mut checked = 0;
+        for f in sweep.chain(edges) {
             assert_eq!(
                 band_for_freq(f),
                 sparks_proto::canonical_band_for_freq(f),
                 "{f} Hz"
             );
-            f += 50_000;
+            checked += 1;
         }
+        assert!(checked > 70_000, "{checked}");
         assert!(CANONICAL_BANDS.contains(&("hf", 500_000, 30_000_000)));
         assert!(CANONICAL_BANDS.contains(&("fm", 87_500_000, 108_000_000)));
+        for (f, band) in [
+            (1_840_000, "160m"),
+            (3_573_000, "80m"),
+            (5_357_000, "60m"),
+            (7_074_000, "40m"),
+            (10_136_000, "30m"),
+            (14_074_000, "20m"),
+            (18_100_000, "17m"),
+            (21_074_000, "15m"),
+            (24_915_000, "12m"),
+            (28_074_000, "10m"),
+            (29_700_000, "10m"),
+            (29_700_001, "hf"),
+            (9_000_000, "hf"),
+        ] {
+            assert_eq!(band_for_freq(f), Some(band), "{f} Hz");
+        }
+    }
+
+    #[test]
+    fn hf_receivers_support_every_amateur_subband() {
+        let hf = vec!["hf".to_string()];
+        for band in [
+            "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m",
+        ] {
+            assert!(sparks_proto::is_hf_band_tag(band));
+            assert!(supports_band(&hf, band), "{band}");
+            assert!(!supports_band(&["2m".to_string()], band), "{band}");
+        }
+        assert!(supports_band(&hf, "hf"));
+        assert!(!supports_band(&hf, "2m"));
+        assert!(!supports_band(&["20m".to_string()], "hf"));
+        assert!(supports_band(&["20m".to_string()], "20m"));
+        assert!(!supports_band(&["20m".to_string()], "40m"));
+
+        let mut caps = PROFILE_BLOG_V4.capabilities(&ReceiverIdentity {
+            receiver_id: RX.into(),
+            node_id: "n".into(),
+            site_tag: "PHX".into(),
+            serial: "S".into(),
+            lat: 0.0,
+            lon: 0.0,
+            is_virtual: false,
+        });
+        caps.supported_sample_rates_hz = vec![SUPPORTED_SAMPLE_RATE_HZ];
+        let mut ft8 = spec(14_074_000);
+        ft8.band = "20m".into();
+        ft8.taps.push(pb::TapSpec {
+            tap_id: "ft8".into(),
+            freq_hz: 14_074_000,
+            mode: pb::DemodMode::Ft8 as i32,
+            ..Default::default()
+        });
+        validate_allocation(&BandPolicy::default_rx_only(), &caps, &ft8).unwrap();
+    }
+
+    #[test]
+    fn hf_tuning_separates_rf_from_tuner() {
+        let v4 = BoardVariant::RtlSdrBlogV4;
+        let generic = BoardVariant::Generic;
+        assert_eq!(
+            resolve_hf_tuning(14_074_000, v4, 0, 0).unwrap(),
+            (14_074_000, 42_874_000, HF_FRONTEND_V4_UPCONVERTER),
+            "librtlsdr adds 28.8 MHz itself: never double-add"
+        );
+        assert_eq!(
+            resolve_hf_tuning(28_799_999, v4, 0, 0).unwrap(),
+            (28_799_999, 57_599_999, HF_FRONTEND_V4_UPCONVERTER)
+        );
+        assert_eq!(
+            resolve_hf_tuning(28_800_000, v4, 0, 0).unwrap(),
+            (28_800_000, 28_800_000, HF_FRONTEND_DIRECT)
+        );
+        assert_eq!(
+            resolve_hf_tuning(146_520_000, v4, 0, 0).unwrap(),
+            (146_520_000, 146_520_000, HF_FRONTEND_DIRECT)
+        );
+        assert_eq!(
+            resolve_hf_tuning(7_074_000, generic, 2, 0).unwrap(),
+            (7_074_000, 7_074_000, HF_FRONTEND_DIRECT_SAMPLING_Q)
+        );
+        assert_eq!(
+            resolve_hf_tuning(7_074_000, v4, 1, 0).unwrap(),
+            (7_074_000, 7_074_000, HF_FRONTEND_DIRECT_SAMPLING_I)
+        );
+        assert_eq!(
+            resolve_hf_tuning(50_313_000, generic, 2, 0).unwrap(),
+            (50_313_000, 50_313_000, HF_FRONTEND_DIRECT)
+        );
+        assert_eq!(
+            resolve_hf_tuning(14_074_000, generic, 0, 125_000_000).unwrap(),
+            (139_074_000, 139_074_000, HF_FRONTEND_EXTERNAL_UPCONVERTER)
+        );
+        assert_eq!(
+            resolve_hf_tuning(14_074_000, v4, 0, 125_000_000).unwrap(),
+            (139_074_000, 139_074_000, HF_FRONTEND_EXTERNAL_UPCONVERTER),
+            "an external converter overrides the V4's internal one"
+        );
+        assert_eq!(
+            resolve_hf_tuning(220_000_000, v4, 0, -200_000_000).unwrap(),
+            (20_000_000, 48_800_000, HF_FRONTEND_EXTERNAL_UPCONVERTER),
+            "a downconverter landing below 28.8 MHz still rides the V4's own upconverter"
+        );
+        assert_eq!(
+            resolve_hf_tuning(220_000_000, generic, 0, -200_000_000).unwrap(),
+            (20_000_000, 20_000_000, HF_FRONTEND_EXTERNAL_UPCONVERTER)
+        );
+        assert_eq!(
+            resolve_hf_tuning(220_000_000, v4, 1, -200_000_000).unwrap(),
+            (20_000_000, 20_000_000, HF_FRONTEND_EXTERNAL_UPCONVERTER)
+        );
+        assert!(resolve_hf_tuning(14_074_000, generic, 0, -14_074_000).is_err());
+        assert!(resolve_hf_tuning(4_294_000_000, generic, 0, 1_000_000).is_err());
+        assert!(resolve_hf_tuning(5_000_000_000, generic, 0, 0).is_err());
+    }
+
+    #[test]
+    fn blog_v4_status_reports_rf_center_and_tuner_lo() {
+        let identity = ReceiverIdentity {
+            receiver_id: RX.into(),
+            node_id: "n".into(),
+            site_tag: "PHX".into(),
+            serial: "S".into(),
+            lat: 0.0,
+            lon: 0.0,
+            is_virtual: false,
+        };
+        let tuning = |center_freq_hz| Tuning {
+            center_freq_hz,
+            sample_rate_hz: SUPPORTED_SAMPLE_RATE_HZ,
+            gain_db: 29.7,
+        };
+        let v4 = ReceiverState::new(
+            PROFILE_BLOG_V4.capabilities(&identity),
+            tuning(14_100_000),
+            "hf",
+        );
+        let status = v4.status();
+        assert_eq!(status.center_freq_hz, 14_100_000, "status carries true RF");
+        assert_eq!(status.tuner_freq_hz, Some(42_900_000));
+        assert_eq!(status.hf_frontend_mode, HF_FRONTEND_V4_UPCONVERTER);
+
+        let mut vhf = v4.clone();
+        vhf.tuning = tuning(146_520_000);
+        assert_eq!(vhf.status().tuner_freq_hz, Some(146_520_000));
+        assert_eq!(vhf.status().hf_frontend_mode, HF_FRONTEND_DIRECT);
+
+        let generic = ReceiverState::new(
+            PROFILE_GENERIC_R820T2.capabilities(&identity),
+            tuning(14_100_000),
+            "hf",
+        );
+        assert_eq!(generic.status().tuner_freq_hz, Some(14_100_000));
+        assert_eq!(generic.status().hf_frontend_mode, HF_FRONTEND_DIRECT);
+
+        let mut sim = PROFILE_BLOG_V4.capabilities(&identity);
+        sim.is_virtual = true;
+        let sim = ReceiverState::new(sim, tuning(14_100_000), "hf");
+        assert_eq!(sim.status().hf_frontend_mode, HF_FRONTEND_DIRECT);
     }
 
     #[test]

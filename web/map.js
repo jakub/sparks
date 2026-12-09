@@ -13,6 +13,7 @@ import {
 } from './geo.js';
 import {
   APRS_FREQ_HZ, APRS_KINDS, APRS_KIND_COLOR, buildAprsGeoJson, aprsStationPopupHtml, aprsArcPopupHtml, aprsStationCount,
+  PROP_BANDS, PROP_BAND_COLORS, buildPropagationGeoJson, propagationArcCount, propPopupHtml, propArcSpot, propBandKey,
 } from './rf_meta.js';
 
 // ── Constants ────────────────────────────────────────────────────────────
@@ -63,6 +64,7 @@ const LAYER_DEFS = [
   { key: 'receivers', label: 'Receivers (QTH)', on: true },
   { key: 'directory', label: 'Directory & Repeaters', on: true },
   { key: 'aprs', label: 'APRS Stations & Hops', on: true },
+  { key: 'propagation', label: 'HF Propagation (FT8/FT4/WSPR)', on: true },
   { key: 'coverage', label: 'Measured Coverage', on: true },
   { key: 'rings', label: 'LOS & Range Rings', on: true },
   { key: 'aviation', label: 'Aviation & Airspace', on: true },
@@ -74,6 +76,7 @@ const LAYER_GROUPS = {
   receivers: ['rx-ring', 'rx-dot', 'rx-label'],
   directory: ['dir-pulse', 'dir-dot', 'dir-label'],
   aprs: ['aprs-track-line', 'aprs-arc-line', 'aprs-dot', 'aprs-label'],
+  propagation: ['prop-arc-line', 'prop-dot', 'prop-label'],
   coverage: ['cov-fill', 'cov-line'],
   rings: ['ring-line', 'ring-label'],
   aviation: ['asp-fill', 'asp-line', 'excl-fill', 'excl-line', 'rwy-line', 'apt-dot', 'apt-label', 'orbit-line', 'orbit-label'],
@@ -82,7 +85,7 @@ const LAYER_GROUPS = {
 
 const OVERLAY_SOURCES = [
   'ov-coverage', 'ov-aviation', 'ov-exclusion', 'ov-grid', 'ov-rings', 'ov-orbits', 'ov-tracks',
-  'ov-directory', 'ov-aprs-tracks', 'ov-aprs-arcs', 'ov-aprs-stations', 'ov-receivers', 'ov-aircraft', 'ov-ruler',
+  'ov-directory', 'ov-aprs-tracks', 'ov-aprs-arcs', 'ov-aprs-stations', 'ov-prop-arcs', 'ov-prop-spots', 'ov-receivers', 'ov-aircraft', 'ov-ruler',
   'ov-primary', 'ov-primary-head',
 ];
 
@@ -381,6 +384,28 @@ function overlayLayers(withGlyphs, variant) {
       id: 'aprs-label', type: 'symbol', source: 'ov-aprs-stations', minzoom: 8.5,
       layout: { ...vis('aprs'), 'text-field': ['get', 'label'], 'text-font': FONT_REGULAR, 'text-size': 10, 'text-offset': [0.9, 0], 'text-anchor': 'left', 'text-optional': true },
       paint: { 'text-color': APRS_KIND_COLOR, 'text-halo-color': '#0e181b', 'text-halo-width': 1.2 },
+    }),
+    {
+      id: 'prop-arc-line', type: 'line', source: 'ov-prop-arcs', layout: { ...vis('propagation'), 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['get', 'color'],
+        'line-width': ['interpolate', ['linear'], ['zoom'], 2, 1, 6, 1.6, 12, 2.6],
+        'line-opacity': ['interpolate', ['linear'], ['coalesce', ['get', 'best_snr_db'], -15], -25, 0.45, 0, 0.9],
+      },
+    },
+    {
+      id: 'prop-dot', type: 'circle', source: 'ov-prop-spots', layout: vis('propagation'),
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 2, 3, 8, 5, 13, 6.5],
+        'circle-color': ['get', 'color'],
+        'circle-stroke-color': '#0e181b',
+        'circle-stroke-width': 1.4,
+      },
+    },
+    sym({
+      id: 'prop-label', type: 'symbol', source: 'ov-prop-spots', minzoom: 4.5,
+      layout: { ...vis('propagation'), 'text-field': ['get', 'label'], 'text-font': FONT_REGULAR, 'text-size': 10, 'text-offset': [0.9, 0], 'text-anchor': 'left', 'text-optional': true },
+      paint: { 'text-color': ['get', 'color'], 'text-halo-color': '#0e181b', 'text-halo-width': 1.2 },
     }),
     {
       id: 'rx-ring', type: 'circle', source: 'ov-receivers', layout: vis('receivers'),
@@ -966,6 +991,53 @@ function aprsStationPopup(st) {
   return el;
 }
 
+// Spot-only pins (TX heard but no aggregated arc) render through the same popup as an arc.
+// pin: the spot-only map pin's properties, which aggregate every spot from that TX.
+function spotAsArc(sp, pin = {}) {
+  return {
+    ...sp,
+    best_snr_db: finiteOrNull(pin.best_snr_db) ?? sp.snr_db,
+    last_snr_db: sp.snr_db,
+    spot_count: finiteOrNull(pin.spot_count) ?? 1,
+    last_heard: sp.ts,
+  };
+}
+
+function propPopup(arc, spot) {
+  // The record's own provenance gates the tap: replay never listens live, even under Source: All.
+  const el = popupEl(propPopupHtml(arc, { spot, sourceBadge: sourceBadgeHtml(arc.source, { showPhysical: true, dark: true }) }));
+  el.classList.add('mx-pop-aprs', 'mx-pop-prop');
+  const dossier = el.querySelector('[data-prop-act="dossier"]');
+  if (dossier && !dossier.disabled) {
+    dossier.onclick = () => actions.openStationDossier({ callsign: dossier.dataset.call, freqHz: Number(dossier.dataset.freq) || null });
+  }
+  const listen = el.querySelector('[data-prop-act="listen"]');
+  if (listen && !listen.disabled && listen.dataset.rx && recordSource(arc) !== 'replay') {
+    listen.onclick = () => actions.startLiveAudio({
+      receiverId: listen.dataset.rx,
+      freqHz: Number(listen.dataset.freq),
+      mode: 'usb',
+      label: `${String(arc.mode || 'HF').toUpperCase()} · ${arc.tx_callsign || ''}`.slice(0, 80),
+    });
+  }
+  return el;
+}
+
+function propHoverEl(arc) {
+  const snr = finiteOrNull(arc.best_snr_db);
+  const km = finiteOrNull(arc.distance_km);
+  return popupEl(
+    `<div class="mx-pop-h"><strong>${esc(arc.tx_callsign || 'Unknown TX')}</strong><span>${esc([String(arc.mode || '').toUpperCase(), propBandKey(arc.band)].filter(Boolean).join(' · '))}</span></div>` +
+      kv([
+        ['Grid', arc.tx_grid || ''],
+        ['Best SNR', snr != null ? `${fmtNum(snr, 0)} dB` : ''],
+        ['Distance', km != null ? `${fmtNum(km, 0)} km` : ''],
+        ['Receiver', arc.receiver_id || ''],
+      ]) +
+      '<div class="mx-pop-note">Untrusted RF · click for details</div>'
+  );
+}
+
 // ── Main Map tab state ───────────────────────────────────────────────────
 const M = {
   built: false,
@@ -984,6 +1056,9 @@ const M = {
   aprs: null,
   aprsSeq: 0,
   aprsAbort: null,
+  prop: null,
+  propSeq: 0,
+  propAbort: null,
   overlaysSeq: 0,
   tracksAt: 0,
   tracksErr: null,
@@ -1138,6 +1213,7 @@ function layerCounts() {
     receivers: ov ? String(receiverFeatures(ov).length) : '',
     directory: ov ? String((ov.directory_pins || []).filter(p => Number.isFinite(p.lat)).length) : '',
     aprs: aprsStationCount(M.aprs) > 0 ? String(aprsStationCount(M.aprs)) : '',
+    propagation: propagationArcCount(M.prop) > 0 ? String(propagationArcCount(M.prop)) : '',
     coverage: M.tracks ? String((M.tracks.coverage_envelopes || []).length) : '',
     rings: '6',
     aviation: ov ? String((ov.aviation_overlays?.features || []).length + (ov.exclusion_polygons || []).length) : '',
@@ -1154,7 +1230,9 @@ function renderLegend() {
     `<div class="mx-legend-h">APRS</div>` +
     APRS_KINDS.map(k => `<span class="mx-key"><i class="dot" style="background:${k.color}"></i>${esc(k.label)}</span>`).join('') +
     `<span class="mx-key"><i class="dash" style="--c:#4fd1c5"></i>Direct</span>` +
-    `<span class="mx-key"><i class="dash" style="--c:#e6c35a"></i>Digipeated</span>`;
+    `<span class="mx-key"><i class="dash" style="--c:#e6c35a"></i>Digipeated</span>` +
+    `<div class="mx-legend-h">HF band (FT8/FT4/WSPR)</div>` +
+    PROP_BANDS.map(b => `<span class="mx-key"><i class="dot" style="background:${PROP_BAND_COLORS[b]}"></i>${esc(b)}</span>`).join('');
 }
 
 function hideHover(owner) {
@@ -1300,6 +1378,7 @@ function pushAll() {
     setSource(map, 'ov-orbits', { type: 'FeatureCollection', features: orbitFeatures(M.tracks.anomalies) });
   }
   pushAprs();
+  pushProp();
   updateGrid();
   renderRuler();
   renderFrame(true);
@@ -1313,6 +1392,14 @@ function pushAprs() {
   setSource(map, 'ov-aprs-stations', g.stations);
   setSource(map, 'ov-aprs-tracks', g.tracks);
   setSource(map, 'ov-aprs-arcs', g.arcs);
+}
+
+function pushProp() {
+  const map = M.map;
+  if (!map || !M.ready) return;
+  const g = buildPropagationGeoJson(M.prop);
+  setSource(map, 'ov-prop-arcs', g.arcs);
+  setSource(map, 'ov-prop-spots', g.spots);
 }
 
 function updateGrid() {
@@ -1371,6 +1458,11 @@ function invalidateMapRequests() {
   M.aprsAbort = null;
   M.aprs = null;
   pushAprs();
+  M.propSeq++;
+  M.propAbort?.abort();
+  M.propAbort = null;
+  M.prop = null;
+  pushProp();
   closeMapPopups();
   if (M.els?.layers) renderLayerPanel();
   resetVoice();
@@ -1416,6 +1508,30 @@ async function loadAprs(win) {
   renderLayerPanel();
 }
 
+// HF propagation arcs (FT8/FT4/WSPR) fail soft exactly like APRS: a 404 or error empties the layer.
+async function loadPropagation(win) {
+  const seq = ++M.propSeq;
+  M.propAbort?.abort();
+  const ctl = new AbortController();
+  M.propAbort = ctl;
+  const qs = new URLSearchParams({
+    from: new Date(win.fromMs).toISOString(),
+    to: new Date(win.toMs).toISOString(),
+    source: state.source,
+  });
+  let res = null;
+  try {
+    res = await fetchJson('/api/v1/map/propagation?' + qs.toString(), { signal: ctl.signal });
+  } catch (err) {
+    if (seq !== M.propSeq || isAbort(err)) return;
+  }
+  if (seq !== M.propSeq) return;
+  M.propAbort = null;
+  M.prop = res && typeof res === 'object' && (Array.isArray(res.arcs) || Array.isArray(res.spots)) ? res : null;
+  pushProp();
+  renderLayerPanel();
+}
+
 async function loadTracks() {
   const seq = ++M.tracksSeq;
   M.tracksAbort?.abort();
@@ -1423,6 +1539,7 @@ async function loadTracks() {
   M.tracksAbort = ctl;
   const win = currentWindow();
   loadAprs(win);
+  loadPropagation(win);
   const span = win.toMs - win.fromMs;
   const maxPts = span <= 2 * 3600_000 ? 2000 : span <= 6 * 3600_000 ? 1000 : 500;
   const qs = new URLSearchParams({
@@ -1866,6 +1983,7 @@ function bindDrawer() {
 
 // ── Interactions: popups, hover tooltips & ruler ─────────────────────────
 function openPopup(map, lngLat, el) {
+  hideHover();
   M.popup?.remove();
   M.popup = new window.maplibregl.Popup({ closeButton: true, maxWidth: '300px', className: 'mx-popup' })
     .setLngLat(lngLat)
@@ -1874,7 +1992,7 @@ function openPopup(map, lngLat, el) {
 }
 
 function bindMapInteractions(map) {
-  const clickable = ['ac-arrow', 'ac-circle', 'trk-line', 'rx-dot', 'dir-dot', 'aprs-dot', 'aprs-arc-line', 'apt-dot', 'rwy-line', 'asp-fill', 'excl-fill'];
+  const clickable = ['ac-arrow', 'ac-circle', 'trk-line', 'rx-dot', 'dir-dot', 'aprs-dot', 'aprs-arc-line', 'prop-dot', 'prop-arc-line', 'apt-dot', 'rwy-line', 'asp-fill', 'excl-fill'];
   map.on('click', ev => {
     if (M.ruler.active) {
       rulerClick(ev);
@@ -1904,6 +2022,16 @@ function bindMapInteractions(map) {
       const arc = M.aprs?.hop_arcs?.[f.properties.idx];
       hideHover();
       if (arc) openPopup(map, ev.lngLat, popupEl(aprsArcPopupHtml(arc)));
+    } else if (lid === 'prop-arc-line') {
+      const arc = M.prop?.arcs?.[f.properties.idx];
+      hideHover();
+      if (arc) openPopup(map, ev.lngLat, propPopup(arc, propArcSpot(M.prop, arc)));
+    } else if (lid === 'prop-dot') {
+      const p = f.properties;
+      const arc = p.arc_idx != null && p.arc_idx !== '' ? M.prop?.arcs?.[Number(p.arc_idx)] : null;
+      const sp = !arc && p.spot_idx != null && p.spot_idx !== '' ? M.prop?.spots?.[Number(p.spot_idx)] : null;
+      if (arc) openPopup(map, ev.lngLat, propPopup(arc, propArcSpot(M.prop, arc)));
+      else if (sp) openPopup(map, ev.lngLat, propPopup(spotAsArc(sp, p), sp));
     } else {
       openPopup(map, ev.lngLat, aviationPopup(f.properties));
     }
@@ -1919,7 +2047,8 @@ function bindMapInteractions(map) {
   // One hover popup is shared: an APRS arc drawn inside a coverage polygon owns it while hovered.
   map.on('mousemove', 'cov-fill', ev => {
     if (M.ruler.active || M.popup?.isOpen?.()) return;
-    if (map.getLayer('aprs-arc-line') && map.queryRenderedFeatures(ev.point, { layers: ['aprs-arc-line'] }).length) return;
+    const arcLayers = ['aprs-arc-line', 'prop-arc-line'].filter(id => map.getLayer(id));
+    if (arcLayers.length && map.queryRenderedFeatures(ev.point, { layers: arcLayers }).length) return;
     const f = ev.features?.[0];
     if (!f) return;
     const p = f.properties;
@@ -1940,6 +2069,13 @@ function bindMapInteractions(map) {
     showHover('aprs-arc', ev.lngLat, popupEl(aprsArcPopupHtml(arc)));
   });
   map.on('mouseleave', 'aprs-arc-line', () => hideHover('aprs-arc'));
+  map.on('mousemove', 'prop-arc-line', ev => {
+    if (M.ruler.active || M.popup?.isOpen?.()) return;
+    const arc = M.prop?.arcs?.[ev.features?.[0]?.properties?.idx];
+    if (!arc) return;
+    showHover('prop-arc', ev.lngLat, propHoverEl(arc));
+  });
+  map.on('mouseleave', 'prop-arc-line', () => hideHover('prop-arc'));
   map.on('mousemove', ev => {
     if (!M.ruler.active || !M.ruler.a || M.ruler.b) return;
     M.ruler.hover = { lat: ev.lngLat.lat, lon: ev.lngLat.lng };

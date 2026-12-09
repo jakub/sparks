@@ -29,6 +29,7 @@ export const KINDS = [
   { key: 'triage', label: 'Triage' },
   { key: 'telemetry', label: 'Telemetry' },
   { key: 'aprs', label: 'APRS' },
+  { key: 'weak_signal', label: 'FT8 / WSPR' },
 ];
 
 export const KIND_LABELS = {
@@ -38,6 +39,7 @@ export const KIND_LABELS = {
   triage: 'Triage',
   telemetry: 'Telemetry',
   aprs: 'APRS',
+  weak_signal: 'FT8 / WSPR',
 };
 
 export const HEATMAP_LAYERS = ['p95', 'p50', 'max', 'occ'];
@@ -249,7 +251,7 @@ const LEGACY_VIEWS = {
   missions: MODE_FLEET,
 };
 
-const KIND_PARAM_MAP = {
+export const KIND_PARAM_MAP = {
   episode: 'episode',
   adsb_anomaly: 'episode',
   flight: 'flight',
@@ -263,6 +265,10 @@ const KIND_PARAM_MAP = {
   rds: 'telemetry',
   packet: 'telemetry',
   aprs: 'aprs',
+  weak_signal: 'weak_signal',
+  ft8: 'weak_signal',
+  ft4: 'weak_signal',
+  wspr: 'weak_signal',
 };
 
 export function applyUrlParams() {

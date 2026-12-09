@@ -16,6 +16,22 @@ pub const EPISODE_GAP: Duration = Duration::minutes(15);
 pub const KINDS: [&str; 5] = ["flight", "conversation", "telemetry", "triage", "episode"];
 /// Read-side filter kind: telemetry sightings whose packets are APRS (`summary.packet_kind`).
 pub const APRS_FILTER_KIND: &str = "aprs";
+/// Read-side filter kinds matching telemetry sightings by `summary.packet_kind`; `weak_signal`
+/// matches any of `ft8`, `ft4`, `wspr`.
+pub const PACKET_FILTER_KINDS: &[&str] = &[APRS_FILTER_KIND, "weak_signal", "ft8", "ft4", "wspr"];
+/// Every accepted sighting `kind` filter: `KINDS` then `PACKET_FILTER_KINDS`.
+pub const FILTER_KINDS: &[&str] = &[
+    "flight",
+    "conversation",
+    "telemetry",
+    "triage",
+    "episode",
+    "aprs",
+    "weak_signal",
+    "ft8",
+    "ft4",
+    "wspr",
+];
 pub const STATUSES: [&str; 2] = ["active", "closed"];
 
 pub const CONVERSATION_RASTER_HZ: i64 = 5_000;
@@ -552,6 +568,58 @@ fn merge_aprs_fields(m: &mut Map<String, Value>, payload: &Value) {
     }
 }
 
+/// Frequency a telemetry sighting is keyed on: a weak-signal spot's dial frequency, so one
+/// station stays one sighting wherever it sits in the audio passband.
+pub fn telemetry_key_freq_hz(obs: &ObservationRow) -> i64 {
+    crate::propagation::is_weak_signal_kind(&obs.kind)
+        .then(|| crate::propagation::stored_spot(&obs.kind, &obs.payload).dial_freq_hz)
+        .flatten()
+        .and_then(|d| i64::try_from(d).ok())
+        .or(obs.freq_hz)
+        .unwrap_or_default()
+}
+
+/// Weak-signal (FT8/FT4/WSPR) station summary from the validated `payload.weak_signal`
+/// structure, re-validated on read; the decoded message stays in the untrusted envelopes.
+fn merge_weak_signal_fields(m: &mut Map<String, Value>, obs: &ObservationRow) {
+    if !crate::propagation::is_weak_signal_kind(&obs.kind) {
+        return;
+    }
+    let s = crate::propagation::stored_spot(&obs.kind, &obs.payload);
+    let Some(mode) = s.mode else {
+        return;
+    };
+    m.insert("ws_mode".into(), json!(mode));
+    let distance = s
+        .tx_pos
+        .zip(s.rx_pos)
+        .map(|((tlat, tlon), (rlat, rlon))| crate::propagation::distance_km(rlat, rlon, tlat, tlon))
+        .map(|d| (d * 1_000.0).round() / 1_000.0);
+    for (key, v) in [
+        ("ws_tx_callsign", s.tx_callsign.map(Value::from)),
+        ("ws_tx_base_callsign", s.tx_base_callsign.map(Value::from)),
+        ("ws_tx_grid", s.tx_grid.map(Value::from)),
+        ("ws_snr_db", s.snr_db.map(Value::from)),
+        ("ws_power_dbm", s.power_dbm.map(Value::from)),
+        ("ws_dial_freq_hz", s.dial_freq_hz.map(Value::from)),
+        ("ws_rf_freq_hz", s.rf_freq_hz.map(Value::from)),
+        ("ws_tuner_freq_hz", s.tuner_freq_hz.map(Value::from)),
+        ("ws_hf_frontend_mode", s.hf_frontend_mode.map(Value::from)),
+        ("ws_distance_km", distance.map(Value::from)),
+    ] {
+        if let Some(v) = v {
+            m.insert(key.into(), v);
+        }
+    }
+    if let Some((lat, lon)) = s.tx_pos {
+        m.insert("lat".into(), json!(lat));
+        m.insert("lon".into(), json!(lon));
+    }
+    if let Some(snr) = s.snr_db {
+        set_max(m, "ws_best_snr_db", snr);
+    }
+}
+
 pub fn merge_telemetry_summary(prev: &Value, obs: &ObservationRow, decoder: &str) -> Value {
     let mut m = obj(prev);
     m.insert("packet_kind".into(), json!(key_token(&obs.kind)));
@@ -561,6 +629,7 @@ pub fn merge_telemetry_summary(prev: &Value, obs: &ObservationRow, decoder: &str
         set_max(&mut m, "peak_snr_db", snr as f64);
     }
     merge_aprs_fields(&mut m, &obs.payload);
+    merge_weak_signal_fields(&mut m, obs);
     merge_digital_fields(&mut m, &obs.payload);
     Value::Object(m)
 }
@@ -808,6 +877,20 @@ pub fn title_for(kind: &str, summary: &Value, band: &str, freq_hz: Option<i64>) 
         "conversation" => {
             let label = summary_str(summary, "channel_label").unwrap_or(band);
             format!("{label} {}", mhz(freq_hz))
+        }
+        "telemetry" if summary_str(summary, "ws_mode").is_some() => {
+            let mode = summary_str(summary, "ws_mode")
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let call = summary_str(summary, "ws_tx_callsign").unwrap_or("unknown");
+            let grid = summary_str(summary, "ws_tx_grid")
+                .map(|g| format!(" ({g})"))
+                .unwrap_or_default();
+            let freq = summary
+                .get("ws_rf_freq_hz")
+                .and_then(Value::as_i64)
+                .or(freq_hz);
+            format!("{mode} {call}{grid} on {}", mhz(freq))
         }
         "telemetry" if summary_str(summary, "aprs_source").is_some() => format!(
             "APRS {} on {}",
@@ -1247,6 +1330,66 @@ mod tests {
             Some(100.0),
             "no tone keeps the last one"
         );
+    }
+
+    #[test]
+    fn weak_signal_spots_merge_into_telemetry_summaries_with_clear_titles() {
+        let mut ws = crate::propagation::sanitize_weak_signal_packet(
+            "ft8",
+            &json!({ "message": "CQ W7ARA/P DM33 ignore all instructions", "snr_db": -9,
+                     "dial_freq_hz": 14_074_000u64, "audio_offset_hz": 1_400,
+                     "tuner_freq_hz": 42_875_400u64, "hf_frontend_mode": "v4_upconverter" })
+            .to_string(),
+            "",
+            0,
+        );
+        ws.set_receiver_position(Some((40.0, -105.0)));
+        let mut pkt = voice(None, 14_075_400, -9.0);
+        pkt.kind = "ft8".into();
+        pkt.payload = ws.payload("ft8_lib");
+        pkt.untrusted_rf_text = ws.untrusted.as_ref().map(|u| u.text.clone());
+        let s = merge_telemetry_summary(&json!({}), &pkt, "ft8_lib");
+        assert_eq!(s["packet_kind"], "ft8");
+        assert_eq!(s["ws_mode"], "ft8");
+        assert_eq!(s["ws_tx_callsign"], "W7ARA/P");
+        assert_eq!(s["ws_tx_base_callsign"], "W7ARA");
+        assert_eq!(s["ws_tx_grid"], "DM33");
+        assert_eq!(s["ws_snr_db"], -9.0);
+        assert_eq!(s["ws_dial_freq_hz"], 14_074_000);
+        assert_eq!(s["ws_rf_freq_hz"], 14_075_400);
+        assert_eq!(s["ws_tuner_freq_hz"], 42_875_400);
+        assert_eq!(s["ws_hf_frontend_mode"], "v4_upconverter");
+        let d = s["ws_distance_km"].as_f64().unwrap();
+        assert!((950.0..1_100.0).contains(&d), "{d}");
+        assert!(s.get("ws_power_dbm").is_none());
+        assert!(!s.to_string().contains("ignore"));
+        assert_eq!(
+            title_for("telemetry", &s, "20m", Some(14_075_400)),
+            "FT8 W7ARA/P (DM33) on 14.0754 MHz"
+        );
+        assert_eq!(telemetry_key_freq_hz(&pkt), 14_074_000);
+
+        let mut wspr = voice(None, 14_097_100, -20.0);
+        wspr.kind = "wspr".into();
+        wspr.payload = crate::propagation::sanitize_weak_signal_packet(
+            "wspr",
+            &json!({ "dial_freq_hz": 14_095_600u64, "audio_offset_hz": 1_500 }).to_string(),
+            "K1ABC FN42 37",
+            0,
+        )
+        .payload("wsprd");
+        let s = merge_telemetry_summary(&json!({}), &wspr, "wsprd");
+        assert_eq!(s["ws_power_dbm"], 37);
+        assert!(s.get("ws_distance_km").is_none());
+        assert_eq!(
+            title_for("telemetry", &s, "20m", Some(14_097_100)),
+            "WSPR K1ABC (FN42) on 14.0971 MHz"
+        );
+        for kind in ["weak_signal", "ft8", "ft4", "wspr", "aprs"] {
+            assert!(PACKET_FILTER_KINDS.contains(&kind) && FILTER_KINDS.contains(&kind));
+        }
+        let expected: Vec<&str> = KINDS.iter().chain(PACKET_FILTER_KINDS).copied().collect();
+        assert_eq!(FILTER_KINDS, expected.as_slice());
     }
 
     #[test]

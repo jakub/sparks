@@ -60,6 +60,9 @@ impl LiveParams {
             pb::DemodMode::Am => LiveMode::Am,
             pb::DemodMode::Nfm => LiveMode::Nfm,
             pb::DemodMode::WfmMpx => LiveMode::WfmMono,
+            pb::DemodMode::Usb => LiveMode::Usb,
+            pb::DemodMode::Lsb => LiveMode::Lsb,
+            pb::DemodMode::Cw => LiveMode::Cw,
             other => {
                 return Err(format!(
                     "unsupported live audio mode {}",
@@ -98,7 +101,7 @@ pub fn in_span(params: &LiveParams, center_freq_hz: u64, sample_rate_hz: u32) ->
             sample_rate_hz.is_multiple_of(WFM_MPX_RATE_HZ)
                 && offset + u64::from(WFM_CHANNEL_HALF_WIDTH_HZ) <= u64::from(sample_rate_hz) / 2
         }
-        LiveMode::Am | LiveMode::Nfm => {
+        LiveMode::Am | LiveMode::Nfm | LiveMode::Usb | LiveMode::Lsb | LiveMode::Cw => {
             sample_rate_hz.is_multiple_of(sparks_dsp::BASEBAND_RATE_HZ)
                 && offset as f64 + live_channel_cutoff_hz(params.mode, params.bw_hz)
                     <= f64::from(sample_rate_hz) / 2.0
@@ -288,6 +291,9 @@ impl LiveIqSource for SynthSource {
                 LiveMode::Am => iq.am(0.0, -30.0, 0.7, tone),
                 LiveMode::Nfm => iq.nfm(0.0, -30.0, 3_000.0, tone),
                 LiveMode::WfmMono => iq.nfm(0.0, -20.0, 45_000.0, tone),
+                LiveMode::Usb => iq.tone(SYNTH_TONE_HZ, -30.0),
+                LiveMode::Lsb => iq.tone(-SYNTH_TONE_HZ, -30.0),
+                LiveMode::Cw => iq.tone(sparks_dsp::CW_PITCH_HZ, -30.0),
             };
             self.epoch += 1;
             self.synth = Some((key, iq, now));
@@ -416,7 +422,9 @@ impl LiveWorker {
             freq_hz: params.freq_hz,
             bw_hz: match params.mode {
                 LiveMode::WfmMono => 0,
-                LiveMode::Am | LiveMode::Nfm => params.bw_hz,
+                LiveMode::Am | LiveMode::Nfm | LiveMode::Usb | LiveMode::Lsb | LiveMode::Cw => {
+                    params.bw_hz
+                }
             },
             mode: params.mode,
         };
@@ -871,8 +879,23 @@ mod tests {
         assert_eq!(p.mode, LiveMode::Nfm);
         s.mode = pb::DemodMode::WfmMpx as i32;
         assert_eq!(LiveParams::from_spec(&s).unwrap().mode, LiveMode::WfmMono);
-        s.mode = pb::DemodMode::RawAdsb as i32;
-        assert!(LiveParams::from_spec(&s).unwrap_err().contains("mode"));
+        for (mode, live) in [
+            (pb::DemodMode::Usb, LiveMode::Usb),
+            (pb::DemodMode::Lsb, LiveMode::Lsb),
+            (pb::DemodMode::Cw, LiveMode::Cw),
+        ] {
+            s.mode = mode as i32;
+            assert_eq!(LiveParams::from_spec(&s).unwrap().mode, live);
+        }
+        for digital in [
+            pb::DemodMode::RawAdsb,
+            pb::DemodMode::Ft8,
+            pb::DemodMode::Ft4,
+            pb::DemodMode::Wspr,
+        ] {
+            s.mode = digital as i32;
+            assert!(LiveParams::from_spec(&s).unwrap_err().contains("mode"));
+        }
         s = spec("", FREQ);
         assert!(LiveParams::from_spec(&s).is_err());
     }
@@ -912,8 +935,15 @@ mod tests {
     #[test]
     fn every_in_span_channel_builds_a_demodulator() {
         for rate in [48_000u32, 96_000, 240_000, 960_000, 2_400_000] {
-            for mode in [LiveMode::Am, LiveMode::Nfm, LiveMode::WfmMono] {
-                for bw_hz in [0, 6_000, 12_500, 200_000] {
+            for mode in [
+                LiveMode::Am,
+                LiveMode::Nfm,
+                LiveMode::WfmMono,
+                LiveMode::Usb,
+                LiveMode::Lsb,
+                LiveMode::Cw,
+            ] {
+                for bw_hz in [0, 200, 2_400, 6_000, 12_500, 200_000] {
                     let half = usable_half_span_hz(rate);
                     for offset in [0, half / 2, half - 1, half] {
                         let mut p = params(CENTER + offset);
@@ -960,6 +990,30 @@ mod tests {
         let paused = pump(&mut rig, &mut worker, &p, t0 + Duration::from_secs(2), 2);
         assert!(paused.iter().any(|f| !f.status_reason.is_empty()));
         assert!(live.iter().chain(&paused).all(|f| f.node_id == "node-7"));
+    }
+
+    #[test]
+    fn listen_live_streams_usb_lsb_and_cw() {
+        for (mode, tone_hz) in [
+            (LiveMode::Usb, 1_000.0),
+            (LiveMode::Lsb, -1_000.0),
+            (LiveMode::Cw, sparks_dsp::CW_PITCH_HZ),
+        ] {
+            let mut rig = Rig::new();
+            rig.tune(CENTER);
+            rig.iq = VirtualIq::new(RATE, 31)
+                .noise_floor_dbfs(-55.0)
+                .tone(FREQ as f64 - CENTER as f64 + tone_hz, -30.0);
+            let mut worker = LiveWorker::new("s1", "rx", "n", rig.source());
+            let mut p = params(FREQ);
+            p.mode = mode;
+            p.bw_hz = 0;
+            let frames = pump(&mut rig, &mut worker, &p, Instant::now(), 30);
+            let open: Vec<_> = frames.iter().filter(|f| f.squelch_open).collect();
+            assert!(open.len() >= 15, "{mode:?}: {}", open.len());
+            assert!(open.iter().all(|f| f.pcm_s16le.len() == 1_280), "{mode:?}");
+            assert!(open.iter().all(|f| f.snr_db > 15.0), "{mode:?}");
+        }
     }
 
     #[test]

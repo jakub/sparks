@@ -12,10 +12,52 @@ pub const UNTRUSTED_RF_TRUST_MARKER: &str = "untrusted_over_the_air_rf";
 /// North American 2m APRS packet channel frequency (Hz).
 pub const APRS_NA_FREQ_HZ: u64 = 144_390_000;
 
+/// RTL-SDR Blog V4 automatic HF upconverter cutoff and LO offset (28.8 MHz).
+pub const BLOG_V4_HF_CUTOFF_HZ: u64 = 28_800_000;
+pub const BLOG_V4_UPCONVERTER_OFFSET_HZ: u64 = 28_800_000;
+
+/// Standard USB dial frequencies (Hz) for FT8 weak-signal subbands (audio 0..3 kHz above dial).
+pub const FT8_DIAL_FREQS_HZ: &[u64] = &[
+    1_840_000,
+    3_573_000,
+    5_357_000,
+    7_074_000,
+    10_136_000,
+    14_074_000,
+    18_100_000,
+    21_074_000,
+    24_915_000,
+    28_074_000,
+    50_313_000,
+    144_174_000,
+];
+
+/// Standard USB dial frequencies (Hz) for FT4 weak-signal subbands (audio 0..3 kHz above dial).
+pub const FT4_DIAL_FREQS_HZ: &[u64] = &[
+    3_575_000, 7_047_500, 10_140_000, 14_080_000, 18_104_000, 21_140_000, 24_919_000, 28_180_000,
+];
+
+/// Standard USB dial frequencies (Hz) for WSPR weak-signal subbands (audio 1400..1600 Hz above dial).
+pub const WSPR_DIAL_FREQS_HZ: &[u64] = &[
+    1_836_600, 3_568_600, 5_287_200, 7_038_600, 10_138_700, 14_095_600, 18_104_600, 21_094_600,
+    24_924_600, 28_124_600,
+];
+
 /// Single source of truth for canonical RF band edges shared by Core and Node.
-/// Nested bands (e.g. `ism433` inside `70cm`) precede their enclosing band so first-match
-/// and narrowest-span lookups agree identically across `500 kHz ..= 1766 MHz`.
+/// Nested bands (e.g. HF amateur subbands inside `hf`, `ism433` inside `70cm`) precede their
+/// enclosing band so first-match and narrowest-span lookups agree identically across
+/// `500 kHz ..= 1766 MHz`.
 pub const CANONICAL_BAND_EDGES: &[(&str, u64, u64)] = &[
+    ("160m", 1_800_000, 2_000_000),
+    ("80m", 3_500_000, 4_000_000),
+    ("60m", 5_330_500, 5_406_500),
+    ("40m", 7_000_000, 7_300_000),
+    ("30m", 10_100_000, 10_150_000),
+    ("20m", 14_000_000, 14_350_000),
+    ("17m", 18_068_000, 18_168_000),
+    ("15m", 21_000_000, 21_450_000),
+    ("12m", 24_890_000, 24_990_000),
+    ("10m", 28_000_000, 29_700_000),
     ("hf", 500_000, 30_000_000),
     ("fm", 87_500_000, 108_000_000),
     ("airband", 118_000_000, 137_000_000),
@@ -27,6 +69,14 @@ pub const CANONICAL_BAND_EDGES: &[(&str, u64, u64)] = &[
     ("ism915", 902_000_000, 928_000_000),
     ("adsb", 1_089_000_000, 1_091_000_000),
 ];
+
+/// Returns true if `tag` is `"hf"` or one of the canonical HF amateur subband tags (`160m`..`10m`).
+pub fn is_hf_band_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "hf" | "160m" | "80m" | "60m" | "40m" | "30m" | "20m" | "17m" | "15m" | "12m" | "10m"
+    )
+}
 
 /// Returns the canonical band tag for `freq_hz` (choosing the narrowest enclosing band).
 pub fn canonical_band_for_freq(freq_hz: u64) -> Option<&'static str> {

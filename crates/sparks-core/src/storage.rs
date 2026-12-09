@@ -12,7 +12,7 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-use crate::scheduler::band_aliases;
+use crate::scheduler::band_filter_values;
 use crate::sightings;
 use crate::views::{lat_lon_to_maidenhead, split_untrusted};
 
@@ -85,7 +85,7 @@ pub const NON_PACKET_KINDS: &[&str] = &["voice", "adsb_anomaly", "capture", "gap
 pub const DEFAULT_EVIDENCE_HOLD_DAYS: i64 = 90;
 
 fn push_band_filter(qb: &mut QueryBuilder<'_, Postgres>, column: &str, band: Option<&str>) {
-    if let Some(aliases) = band.and_then(band_aliases) {
+    if let Some(aliases) = band.and_then(band_filter_values) {
         qb.push(format!(" AND {column} = ANY("))
             .push_bind(aliases)
             .push(")");
@@ -744,6 +744,12 @@ pub const DIRECTORY_MODES: &[&str] = &[
     "p25",
     "ysf",
     "nxdn",
+    "usb",
+    "lsb",
+    "cw",
+    "ft8",
+    "ft4",
+    "wspr",
 ];
 
 const DIRECTORY_CHANNEL_COLUMNS: &str = "id, profile_name, freq_hz, bw_hz, mode, label, source_uri, updated_by, \
@@ -2603,12 +2609,12 @@ impl SightingQuery {
     pub fn validate(&self) -> Result<()> {
         if let Some(kind) = self.kind.as_deref().filter(|k| !k.is_empty())
             && !sightings::KINDS.contains(&kind)
-            && kind != sightings::APRS_FILTER_KIND
+            && !sightings::PACKET_FILTER_KINDS.contains(&kind)
         {
             return Err(StorageError::Invalid(format!(
                 "sighting kind must be one of {:?} or {:?}",
                 sightings::KINDS,
-                sightings::APRS_FILTER_KIND
+                sightings::PACKET_FILTER_KINDS
             )));
         }
         if let Some(status) = self.status.as_deref().filter(|s| !s.is_empty())
@@ -2706,9 +2712,19 @@ fn push_sighting_filters(
     with_source: bool,
 ) -> Result<()> {
     match q.kind.as_deref().filter(|k| !k.is_empty()) {
-        Some(sightings::APRS_FILTER_KIND) => {
+        Some(crate::propagation::WEAK_SIGNAL_FILTER_KIND) => {
+            qb.push(" AND kind = 'telemetry' AND summary->>'packet_kind' = ANY(")
+                .push_bind(
+                    crate::propagation::WEAK_SIGNAL_KINDS
+                        .iter()
+                        .map(|k| k.to_string())
+                        .collect::<Vec<_>>(),
+                )
+                .push(")");
+        }
+        Some(kind) if sightings::PACKET_FILTER_KINDS.contains(&kind) => {
             qb.push(" AND kind = 'telemetry' AND summary->>'packet_kind' = ")
-                .push_bind(sightings::APRS_FILTER_KIND);
+                .push_bind(kind.to_string());
         }
         Some(kind) => {
             qb.push(" AND kind = ").push_bind(kind.to_string());
@@ -3240,7 +3256,7 @@ impl Storage {
         decoder: &str,
         device_hint: &str,
     ) -> Result<Uuid> {
-        let freq = obs.freq_hz.unwrap_or_default();
+        let freq = sightings::telemetry_key_freq_hz(obs);
         let (_, untrusted) =
             split_untrusted(&obs.kind, &obs.payload, obs.untrusted_rf_text.as_deref());
         self.grow_sighting(
@@ -4794,7 +4810,11 @@ fn span_band(band: Option<&str>, center_freq_hz: Option<i64>) -> Option<String> 
 
 fn span_attribution(state: &str, span_band: Option<&str>, wanted: &str) -> &'static str {
     match state {
-        "active_settled" if span_band == Some(wanted) => "on_band",
+        "active_settled"
+            if span_band.is_some_and(|b| crate::scheduler::band_tag_covers(wanted, b)) =>
+        {
+            "on_band"
+        }
         "active_settled" => "tuned_elsewhere",
         "unsettled" => "unsettled",
         "usb_down" => "usb_down",
@@ -6277,6 +6297,46 @@ impl Storage {
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
 
+    /// FT8/FT4/WSPR spots in `[from, to)`, oldest first: the newest `limit` (at most
+    /// `WEAK_SIGNAL_OBSERVATION_LIMIT + 1`, so callers can detect overflow) when the window holds
+    /// more. `mode_filter` is one weak-signal kind; `band_filter` matches like every band filter
+    /// (`hf` includes its amateur subbands).
+    pub async fn list_weak_signal_observations(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        source_filter: Option<&str>,
+        mode_filter: Option<&str>,
+        band_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ObservationRow>> {
+        let limit_max = crate::propagation::WEAK_SIGNAL_OBSERVATION_LIMIT + 1;
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+            "SELECT * FROM (SELECT {OBSERVATION_COLUMNS} FROM observations o WHERE o.ts >= "
+        ));
+        qb.push_bind(from).push(" AND o.ts < ").push_bind(to);
+        match non_empty(mode_filter) {
+            Some(mode) if crate::propagation::is_weak_signal_kind(mode) => {
+                qb.push(" AND o.kind = ").push_bind(mode.to_string());
+            }
+            Some(mode) => {
+                return Err(StorageError::Invalid(format!(
+                    "mode '{mode}' not one of {:?}",
+                    crate::propagation::WEAK_SIGNAL_KINDS
+                )));
+            }
+            None => {
+                qb.push(" AND o.kind IN ('ft8', 'ft4', 'wspr')");
+            }
+        }
+        push_source_filter(&mut qb, "o.source", source_filter)?;
+        push_band_filter(&mut qb, "o.band", band_filter);
+        qb.push(" ORDER BY o.ts DESC, o.id DESC LIMIT ")
+            .push_bind(limit.clamp(1, limit_max))
+            .push(") newest ORDER BY ts ASC, id ASC");
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
     /// `(UPPER(callsign), lat, lon)` of positioned directory channels carrying any of
     /// `callsigns`, verified channels first.
     pub async fn directory_callsign_positions(
@@ -6298,7 +6358,8 @@ impl Storage {
         .await?)
     }
 
-    /// Recent APRS packets from `callsign` (any SSID) and digital voice clips/packets carrying
+    /// Recent APRS packets from `callsign` (any SSID), FT8/FT4/WSPR spots it transmitted (any
+    /// portable suffix) and digital voice clips/packets carrying
     /// `talkgroup` and/or `radio_id` (both must match when both are given), newest first, within
     /// `since`, limited to one source class and site when given.
     #[allow(clippy::too_many_arguments)]
@@ -6330,6 +6391,11 @@ impl Storage {
             qb.push(" OR (o.kind = 'aprs' AND o.payload @> jsonb_build_object('aprs', jsonb_build_object('base_callsign', ")
                 .push_bind(cs.to_string())
                 .push("::text)))");
+            qb.push(" OR (o.kind IN ('ft8', 'ft4', 'wspr') AND (o.payload @> jsonb_build_object('weak_signal', jsonb_build_object('tx_base_callsign', ")
+                .push_bind(cs.to_string())
+                .push("::text)) OR o.payload @> jsonb_build_object('weak_signal', jsonb_build_object('tx_callsign', ")
+                .push_bind(cs.to_string())
+                .push("::text))))");
         }
         if talkgroup.is_some() || radio_id.is_some() {
             qb.push(" OR (TRUE");
@@ -6830,6 +6896,58 @@ mod tests {
         );
         assert_eq!(legacy.intervals[0].attribution, Some("tuned_elsewhere"));
         assert_eq!(legacy.summary.settled_secs, 300.0);
+    }
+
+    #[test]
+    fn coverage_for_hf_counts_settled_time_on_any_hf_ham_band() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 8, 0, 0, 0).unwrap();
+        let t = |s: i64| t0 + chrono::Duration::seconds(s);
+        let row = |id: i64, band: &str, a: i64, b: i64| ReceiverIntervalRow {
+            id,
+            receiver_id: "rx".into(),
+            node_id: "node".into(),
+            site_tag: "phx".into(),
+            source: "physical".into(),
+            state: "active_settled".into(),
+            band: Some(band.into()),
+            center_freq_hz: None,
+            usable_bw_hz: None,
+            allocation_id: None,
+            reason: String::new(),
+            started_at: t(a),
+            ended_at: Some(t(b)),
+        };
+        let q = CoverageQuery {
+            from: t(0),
+            to: t(300),
+            now: t(1_000),
+            source: None,
+            receiver_id: None,
+            band: Some("hf".into()),
+        };
+        let report = build_coverage(
+            &q,
+            vec![
+                row(1, "20m", 0, 100),
+                row(2, "ham:40m", 100, 200),
+                row(3, "airband", 200, 300),
+            ],
+            &[("rx".to_string(), t(0))].into(),
+            Vec::new(),
+            &[],
+        );
+        let g = report.receivers[0].gap_for_band.as_ref().unwrap();
+        assert_eq!(g.on_band_secs, 200.0);
+        assert_eq!(g.tuned_elsewhere_secs, 100.0);
+        let attr: Vec<_> = report.receivers[0]
+            .intervals
+            .iter()
+            .map(|i| i.attribution)
+            .collect();
+        assert_eq!(
+            attr,
+            [Some("on_band"), Some("on_band"), Some("tuned_elsewhere")]
+        );
     }
 
     #[test]

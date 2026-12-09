@@ -1,8 +1,11 @@
-// APRS and digital-voice (DMR/P25/YSF/NXDN) metadata: GeoJSON builders plus escaped HTML renderers.
-// Every callsign, path, comment, weather field and licensee name here arrived over the air or from
-// an external registry, so all HTML output goes through esc().
+// APRS, digital-voice (DMR/P25/YSF/NXDN) and HF weak-signal (FT8/FT4/WSPR) metadata: GeoJSON builders
+// plus escaped HTML renderers. Every callsign, grid, path, comment, weather field and licensee name here
+// arrived over the air or from an external registry, so all HTML output goes through esc().
 import { esc, fmtMHz, fmtNum, fmtUtcSec, fmtDateClock } from './api.js';
 import { haversineKm, greatCirclePoints, unwrapLonCoords, lonDelta, latLonToMaidenhead } from './geo.js';
+import { state, recordSource, cleanCallsign } from './state.js';
+import { findCoveringReceiver } from './live_audio.js';
+import { weakSignalDialHz, hfAmateurBand } from './bandplan.js';
 
 export const APRS_FREQ_HZ = 144_390_000;
 const EMPTY = () => ({ type: 'FeatureCollection', features: [] });
@@ -35,10 +38,18 @@ export function aprsKind(raw) {
   return 'fixed';
 }
 
-// Core files APRS sightings as kind 'telemetry' with summary.packet_kind 'aprs'.
+// Core files APRS and FT8/FT4/WSPR sightings as kind 'telemetry' with summary.packet_kind set.
 export const isAprsSighting = s =>
   s?.kind === 'aprs' || (s?.kind === 'telemetry' && String(s?.summary?.packet_kind || '').toLowerCase() === 'aprs');
-export const effectiveKind = s => (isAprsSighting(s) ? 'aprs' : s?.kind);
+export const WEAK_SIGNAL_MODES = ['ft8', 'ft4', 'wspr'];
+export const isWeakSignalSighting = s => {
+  if (!s || typeof s !== 'object') return false;
+  if (s.kind === 'weak_signal') return true;
+  if (s.kind !== 'telemetry') return false;
+  const pk = String(s.summary?.packet_kind || '').toLowerCase();
+  return WEAK_SIGNAL_MODES.includes(pk) || (!pk && WEAK_SIGNAL_MODES.includes(String(s.summary?.ws_mode || '').toLowerCase()));
+};
+export const effectiveKind = s => (isAprsSighting(s) ? 'aprs' : isWeakSignalSighting(s) ? 'weak_signal' : s?.kind);
 
 // Glyph-safe map label: printable ASCII only, so a hostile callsign cannot request odd glyph ranges.
 export const aprsMapLabel = s => String(s || '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 12);
@@ -405,4 +416,443 @@ export function aprsArcPopupHtml(arc) {
       ['Source', arc.source || ''],
     ])
   );
+}
+
+// ── HF weak signal (FT8 / FT4 / WSPR) ────────────────────────────────────
+export const PROP_BAND_COLORS = Object.freeze({
+  '160m': '#ff7eb6',
+  '80m': '#e0524d',
+  '60m': '#b07ae6',
+  '40m': '#f39c3c',
+  '30m': '#e6d84a',
+  '20m': '#5fb8f0',
+  '17m': '#3fd0c9',
+  '15m': '#9b8cf5',
+  '12m': '#8fe07a',
+  '10m': '#ff5fd2',
+  default: '#4fd1a5',
+});
+export const PROP_BANDS = ['160m', '80m', '60m', '40m', '30m', '20m', '17m', '15m', '12m', '10m'];
+
+const BAND_RE = /^(\d{1,4})m$/;
+export function propBandKey(raw) {
+  const b = String(raw ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  return BAND_RE.test(b) ? b : '';
+}
+export const propBandColor = band => PROP_BAND_COLORS[propBandKey(band)] || PROP_BAND_COLORS.default;
+
+export function wsModeKey(raw) {
+  const m = String(raw ?? '').trim().toLowerCase();
+  return WEAK_SIGNAL_MODES.includes(m) ? m : '';
+}
+const wsModeLabel = m => (wsModeKey(m) ? wsModeKey(m).toUpperCase() : String(m ?? '').replace(/[^\w-]/g, '').toUpperCase().slice(0, 8));
+
+const HF_FRONTEND_LABELS = {
+  direct: { short: 'Direct', long: 'Direct tuner' },
+  v4_upconverter: { short: 'V4 Upconv', long: 'RTL-SDR Blog V4 built-in upconverter' },
+  external_upconverter: { short: 'Ext Upconv', long: 'External upconverter' },
+  direct_sampling_i: { short: 'DS-I', long: 'Direct sampling (I branch)' },
+  direct_sampling_q: { short: 'DS-Q', long: 'Direct sampling (Q branch)' },
+};
+export function hfFrontendLabel(mode, { long = false } = {}) {
+  const k = String(mode ?? '').trim().toLowerCase();
+  const hit = HF_FRONTEND_LABELS[k];
+  if (hit) return long ? hit.long : hit.short;
+  return k.replace(/[^a-z0-9_]/g, '').slice(0, 24);
+}
+export const isUpconverterMode = mode => /^(v4|external)_upconverter$/.test(String(mode ?? '').trim().toLowerCase());
+
+// Antimeridian-safe: an unwrapped great-circle line is cut at every ±180° edge it crosses and each
+// piece is shifted back onto the canonical world copy, so both endpoints sit next to their pins.
+const worldCopy = lon => (lon === 180 ? 0 : Math.floor((lon + 180) / 360));
+export function splitAntimeridian(coords) {
+  const pts = (coords || []).filter(c => Array.isArray(c) && Number.isFinite(c[0]) && Number.isFinite(c[1]));
+  if (pts.length < 2) return [];
+  const parts = [];
+  let cur = [];
+  let k = null;
+  const emit = (lon, lat) => {
+    const x = Math.max(-180, Math.min(180, lon - k * 360));
+    const last = cur[cur.length - 1];
+    if (!last || last[0] !== x || last[1] !== lat) cur.push([x, lat]);
+  };
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[i + 1];
+    const stops = [x0];
+    if (x1 !== x0) {
+      const dir = x1 > x0 ? 1 : -1;
+      let e = dir > 0 ? Math.floor((x0 + 180) / 360 + 1) * 360 - 180 : Math.ceil((x0 + 180) / 360 - 1) * 360 - 180;
+      for (; dir > 0 ? e < x1 : e > x1; e += dir * 360) stops.push(e);
+    }
+    stops.push(x1);
+    const latAt = x => (x1 === x0 ? null : y0 + ((y1 - y0) * (x - x0)) / (x1 - x0));
+    for (let j = 0; j + 1 < stops.length; j++) {
+      const u = stops[j];
+      const v = stops[j + 1];
+      const mid = (u + v) / 2;
+      const nk = k !== null && Math.abs(mid - k * 360) <= 180 ? k : worldCopy(mid);
+      if (nk !== k) {
+        if (cur.length >= 2) parts.push(cur);
+        cur = [];
+        k = nk;
+      }
+      emit(u, j === 0 ? y0 : latAt(u));
+      emit(v, j + 1 === stops.length - 1 ? y1 : latAt(v));
+    }
+  }
+  if (cur.length >= 2) parts.push(cur);
+  return parts;
+}
+
+function propArcLine(coords) {
+  const line = aprsArcCoords(coords);
+  if (line.length < 2) return null;
+  const parts = splitAntimeridian(line);
+  if (!parts.length) return null;
+  return parts.length === 1 ? { type: 'LineString', coordinates: parts[0] } : { type: 'MultiLineString', coordinates: parts };
+}
+
+const propLabel = s => aprsMapLabel(s);
+
+export function buildPropagationGeoJson(resp) {
+  const arcs = EMPTY();
+  const spots = EMPTY();
+  const pins = new Map();
+  const addPin = (lon, lat, p) => {
+    const key = `${p.tx_callsign}|${p.tx_grid}|${lon.toFixed(3)},${lat.toFixed(3)}`;
+    const prev = pins.get(key);
+    if (!prev) {
+      pins.set(key, { lon, lat, p: { ...p } });
+      return;
+    }
+    const q = prev.p;
+    q.spot_count += p.spot_count;
+    if (p.best_snr_db != null && (q.best_snr_db == null || p.best_snr_db > q.best_snr_db)) {
+      Object.assign(q, { best_snr_db: p.best_snr_db, mode: p.mode, band: p.band, color: p.color, arc_idx: p.arc_idx ?? q.arc_idx });
+    }
+    if (p.distance_km != null && (q.distance_km == null || p.distance_km > q.distance_km)) q.distance_km = p.distance_km;
+    if (q.arc_idx == null && p.arc_idx != null) q.arc_idx = p.arc_idx;
+  };
+  (resp?.arcs || []).forEach((a, idx) => {
+    const c = Array.isArray(a?.coords) ? a.coords : [];
+    const tx = coordPair(c[0]);
+    const rx = coordPair(c[c.length - 1]);
+    if (!tx || !rx || c.length < 2) return;
+    const geometry = propArcLine([tx, rx]);
+    if (!geometry) return;
+    const band = propBandKey(a.band);
+    const mode = wsModeKey(a.mode);
+    const color = propBandColor(band);
+    const best = num(a.best_snr_db);
+    const km = num(a.distance_km) ?? Math.round(haversineKm(tx[1], tx[0], rx[1], rx[0]) * 10) / 10;
+    arcs.features.push({
+      type: 'Feature',
+      properties: { idx, mode, band, color, best_snr_db: best, distance_km: km, spot_count: Math.max(0, Math.trunc(num(a.spot_count) ?? 1)) },
+      geometry,
+    });
+    addPin(tx[0], tx[1], {
+      arc_idx: idx, spot_idx: null, mode, band, color,
+      tx_callsign: propLabel(a.tx_callsign), tx_grid: propLabel(a.tx_grid).slice(0, 8),
+      best_snr_db: best, distance_km: km, spot_count: Math.max(1, Math.trunc(num(a.spot_count) ?? 1)),
+    });
+  });
+  // Spot-only pins (no arc for that TX): every spot counts, the newest one supplies mode/band/popup.
+  const spotTs = new Map();
+  (resp?.spots || []).forEach((sp, idx) => {
+    const tx = coordPair([sp?.tx_lon, sp?.tx_lat]);
+    if (!tx) return;
+    const key = spotPinKey(sp, tx);
+    const prev = pins.get(key);
+    if (prev && prev.p.arc_idx != null) return;
+    const band = propBandKey(sp.band);
+    const snr = num(sp.snr_db);
+    const ts = Date.parse(sp.ts) || 0;
+    if (!prev) {
+      spotTs.set(key, ts);
+      addPin(tx[0], tx[1], {
+        arc_idx: null, spot_idx: idx, mode: wsModeKey(sp.mode), band, color: propBandColor(band),
+        tx_callsign: propLabel(sp.tx_callsign), tx_grid: propLabel(sp.tx_grid).slice(0, 8),
+        best_snr_db: snr, distance_km: num(sp.distance_km), spot_count: 1,
+      });
+      return;
+    }
+    const q = prev.p;
+    q.spot_count += 1;
+    if (snr != null && (q.best_snr_db == null || snr > q.best_snr_db)) q.best_snr_db = snr;
+    if (ts >= spotTs.get(key)) {
+      spotTs.set(key, ts);
+      Object.assign(q, { spot_idx: idx, mode: wsModeKey(sp.mode), band, color: propBandColor(band), distance_km: num(sp.distance_km) ?? q.distance_km });
+    }
+  });
+  for (const { lon, lat, p } of pins.values()) {
+    spots.features.push({ type: 'Feature', properties: { ...p, label: p.tx_callsign || p.tx_grid }, geometry: { type: 'Point', coordinates: [lon, lat] } });
+  }
+  return { arcs, spots };
+}
+
+function spotPinKey(sp, tx) {
+  return `${propLabel(sp.tx_callsign)}|${propLabel(sp.tx_grid).slice(0, 8)}|${tx[0].toFixed(3)},${tx[1].toFixed(3)}`;
+}
+
+// Layer badge: valid arcs, or (when Core returned spots only) the distinct spot pins drawn on the map.
+export function propagationArcCount(resp) {
+  const arcs = (resp?.arcs || []).filter(a => {
+    const c = Array.isArray(a?.coords) ? a.coords : [];
+    return c.length >= 2 && coordPair(c[0]) && coordPair(c[c.length - 1]);
+  }).length;
+  if (arcs > 0) return arcs;
+  const keys = new Set();
+  for (const sp of resp?.spots || []) {
+    const tx = coordPair([sp?.tx_lon, sp?.tx_lat]);
+    if (tx) keys.add(spotPinKey(sp, tx));
+  }
+  return keys.size;
+}
+
+// Latest raw spot behind an aggregated arc, for its dial/offset, tuner LO and untrusted message.
+export function propArcSpot(resp, arc) {
+  if (!arc) return null;
+  const same = (a, b) => String(a ?? '').trim().toUpperCase() === String(b ?? '').trim().toUpperCase();
+  const arcSource = recordSource(arc);
+  let best = null;
+  for (const sp of resp?.spots || []) {
+    if (!sp || !same(sp.tx_callsign, arc.tx_callsign) || !same(sp.mode, arc.mode) || !same(sp.band, arc.band)) continue;
+    if ((arc.tx_grid || sp.tx_grid) && !same(sp.tx_grid, arc.tx_grid)) continue;
+    if (String(sp.receiver_id || '') !== String(arc.receiver_id || '')) continue;
+    if (recordSource(sp) !== arcSource) continue;
+    if (!best || (Date.parse(sp.ts) || 0) > (Date.parse(best.ts) || 0)) best = sp;
+  }
+  return best;
+}
+
+export function weakSignalListenFreqHz(x, spot = null) {
+  const dial = num(spot?.dial_freq_hz) ?? num(x?.dial_freq_hz ?? x?.dialFreqHz);
+  if (dial != null && dial > 0) return dial;
+  const rf = num(x?.rf_freq_hz ?? x?.rfFreqHz) ?? num(spot?.rf_freq_hz);
+  if (rf == null || rf <= 0) return null;
+  return weakSignalDialHz(rf, x?.mode) ?? weakSignalDialHz(rf) ?? Math.round((rf - 1_500) / 100) * 100;
+}
+
+// A record without its own source inherits a Replay filter rather than defaulting to physical.
+const listenSource = rec => (!rec?.source && state.source === 'replay' ? 'replay' : recordSource(rec));
+
+// Replay never binds a live tap, even when the caller hands in a covering receiver.
+function listenCover(rec, freqHz, cover) {
+  const source = listenSource(rec);
+  if (!(freqHz > 0) || source === 'replay') return null;
+  if (cover !== undefined) return cover || null;
+  return findCoveringReceiver(freqHz, undefined, { mode: 'usb', source });
+}
+
+function licenseHtml(lic, call) {
+  if (!isObj(lic)) return '';
+  return (
+    `<div class="aprs-lic"><span class="aprs-lbl">FCC ULS</span>` +
+      kvHtml([
+        ['Licensee', lic.name],
+        ['Class', lic.class],
+        ['State', lic.state],
+        ['Status', lic.status],
+        ['Callsign', lic.callsign && String(lic.callsign) !== String(call) ? lic.callsign : ''],
+      ]) +
+    `</div>`
+  );
+}
+
+function freqProvenance(rfHz, dialHz, offsetHz, tunerHz, frontend) {
+  const rows = [];
+  if (rfHz != null) rows.push(['RF freq', fmtMHz(rfHz, 6)]);
+  if (dialHz != null) rows.push(['Dial / offset', `${fmtMHz(dialHz, 4)} USB${offsetHz != null ? ` + ${Math.round(offsetHz)} Hz` : ''}`]);
+  if (frontend || tunerHz != null) {
+    const parts = [frontend ? hfFrontendLabel(frontend, { long: true }) : '', tunerHz != null && tunerHz !== rfHz ? `tuner LO ${fmtMHz(tunerHz, 4)}` : ''];
+    rows.push(['HF frontend', parts.filter(Boolean).join(' · ')]);
+  }
+  return rows;
+}
+
+const msgText = m => (typeof m === 'string' ? m : isObj(m) && typeof m.text === 'string' ? m.text : '').trim();
+
+// opts.spot: latest raw spot (dial/offset, message); opts.cover: covering receiver (undefined = look it up).
+export function propPopupHtml(arc, opts = {}) {
+  if (!isObj(arc)) return '';
+  const spot = isObj(opts.spot) ? opts.spot : null;
+  const call = String(arc.tx_callsign ?? '').trim().slice(0, 16);
+  const grid = String(arc.tx_grid ?? '').trim().slice(0, 8);
+  const mode = wsModeKey(arc.mode) || wsModeKey(spot?.mode);
+  const band = propBandKey(arc.band) || propBandKey(spot?.band);
+  const color = propBandColor(band);
+  const rf = num(arc.rf_freq_hz) ?? num(spot?.rf_freq_hz);
+  const dial = num(spot?.dial_freq_hz) ?? num(arc.dial_freq_hz);
+  const offset = num(spot?.audio_offset_hz) ?? num(arc.audio_offset_hz);
+  const tuner = num(arc.tuner_freq_hz) ?? num(spot?.tuner_freq_hz);
+  const frontend = arc.hf_frontend_mode || spot?.hf_frontend_mode || '';
+  const best = num(arc.best_snr_db) ?? num(arc.snr_db);
+  const last = num(arc.last_snr_db) ?? num(spot?.snr_db);
+  const power = num(arc.power_dbm) ?? num(spot?.power_dbm);
+  const km = num(arc.distance_km) ?? num(spot?.distance_km);
+  const brg = num(arc.bearing_deg) ?? num(spot?.bearing_deg);
+  const count = num(arc.spot_count);
+  const heard = arc.last_heard || arc.ts || spot?.ts || '';
+  const message = msgText(arc.untrusted_message) || msgText(spot?.untrusted_message);
+  const source = listenSource(arc);
+  const freqHz = weakSignalListenFreqHz({ ...arc, mode }, spot);
+  const cover = listenCover(arc, freqHz, opts.cover);
+  const dossierCall = cleanCallsign(call);
+  const llTitle = source === 'replay'
+    ? 'Replay data never opens a live tap'
+    : cover
+      ? `Passive USB tap on ${cover.receiverId} · never retunes`
+      : 'No connected receiver span covers this dial (passive tap never retunes)';
+  return (
+    `<div class="mx-pop-h"><strong>${esc(call || 'Unknown TX')}</strong>` +
+      `<span class="prop-chips">${mode ? `<span class="prop-mode m-${esc(mode)}">${esc(wsModeLabel(mode))}</span>` : ''}` +
+      `${band ? `<span class="prop-band" style="--c:${esc(color)}"><i aria-hidden="true"></i>${esc(band)}</span>` : ''}</span></div>` +
+    `<div class="aprs-sub">${opts.sourceBadge || ''}${grid ? `<span title="Maidenhead locator (untrusted RF)">${esc(grid)}</span>` : ''}` +
+      `${arc.receiver_id ? `<span>→ ${esc(arc.receiver_id)}</span>` : ''}</div>` +
+    '<div class="mx-pop-note">Callsign, grid &amp; message are untrusted over-the-air RF content</div>' +
+    kvHtml([
+      ...freqProvenance(rf, dial, offset, tuner, frontend),
+      ['SNR best / last', best != null || last != null ? `${best != null ? `${fmtNum(best, 0)} dB` : '—'} / ${last != null ? `${fmtNum(last, 0)} dB` : '—'}` : ''],
+      ['TX power', power != null ? `${fmtNum(power, 0)} dBm${power > 0 ? ` (${fmtNum(10 ** ((power - 30) / 10), power >= 30 ? 0 : 2)} W)` : ''}` : ''],
+      ['Distance', km != null ? `${fmtNum(km, 0)} km${brg != null ? ` · ${Math.round(brg)}°` : ''}` : ''],
+      ['Spots', count != null ? String(Math.max(0, Math.trunc(count))) : ''],
+      ['Last heard', heard ? `${fmtUtcSec(heard)} (${fmtDateClock(heard)} local)` : ''],
+    ]) +
+    licenseHtml(arc.fcc_license || spot?.fcc_license, call) +
+    (message ? untrustedCommentHtml(message, 'dark') : '') +
+    `<div class="prop-acts">` +
+      `<button type="button" class="mx-pop-btn" data-prop-act="dossier" data-call="${esc(dossierCall)}" data-freq="${freqHz ? esc(Math.round(freqHz)) : ''}"${dossierCall ? '' : ' disabled'}>Station Dossier ↗</button>` +
+      `<button type="button" class="mx-pop-btn mx-pop-ll" data-prop-act="listen" data-freq="${freqHz ? esc(Math.round(freqHz)) : ''}" data-rx="${cover ? esc(cover.receiverId) : ''}" title="${esc(llTitle)}"${cover ? '' : ' disabled'}>Listen Live (USB)</button>` +
+    `</div>`
+  );
+}
+
+// Weak-signal record resolution: sightings carry summary.ws_*; observations carry metadata.weak_signal.*
+// (or payload.weak_signal.*) plus metadata.untrusted.*; spots and older records use flat keys.
+function wsLayers(x) {
+  if (!isObj(x)) return [];
+  const out = [];
+  for (const c of [x.summary, x.metadata, x.payload, x]) {
+    if (!isObj(c)) continue;
+    if (isObj(c.weak_signal)) out.push(c.weak_signal);
+    out.push(c);
+  }
+  return out;
+}
+
+const wsPick = (L, key, ok = present) => pick(L, [`ws_${key}`, key], ok);
+const isNum = v => num(v) != null;
+const isText = v => typeof v === 'string' && v.trim() !== '';
+
+function wsMessage(L, x) {
+  const holders = [...L, x].filter(isObj);
+  for (const h of holders) {
+    const u = isObj(h.untrusted) ? h.untrusted : null;
+    const t =
+      msgText(h.untrusted_message) || msgText(h.ws_message) ||
+      (u
+        ? msgText(u.message) || msgText(u.text) || msgText(u.ws_message) || msgText(u.weak_signal_message) ||
+          msgText(u.untrusted_message) || msgText(u.ft8) || msgText(u.ft4) || msgText(u.wspr)
+        : '');
+    if (t) return t;
+  }
+  for (const h of holders) {
+    const t =
+      envelopeText(h.untrusted_rf_content, WEAK_SIGNAL_MODES) || envelopeText(h.untrusted_rf_content, ['weak_signal', 'ws_message']) ||
+      envelopeText(h.untrusted, WEAK_SIGNAL_MODES);
+    if (t) return t;
+  }
+  return '';
+}
+
+export function weakSignalInfo(x) {
+  if (!isObj(x)) return null;
+  const L = wsLayers(x);
+  const packetKind = wsModeKey(pick(L, ['packet_kind']));
+  const mode = wsModeKey(wsPick(L, 'mode', isText)) || packetKind;
+  const txCallsign = String(wsPick(L, 'tx_callsign', isText) || '').trim().slice(0, 16);
+  const txGrid = String(wsPick(L, 'tx_grid', isText) || '').trim().slice(0, 8);
+  const rfFreqHz = num(wsPick(L, 'rf_freq_hz', isNum)) ?? (mode ? num(x.freq_hz) : null);
+  const info = {
+    mode,
+    band: propBandKey(wsPick(L, 'band', isText) || x.band),
+    txCallsign,
+    txGrid,
+    txLat: num(wsPick(L, 'tx_lat', isNum)),
+    txLon: num(wsPick(L, 'tx_lon', isNum)),
+    snrDb: num(wsPick(L, 'snr_db', isNum)),
+    dtSec: num(wsPick(L, 'dt_sec', isNum)),
+    powerDbm: num(wsPick(L, 'power_dbm', isNum)),
+    dialFreqHz: num(wsPick(L, 'dial_freq_hz', isNum)),
+    rfFreqHz,
+    audioOffsetHz: num(wsPick(L, 'audio_offset_hz', isNum)),
+    tunerFreqHz: num(wsPick(L, 'tuner_freq_hz', isNum)),
+    hfFrontendMode: String(wsPick(L, 'hf_frontend_mode', isText) || '').trim().toLowerCase().slice(0, 32),
+    distanceKm: num(wsPick(L, 'distance_km', isNum)),
+    bearingDeg: num(wsPick(L, 'bearing_deg', isNum)),
+    receiverId: String(x.receiver_id || pick(L, ['receiver_id'], isText) || ''),
+    message: wsMessage(L, x),
+    fccLicense: pick(L, ['fcc_license', 'ws_fcc_license'], isObj) || null,
+  };
+  if (!info.band && info.rfFreqHz) info.band = hfAmateurBand(info.rfFreqHz)?.band || '';
+  return info;
+}
+
+// detail.observations is oldest-first: each newer non-empty value overwrites, so the latest decode wins.
+export function mergedWeakSignalInfo(s, obs = []) {
+  const base = weakSignalInfo(s) || {};
+  for (const o of obs || []) {
+    const i = weakSignalInfo(o);
+    if (!i) continue;
+    for (const [k, v] of Object.entries(i)) {
+      if (v != null && v !== '') base[k] = v;
+    }
+  }
+  if (!base.receiverId) base.receiverId = s?.receiver_id || '';
+  return base;
+}
+
+export function weakSignalPillsHtml(info, { inline = false, message = true } = {}) {
+  if (!info) return '';
+  const pills = [];
+  if (info.mode) pills.push(pill(wsModeLabel(info.mode), `ws-mode m-${esc(wsModeKey(info.mode) || 'ws')}`, 'Weak-signal mode'));
+  if (info.band) pills.push(`<span class="rf-pill ws-band" style="--c:${esc(propBandColor(info.band))}" title="HF band"><i aria-hidden="true"></i>${esc(info.band)}</span>`);
+  if (info.txCallsign) pills.push(pill(info.txCallsign, 'ws-call', 'Transmitting callsign (untrusted RF)'));
+  if (info.txGrid) pills.push(pill(info.txGrid, 'ws-grid-pill', 'Maidenhead locator (untrusted RF)'));
+  if (info.snrDb != null) pills.push(pill(`${fmtNum(info.snrDb, 0)} dB`, 'ws-snr', 'Decoder SNR in 2.5 kHz'));
+  if (info.powerDbm != null) pills.push(pill(`${fmtNum(info.powerDbm, 0)} dBm`, 'dim', 'Reported TX power (untrusted RF)'));
+  if (info.distanceKm != null) pills.push(pill(`${fmtNum(info.distanceKm, 0)} km`, 'dim', 'Great-circle distance TX → RX'));
+  if (isUpconverterMode(info.hfFrontendMode)) {
+    const lo = info.tunerFreqHz != null ? ` · Tuner LO ${fmtMHz(info.tunerFreqHz, 4)}` : '';
+    pills.push(pill(hfFrontendLabel(info.hfFrontendMode), 'ws-fe', `${hfFrontendLabel(info.hfFrontendMode, { long: true })}${lo}`));
+  }
+  let html = pills.length ? `<span class="rf-pills ws">${pills.join('')}</span>` : '';
+  if (message && info.message) html += untrustedCommentHtml(info.message, 'compact', { inline });
+  return html;
+}
+
+export function weakSignalMetaLine(s) {
+  const i = weakSignalInfo(s) || {};
+  const n = Number(s?.item_count) || 0;
+  return [
+    i.rfFreqHz ? fmtMHz(i.rfFreqHz, 4) : s?.freq_hz ? fmtMHz(s.freq_hz, 4) : 'HF',
+    i.mode ? wsModeLabel(i.mode) : null,
+    i.band || null,
+    n ? `${n} decode${n === 1 ? '' : 's'}` : null,
+  ].filter(Boolean).join(' · ');
+}
+
+// HTML button gated on the record's own provenance: replay never listens, even under Source: All.
+export function weakSignalListenHtml(info, rec, { cls = 'll-btn', cover } = {}) {
+  const freqHz = weakSignalListenFreqHz({ dial_freq_hz: info?.dialFreqHz, rf_freq_hz: info?.rfFreqHz, mode: info?.mode });
+  if (!(freqHz > 0)) return '';
+  const c = listenCover(rec, freqHz, cover);
+  const txt = `Listen Live (USB) · ${fmtMHz(freqHz, 4)}`;
+  if (!c) {
+    const why = listenSource(rec) === 'replay' ? 'Replay data never opens a live tap' : 'No connected receiver span covers this dial (passive tap never retunes)';
+    return `<button type="button" class="${esc(cls)}" disabled title="${esc(why)}">${esc(txt)}</button>`;
+  }
+  const label = `${info.mode ? wsModeLabel(info.mode) : 'HF'} · ${info.txCallsign || fmtMHz(freqHz, 4)}`;
+  return `<button type="button" class="${esc(cls)}" data-ll-freq="${esc(Math.round(freqHz))}" data-ll-mode="usb" data-ll-rx="${esc(c.receiverId)}" data-ll-label="${esc(label)}" title="${esc(`Passive USB tap on ${c.receiverId} · never retunes`)}">${esc(txt)}</button>`;
 }

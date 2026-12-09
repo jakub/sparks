@@ -5,11 +5,13 @@ ARG RTLSDR_BLOG_REV=67d4a4ed54e964be128a69c05bf95625a16c52d2
 ARG REDSEA_REV=b16943e17f6b954c87a70a35307691fc1bf5b735
 ARG MBELIB_REV=34adf9f054bc5650ace162a4917dcbc2cfa6102e
 ARG DSDFME_REV=cb579258e11d489693005683388384a7de24896b
+ARG FT8_LIB_REV=9fec6ca39886edbf96f4f5e71edc76da5074e871
+ARG WSPRD_REV=8aa903085479910c77de95f7e7c178f66a245ed3
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       protobuf-compiler cmake git pkg-config libusb-1.0-0-dev \
       meson ninja-build g++ libliquid-dev libsndfile1-dev nlohmann-json3-dev \
-      libncurses-dev libpulse-dev libcodec2-dev \
+      libncurses-dev libpulse-dev libcodec2-dev gfortran \
     && rm -rf /var/lib/apt/lists/* \
     && git init /tmp/rtl-sdr-blog \
     && git -C /tmp/rtl-sdr-blog fetch --depth 1 https://github.com/rtlsdrblog/rtl-sdr-blog.git "$RTLSDR_BLOG_REV" \
@@ -44,6 +46,25 @@ RUN git init /tmp/mbelib \
     && test -x /usr/local/bin/dsd-fme \
     && rm -rf /tmp/dsd-fme
 
+# ft8_lib searches candidate starts up to 20 symbols in: 3.2 s for FT8 but only 0.96 s for FT4's
+# 48 ms symbols, which misses gen_ft8's own FT4 output (+1.23 s). FT4 gets 48 symbols (2.3 s), the
+# most that still fits all 105 symbols inside the 156-block slot.
+# wsprd's Makefile hardcodes armv7/NEON flags; portable -O3 builds on amd64 and arm64 alike.
+RUN git init /tmp/ft8_lib \
+    && git -C /tmp/ft8_lib fetch --depth 1 https://github.com/kgoba/ft8_lib.git "$FT8_LIB_REV" \
+    && git -C /tmp/ft8_lib checkout --detach FETCH_HEAD \
+    && sed -i 's/candidate.time_offset < 20;/candidate.time_offset < ((wf->protocol == FTX_PROTOCOL_FT4) ? 48 : 20);/' /tmp/ft8_lib/ft8/decode.c \
+    && grep -q 'FTX_PROTOCOL_FT4) ? 48 : 20)' /tmp/ft8_lib/ft8/decode.c \
+    && make -C /tmp/ft8_lib -j"$(nproc)" decode_ft8 gen_ft8 \
+    && install -m 0755 /tmp/ft8_lib/decode_ft8 /tmp/ft8_lib/gen_ft8 /usr/local/bin/ \
+    && rm -rf /tmp/ft8_lib \
+    && git init /tmp/wsprd \
+    && git -C /tmp/wsprd fetch --depth 1 https://github.com/pavel-demin/wsprd.git "$WSPRD_REV" \
+    && git -C /tmp/wsprd checkout --detach FETCH_HEAD \
+    && make -C /tmp/wsprd -j"$(nproc)" CFLAGS="-O3 -Wall" FFLAGS="-O3 -Wall" \
+    && install -m 0755 /tmp/wsprd/wsprd /usr/local/bin/wsprd \
+    && rm -rf /tmp/wsprd
+
 FROM native-deps AS builder
 ARG TARGETARCH
 COPY Cargo.toml Cargo.lock ./
@@ -57,7 +78,7 @@ RUN --mount=type=cache,id=sparks-cargo-reg,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libusb-1.0-0 rtl-433 libliquid1 libsndfile1 \
-      direwolf libncursesw6 libpulse0 libcodec2-1.0 \
+      direwolf libncursesw6 libpulse0 libcodec2-1.0 libgfortran5 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 -m sparks \
     && mkdir -p /app /etc/sparks \
@@ -69,6 +90,8 @@ COPY --from=builder /usr/local/lib/librtlsdr.so* /usr/local/lib/
 COPY --from=builder /usr/local/lib/libmbe.so* /usr/local/lib/
 COPY --from=builder /usr/local/bin/redsea /usr/local/bin/redsea
 COPY --from=builder /usr/local/bin/dsd-fme /usr/local/bin/dsd-fme
+COPY --from=builder /usr/local/bin/decode_ft8 /usr/local/bin/gen_ft8 /usr/local/bin/
+COPY --from=builder /usr/local/bin/wsprd /usr/local/bin/wsprd
 RUN ldconfig
 
 WORKDIR /app

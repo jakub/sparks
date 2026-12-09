@@ -1,8 +1,8 @@
 use anyhow::{Context, bail};
 use sparks_dsp::{
     ChannelSpec, ChannelizerConfig, Complex32, CtcssDetection, EnergyPeak, NcoFirChannelizer,
-    NfmDemodulator, OverlapSaveChannelizer, SquelchConfig, SquelchGate, am_demod,
-    detect_energy_peaks_where, encode_wav_16k,
+    NfmDemodulator, OverlapSaveChannelizer, SquelchConfig, SquelchGate, SsbCwDemodulator, SsbMode,
+    am_demod, detect_energy_peaks_where, encode_wav_16k,
 };
 use sparks_proto::pb;
 
@@ -16,6 +16,8 @@ const RETAINED_BASEBAND_SECS: u64 = 15;
 /// Two-sided channel width matching the NCO path's 9 kHz one-sided cutoff.
 const DEFAULT_CHANNEL_BW_HZ: f64 = 18_000.0;
 const MAX_CHANNEL_BW_HZ: f64 = 30_000.0;
+/// Symmetric pre-filter around an SSB/CW dial; the product detector selects the sideband.
+const SSB_CHANNEL_BW_HZ: f64 = 8_000.0;
 pub const MAX_DYNAMIC_TAPS: usize = 4;
 pub const DYNAMIC_IDLE_PRUNE_MS: i64 = 60_000;
 const DYNAMIC_THRESHOLD_DB: f32 = 12.0;
@@ -27,17 +29,23 @@ pub fn demodulate(
     baseband: &[Complex32],
     mode: pb::DemodMode,
 ) -> anyhow::Result<(Vec<f32>, Option<CtcssDetection>)> {
-    demodulate_keyed(baseband, mode, 0)
+    demodulate_keyed(baseband, mode, 0, 0)
 }
 
-/// Like [`demodulate`], but CTCSS ignores the first `keyed_at` samples (squelch pre-roll).
+/// Like [`demodulate`], but CTCSS ignores the first `keyed_at` samples (squelch pre-roll) and
+/// SSB/CW use the tap's `bw_hz` (0 picks the mode default).
 fn demodulate_keyed(
     baseband: &[Complex32],
     mode: pb::DemodMode,
     keyed_at: usize,
+    bw_hz: u32,
 ) -> anyhow::Result<(Vec<f32>, Option<CtcssDetection>)> {
     match mode {
         pb::DemodMode::Am => Ok((am_demod(baseband), None)),
+        pb::DemodMode::Usb | pb::DemodMode::Lsb | pb::DemodMode::Cw => {
+            let ssb = ssb_mode(mode).expect("ssb mode");
+            Ok((SsbCwDemodulator::new(ssb, bw_hz).process(baseband), None))
+        }
         pb::DemodMode::Nfm => {
             let (pre_roll, keyed) = baseband.split_at(keyed_at.min(baseband.len()));
             let mut demod = NfmDemodulator::with_ctcss();
@@ -55,7 +63,23 @@ fn snap_to_raster(freq_hz: u64) -> u64 {
 }
 
 pub fn is_voice(mode: pb::DemodMode) -> bool {
-    matches!(mode, pb::DemodMode::Am | pb::DemodMode::Nfm)
+    matches!(
+        mode,
+        pb::DemodMode::Am
+            | pb::DemodMode::Nfm
+            | pb::DemodMode::Usb
+            | pb::DemodMode::Lsb
+            | pb::DemodMode::Cw
+    )
+}
+
+pub(crate) fn ssb_mode(mode: pb::DemodMode) -> Option<SsbMode> {
+    match mode {
+        pb::DemodMode::Usb => Some(SsbMode::Usb),
+        pb::DemodMode::Lsb => Some(SsbMode::Lsb),
+        pb::DemodMode::Cw => Some(SsbMode::Cw),
+        _ => None,
+    }
 }
 
 fn channelize(cu8: &[u8], channelizer: &mut NcoFirChannelizer, out: &mut Vec<Complex32>) {
@@ -178,7 +202,7 @@ impl ClipCutter {
         }
         let slice = &self.baseband[(start - self.origin) as usize..(end - self.origin) as usize];
         let keyed_at = segment.start_sample.saturating_sub(start) as usize;
-        let (audio, ctcss) = demodulate_keyed(slice, self.mode, keyed_at).ok()?;
+        let (audio, ctcss) = demodulate_keyed(slice, self.mode, keyed_at, self.spec.bw_hz).ok()?;
         Some(TapClip {
             start_sample: start,
             end_sample: end,
@@ -263,7 +287,9 @@ impl SquelchTap {
 }
 
 fn channel_spec(spec: &pb::TapSpec, center_freq_hz: u64) -> ChannelSpec {
-    let bw = if spec.bw_hz > 0 {
+    let bw = if ssb_mode(spec.mode()).is_some() {
+        SSB_CHANNEL_BW_HZ
+    } else if spec.bw_hz > 0 {
         f64::from(spec.bw_hz).clamp(6_000.0, MAX_CHANNEL_BW_HZ)
     } else {
         DEFAULT_CHANNEL_BW_HZ
@@ -776,6 +802,9 @@ mod tests {
             pb::DemodMode::P25,
             pb::DemodMode::Ysf,
             pb::DemodMode::Nxdn,
+            pb::DemodMode::Ft8,
+            pb::DemodMode::Ft4,
+            pb::DemodMode::Wspr,
         ] {
             assert!(!is_voice(digital));
             assert!(SquelchTap::new(spec(CENTER, digital), CENTER, RATE).is_err());
@@ -783,6 +812,82 @@ mod tests {
             assert!(VoiceTaps::new(&[spec(CENTER, digital)], CENTER, RATE).is_empty());
         }
         assert!(SquelchTap::new(spec(CENTER, pb::DemodMode::WfmMpx), CENTER, RATE).is_err());
+    }
+
+    #[test]
+    fn ssb_and_cw_squelch_taps_cut_clips_through_the_shared_gate() {
+        for (mode, tone_hz, audio_hz) in [
+            (pb::DemodMode::Usb, 1_000.0, 1_000.0),
+            (pb::DemodMode::Lsb, -1_000.0, 1_000.0),
+            (pb::DemodMode::Cw, 700.0, 700.0),
+        ] {
+            assert!(is_voice(mode));
+            let dial = CENTER + 100_000;
+            let mut tap = SquelchTap::new(spec(dial, mode), CENTER, RATE).unwrap();
+            assert_eq!(tap.channelizer.config().cutoff_hz, SSB_CHANNEL_BW_HZ / 2.0);
+            let keyed = VirtualIq::new(RATE, 21)
+                .noise_floor_dbfs(-55.0)
+                .tone(100_000.0 + tone_hz, -25.0)
+                .next_cu8(RATE as usize);
+            let mut clips = tap.feed(&silence(20, 1.0));
+            clips.extend(tap.feed(&keyed));
+            clips.extend(tap.feed(&silence(22, 1.5)));
+            clips.extend(tap.feed(&silence(23, 0.5)));
+            assert_eq!(clips.len(), 1, "{mode:?}");
+            let audio = &clips[0].audio;
+            let level = |f: f64| {
+                let w = std::f64::consts::TAU * f / 16_000.0;
+                let (re, im) = audio
+                    .iter()
+                    .enumerate()
+                    .fold((0.0, 0.0), |(re, im), (i, &x)| {
+                        let x = f64::from(x);
+                        (re + x * (w * i as f64).cos(), im + x * (w * i as f64).sin())
+                    });
+                (re * re + im * im).sqrt()
+            };
+            assert!(
+                level(audio_hz) > 10.0 * level(audio_hz + 500.0),
+                "{mode:?} clip carries the {audio_hz} Hz tone"
+            );
+        }
+    }
+
+    #[test]
+    fn ssb_and_cw_clips_honor_the_tap_bandwidth() {
+        let fs = f64::from(BASEBAND_RATE_HZ);
+        let baseband: Vec<Complex32> = (0..BASEBAND_RATE_HZ as usize * 3 / 2)
+            .map(|i| {
+                [700.0, 1_150.0]
+                    .iter()
+                    .fold(Complex32::default(), |acc, f| {
+                        let ph = std::f64::consts::TAU * f * i as f64 / fs;
+                        acc + Complex32::new(0.05 * ph.cos() as f32, 0.05 * ph.sin() as f32)
+                    })
+            })
+            .collect();
+        let ratio = |bw_hz: u32| {
+            let (audio, _) = demodulate_keyed(&baseband, pb::DemodMode::Cw, 0, bw_hz).unwrap();
+            let audio = &audio[8_000..];
+            let level = |f: f64| {
+                let w = std::f64::consts::TAU * f / 16_000.0;
+                let (re, im) = audio
+                    .iter()
+                    .enumerate()
+                    .fold((0.0, 0.0), |(re, im), (i, &x)| {
+                        let x = f64::from(x);
+                        (re + x * (w * i as f64).cos(), im + x * (w * i as f64).sin())
+                    });
+                (re * re + im * im).sqrt()
+            };
+            level(700.0) / level(1_150.0)
+        };
+        assert!(ratio(1_000) < 2.0, "1 kHz CW passes both: {}", ratio(1_000));
+        assert!(
+            ratio(200) > 30.0,
+            "200 Hz CW rejects +450 Hz: {}",
+            ratio(200)
+        );
     }
 
     #[test]

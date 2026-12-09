@@ -245,6 +245,8 @@ pub fn replay_capture(
         band: band.clone(),
         freq_hz: center,
         gain_db: entry.gain_db,
+        tuner_freq_hz: center,
+        hf_frontend_mode: crate::control::HF_FRONTEND_DIRECT.into(),
     };
 
     if band == "adsb" {

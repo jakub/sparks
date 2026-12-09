@@ -123,6 +123,12 @@ pub enum TapMode {
     P25,
     Ysf,
     Nxdn,
+    Usb,
+    Lsb,
+    Cw,
+    Ft8,
+    Ft4,
+    Wspr,
 }
 
 impl TapMode {
@@ -143,6 +149,12 @@ impl TapMode {
             Self::P25 => "p25",
             Self::Ysf => "ysf",
             Self::Nxdn => "nxdn",
+            Self::Usb => "usb",
+            Self::Lsb => "lsb",
+            Self::Cw => "cw",
+            Self::Ft8 => "ft8",
+            Self::Ft4 => "ft4",
+            Self::Wspr => "wspr",
         }
     }
 
@@ -159,6 +171,12 @@ impl TapMode {
             Self::P25 => pb::DemodMode::P25,
             Self::Ysf => pb::DemodMode::Ysf,
             Self::Nxdn => pb::DemodMode::Nxdn,
+            Self::Usb => pb::DemodMode::Usb,
+            Self::Lsb => pb::DemodMode::Lsb,
+            Self::Cw => pb::DemodMode::Cw,
+            Self::Ft8 => pb::DemodMode::Ft8,
+            Self::Ft4 => pb::DemodMode::Ft4,
+            Self::Wspr => pb::DemodMode::Wspr,
         }
     }
 
@@ -167,6 +185,10 @@ impl TapMode {
             self,
             Self::DigitalVoice | Self::Dmr | Self::P25 | Self::Ysf | Self::Nxdn
         )
+    }
+
+    pub fn is_weak_signal(self) -> bool {
+        matches!(self, Self::Ft8 | Self::Ft4 | Self::Wspr)
     }
 
     pub fn notch_tolerant(self) -> bool {
@@ -258,6 +280,86 @@ pub const NAMED_BANDS: &[NamedBand] = &[
         channel_bw_hz: 200_000,
     },
     NamedBand {
+        name: "ham:160m",
+        tag: "160m",
+        start_hz: 1_800_000,
+        end_hz: 2_000_000,
+        mode: TapMode::Lsb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:80m",
+        tag: "80m",
+        start_hz: 3_500_000,
+        end_hz: 4_000_000,
+        mode: TapMode::Lsb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:60m",
+        tag: "60m",
+        start_hz: 5_330_500,
+        end_hz: 5_406_500,
+        mode: TapMode::Usb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:40m",
+        tag: "40m",
+        start_hz: 7_000_000,
+        end_hz: 7_300_000,
+        mode: TapMode::Lsb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:30m",
+        tag: "30m",
+        start_hz: 10_100_000,
+        end_hz: 10_150_000,
+        mode: TapMode::Usb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:20m",
+        tag: "20m",
+        start_hz: 14_000_000,
+        end_hz: 14_350_000,
+        mode: TapMode::Usb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:17m",
+        tag: "17m",
+        start_hz: 18_068_000,
+        end_hz: 18_168_000,
+        mode: TapMode::Usb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:15m",
+        tag: "15m",
+        start_hz: 21_000_000,
+        end_hz: 21_450_000,
+        mode: TapMode::Usb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:12m",
+        tag: "12m",
+        start_hz: 24_890_000,
+        end_hz: 24_990_000,
+        mode: TapMode::Usb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
+        name: "ham:10m",
+        tag: "10m",
+        start_hz: 28_000_000,
+        end_hz: 29_700_000,
+        mode: TapMode::Usb,
+        channel_bw_hz: 2_800,
+    },
+    NamedBand {
         name: "hf",
         tag: "hf",
         start_hz: 500_000,
@@ -317,6 +419,25 @@ pub fn band_aliases(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Stored `band` values a band filter matches: every alias of the band, and for `hf` every alias
+/// of the HF amateur subbands nested inside it, so `band=hf` still finds rows tagged `20m`.
+pub fn band_filter_values(raw: &str) -> Option<Vec<String>> {
+    let mut out = band_aliases(raw)?;
+    if canonicalize_band(raw) == Some("hf") {
+        for nb in NAMED_BANDS
+            .iter()
+            .filter(|b| b.tag != "hf" && sparks_proto::is_hf_band_tag(b.tag))
+        {
+            for v in band_aliases(nb.tag).unwrap_or_default() {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 fn site_matches(caps: &pb::ReceiverCapabilities, site_tag: Option<&str>) -> bool {
     site_tag.is_none_or(|s| caps.site_tag.trim().eq_ignore_ascii_case(s.trim()))
 }
@@ -329,9 +450,14 @@ fn looks_virtual(receiver_id: &str) -> bool {
 fn fixed_gain_for(caps: &pb::ReceiverCapabilities, band: &str) -> f32 {
     let table = &caps.fixed_gain_table;
     let finite = |v: &f32| v.is_finite();
-    if let Some(g) = canonicalize_band(band)
+    let tag = canonicalize_band(band);
+    if let Some(g) = tag
         .and_then(|tag| table.get(tag))
         .or_else(|| table.get(band))
+        .or_else(|| {
+            tag.filter(|t| sparks_proto::is_hf_band_tag(t))
+                .and_then(|_| table.get("hf"))
+        })
         .copied()
         .filter(finite)
     {
@@ -501,19 +627,23 @@ impl Geometry {
     }
 }
 
+/// True when a receiver advertising band `supported` covers band `want`. Both are canonicalized,
+/// and an `hf` receiver covers every HF amateur subband (`160m`..`10m`).
+pub fn band_tag_covers(supported: &str, want: &str) -> bool {
+    let norm = |b: &str| -> String { canonicalize_band(b).unwrap_or(b).to_string() };
+    let (have, want) = (norm(supported), norm(want));
+    have == want || (have == "hf" && sparks_proto::is_hf_band_tag(&want))
+}
+
 pub fn band_compatible(caps: &pb::ReceiverCapabilities, band: Option<&str>) -> bool {
-    fn norm(b: &str) -> &str {
-        named_band(b).map_or(b, |nb| nb.tag)
-    }
     match band {
         None => true,
         Some(band) => {
-            let want = norm(band);
             caps.supported_bands.is_empty()
                 || caps
                     .supported_bands
                     .iter()
-                    .any(|s| s == "wideband" || s == "*" || norm(s) == want)
+                    .any(|s| s == "wideband" || s == "*" || band_tag_covers(s, band))
         }
     }
 }
@@ -529,6 +659,11 @@ pub fn antenna_merit_db(caps: &pb::ReceiverCapabilities, bands: &[&str]) -> f32 
             .antenna_band_gain_db
             .get(key)
             .or_else(|| caps.antenna_band_gain_db.get(*b))
+            .or_else(|| {
+                sparks_proto::is_hf_band_tag(key)
+                    .then(|| caps.antenna_band_gain_db.get("hf"))
+                    .flatten()
+            })
             .copied()
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
@@ -888,15 +1023,13 @@ impl<'a> Planner<'a> {
         if bands.is_empty() {
             return false;
         }
-        let canon = |b: &str| canonicalize_band(b).unwrap_or(b).to_string();
         self.geoms.iter().enumerate().any(|(ri, g)| {
             let c = &self.receivers[ri].caps;
             g.is_some()
                 && !c.is_virtual
-                && bands.iter().all(|b| {
-                    let want = canon(b);
-                    c.supported_bands.iter().any(|s| canon(s) == want)
-                })
+                && bands
+                    .iter()
+                    .all(|b| c.supported_bands.iter().any(|s| band_tag_covers(s, b)))
         })
     }
 
@@ -1673,6 +1806,8 @@ pub struct StatusView {
     pub hold_id: String,
     pub dropped_samples: u64,
     pub hardware_failed: bool,
+    pub tuner_freq_hz: Option<u64>,
+    pub hf_frontend_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1720,6 +1855,7 @@ pub struct ReceiverInfo {
     pub rtl_agc_enabled: bool,
     pub direct_sampling_mode: u32,
     pub supported_sample_rates_hz: Vec<u32>,
+    pub upconverter_offset_hz: i64,
     pub is_virtual: bool,
     pub connected: bool,
     pub state: &'static str,
@@ -1764,6 +1900,10 @@ fn status_view(s: &pb::ReceiverStatus) -> StatusView {
         hold_id: s.hold_id.clone(),
         dropped_samples: s.dropped_samples,
         hardware_failed: s.hardware_failed,
+        tuner_freq_hz: s.tuner_freq_hz,
+        hf_frontend_mode: crate::propagation::HF_FRONTEND_MODES
+            .contains(&s.hf_frontend_mode.as_str())
+            .then(|| s.hf_frontend_mode.clone()),
     }
 }
 
@@ -3213,6 +3353,7 @@ impl FleetState {
                     rtl_agc_enabled: r.caps.rtl_agc_enabled,
                     direct_sampling_mode: r.caps.direct_sampling_mode,
                     supported_sample_rates_hz: r.caps.supported_sample_rates_hz.clone(),
+                    upconverter_offset_hz: r.caps.upconverter_offset_hz,
                     is_virtual: r.caps.is_virtual,
                     connected: r.connected,
                     state,
@@ -3689,6 +3830,27 @@ mod tests {
     }
 
     #[test]
+    fn status_view_allowlists_hf_frontend_mode() {
+        let with = |mode: &str| {
+            status_view(&pb::ReceiverStatus {
+                hf_frontend_mode: mode.into(),
+                ..Default::default()
+            })
+            .hf_frontend_mode
+        };
+        assert_eq!(with("v4_upconverter").as_deref(), Some("v4_upconverter"));
+        assert_eq!(
+            with("direct_sampling_q").as_deref(),
+            Some("direct_sampling_q")
+        );
+        for bad in ["", "evil; rm -rf", "V4_UPCONVERTER"] {
+            assert_eq!(with(bad), None, "{bad}");
+        }
+        let json = serde_json::to_value(status_view(&pb::ReceiverStatus::default())).unwrap();
+        assert!(json["hf_frontend_mode"].is_null());
+    }
+
+    #[test]
     fn named_bands_resolve() {
         assert_eq!(named_band("ham:2m").unwrap().tag, "2m");
         assert_eq!(named_band("2m").unwrap().name, "ham:2m");
@@ -3701,18 +3863,42 @@ mod tests {
     }
 
     #[test]
-    fn band_table_matches_canonical_edges_every_50_khz() {
+    fn band_table_matches_canonical_edges_every_25_khz_and_at_every_edge() {
         for (tag, lo, hi) in sparks_proto::CANONICAL_BAND_EDGES {
             let nb = named_band(tag).unwrap_or_else(|| panic!("{tag} missing from NAMED_BANDS"));
             assert_eq!((nb.start_hz, nb.end_hz), (*lo, *hi), "{tag}");
         }
         assert_eq!(NAMED_BANDS.len(), sparks_proto::CANONICAL_BAND_EDGES.len());
-        for f in (500_000u64..=1_766_000_000).step_by(50_000) {
+        let edges = sparks_proto::CANONICAL_BAND_EDGES
+            .iter()
+            .flat_map(|(_, lo, hi)| [lo - 1, *lo, lo + 1, hi - 1, *hi, hi + 1]);
+        for f in (500_000u64..=1_766_000_000)
+            .step_by(25_000)
+            .chain(edges)
+            .chain([499_999, 1_766_000_001])
+        {
             assert_eq!(
                 band_for_freq(f).map(|b| b.tag),
                 sparks_proto::canonical_band_for_freq(f),
                 "{f} Hz"
             );
+        }
+        assert_eq!(band_for_freq(14_074_000).map(|b| b.tag), Some("20m"));
+        assert_eq!(band_for_freq(14_074_000).unwrap().mode, TapMode::Usb);
+        assert_eq!(band_for_freq(7_074_000).unwrap().mode, TapMode::Lsb);
+        assert_eq!(band_for_freq(13_000_000).map(|b| b.tag), Some("hf"));
+        for tag in [
+            "160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m",
+        ] {
+            let nb = named_band(tag).unwrap();
+            assert_eq!(nb.channel_bw_hz, 2_800, "{tag}");
+            let want = if matches!(tag, "160m" | "80m" | "40m") {
+                TapMode::Lsb
+            } else {
+                TapMode::Usb
+            };
+            assert_eq!(nb.mode, want, "{tag}");
+            assert_eq!(named_band(&format!("ham:{tag}")).unwrap().tag, tag);
         }
         assert_eq!(band_for_freq(87_500_000).map(|b| b.tag), Some("fm"));
         assert_eq!(
@@ -3760,6 +3946,59 @@ mod tests {
         }
         assert_eq!(TapMode::parse("wfm"), Some(TapMode::WfmMpx));
         assert_eq!(TapMode::parse("dstar"), None);
+    }
+
+    #[test]
+    fn tap_modes_round_trip_hf_sideband_cw_and_weak_signal() {
+        for (raw, mode, pb_mode) in [
+            ("usb", TapMode::Usb, pb::DemodMode::Usb),
+            ("lsb", TapMode::Lsb, pb::DemodMode::Lsb),
+            ("cw", TapMode::Cw, pb::DemodMode::Cw),
+            ("ft8", TapMode::Ft8, pb::DemodMode::Ft8),
+            ("ft4", TapMode::Ft4, pb::DemodMode::Ft4),
+            ("wspr", TapMode::Wspr, pb::DemodMode::Wspr),
+        ] {
+            assert_eq!(TapMode::parse(raw), Some(mode), "{raw}");
+            assert_eq!(TapMode::parse(&raw.to_ascii_uppercase()), Some(mode));
+            assert_eq!(mode.as_str(), raw);
+            assert_eq!(mode.to_pb(), pb_mode);
+            assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(raw));
+            assert!(!mode.notch_tolerant() && !mode.is_digital_voice());
+            assert_eq!(mode.is_weak_signal(), matches!(raw, "ft8" | "ft4" | "wspr"));
+        }
+    }
+
+    #[test]
+    fn hf_receiver_is_eligible_for_every_hf_subband() {
+        let hf = pb::ReceiverCapabilities {
+            supported_bands: vec!["hf".into()],
+            antenna_band_gain_db: [("hf".to_string(), 3.0f32)].into_iter().collect(),
+            fixed_gain_table: [("hf".to_string(), 12.5f32)].into_iter().collect(),
+            ..Default::default()
+        };
+        let vhf = pb::ReceiverCapabilities {
+            supported_bands: vec!["2m".into(), "airband".into()],
+            ..Default::default()
+        };
+        let subband = pb::ReceiverCapabilities {
+            supported_bands: vec!["20m".into()],
+            ..Default::default()
+        };
+        for (tag, _, _) in sparks_proto::CANONICAL_BAND_EDGES {
+            let is_hf = sparks_proto::is_hf_band_tag(tag);
+            assert_eq!(band_compatible(&hf, Some(tag)), is_hf, "{tag}");
+            assert!(!band_compatible(&vhf, Some(tag)) || !is_hf, "{tag}");
+            if is_hf {
+                assert_eq!(antenna_merit_db(&hf, &[tag]), 3.0, "{tag}");
+                assert_eq!(fixed_gain_for(&hf, tag), 12.5, "{tag}");
+            }
+        }
+        assert!(band_compatible(&hf, Some("ham:40m")));
+        assert!(band_compatible(&subband, Some("20m")));
+        assert!(!band_compatible(&subband, Some("40m")));
+        assert!(!band_compatible(&subband, Some("hf")));
+        assert!(band_tag_covers("HF", "ham_17m"));
+        assert!(!band_tag_covers("10m", "hf"));
     }
 
     fn watch(
@@ -4941,7 +5180,8 @@ mod tests {
         assert_eq!(canonicalize_band("ism_433"), Some("ism433"));
         assert_eq!(canonicalize_band("HF"), Some("hf"));
         assert_eq!(canonicalize_band("nope"), None);
-        assert_eq!(band_for_freq(7_200_000).unwrap().tag, "hf");
+        assert_eq!(band_for_freq(7_200_000).unwrap().tag, "40m");
+        assert_eq!(band_for_freq(6_000_000).unwrap().tag, "hf");
         assert_eq!(band_for_freq(500_000).unwrap().tag, "hf");
         assert!(band_for_freq(30_000_001).is_none());
         assert_eq!(named_band("ham:2m").unwrap().channel_bw_hz, 25_000);
@@ -4952,6 +5192,13 @@ mod tests {
                 "{a} missing from {aliases:?}"
             );
         }
+        let hf = band_filter_values("HF").unwrap();
+        for v in ["hf", "20m", "ham:20m", "160m", "10m"] {
+            assert!(hf.contains(&v.to_string()), "{v} missing from {hf:?}");
+        }
+        assert!(!band_aliases("hf").unwrap().contains(&"20m".to_string()));
+        assert_eq!(band_filter_values("20m"), band_aliases("20m"));
+        assert_eq!(band_filter_values("all"), None);
         assert_eq!(band_aliases("all"), None);
         assert_eq!(band_aliases(" "), None);
         assert_eq!(band_aliases("custom"), Some(vec!["custom".to_string()]));

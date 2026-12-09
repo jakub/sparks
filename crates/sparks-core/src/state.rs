@@ -808,6 +808,7 @@ mod tests {
             rtl_agc_enabled: false,
             direct_sampling_mode: 0,
             supported_sample_rates_hz: vec![],
+            upconverter_offset_hz: 0,
             is_virtual: false,
             connected,
             state: "dwell",
@@ -833,6 +834,8 @@ mod tests {
             hold_id: String::new(),
             dropped_samples: 0,
             hardware_failed: failed,
+            tuner_freq_hz: None,
+            hf_frontend_mode: None,
         }
     }
 

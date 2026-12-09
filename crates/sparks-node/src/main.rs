@@ -15,6 +15,7 @@ mod tap;
 mod uplink;
 mod util;
 mod virtual_node;
+mod weak_signal;
 
 use std::path::PathBuf;
 use std::sync::Arc;

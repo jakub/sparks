@@ -746,6 +746,8 @@ body[data-view="map"] main { max-width: none; padding-bottom: 14px; }
 .cal-pill.dark { border-color: rgba(206, 224, 218, 0.22); color: var(--canvas-dim); background: rgba(255, 255, 255, 0.04); }
 .cal-pill.cal-bias { border-color: rgba(198, 130, 28, 0.6); background: rgba(198, 130, 28, 0.14); color: #8f5c10; font-weight: 600; }
 .cal-pill.cal-bias.dark { border-color: rgba(230, 168, 68, 0.7); background: rgba(230, 168, 68, 0.16); color: #f6d08a; }
+.cal-pill.cal-hf { border-color: rgba(95, 120, 200, 0.5); background: rgba(95, 120, 200, 0.1); color: #34508f; font-weight: 600; }
+.cal-pill.cal-hf.dark { border-color: rgba(140, 165, 240, 0.6); background: rgba(140, 165, 240, 0.14); color: #c9d6ff; }
 td .cal-pill { margin: 0 3px 3px 0; }
 .spec-rib-birdie {
   position: absolute;
@@ -813,3 +815,16 @@ td .cal-pill { margin: 0 3px 3px 0; }
 .dv-line, .aprs-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0 0 12px; }
 .rf-untrusted.inline { display: block; margin: 4px 0 0; padding: 1px 7px; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-untrusted.inline q { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink); }
+
+/* HF weak signal (FT8 / FT4 / WSPR) */
+.rf-pill.ws-mode { color: #fff; background: #2f6f8f; border-color: #2f6f8f; font-weight: 600; letter-spacing: 0.03em; }
+.rf-pill.ws-mode.m-ft4 { background: #4a5f8c; border-color: #4a5f8c; }
+.rf-pill.ws-mode.m-wspr { background: #6b4f8c; border-color: #6b4f8c; }
+.rf-pill.ws-band, .ws-band-chip { display: inline-flex; align-items: center; gap: 4px; }
+.rf-pill.ws-band i, .ws-band-chip i { width: 8px; height: 8px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25); }
+.rf-pill.ws-call { color: var(--teal); border-color: rgba(8, 102, 88, 0.4); background: rgba(8, 102, 88, 0.07); font-weight: 600; }
+.rf-pill.ws-grid-pill { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.rf-pill.ws-snr { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.rf-pill.ws-fe { color: #34508f; border-color: rgba(95, 120, 200, 0.45); }
+.ws-line .dossier-link, .ws-line .ll-btn { margin-left: 4px; }
+.ws-detail-grid { display: grid; gap: 8px; margin: 0 0 12px; }

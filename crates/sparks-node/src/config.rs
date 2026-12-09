@@ -6,12 +6,14 @@ use serde::Deserialize;
 use sparks_proto::pb;
 use tracing::warn;
 
-use crate::control::is_valid_rtl_sample_rate;
+use crate::control::{is_valid_rtl_sample_rate, supports_band};
 
 pub const DEFAULT_SITE_LAT: f64 = 33.4484;
 pub const DEFAULT_SITE_LON: f64 = -112.0740;
 const DEFAULT_KEY: &str = "default";
 pub const MAX_PPM: i32 = 250;
+/// Lowest RF the RTL2832 ADC reaches with direct sampling on the I or Q branch.
+const DIRECT_SAMPLING_MIN_HZ: u64 = 500_000;
 
 /// Operator metadata for one physical dongle. Every field is optional; absent fields keep the
 /// board profile's value.
@@ -34,6 +36,9 @@ pub struct ReceiverOverride {
     pub rtl_agc_enabled: Option<bool>,
     pub direct_sampling_mode: Option<u32>,
     pub supported_sample_rates_hz: Option<Vec<u32>>,
+    /// External upconverter LO (Hz): the tuner is set to `rf + offset`. Negative for a
+    /// downconverter. Not used for the Blog V4's built-in HF upconverter.
+    pub upconverter_offset_hz: Option<i64>,
 }
 
 /// librtlsdr front-end settings applied on every device open.
@@ -44,6 +49,7 @@ pub struct RtlSettings {
     pub tuner_bw_hz: u32,
     pub rtl_agc: bool,
     pub direct_sampling_mode: u32,
+    pub upconverter_offset_hz: i64,
 }
 
 impl ReceiverOverride {
@@ -71,7 +77,8 @@ impl ReceiverOverride {
             tuner_bw_hz,
             rtl_agc_enabled,
             direct_sampling_mode,
-            supported_sample_rates_hz
+            supported_sample_rates_hz,
+            upconverter_offset_hz
         );
     }
 
@@ -109,6 +116,19 @@ impl ReceiverOverride {
         })
     }
 
+    fn valid_upconverter_offset(&self) -> Option<i64> {
+        self.upconverter_offset_hz.filter(|o| {
+            let ok = o.unsigned_abs() <= u64::from(u32::MAX);
+            if !ok {
+                warn!(
+                    "ignoring upconverter_offset_hz {o}: outside ±{} Hz",
+                    u32::MAX
+                );
+            }
+            ok
+        })
+    }
+
     pub fn rtl_settings(&self, receiver_id: &str) -> RtlSettings {
         RtlSettings {
             ppm: self.valid_ppm().unwrap_or(0),
@@ -116,6 +136,7 @@ impl ReceiverOverride {
             tuner_bw_hz: self.tuner_bw_hz.unwrap_or(0),
             rtl_agc: self.rtl_agc_enabled.unwrap_or(false),
             direct_sampling_mode: self.valid_direct_sampling().unwrap_or(0),
+            upconverter_offset_hz: self.valid_upconverter_offset().unwrap_or(0),
         }
     }
 
@@ -157,6 +178,20 @@ impl ReceiverOverride {
         }
         if let Some(mode) = self.valid_direct_sampling() {
             caps.direct_sampling_mode = mode;
+        }
+        if let Some(offset) = self.valid_upconverter_offset() {
+            let rf = |tuner_hz: u64| (tuner_hz as i64 - offset).max(0) as u64;
+            if offset != 0 && caps.upconverter_offset_hz == 0 {
+                caps.freq_min_hz = rf(caps.freq_min_hz);
+                caps.freq_max_hz = rf(caps.freq_max_hz);
+            }
+            caps.upconverter_offset_hz = offset;
+        }
+        if matches!(caps.direct_sampling_mode, 1 | 2) && caps.upconverter_offset_hz == 0 {
+            caps.freq_min_hz = caps.freq_min_hz.min(DIRECT_SAMPLING_MIN_HZ);
+            if !supports_band(&caps.supported_bands, "hf") {
+                caps.supported_bands.push("hf".into());
+            }
         }
         if let Some(rates) = &self.supported_sample_rates_hz {
             let mut valid: Vec<u32> = rates
@@ -220,7 +255,9 @@ impl ReceiverConfig {
 mod tests {
     use super::*;
     use crate::control::{
-        DEFAULT_SAMPLE_RATES_HZ, PROFILE_BLOG_V4, ReceiverIdentity, effective_sample_rate,
+        DEFAULT_SAMPLE_RATES_HZ, HF_FRONTEND_DIRECT, HF_FRONTEND_DIRECT_SAMPLING_I,
+        HF_FRONTEND_DIRECT_SAMPLING_Q, PROFILE_BLOG_V4, PROFILE_GENERIC_R820T2, ReceiverIdentity,
+        ReceiverState, Tuning, effective_sample_rate, validate_allocation,
     };
 
     fn identity() -> ReceiverIdentity {
@@ -384,6 +421,7 @@ mod tests {
                 tuner_bw_hz: 1_500_000,
                 rtl_agc: true,
                 direct_sampling_mode: 2,
+                upconverter_offset_hz: 0,
             }
         );
         let mut caps = PROFILE_BLOG_V4.capabilities(&identity());
@@ -420,6 +458,96 @@ mod tests {
         assert_eq!((caps.ppm, caps.direct_sampling_mode), (0, 0));
         assert_eq!(caps.supported_sample_rates_hz, DEFAULT_SAMPLE_RATES_HZ);
         assert_eq!(caps.usable_bw_hz, 2_000_000);
+    }
+
+    #[test]
+    fn direct_sampling_generic_dongle_tunes_hf_and_reports_the_branch() {
+        for (mode, branch) in [
+            (1, HF_FRONTEND_DIRECT_SAMPLING_I),
+            (2, HF_FRONTEND_DIRECT_SAMPLING_Q),
+        ] {
+            let mut caps = PROFILE_GENERIC_R820T2.capabilities(&identity());
+            assert_eq!(caps.freq_min_hz, 24_000_000);
+            ReceiverOverride {
+                direct_sampling_mode: Some(mode),
+                ..Default::default()
+            }
+            .apply(&mut caps);
+            assert_eq!(caps.freq_min_hz, 500_000);
+            for (band, dial) in [("40m", 7_074_000), ("20m", 14_074_000)] {
+                let spec = pb::AllocationSpec {
+                    center_freq_hz: dial,
+                    sample_rate_hz: 2_400_000,
+                    fixed_gain_db: 29.7,
+                    band: band.into(),
+                    taps: vec![pb::TapSpec {
+                        tap_id: "ft8".into(),
+                        freq_hz: dial,
+                        mode: pb::DemodMode::Ft8 as i32,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                validate_allocation(&sparks_proto::BandPolicy::default_rx_only(), &caps, &spec)
+                    .unwrap_or_else(|e| panic!("mode {mode} {band}: {e}"));
+            }
+            let tuned = |center_freq_hz| {
+                ReceiverState::new(
+                    caps.clone(),
+                    Tuning {
+                        center_freq_hz,
+                        sample_rate_hz: 2_400_000,
+                        gain_db: 29.7,
+                    },
+                    "hf",
+                )
+                .status()
+            };
+            for hf in [7_074_000, 14_074_000, 28_799_999] {
+                let status = tuned(hf);
+                assert_eq!(status.hf_frontend_mode, branch, "{hf}");
+                assert_eq!(status.tuner_freq_hz, Some(hf));
+            }
+            for vhf in [28_800_000, 146_520_000] {
+                assert_eq!(tuned(vhf).hf_frontend_mode, HF_FRONTEND_DIRECT, "{vhf}");
+            }
+        }
+
+        let mut off = PROFILE_GENERIC_R820T2.capabilities(&identity());
+        ReceiverOverride {
+            direct_sampling_mode: Some(0),
+            ..Default::default()
+        }
+        .apply(&mut off);
+        assert_eq!(off.freq_min_hz, 24_000_000, "no direct sampling, no HF");
+    }
+
+    #[test]
+    fn upconverter_offset_validates_and_advertises() {
+        let o = ReceiverConfig::from_json(
+            r#"{"default": {"upconverter_offset_hz": 125000000}, "S": {"ppm": 1}}"#,
+        )
+        .unwrap()
+        .resolve("S", "rx");
+        assert_eq!(o.rtl_settings("rx").upconverter_offset_hz, 125_000_000);
+        let mut caps = PROFILE_BLOG_V4.capabilities(&identity());
+        assert_eq!(caps.upconverter_offset_hz, 0);
+        o.apply(&mut caps);
+        assert_eq!(caps.upconverter_offset_hz, 125_000_000);
+        assert_eq!(
+            (caps.freq_min_hz, caps.freq_max_hz),
+            (0, 1_641_000_000),
+            "advertised range is RF, not tuner"
+        );
+
+        let bad = ReceiverOverride {
+            upconverter_offset_hz: Some(1 << 40),
+            ..Default::default()
+        };
+        assert_eq!(bad.rtl_settings("rx").upconverter_offset_hz, 0);
+        let mut caps = PROFILE_BLOG_V4.capabilities(&identity());
+        bad.apply(&mut caps);
+        assert_eq!(caps.upconverter_offset_hz, 0);
     }
 
     #[test]

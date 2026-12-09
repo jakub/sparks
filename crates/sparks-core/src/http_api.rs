@@ -296,6 +296,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/map/assets/{*path}", get(map_asset))
         .route("/api/v1/map/overlays", get(map_overlays))
         .route("/api/v1/map/aprs", get(aprs_map))
+        .route("/api/v1/map/propagation", get(propagation_map))
         .route("/api/v1/directory", get(directory))
         .route(
             "/api/v1/directory/export.chirp.csv",
@@ -1164,6 +1165,85 @@ async fn aprs_map(
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct PropagationMapParams {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub source: Option<String>,
+    pub mode: Option<String>,
+    pub band: Option<String>,
+}
+
+/// FT8/FT4/WSPR spots heard in the window (default last 6 h, at most 24 h), transmitter ->
+/// receiver arcs per `(tx_callsign, tx_grid, mode, band, receiver_id, source)` and window stats.
+/// Every spot keeps its RF, dial, audio-offset and tuner frequencies separately; decoded
+/// messages stay inside `untrusted_message` envelopes.
+async fn propagation_map(
+    State(state): State<AppState>,
+    Query(p): Query<PropagationMapParams>,
+) -> ApiResult<Json<Value>> {
+    use crate::propagation::{self, WEAK_SIGNAL_KINDS, WEAK_SIGNAL_OBSERVATION_LIMIT};
+    let (from, to) = window(
+        p.from.as_deref(),
+        p.to.as_deref(),
+        Duration::hours(6),
+        Duration::hours(24),
+    )?;
+    let source = source_param(p.source.as_deref())?;
+    let mode = match non_empty(p.mode).map(|m| m.to_ascii_lowercase()) {
+        None => None,
+        Some(m) if m == "all" => None,
+        Some(m) if propagation::is_weak_signal_kind(&m) => Some(m),
+        Some(m) => {
+            return Err(bad_request(format!(
+                "mode '{m}' must be one of {WEAK_SIGNAL_KINDS:?} or all"
+            )));
+        }
+    };
+    let band = match non_empty(p.band) {
+        None => None,
+        Some(b) if b.eq_ignore_ascii_case("all") => None,
+        Some(b) => Some(
+            crate::scheduler::canonicalize_band(&b)
+                .map(String::from)
+                .ok_or_else(|| bad_request(format!("unknown band '{b}'")))?,
+        ),
+    };
+    let mut rows = state
+        .storage
+        .list_weak_signal_observations(
+            from,
+            to,
+            source.as_deref(),
+            mode.as_deref(),
+            band.as_deref(),
+            WEAK_SIGNAL_OBSERVATION_LIMIT + 1,
+        )
+        .await?;
+    let truncated =
+        propagation::cap_observations(&mut rows, WEAK_SIGNAL_OBSERVATION_LIMIT as usize);
+    let licenses = state
+        .storage
+        .fcc_lookup_batch(&propagation::spot_base_callsigns(&rows))
+        .await?;
+    let map = propagation::build_propagation_map(&rows, &licenses, |rx| {
+        state.fleet.receiver_location(rx)
+    });
+    Ok(Json(json!({
+        "untrusted_notice": UNTRUSTED_NOTICE,
+        "from": from,
+        "to": to,
+        "source": source.as_deref().unwrap_or("all"),
+        "mode": mode.as_deref().unwrap_or("all"),
+        "band": band.as_deref().unwrap_or("all"),
+        "truncated": truncated,
+        "limit": WEAK_SIGNAL_OBSERVATION_LIMIT,
+        "spots": map.spots,
+        "arcs": map.arcs,
+        "stats": map.stats,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct CoverageParams {
     pub from: Option<String>,
     pub to: Option<String>,
@@ -1590,6 +1670,9 @@ async fn map_overlays(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                 "rtl_agc_enabled": r.rtl_agc_enabled,
                 "direct_sampling_mode": r.direct_sampling_mode,
                 "supported_sample_rates_hz": r.supported_sample_rates_hz,
+                "upconverter_offset_hz": r.upconverter_offset_hz,
+                "tuner_freq_hz": r.status.as_ref().and_then(|s| s.tuner_freq_hz),
+                "hf_frontend_mode": r.status.as_ref().and_then(|s| s.hf_frontend_mode.as_deref()),
             })
         })
         .collect();
@@ -3274,7 +3357,7 @@ mod tests {
         )
         .await;
         expect("receiver_id=rx1&freq_hz=abc", 400, "freq_hz").await;
-        expect("receiver_id=rx1&freq_hz=162550000&mode=usb", 400, "mode").await;
+        expect("receiver_id=rx1&freq_hz=162550000&mode=dstar", 400, "mode").await;
         expect("receiver_id=rx1&freq_hz=5000000", 400, "range").await;
         expect("freq_hz=162550000", 400, "receiver_id").await;
         expect(

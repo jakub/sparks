@@ -8,6 +8,7 @@ use crate::demod::{
     cic_taps, windowed_sinc_lowpass,
 };
 use crate::psd::{HannFft, NOISE_FLOOR_PERCENTILE, noise_floor_dbfs};
+use crate::ssb::{SsbCwDemodulator, SsbMode, ssb_bw_hz, ssb_passband_hz};
 use crate::wfm::{IF_PASSBAND_HZ, WfmMonoAudioDemodulator};
 use crate::{Complex32, cu8_to_complex};
 
@@ -24,6 +25,8 @@ const MAX_CHANNEL_CUTOFF_HZ: f64 = 20_000.0;
 const DEFAULT_AM_BW_HZ: u32 = 10_000;
 const DEFAULT_NFM_BW_HZ: u32 = 12_500;
 const DEFAULT_WFM_BW_HZ: u32 = 200_000;
+/// Channelizer room beyond the SSB/CW passband edge; the product detector does the real selection.
+const SSB_CHANNEL_MARGIN_HZ: f64 = 600.0;
 const CTCSS_REFRESH_SECS: f64 = 1.0;
 const SQUELCH_HYSTERESIS_DB: f32 = 3.0;
 const SQUELCH_HANG_FRAMES: u32 = 5;
@@ -47,6 +50,23 @@ pub enum LiveMode {
     Nfm,
     /// Broadcast WFM, mono audio only.
     WfmMono,
+    /// Upper sideband: the channel frequency is the suppressed carrier (dial).
+    Usb,
+    /// Lower sideband: the channel frequency is the suppressed carrier (dial).
+    Lsb,
+    /// CW: a carrier 700 Hz above the channel (dial) frequency lands mid-passband.
+    Cw,
+}
+
+impl LiveMode {
+    pub fn ssb(self) -> Option<SsbMode> {
+        match self {
+            Self::Usb => Some(SsbMode::Usb),
+            Self::Lsb => Some(SsbMode::Lsb),
+            Self::Cw => Some(SsbMode::Cw),
+            Self::Am | Self::Nfm | Self::WfmMono => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,7 +75,8 @@ pub struct LiveDemodConfig {
     /// Channel center relative to the tuned center.
     pub offset_hz: f64,
     pub mode: LiveMode,
-    /// Channel width; 0 picks the mode default (10 kHz AM, 12.5 kHz NFM, 200 kHz WFM).
+    /// Channel width; 0 picks the mode default (10 kHz AM, 12.5 kHz NFM, 200 kHz WFM, 2.8 kHz
+    /// USB/LSB, 500 Hz CW). CW goes down to 200 Hz.
     pub bw_hz: u32,
     pub squelch_snr_db: f32,
     /// Forces the squelch open regardless of SNR.
@@ -65,6 +86,9 @@ pub struct LiveDemodConfig {
 }
 
 fn effective_bw_hz(mode: LiveMode, bw_hz: u32) -> u32 {
+    if let Some(ssb) = mode.ssb() {
+        return ssb_bw_hz(ssb, bw_hz);
+    }
     match (bw_hz, mode) {
         (0, LiveMode::Am) => DEFAULT_AM_BW_HZ,
         (0, LiveMode::Nfm) => DEFAULT_NFM_BW_HZ,
@@ -74,8 +98,13 @@ fn effective_bw_hz(mode: LiveMode, bw_hz: u32) -> u32 {
 }
 
 /// Half-width of the AM/NFM channel filter for `bw_hz` (0 picks the mode default): half the
-/// bandwidth, clamped to 2–20 kHz. The channel builds when `|offset| + cutoff <= rate / 2`.
+/// bandwidth, clamped to 2–20 kHz. SSB/CW channels reach just past the far passband edge. The
+/// channel builds when `|offset| + cutoff <= rate / 2`.
 pub fn live_channel_cutoff_hz(mode: LiveMode, bw_hz: u32) -> f64 {
+    if let Some(ssb) = mode.ssb() {
+        let (lo, hi) = ssb_passband_hz(ssb, bw_hz);
+        return (lo.abs().max(hi.abs()) + SSB_CHANNEL_MARGIN_HZ).max(MIN_CHANNEL_CUTOFF_HZ);
+    }
     (f64::from(effective_bw_hz(mode, bw_hz)) / 2.0)
         .clamp(MIN_CHANNEL_CUTOFF_HZ, MAX_CHANNEL_CUTOFF_HZ)
 }
@@ -228,6 +257,12 @@ impl PowerMeter {
         let hi = ((offset_hz + bw_hz / 2.0) / bin_hz + half)
             .floor()
             .clamp(0.0, last) as usize;
+        let (lo, hi) = if lo > hi {
+            let nearest = (offset_hz / bin_hz + half).round().clamp(0.0, last) as usize;
+            (nearest, nearest)
+        } else {
+            (lo, hi)
+        };
         Self {
             fft: HannFft::new(fft_len),
             spacing,
@@ -236,7 +271,7 @@ impl PowerMeter {
             power: vec![0.0; fft_len],
             acc: vec![0.0; fft_len],
             count: 0,
-            channel_bins: lo..=hi.max(lo),
+            channel_bins: lo..=hi,
         }
     }
 
@@ -329,6 +364,10 @@ enum AudioPath {
         prev: Complex32,
     },
     Wfm(Box<WfmMonoAudioDemodulator>),
+    Ssb {
+        channelizer: Channelizer,
+        demod: Box<SsbCwDemodulator>,
+    },
 }
 
 fn to_db(power: f64) -> f32 {
@@ -336,7 +375,7 @@ fn to_db(power: f64) -> f32 {
 }
 
 /// Streaming single-channel monitor: tunes one channel out of any 48 kHz-multiple capture,
-/// demodulates AM, NFM or WFM mono to [`AUDIO_RATE_HZ`], and emits [`LIVE_FRAME_SAMPLES`] frames
+/// demodulates AM, NFM, WFM mono, USB, LSB or CW to [`AUDIO_RATE_HZ`], and emits [`LIVE_FRAME_SAMPLES`] frames
 /// with level, broadband noise floor, SNR squelch and (NFM) rolling CTCSS telemetry.
 #[derive(Debug)]
 pub struct LiveDemodulator {
@@ -368,9 +407,14 @@ impl LiveDemodulator {
     pub fn new(cfg: LiveDemodConfig) -> anyhow::Result<Self> {
         ensure!(cfg.sample_rate_hz > 0, "sample rate must be non-zero");
         let cutoff = live_channel_cutoff_hz(cfg.mode, cfg.bw_hz);
-        let meter_bw = match cfg.mode {
-            LiveMode::Am | LiveMode::Nfm => 2.0 * cutoff,
-            LiveMode::WfmMono => 2.0 * IF_PASSBAND_HZ,
+        let (meter_center, meter_bw) = match cfg.mode {
+            LiveMode::Am | LiveMode::Nfm => (cfg.offset_hz, 2.0 * cutoff),
+            LiveMode::WfmMono => (cfg.offset_hz, 2.0 * IF_PASSBAND_HZ),
+            LiveMode::Usb | LiveMode::Lsb | LiveMode::Cw => {
+                let ssb = cfg.mode.ssb().expect("ssb mode");
+                let (lo, hi) = ssb_passband_hz(ssb, cfg.bw_hz);
+                (cfg.offset_hz + (lo + hi) / 2.0, hi - lo)
+            }
         };
         let path = match cfg.mode {
             LiveMode::Am => AudioPath::Am {
@@ -389,11 +433,18 @@ impl LiveDemodulator {
                 cfg.sample_rate_hz,
                 cfg.offset_hz,
             )?)),
+            LiveMode::Usb | LiveMode::Lsb | LiveMode::Cw => AudioPath::Ssb {
+                channelizer: Channelizer::new(cfg.sample_rate_hz, cfg.offset_hz, cutoff)?,
+                demod: Box::new(SsbCwDemodulator::new(
+                    cfg.mode.ssb().expect("ssb mode"),
+                    cfg.bw_hz,
+                )),
+            },
         };
         let audio_rate = f64::from(AUDIO_RATE_HZ);
         let deemph_corner = TAU * DEEMPHASIS_REFERENCE_HZ * NFM_DEEMPHASIS_TAU_S;
         Ok(Self {
-            meter: PowerMeter::new(cfg.sample_rate_hz, cfg.offset_hz, meter_bw),
+            meter: PowerMeter::new(cfg.sample_rate_hz, meter_center, meter_bw),
             frame_input: (cfg.sample_rate_hz / FRAMES_PER_SEC).max(1) as usize,
             pending_byte: None,
             path,
@@ -508,6 +559,11 @@ impl LiveDemodulator {
             }
             AudioPath::Wfm(demod) => {
                 self.pending.extend(demod.process_complex(block));
+            }
+            AudioPath::Ssb { channelizer, demod } => {
+                self.baseband.clear();
+                channelizer.process(block, &mut self.baseband);
+                self.pending.extend(demod.process(&self.baseband));
             }
         }
     }
@@ -879,6 +935,98 @@ mod tests {
                     .next_cu8(rate as usize / 2);
                 assert!(!run(&mut demod, &cu8).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn ssb_and_cw_modes_demodulate_end_to_end() {
+        let rate = 960_000;
+        let offset = 100_000.0;
+        for (mode, tone_offset, audio_hz) in [
+            (LiveMode::Usb, 1_000.0, 1_000.0),
+            (LiveMode::Lsb, -1_000.0, 1_000.0),
+            (LiveMode::Cw, 700.0, 700.0),
+        ] {
+            let cu8 = VirtualIq::new(rate, 11)
+                .noise_floor_dbfs(-60.0)
+                .tone(offset + tone_offset, -30.0)
+                .next_cu8(rate as usize * 3 / 2);
+            let mut demod = LiveDemodulator::new(cfg(rate, offset, mode)).unwrap();
+            let frames = run(&mut demod, &cu8);
+            assert!(
+                (36..=38).contains(&frames.len()),
+                "{mode:?}: {}",
+                frames.len()
+            );
+            let tail = &frames[12..];
+            assert!(tail.iter().all(|f| f.telemetry.squelch_open), "{mode:?}");
+            assert!(
+                tail[0].telemetry.snr_db > 15.0,
+                "{mode:?}: {:?}",
+                tail[0].telemetry
+            );
+            assert_eq!(tail[0].telemetry.ctcss, None);
+            let pcm = audio(tail);
+            let wanted = tone_amplitude(&pcm, audio_hz);
+            assert_db_near(wanted, 0.5, 1.5, "ssb agc level");
+            let leak = tone_amplitude(&pcm, audio_hz + 400.0);
+            assert!(leak < wanted / 30.0, "{mode:?}: {leak} vs {wanted}");
+        }
+        let usb = cfg(rate, offset, LiveMode::Usb);
+        assert_eq!(usb.effective_bw_hz(), 2_800);
+        let mut cw = cfg(rate, offset, LiveMode::Cw);
+        assert_eq!(cw.effective_bw_hz(), 500);
+        cw.bw_hz = 200;
+        assert_eq!(cw.effective_bw_hz(), 200);
+        assert!(LiveDemodulator::new(cw).is_ok());
+        assert_eq!(live_channel_cutoff_hz(LiveMode::Usb, 0), 3_700.0);
+        assert_eq!(live_channel_cutoff_hz(LiveMode::Cw, 0), 2_000.0);
+    }
+
+    #[test]
+    fn narrow_cw_meter_reads_the_bin_nearest_the_pitch() {
+        let rate = 2_400_000;
+        let cu8 = VirtualIq::new(rate, 13)
+            .noise_floor_dbfs(-60.0)
+            .tone(700.0, -30.0)
+            .next_cu8(rate as usize);
+        let meter = |mode: LiveMode, bw_hz: u32| {
+            let mut demod = LiveDemodulator::new(LiveDemodConfig {
+                bw_hz,
+                ..cfg(rate, 0.0, mode)
+            })
+            .unwrap();
+            let last = run(&mut demod, &cu8).last().unwrap().telemetry;
+            (demod.meter.channel_bins.clone(), last)
+        };
+        let (bins, cw) = meter(LiveMode::Cw, 200);
+        assert_eq!(bins, 2_049..=2_049, "585.9 Hz bin, not 1171.9 Hz");
+        let (_, usb) = meter(LiveMode::Usb, 0);
+        // One Hann bin holds 2/3 of an on-bin tone over its 1.5-bin ENBW (-1.8 dB) plus 0.2 dB of
+        // scalloping at 700 Hz; bin 2050 would read a further 3.7 dB low.
+        assert!(
+            (cw.level_dbfs - usb.level_dbfs).abs() < 2.5,
+            "CW {cw:?} vs USB {usb:?}"
+        );
+        assert!(cw.snr_db > 20.0, "{cw:?}");
+    }
+
+    #[test]
+    fn ssb_squelch_closes_on_white_noise() {
+        let rate = 240_000;
+        let noise = VirtualIq::new(rate, 12)
+            .noise_floor_dbfs(-40.0)
+            .next_cu8(rate as usize * 2);
+        for mode in [LiveMode::Usb, LiveMode::Lsb, LiveMode::Cw] {
+            let mut demod = LiveDemodulator::new(cfg(rate, 20_000.0, mode)).unwrap();
+            let frames = run(&mut demod, &noise);
+            assert!(!frames.is_empty());
+            assert!(
+                frames
+                    .iter()
+                    .all(|f| !f.telemetry.squelch_open && f.pcm.is_empty()),
+                "{mode:?}"
+            );
         }
     }
 

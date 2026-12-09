@@ -23,8 +23,13 @@ pub const MAX_SESSIONS_PER_RECEIVER: usize = 2;
 pub const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(2 * 60 * 60);
 pub const FRAME_QUEUE_DEPTH: usize = 24;
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 16_000;
-pub const BW_MIN_HZ: u32 = 4_000;
+pub const BW_MIN_HZ: u32 = 200;
 pub const BW_MAX_HZ: u32 = 250_000;
+/// Floor for the envelope/FM modes (AM, NFM, WFM); only CW and SSB filter narrower.
+pub const ANALOG_BW_MIN_HZ: u32 = 4_000;
+pub const CW_BW_MAX_HZ: u32 = 1_000;
+pub const SSB_BW_MIN_HZ: u32 = 500;
+pub const SSB_BW_MAX_HZ: u32 = 3_600;
 pub const SQUELCH_MIN_DB: f32 = -10.0;
 pub const SQUELCH_MAX_DB: f32 = 40.0;
 pub const SQUELCH_DEFAULT_DB: f32 = 6.0;
@@ -37,6 +42,11 @@ pub const MAX_UPLINK_PCM_BYTES: usize = 65_536;
 const MAX_PENDING_STARTS: usize = 8;
 /// The fixed IF stopband of the WFM demodulator, whatever `bw_hz` asks for.
 const WFM_POLICY_BW_HZ: u32 = 250_000;
+/// Offsets of the SSB/CW passband from the dial frequency in `sparks-dsp`'s demodulator.
+const SSB_LOW_CUT_HZ: u32 = 300;
+const CW_PITCH_HZ: u32 = 700;
+/// Filter transition and channelizer margin beyond the SSB/CW passband edge.
+const SSB_CW_MARGIN_HZ: u32 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,15 +55,23 @@ pub enum LiveMode {
     Nfm,
     Wfm,
     WfmMpx,
+    Usb,
+    Lsb,
+    Cw,
 }
 
 impl LiveMode {
+    pub const NAMES: &'static [&'static str] = &["am", "nfm", "wfm", "wfm_mpx", "usb", "lsb", "cw"];
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "am" => Some(Self::Am),
             "nfm" => Some(Self::Nfm),
             "wfm" => Some(Self::Wfm),
             "wfm_mpx" => Some(Self::WfmMpx),
+            "usb" => Some(Self::Usb),
+            "lsb" => Some(Self::Lsb),
+            "cw" => Some(Self::Cw),
             _ => None,
         }
     }
@@ -64,6 +82,9 @@ impl LiveMode {
             Self::Nfm => "nfm",
             Self::Wfm => "wfm",
             Self::WfmMpx => "wfm_mpx",
+            Self::Usb => "usb",
+            Self::Lsb => "lsb",
+            Self::Cw => "cw",
         }
     }
 
@@ -72,6 +93,9 @@ impl LiveMode {
             Self::Am => pb::DemodMode::Am,
             Self::Nfm => pb::DemodMode::Nfm,
             Self::Wfm | Self::WfmMpx => pb::DemodMode::WfmMpx,
+            Self::Usb => pb::DemodMode::Usb,
+            Self::Lsb => pb::DemodMode::Lsb,
+            Self::Cw => pb::DemodMode::Cw,
         }
     }
 
@@ -80,6 +104,17 @@ impl LiveMode {
             Self::Am => 10_000,
             Self::Nfm => 12_500,
             Self::Wfm | Self::WfmMpx => 200_000,
+            Self::Usb | Self::Lsb => 2_800,
+            Self::Cw => 500,
+        }
+    }
+
+    /// Inclusive `bw_hz` range a request is clamped into.
+    pub fn bw_range_hz(self) -> (u32, u32) {
+        match self {
+            Self::Am | Self::Nfm | Self::Wfm | Self::WfmMpx => (ANALOG_BW_MIN_HZ, BW_MAX_HZ),
+            Self::Usb | Self::Lsb => (SSB_BW_MIN_HZ, SSB_BW_MAX_HZ),
+            Self::Cw => (BW_MIN_HZ, CW_BW_MAX_HZ),
         }
     }
 
@@ -185,6 +220,17 @@ pub fn live_audio_policy(fleet_policy: &BandPolicy) -> BandPolicy {
     policy
 }
 
+/// Width of the span centred on the dial that the BandPolicy check covers. SSB and CW demodulate
+/// an offset passband, so they check the symmetric envelope of its far edge plus margin.
+fn policy_span_hz(mode: LiveMode, bw_hz: u32) -> u32 {
+    match mode {
+        LiveMode::Wfm | LiveMode::WfmMpx => bw_hz.max(WFM_POLICY_BW_HZ),
+        LiveMode::Am | LiveMode::Nfm => bw_hz,
+        LiveMode::Usb | LiveMode::Lsb => 2 * (SSB_LOW_CUT_HZ + bw_hz + SSB_CW_MARGIN_HZ),
+        LiveMode::Cw => 2 * (CW_PITCH_HZ + bw_hz / 2 + SSB_CW_MARGIN_HZ),
+    }
+}
+
 /// Resolves a start request (`prev == None`) or a tune against the running settings. The ECPA
 /// BandPolicy check runs before any receiver lookup so a blocked frequency is refused
 /// regardless of fleet state.
@@ -210,7 +256,10 @@ pub fn validate(
     };
     let mode = match params.mode.as_deref() {
         Some(raw) => LiveMode::parse(raw).ok_or_else(|| {
-            LiveAudioError::bad_request("mode must be one of am, nfm, wfm, wfm_mpx")
+            LiveAudioError::bad_request(format!(
+                "mode must be one of {}",
+                LiveMode::NAMES.join(", ")
+            ))
         })?,
         None => prev.map_or(LiveMode::Nfm, |p| p.mode),
     };
@@ -221,7 +270,10 @@ pub fn validate(
         .filter(|&f| f > 0)
         .ok_or_else(|| LiveAudioError::bad_request("freq_hz is required and must be > 0"))?;
     let bw_hz = match params.bw_hz {
-        Some(bw) => bw.clamp(BW_MIN_HZ, BW_MAX_HZ),
+        Some(bw) => {
+            let (lo, hi) = mode.bw_range_hz();
+            bw.clamp(lo, hi)
+        }
         None => same_mode.map_or(mode.default_bw_hz(), |p| p.bw_hz),
     };
     let squelch_snr_db = match params.squelch_snr_db {
@@ -242,10 +294,7 @@ pub fn validate(
         .or(same_mode.map(|p| p.deemphasis))
         .unwrap_or(mode.default_deemphasis());
 
-    let policy_bw_hz = match mode {
-        LiveMode::Wfm | LiveMode::WfmMpx => bw_hz.max(WFM_POLICY_BW_HZ),
-        _ => bw_hz,
-    };
+    let policy_bw_hz = policy_span_hz(mode, bw_hz);
     live_audio_policy(fleet.band_policy())
         .check_span(freq_hz, policy_bw_hz)
         .map_err(|e| LiveAudioError::bad_request(format!("blocked by BandPolicy: {e}")))?;
@@ -1083,6 +1132,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sideband_and_cw_modes_validate_with_narrow_defaults_and_clamps() {
+        let (fleet, _rx) = fleet_with_receiver(true);
+        let with = |mode: &str, bw_hz: Option<u32>| LiveAudioParams {
+            mode: Some(mode.into()),
+            bw_hz,
+            ..params(144_200_000)
+        };
+        for (mode, want, pb_mode) in [
+            ("usb", LiveMode::Usb, pb::DemodMode::Usb),
+            ("LSB", LiveMode::Lsb, pb::DemodMode::Lsb),
+            (" cw ", LiveMode::Cw, pb::DemodMode::Cw),
+        ] {
+            let (s, _) = validate(&fleet, &with(mode, None), None).unwrap();
+            assert_eq!(s.mode, want, "{mode}");
+            assert_eq!(s.to_spec("x").mode, pb_mode as i32, "{mode}");
+            assert!(!s.deemphasis, "{mode}");
+            let want_bw = if want == LiveMode::Cw { 500 } else { 2_800 };
+            assert_eq!(s.bw_hz, want_bw, "{mode}");
+            assert_eq!(LiveMode::parse(want.as_str()), Some(want));
+            assert!(LiveMode::NAMES.contains(&want.as_str()));
+        }
+        for (mode, asked, want) in [
+            ("cw", 1, 200),
+            ("cw", 200, 200),
+            ("cw", 800, 800),
+            ("cw", 1_000, 1_000),
+            ("cw", 5_000, 1_000),
+            ("usb", 1, 500),
+            ("usb", 2_400, 2_400),
+            ("usb", 4_000, 3_600),
+            ("lsb", 100_000, 3_600),
+            ("am", 200, 4_000),
+            ("nfm", 1, 4_000),
+        ] {
+            let (s, _) = validate(&fleet, &with(mode, Some(asked)), None).unwrap();
+            assert_eq!(s.bw_hz, want, "{mode} {asked}");
+        }
+        assert_eq!(BW_MIN_HZ, 200);
+
+        // Switching AM -> USB on a tune picks the SSB default; staying in USB keeps the width.
+        let (am, _) = validate(&fleet, &with("am", None), None).unwrap();
+        let tune = LiveAudioParams {
+            mode: Some("usb".into()),
+            ..Default::default()
+        };
+        let (usb, _) = validate(&fleet, &tune, Some(&am)).unwrap();
+        assert_eq!((usb.mode, usb.bw_hz), (LiveMode::Usb, 2_800));
+        let narrow = LiveAudioParams {
+            bw_hz: Some(1_800),
+            ..Default::default()
+        };
+        let (usb, _) = validate(&fleet, &narrow, Some(&usb)).unwrap();
+        let keep = LiveAudioParams {
+            squelch_open: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(validate(&fleet, &keep, Some(&usb)).unwrap().0.bw_hz, 1_800);
+
+        // ECPA refusal holds for every sideband/CW mode, even with a 200 Hz CW filter.
+        for mode in ["usb", "lsb", "cw"] {
+            for f in [850_000_000, 880_000_000, 930_000_000] {
+                let p = LiveAudioParams {
+                    mode: Some(mode.into()),
+                    bw_hz: Some(200),
+                    ..params(f)
+                };
+                let err = validate(&fleet, &p, None).unwrap_err();
+                assert_eq!(err.status, StatusCode::BAD_REQUEST, "{mode} {f}");
+                assert!(err.message.contains("BandPolicy"), "{}", err.message);
+            }
+        }
+        // The offset passband edge (plus transition margin) counts, not just the dial.
+        for (mode, bw_hz, freq_hz) in [
+            ("cw", 200, 823_999_500),
+            ("usb", 2_800, 823_998_500),
+            ("lsb", 2_800, 894_001_500),
+        ] {
+            let p = LiveAudioParams {
+                mode: Some(mode.into()),
+                bw_hz: Some(bw_hz),
+                ..params(freq_hz)
+            };
+            let err = validate(&fleet, &p, None).unwrap_err();
+            assert_eq!(
+                err.status,
+                StatusCode::BAD_REQUEST,
+                "{mode} {bw_hz} {freq_hz}"
+            );
+            assert!(err.message.contains("BandPolicy"), "{}", err.message);
+        }
+        let err = validate(&fleet, &with("rtty", None), None).unwrap_err();
+        assert!(err.message.contains("usb, lsb, cw"), "{}", err.message);
+    }
+
+    #[test]
     fn wfm_policy_span_covers_the_fixed_250_khz_stopband() {
         let (fleet, _rx) = fleet_with_receiver(true);
         for (mode, bw_hz, freq_hz) in [
@@ -1146,7 +1290,7 @@ pub(crate) mod tests {
         assert_eq!(validate(&fleet, &mpx, None).unwrap().0.bw_hz, 200_000);
 
         let mut bad = params(162_550_000);
-        bad.mode = Some("usb".into());
+        bad.mode = Some("dstar".into());
         assert_eq!(
             validate(&fleet, &bad, None).unwrap_err().status,
             StatusCode::BAD_REQUEST

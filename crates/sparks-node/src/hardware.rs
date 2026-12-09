@@ -14,9 +14,10 @@ use tracing::{debug, error, info, warn};
 use crate::capture::CapturedIq;
 use crate::config::{ReceiverConfig, RtlSettings};
 use crate::control::{
-    ControlPlane, Driver, PROFILE_BLOG_V4, PROFILE_GENERIC_R820T2, ReceiverIdentity, ReceiverState,
+    ControlPlane, Driver, HF_FRONTEND_DIRECT_SAMPLING_I, HF_FRONTEND_DIRECT_SAMPLING_Q,
+    PROFILE_BLOG_V4, PROFILE_GENERIC_R820T2, ReceiverIdentity, ReceiverState,
     SUPPORTED_SAMPLE_RATE_HZ, Tuning, band_for_freq, effective_sample_rate, infer_allocation_band,
-    is_ism_band, normalize_band,
+    is_ism_band, normalize_band, resolve_hf_tuning,
 };
 use crate::decoders::{
     APRS_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
@@ -28,9 +29,10 @@ use crate::rtlsdr::{
     BoardVariant, DeviceDescriptor, DeviceId, READ_BLOCK_BYTES, RtlSdr, TunerType, list_devices,
 };
 use crate::stub::{Stub, stub_receivers};
-use crate::tap::{VoiceTaps, channel_wav, is_voice};
+use crate::tap::{VoiceTaps, channel_wav, is_voice, ssb_mode};
 use crate::uplink::Uplink;
 use crate::util::{event_id, lock, now_unix_ms};
+use crate::weak_signal::{WeakSignalPipe, weak_signal_targets};
 
 pub const RING_SECONDS: usize = 30;
 pub const DEFAULT_CENTER_HZ: u64 = 162_475_000;
@@ -86,6 +88,7 @@ enum ReaderCommand {
 trait SdrIo {
     fn nearest_gain(&self, tenths: i32) -> i32;
     fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()>;
+    fn set_direct_sampling(&mut self, mode: u32) -> anyhow::Result<()>;
     fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()>;
     fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32>;
     fn reset_buffer(&mut self) -> anyhow::Result<()>;
@@ -97,6 +100,9 @@ impl SdrIo for RtlSdr {
     }
     fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()> {
         RtlSdr::set_sample_rate(self, rate_hz)
+    }
+    fn set_direct_sampling(&mut self, mode: u32) -> anyhow::Result<()> {
+        RtlSdr::set_direct_sampling(self, mode)
     }
     fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
         RtlSdr::set_center_freq(self, freq_hz)
@@ -212,6 +218,7 @@ struct TapSupervisor {
     rds: Vec<RdsPipe>,
     aprs: Option<DirewolfAprsPipe>,
     digital_voice: Vec<DsdFmePipe>,
+    weak_signal: Vec<WeakSignalPipe>,
 }
 
 impl TapSupervisor {
@@ -222,6 +229,7 @@ impl TapSupervisor {
             || !self.rds.is_empty()
             || self.aprs.is_some()
             || !self.digital_voice.is_empty()
+            || !self.weak_signal.is_empty()
     }
 }
 
@@ -274,13 +282,64 @@ pub struct HardwareNode {
     stubs: Vec<Arc<Stub>>,
 }
 
-fn configure(sdr: &mut RtlSdr, tuning: &mut Tuning, settings: &RtlSettings) -> anyhow::Result<()> {
+/// The value `rtlsdr_set_center_freq` needs for true RF `rf_freq_hz` on this board and front end.
+fn hw_set_freq(
+    rf_freq_hz: u64,
+    board: BoardVariant,
+    settings: &RtlSettings,
+) -> anyhow::Result<u32> {
+    let (hw, _, _) = resolve_hf_tuning(
+        rf_freq_hz,
+        board,
+        settings.direct_sampling_mode,
+        settings.upconverter_offset_hz,
+    )?;
+    Ok(u32::try_from(hw)?)
+}
+
+/// The RTL2832 direct-sampling register for RF `rf_freq_hz`: the configured I/Q branch below
+/// the HF cutoff, off above it so VHF/UHF goes back through the tuner.
+fn direct_sampling_register(rf_freq_hz: u64, board: BoardVariant, settings: &RtlSettings) -> u32 {
+    match resolve_hf_tuning(
+        rf_freq_hz,
+        board,
+        settings.direct_sampling_mode,
+        settings.upconverter_offset_hz,
+    ) {
+        Ok((_, _, HF_FRONTEND_DIRECT_SAMPLING_I)) => 1,
+        Ok((_, _, HF_FRONTEND_DIRECT_SAMPLING_Q)) => 2,
+        _ => 0,
+    }
+}
+
+/// [`DEFAULT_CENTER_HZ`] when the receiver can tune it, else a frequency just inside its range
+/// (a downconverter or HF-only front end).
+fn initial_center_hz(caps: &pb::ReceiverCapabilities) -> u64 {
+    if (caps.freq_min_hz..=caps.freq_max_hz).contains(&DEFAULT_CENTER_HZ) {
+        DEFAULT_CENTER_HZ
+    } else {
+        caps.freq_min_hz
+            .saturating_add(1_000_000)
+            .min(caps.freq_max_hz)
+    }
+}
+
+fn configure(
+    sdr: &mut RtlSdr,
+    tuning: &mut Tuning,
+    settings: &RtlSettings,
+    board: BoardVariant,
+) -> anyhow::Result<()> {
     sdr.set_sample_rate(tuning.sample_rate_hz)?;
     if settings.direct_sampling_mode != 0 {
-        sdr.set_direct_sampling(settings.direct_sampling_mode)?;
+        sdr.set_direct_sampling(direct_sampling_register(
+            tuning.center_freq_hz,
+            board,
+            settings,
+        ))?;
     }
     sdr.set_freq_correction(settings.ppm)?;
-    sdr.set_center_freq(tuning.center_freq_hz as u32)?;
+    sdr.set_center_freq(hw_set_freq(tuning.center_freq_hz, board, settings)?)?;
     if settings.tuner_bw_hz > 0
         && let Err(error) = sdr.set_tuner_bandwidth(settings.tuner_bw_hz)
     {
@@ -303,9 +362,10 @@ fn open_configured(
     id: DeviceId<'_>,
     tuning: &mut Tuning,
     settings: &RtlSettings,
+    board: BoardVariant,
 ) -> anyhow::Result<RtlSdr> {
     let mut sdr = RtlSdr::open(id)?;
-    configure(&mut sdr, tuning, settings)?;
+    configure(&mut sdr, tuning, settings, board)?;
     Ok(sdr)
 }
 
@@ -388,19 +448,24 @@ impl HardwareNode {
             );
             overrides.apply(&mut caps);
             caps.bias_t_enabled = settings.bias_t;
+            let center_freq_hz = initial_center_hz(&caps);
             let mut initial = Tuning {
-                center_freq_hz: DEFAULT_CENTER_HZ,
+                center_freq_hz,
                 sample_rate_hz: effective_sample_rate(&caps, 0),
                 gain_db: options.gain_db,
             };
-            let sdr =
-                match open_configured(DeviceId::Index(descriptor.index), &mut initial, &settings) {
-                    Ok(sdr) => Some(sdr),
-                    Err(error) => {
-                        error!(receiver_id, "open failed; will retry: {error:#}");
-                        None
-                    }
-                };
+            let sdr = match open_configured(
+                DeviceId::Index(descriptor.index),
+                &mut initial,
+                &settings,
+                descriptor.board_variant,
+            ) {
+                Ok(sdr) => Some(sdr),
+                Err(error) => {
+                    error!(receiver_id, "open failed; will retry: {error:#}");
+                    None
+                }
+            };
             info.tuner = sdr.as_ref().map_or(TunerType::Unknown, RtlSdr::tuner_type);
             info!(
                 receiver_id,
@@ -411,7 +476,12 @@ impl HardwareNode {
                 "RTL-SDR in pool"
             );
             let (lat, lon) = (caps.lat, caps.lon);
-            let mut rx_state = ReceiverState::new(caps, initial, "noaa");
+            let default_band = if center_freq_hz == DEFAULT_CENTER_HZ {
+                "noaa"
+            } else {
+                band_for_freq(center_freq_hz).unwrap_or("")
+            };
+            let mut rx_state = ReceiverState::new(caps, initial, default_band);
             rx_state.hardware_failed = sdr.is_none();
             receivers.push(rx_state);
             dongles.push(Dongle::spawn(
@@ -513,11 +583,18 @@ impl Dongle {
             .name(format!("sparks-iq-{receiver_id}"))
             .spawn({
                 let (ring, live, id) = (ring.clone(), live.clone(), receiver_id.clone());
+                let board = info.board;
                 move || {
                     Reader {
                         sdr,
                         reopen,
+                        direct_sampling: direct_sampling_register(
+                            initial.center_freq_hz,
+                            board,
+                            &settings,
+                        ),
                         settings,
+                        board,
                         receiver_id: id,
                         ring,
                         live,
@@ -706,6 +783,12 @@ impl Dongle {
         for pipe in &mut taps.digital_voice {
             Self::emit_digital(pipe.drain(now), state, &mut out);
         }
+        out.extend(
+            taps.weak_signal
+                .iter_mut()
+                .flat_map(WeakSignalPipe::drain)
+                .map(|p| Emission::Telemetry(Box::new(pb::telemetry_item::Item::DecodedPacket(p)))),
+        );
 
         for tap in &mut taps.periodic {
             let due = now - tap.armed_at_ms >= PERIODIC_FIRST_DELAY_MS
@@ -793,6 +876,9 @@ impl Dongle {
             for dv in &mut taps.digital_voice {
                 dv.feed(cu8);
             }
+            for ws in &mut taps.weak_signal {
+                ws.feed(cu8, wall_start, window.partial_coverage);
+            }
         }
     }
 
@@ -857,6 +943,9 @@ impl Dongle {
         }
         if let Some(aprs) = taps.aprs.take() {
             packets.extend(aprs.finish(timeout, now));
+        }
+        for pipe in taps.weak_signal.drain(..) {
+            packets.extend(pipe.finish());
         }
         for mut pipe in taps.digital_voice.drain(..) {
             let output = pipe.drain(now);
@@ -955,13 +1044,14 @@ impl Dongle {
                     .with_birdie_masks(&allocation.birdie_masks),
             );
         }
-        let ctx = |tap: &pb::TapSpec| DecoderContext {
-            receiver_id: self.receiver_id.clone(),
-            site_tag: self.site_tag.clone(),
-            watch_id: tap.watch_id.clone(),
-            band: state.band.clone(),
-            freq_hz: tap.freq_hz,
-            gain_db: state.tuning.gain_db,
+        let ctx = |tap: &pb::TapSpec| {
+            Self::decoder_ctx(
+                &self.receiver_id,
+                &self.site_tag,
+                state,
+                tap.freq_hz,
+                &tap.watch_id,
+            )
         };
         for tap in &allocation.taps {
             match tap.mode() {
@@ -1013,8 +1103,8 @@ impl Dongle {
         plan
     }
 
-    /// Attaches the contract-driven decoders (APRS, digital voice) whose triggers match this
-    /// receiver's span and scheduled taps.
+    /// Attaches the contract-driven decoders (APRS, digital voice, FT8/FT4/WSPR) whose triggers
+    /// match this receiver's span and scheduled taps.
     fn attach_contract_decoders(
         &self,
         plan: &mut TapSupervisor,
@@ -1023,13 +1113,8 @@ impl Dongle {
     ) {
         let center = state.tuning.center_freq_hz;
         let rate = state.tuning.sample_rate_hz;
-        let ctx = |freq_hz: u64, watch_id: &str| DecoderContext {
-            receiver_id: self.receiver_id.clone(),
-            site_tag: self.site_tag.clone(),
-            watch_id: watch_id.to_string(),
-            band: state.band.clone(),
-            freq_hz,
-            gain_db: state.tuning.gain_db,
+        let ctx = |freq_hz: u64, watch_id: &str| {
+            Self::decoder_ctx(&self.receiver_id, &self.site_tag, state, freq_hz, watch_id)
         };
         let offset = |freq_hz: u64| freq_hz as f64 - center as f64;
         if let Some(target) = APRS_CONTRACT.targets(center, rate, taps).into_iter().next() {
@@ -1053,6 +1138,43 @@ impl Dongle {
                 plan.digital_voice.push(pipe);
             }
         }
+        for (mode, target) in weak_signal_targets(center, rate, taps) {
+            let watch_id = target.tap.as_ref().map_or("", |t| t.watch_id.as_str());
+            if let Some(pipe) = WeakSignalPipe::spawn(
+                mode,
+                &mode.program(),
+                rate,
+                center,
+                target.freq_hz,
+                ctx(target.freq_hz, watch_id),
+            ) {
+                plan.weak_signal.push(pipe);
+            }
+        }
+    }
+
+    /// Provenance for a decoder on `freq_hz`: true RF plus the tuner LO and HF front-end path
+    /// behind the receiver's center.
+    fn decoder_ctx(
+        receiver_id: &str,
+        site_tag: &str,
+        state: &ReceiverState,
+        freq_hz: u64,
+        watch_id: &str,
+    ) -> DecoderContext {
+        let (tuner_freq_hz, hf_frontend_mode) = state
+            .hf_frontend()
+            .unwrap_or((state.tuning.center_freq_hz, ""));
+        DecoderContext {
+            receiver_id: receiver_id.to_string(),
+            site_tag: site_tag.to_string(),
+            watch_id: watch_id.to_string(),
+            band: state.band.clone(),
+            freq_hz,
+            gain_db: state.tuning.gain_db,
+            tuner_freq_hz,
+            hf_frontend_mode: hf_frontend_mode.to_string(),
+        }
     }
 
     fn clip_emission(
@@ -1073,7 +1195,7 @@ impl Dongle {
                 watch_id: tap.watch_id.clone(),
                 band: state.band.clone(),
                 freq_hz: tap.freq_hz,
-                bw_hz: if tap.bw_hz > 0 { tap.bw_hz } else { 12_500 },
+                bw_hz: clip_bw_hz(tap),
                 mode: tap.mode,
                 snr_db,
                 gain_db: state.tuning.gain_db,
@@ -1277,6 +1399,16 @@ impl Drop for Dongle {
     }
 }
 
+/// Bandwidth a clip's tap was demodulated with: the SSB/CW product detector's passband, else the
+/// tap's own channel width (12.5 kHz when unset).
+fn clip_bw_hz(tap: &pb::TapSpec) -> u32 {
+    match ssb_mode(tap.mode()) {
+        Some(mode) => sparks_dsp::ssb_bw_hz(mode, tap.bw_hz),
+        None if tap.bw_hz > 0 => tap.bw_hz,
+        None => 12_500,
+    }
+}
+
 /// Peak-to-floor of the channel's own spectrum slice; the periodic clip has no squelch SNR.
 fn periodic_snr_db(cu8: &[u8], sample_rate_hz: u32, offset_hz: f64) -> f32 {
     let samples: Vec<_> = sparks_dsp::cu8_to_complex(&cu8[..cu8.len().min(1 << 22)]);
@@ -1296,6 +1428,7 @@ fn periodic_snr_db(cu8: &[u8], sample_rate_hz: u32, offset_hz: f64) -> f32 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Writes {
     rate: bool,
+    direct_sampling: bool,
     freq: bool,
     gain: bool,
 }
@@ -1306,6 +1439,9 @@ struct Reader<S: SdrIo = RtlSdr> {
     sdr: Option<S>,
     reopen: Reopen,
     settings: RtlSettings,
+    board: BoardVariant,
+    /// Direct-sampling register last written, tracking [`direct_sampling_register`] of `tuning`.
+    direct_sampling: u32,
     receiver_id: String,
     ring: SharedRing,
     live: Arc<Live>,
@@ -1321,6 +1457,7 @@ impl<S: SdrIo> Reader<S> {
         next: &mut Tuning,
         writes: &mut Writes,
     ) -> anyhow::Result<()> {
+        let next_hw_freq = hw_set_freq(next.center_freq_hz, self.board, &self.settings)?;
         let Some(sdr) = self.sdr.as_mut() else {
             bail!("IQ stream is down");
         };
@@ -1343,7 +1480,15 @@ impl<S: SdrIo> Reader<S> {
             writes.rate = true;
         }
         if next.center_freq_hz != prev.center_freq_hz {
-            sdr.set_center_freq(next.center_freq_hz as u32)
+            let direct_sampling =
+                direct_sampling_register(next.center_freq_hz, self.board, &self.settings);
+            if direct_sampling != self.direct_sampling {
+                sdr.set_direct_sampling(direct_sampling)
+                    .map_err(|e| anyhow!("direct sampling change failed: {e}"))?;
+                self.direct_sampling = direct_sampling;
+                writes.direct_sampling = true;
+            }
+            sdr.set_center_freq(next_hw_freq)
                 .map_err(|e| anyhow!("retune failed: {e}"))?;
             writes.freq = true;
         }
@@ -1373,12 +1518,22 @@ impl<S: SdrIo> Reader<S> {
             return;
         }
         lock(&self.ring).end_epoch();
+        let prev_hw_freq = hw_set_freq(prev.center_freq_hz, self.board, &self.settings);
+        let prev_direct_sampling =
+            direct_sampling_register(prev.center_freq_hz, self.board, &self.settings);
         let rolled_back = self.sdr.as_mut().is_some_and(|sdr| {
             let _ = sdr.reset_buffer();
             if writes.rate && sdr.set_sample_rate(prev.sample_rate_hz).is_err() {
                 return false;
             }
-            if writes.freq && sdr.set_center_freq(prev.center_freq_hz as u32).is_err() {
+            if writes.direct_sampling && sdr.set_direct_sampling(prev_direct_sampling).is_err() {
+                return false;
+            }
+            if writes.freq
+                && !prev_hw_freq
+                    .as_ref()
+                    .is_ok_and(|&hw| sdr.set_center_freq(hw).is_ok())
+            {
                 return false;
             }
             if writes.gain && sdr.set_gain_manual(gain_tenth_db(prev.gain_db)).is_err() {
@@ -1386,6 +1541,9 @@ impl<S: SdrIo> Reader<S> {
             }
             sdr.reset_buffer().is_ok()
         });
+        if writes.direct_sampling {
+            self.direct_sampling = prev_direct_sampling;
+        }
         if rolled_back {
             self.discard_bytes = settle_bytes(prev.sample_rate_hz);
             self.live.settled.store(false, Ordering::Release);
@@ -1483,10 +1641,20 @@ impl<S: SdrIo> Reader<S> {
 
 impl Reader<RtlSdr> {
     fn try_reopen(&mut self) {
-        match open_configured(self.reopen.id(), &mut self.tuning, &self.settings) {
+        match open_configured(
+            self.reopen.id(),
+            &mut self.tuning,
+            &self.settings,
+            self.board,
+        ) {
             Ok(sdr) => {
                 info!(receiver_id = self.receiver_id, "RTL-SDR reopened");
                 self.sdr = Some(sdr);
+                self.direct_sampling = direct_sampling_register(
+                    self.tuning.center_freq_hz,
+                    self.board,
+                    &self.settings,
+                );
                 self.discard_bytes = settle_bytes(self.tuning.sample_rate_hz);
                 self.live.failed.store(false, Ordering::Release);
             }
@@ -1943,6 +2111,7 @@ mod tests {
 
     struct MockSdr {
         rate_hz: u32,
+        direct_sampling: u32,
         freq_hz: u32,
         gain_tenth_db: i32,
         rate_outcomes: std::collections::VecDeque<anyhow::Result<()>>,
@@ -1956,6 +2125,7 @@ mod tests {
         fn new(tuning: Tuning) -> Self {
             Self {
                 rate_hz: tuning.sample_rate_hz,
+                direct_sampling: 0,
                 freq_hz: tuning.center_freq_hz as u32,
                 gain_tenth_db: gain_tenth_db(tuning.gain_db),
                 rate_outcomes: std::collections::VecDeque::new(),
@@ -1976,6 +2146,10 @@ mod tests {
                 res?;
             }
             self.rate_hz = rate_hz;
+            Ok(())
+        }
+        fn set_direct_sampling(&mut self, mode: u32) -> anyhow::Result<()> {
+            self.direct_sampling = mode;
             Ok(())
         }
         fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
@@ -2013,6 +2187,8 @@ mod tests {
             sdr,
             reopen: Reopen::Index(0),
             settings: RtlSettings::default(),
+            board: BoardVariant::Generic,
+            direct_sampling: 0,
             receiver_id: "phx-v4-test".into(),
             ring: Arc::new(Mutex::new(TuneEpochRing::new(
                 BandPolicy::default_rx_only(),
@@ -2053,6 +2229,154 @@ mod tests {
                 assert_eq!(reader.tuning.gain_db, 29.7);
             }
         }
+    }
+
+    #[test]
+    fn hf_retunes_set_hardware_but_stamp_true_rf() {
+        let vhf = crate::control::tests::state().tuning;
+        let hf = Tuning {
+            center_freq_hz: 14_100_000,
+            ..vhf
+        };
+        let retune = |reader: &mut Reader<MockSdr>, tuning: Tuning| {
+            let (ack, rx) = std::sync::mpsc::sync_channel(1);
+            let state = Arc::new(AtomicU8::new(RETUNE_PENDING));
+            reader.handle(ReaderCommand::Retune { tuning, ack, state });
+            rx.recv().unwrap()
+        };
+
+        let mut v4 = mock_reader(Some(MockSdr::new(vhf)), vhf);
+        v4.board = BoardVariant::RtlSdrBlogV4;
+        retune(&mut v4, hf).unwrap();
+        assert_eq!(
+            v4.sdr.as_ref().unwrap().freq_hz,
+            14_100_000,
+            "rtl-sdr-blog librtlsdr adds the 28.8 MHz LO itself"
+        );
+        v4.discard_bytes = 0;
+        v4.ingest(&[128; 10]);
+        let epoch = lock(&v4.ring).current_epoch().cloned().unwrap();
+        assert_eq!(epoch.center_freq_hz, 14_100_000, "ring epochs carry RF");
+
+        let mut external = mock_reader(Some(MockSdr::new(vhf)), vhf);
+        external.settings.upconverter_offset_hz = 125_000_000;
+        retune(&mut external, hf).unwrap();
+        assert_eq!(external.sdr.as_ref().unwrap().freq_hz, 139_100_000);
+        assert_eq!(external.tuning.center_freq_hz, 14_100_000);
+
+        let mut down = mock_reader(Some(MockSdr::new(vhf)), vhf);
+        down.settings.upconverter_offset_hz = -20_000_000;
+        assert!(retune(&mut down, hf).is_err());
+        assert_eq!(
+            down.sdr.as_ref().unwrap().freq_hz,
+            vhf.center_freq_hz as u32
+        );
+        assert_eq!(down.tuning, vhf);
+    }
+
+    #[test]
+    fn direct_sampling_follows_the_hf_cutoff_across_retunes() {
+        let vhf = crate::control::tests::state().tuning;
+        let at = |center_freq_hz| Tuning {
+            center_freq_hz,
+            ..vhf
+        };
+        let retune = |reader: &mut Reader<MockSdr>, tuning: Tuning| {
+            let (ack, rx) = std::sync::mpsc::sync_channel(1);
+            let state = Arc::new(AtomicU8::new(RETUNE_PENDING));
+            reader.handle(ReaderCommand::Retune { tuning, ack, state });
+            rx.recv().unwrap()
+        };
+        for mode in [1, 2] {
+            let mut reader = mock_reader(Some(MockSdr::new(vhf)), vhf);
+            reader.settings.direct_sampling_mode = mode;
+            let register =
+                |r: &Reader<MockSdr>| (r.direct_sampling, r.sdr.as_ref().unwrap().direct_sampling);
+            for (freq, want) in [
+                (14_074_000, mode),
+                (7_074_000, mode),
+                (28_800_000, 0),
+                (146_520_000, 0),
+                (28_799_999, mode),
+            ] {
+                retune(&mut reader, at(freq)).unwrap();
+                assert_eq!(register(&reader), (want, want), "mode {mode} at {freq}");
+                assert_eq!(reader.sdr.as_ref().unwrap().freq_hz, freq as u32);
+            }
+
+            let mut failing = MockSdr::new(vhf);
+            failing.freq_outcomes.push_back(Err(anyhow!("ep0 stall")));
+            let mut reader = mock_reader(Some(failing), vhf);
+            reader.settings.direct_sampling_mode = mode;
+            assert!(retune(&mut reader, at(14_074_000)).is_err());
+            assert_eq!(
+                register(&reader),
+                (0, 0),
+                "rollback restores the tuner path"
+            );
+            assert_eq!(reader.tuning, vhf);
+        }
+
+        let mut v4 = mock_reader(Some(MockSdr::new(vhf)), vhf);
+        v4.board = BoardVariant::RtlSdrBlogV4;
+        retune(&mut v4, at(14_074_000)).unwrap();
+        assert_eq!(
+            v4.sdr.as_ref().unwrap().direct_sampling,
+            0,
+            "V4 without direct sampling keeps its own upconverter"
+        );
+    }
+
+    #[test]
+    fn initial_center_stays_inside_a_downconverted_range() {
+        let identity = ReceiverIdentity {
+            receiver_id: "phx-v4-00000001".into(),
+            node_id: "n".into(),
+            site_tag: "PHX".into(),
+            serial: "00000001".into(),
+            lat: 0.0,
+            lon: 0.0,
+            is_virtual: false,
+        };
+        let down = crate::config::ReceiverOverride {
+            upconverter_offset_hz: Some(-200_000_000),
+            ..Default::default()
+        };
+        for (profile, board) in [
+            (PROFILE_BLOG_V4, BoardVariant::RtlSdrBlogV4),
+            (PROFILE_GENERIC_R820T2, BoardVariant::Generic),
+        ] {
+            let mut caps = profile.capabilities(&identity);
+            assert_eq!(initial_center_hz(&caps), DEFAULT_CENTER_HZ);
+            down.apply(&mut caps);
+            assert!(!(caps.freq_min_hz..=caps.freq_max_hz).contains(&DEFAULT_CENTER_HZ));
+            let center = initial_center_hz(&caps);
+            assert_eq!(center, caps.freq_min_hz + 1_000_000, "{board:?}");
+            let hw = hw_set_freq(center, board, &down.rtl_settings("rx")).unwrap();
+            assert_eq!(u64::from(hw), center - 200_000_000);
+        }
+        let narrow = pb::ReceiverCapabilities {
+            freq_min_hz: 1_000_000,
+            freq_max_hz: 1_500_000,
+            ..Default::default()
+        };
+        assert_eq!(initial_center_hz(&narrow), 1_500_000);
+    }
+
+    #[test]
+    fn clip_bandwidth_follows_the_demodulator() {
+        let tap = |mode: pb::DemodMode, bw_hz| pb::TapSpec {
+            mode: mode as i32,
+            bw_hz,
+            ..Default::default()
+        };
+        assert_eq!(clip_bw_hz(&tap(pb::DemodMode::Usb, 0)), 2_800);
+        assert_eq!(clip_bw_hz(&tap(pb::DemodMode::Lsb, 0)), 2_800);
+        assert_eq!(clip_bw_hz(&tap(pb::DemodMode::Cw, 0)), 500);
+        assert_eq!(clip_bw_hz(&tap(pb::DemodMode::Cw, 200)), 200);
+        assert_eq!(clip_bw_hz(&tap(pb::DemodMode::Cw, 12_500)), 1_000);
+        assert_eq!(clip_bw_hz(&tap(pb::DemodMode::Nfm, 0)), 12_500);
+        assert_eq!(clip_bw_hz(&tap(pb::DemodMode::Am, 8_000)), 8_000);
     }
 
     #[test]

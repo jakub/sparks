@@ -55,6 +55,9 @@ pub const OBSERVATION_KINDS: &[&str] = &[
     "weather_station",
     "aprs",
     "digital_voice",
+    "ft8",
+    "ft4",
+    "wspr",
     "gap",
 ];
 pub const DEMOD_MODES: &[&str] = crate::storage::DIRECTORY_MODES;
@@ -507,11 +510,12 @@ pub fn tool_definitions() -> Vec<Value> {
              RF-derived text only ever appears inside untrusted_rf_content.",
             READ,
             {
-                let kind_enum: Vec<&str> = OBSERVATION_KINDS
-                    .iter()
-                    .copied()
-                    .chain(crate::sightings::KINDS.iter().copied())
-                    .collect();
+                let mut kind_enum: Vec<&str> = OBSERVATION_KINDS.to_vec();
+                for k in crate::sightings::FILTER_KINDS {
+                    if !kind_enum.contains(k) {
+                        kind_enum.push(k);
+                    }
+                }
                 let mut s = json!({
                 "type": "object",
                 "properties": {
@@ -522,7 +526,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "since_minutes": { "type": "integer", "default": 1440 },
                     "q": { "type": "string", "description": "full-text search over transcripts and decoded text" },
                     "kind": { "type": "string", "enum": kind_enum, "description": "observation kind (view=raw); alias for sighting_kind when view=sightings" },
-                    "sighting_kind": { "type": "string", "enum": crate::sightings::KINDS },
+                    "sighting_kind": { "type": "string", "enum": crate::sightings::FILTER_KINDS, "description": "aprs, weak_signal (any of ft8/ft4/wspr), ft8, ft4 and wspr match telemetry sightings by packet kind" },
                     "status": { "type": "string", "enum": crate::sightings::STATUSES, "description": "view=sightings only" },
                     "callsign": { "type": "string", "description": "matches adsb_anomaly observations and ADS-B tracks" },
                     "receiver_id": { "type": "string" },
@@ -733,13 +737,14 @@ pub fn tool_definitions() -> Vec<Value> {
             "Emitters and their identity-judgment history, by text, kind, site_tag, emitter_id, observation_id or sighting_id \
              (judgments on any member observation). A callsign (or a query that is one) adds its offline FCC ULS license and \
              the directory channels carrying it; FCC data is operator-imported reference data, not RF. A callsign, talkgroup \
-             or radio_id also returns the last 30 days of APRS packets and digital voice heard from it in rf_identity \
+             or radio_id also returns the last 30 days of APRS packets, FT8/FT4/WSPR spots (any /P, /M, /QRP suffix) and \
+             digital voice heard from it in rf_identity \
              (talkgroup and radio_id together must both match; source defaults to physical; site_tag also narrows it); \
-             their comments and transcripts appear only inside untrusted_rf_content.",
+             their comments, decoded messages and transcripts appear only inside untrusted_rf_content.",
             READ,
             json!({ "type": "object", "properties": {
                 "query": { "type": "string" },
-                "callsign": { "type": "string", "description": "amateur/GMRS callsign (an APRS -SSID is stripped) to enrich from the offline FCC ULS, directory and APRS packets heard" },
+                "callsign": { "type": "string", "description": "amateur/GMRS callsign (an APRS -SSID or /P suffix is stripped) to enrich from the offline FCC ULS, directory, APRS packets and FT8/FT4/WSPR spots heard" },
                 "talkgroup": { "type": "integer", "minimum": 0, "description": "DMR/P25/NXDN talkgroup heard in digital voice" },
                 "radio_id": { "type": "integer", "minimum": 0, "description": "DMR/P25/NXDN source radio ID heard in digital voice" },
                 "kind": { "type": "string" },
@@ -3271,9 +3276,9 @@ pub fn take_query_from_args(args: &Value) -> Result<TakeQuery, ToolError> {
 pub fn sighting_query_from_args(args: &Value) -> Result<SightingQuery, ToolError> {
     let bundle = arg_uuid(args, "reflex_bundle_id")?;
     let (from, to) = arg_window(args, bundle.is_some(), 1_440)?;
-    let kind = match arg_enum(args, "sighting_kind", &crate::sightings::KINDS)? {
+    let kind = match arg_enum(args, "sighting_kind", crate::sightings::FILTER_KINDS)? {
         Some(k) => Some(k),
-        None => arg_enum(args, "kind", &crate::sightings::KINDS)?,
+        None => arg_enum(args, "kind", crate::sightings::FILTER_KINDS)?,
     };
     let q = SightingQuery {
         kind: kind.map(String::from),
@@ -4260,6 +4265,14 @@ fn profiles_len(body: &Value) -> usize {
     body["profiles"].as_array().map_or(0, Vec::len)
 }
 
+/// Base callsign `search_identity` resolves: plain, prefix/suffix compound (`VE3/W7ARA/P`) or
+/// APRS station (`K7ABC-9`).
+fn identity_callsign(raw: &str) -> Option<String> {
+    crate::ham::compound_callsign(raw)
+        .map(|(_, base)| base)
+        .or_else(|| crate::aprs::station_id(raw).and_then(|id| crate::aprs::base_callsign(&id)))
+}
+
 async fn search_identity(state: &AppState, args: &Value) -> ToolResult {
     let query = arg_str(args, "query")?;
     let kind = arg_str(args, "kind")?;
@@ -4328,16 +4341,12 @@ async fn search_identity(state: &AppState, args: &Value) -> ToolResult {
         }
         emitter_rows.push(v);
     }
-    let as_callsign = |raw: &str| {
-        crate::ham::sanitize_callsign(raw)
-            .or_else(|| crate::aprs::station_id(raw).and_then(|id| crate::aprs::base_callsign(&id)))
-    };
     let callsign = match arg_str(args, "callsign")? {
-        Some(raw) => Some(as_callsign(raw).ok_or_else(|| {
+        Some(raw) => Some(identity_callsign(raw).ok_or_else(|| {
             invalid("callsign must be an amateur or GMRS callsign (an APRS -SSID is allowed)")
                 .with("field", "callsign")
         })?),
-        None => query.and_then(as_callsign),
+        None => query.and_then(identity_callsign),
     };
     let digital_id = |key: &str| -> Result<Option<u32>, ToolError> {
         arg_i64(args, key)?
@@ -4403,7 +4412,7 @@ async fn search_identity(state: &AppState, args: &Value) -> ToolResult {
         body["directory_channels"] = json!(channels);
     }
     let summary = format!(
-        "{} emitters, {} judgments, {rf_hits} APRS/digital voice hits{}",
+        "{} emitters, {} judgments, {rf_hits} APRS/weak-signal/digital voice hits{}",
         emitter_rows.len(),
         judgments.len(),
         callsign
@@ -5125,6 +5134,23 @@ pub(crate) mod tests {
     use crate::storage::{BlobStore, Storage};
     use sparks_proto::BandPolicy;
     use std::sync::Arc;
+
+    #[test]
+    fn search_identity_resolves_compound_and_aprs_callsigns() {
+        for (raw, base) in [
+            ("VE3/W7ARA", "W7ARA"),
+            ("VP2E/W1AW", "W1AW"),
+            ("VE3/W7ARA/P", "W7ARA"),
+            ("w7ara/m", "W7ARA"),
+            ("K7ABC-9", "K7ABC"),
+            ("W7ARA", "W7ARA"),
+        ] {
+            assert_eq!(identity_callsign(raw).as_deref(), Some(base), "{raw}");
+        }
+        for bad in ["VE3/REPEATER", "W7ARA/P/M", "IGNORE", ""] {
+            assert!(identity_callsign(bad).is_none(), "{bad}");
+        }
+    }
 
     pub(crate) fn test_state(token: Option<&str>) -> AppState {
         let pool = sqlx::postgres::PgPoolOptions::new()

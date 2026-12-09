@@ -2,12 +2,23 @@
 // The tap never retunes hardware; it only listens inside a receiver's current span.
 import { esc, fmtMHz, fmtNum } from './api.js';
 import { state, stopAudio } from './state.js';
-import { relativeSMeter, NOMINAL_S1_DBFS } from './bandplan.js';
+import { relativeSMeter, NOMINAL_S1_DBFS, hfAmateurBand } from './bandplan.js';
 
 export const LIVE_SAMPLE_RATE_HZ = 16_000;
-export const LIVE_MODES = ['am', 'nfm', 'wfm'];
-export const LIVE_BWS_HZ = [6_000, 10_000, 12_500, 25_000, 200_000];
-const DEFAULT_BW_HZ = { am: 10_000, nfm: 12_500, wfm: 200_000 };
+export const LIVE_MODES = ['am', 'nfm', 'wfm', 'usb', 'lsb', 'cw'];
+export const LIVE_BWS_HZ = [200, 500, 1_000, 2_400, 2_800, 3_600, 6_000, 10_000, 12_500, 25_000, 200_000];
+const DEFAULT_BW_HZ = { am: 10_000, nfm: 12_500, wfm: 200_000, usb: 2_800, lsb: 2_800, cw: 500 };
+// IF filters that make sense per demodulator; the dropdown and snapping stay inside these. SSB/CW
+// sit inside both Core's clamp (SSB 500-4000, CW 200-1000 Hz) and sparks-dsp's SSB clamp (500-3600 Hz).
+const MODE_BWS_HZ = {
+  am: [6_000, 10_000, 12_500],
+  nfm: [6_000, 10_000, 12_500, 25_000],
+  wfm: [200_000],
+  usb: [500, 2_400, 2_800, 3_600],
+  lsb: [500, 2_400, 2_800, 3_600],
+  cw: [200, 500, 1_000],
+};
+const HF_MAX_HZ = 30e6;
 const DEFAULT_SQUELCH_SNR_DB = 8;
 
 const LEAD_S = 0.11;
@@ -64,11 +75,15 @@ export function ctcssTitle(m) {
   return Number.isFinite(conf) ? `CTCSS tone detected (confidence ${Math.round(conf * 100)}%)` : 'CTCSS tone detected';
 }
 
-// Same overlap test Core's BandPolicy::check_span runs on freq ± bw/2 (WFM IF is at least 250 kHz).
+// Same overlap test Core's live_audio::policy_span_hz runs on freq ± span/2 (WFM IF >= 250 kHz; SSB/CW cover offset sideband + 600 Hz margin).
 export function isLiveBlocked(freqHz, bwHz, mode) {
   const f = Number(freqHz);
-  const effBw = mode === 'wfm' ? Math.max(Number(bwHz) || 0, 2 * WFM_CHANNEL_HALF_WIDTH_HZ) : (Number(bwHz) || 0);
-  const half = Math.max(0, effBw) / 2;
+  const bw = Math.max(0, Number(bwHz) || 0);
+  let effBw = bw;
+  if (mode === 'wfm') effBw = Math.max(bw, 2 * WFM_CHANNEL_HALF_WIDTH_HZ);
+  else if (mode === 'usb' || mode === 'lsb') effBw = 2 * (300 + bw + 600);
+  else if (mode === 'cw') effBw = 2 * (700 + bw / 2 + 600);
+  const half = effBw / 2;
   return LIVE_BLOCKED_BANDS_HZ.some(([lo, hi]) => f - half <= hi && f + half >= lo);
 }
 
@@ -103,6 +118,9 @@ export function receiverRate(r) {
 export function receiverTapFit(r, freqHz, opts = {}) {
   const f = Number(freqHz);
   if (!r || !r.connected || r.state === 'faulted' || !(f > 0) || !isListenableCenter(f)) return null;
+  const fMin = Number(r.freq_min_hz);
+  const fMax = Number(r.freq_max_hz);
+  if ((fMin > 0 && f < fMin) || (fMax > 0 && f > fMax)) return null;
   const mode = liveModeFor(opts.mode, f);
   const bwHz = opts.bwHz ? snapBw(opts.bwHz, mode) : defaultBwHz(mode);
   if (isLiveBlocked(f, bwHz, mode)) return null;
@@ -132,31 +150,42 @@ export function findCoveringReceiver(freqHz, fleet = state.fleet, opts = {}) {
   return best;
 }
 
-// Band defaults when a caller has no channel mode: airband AM, broadcast FM wide, else NFM.
+// Band defaults when a caller has no channel mode: HF ham sideband (LSB below 10 MHz except 60 m),
+// other HF AM, airband AM, broadcast FM wide, else NFM. FT8/FT4/WSPR are heard on a USB dial.
 export function liveModeFor(mode, freqHz) {
   const m = String(mode || '').toLowerCase().replace(/^demod_mode_/, '');
-  if (m === 'am' || m === 'wfm' || m === 'nfm') return m;
+  if (m === 'am' || m === 'wfm' || m === 'nfm' || m === 'usb' || m === 'lsb' || m === 'cw') return m;
   if (m === 'wfm_mpx' || m === 'wbfm' || m === 'fm_broadcast' || m === 'broadcast') return 'wfm';
+  if (m === 'ft8' || m === 'ft4' || m === 'wspr') return 'usb';
   const f = Number(freqHz);
+  const hf = f > 0 && f < HF_MAX_HZ;
+  const ham = hf ? hfAmateurBand(f) : null;
+  if (m === 'ssb') return ham ? ham.sideband : f < 10e6 ? 'lsb' : 'usb';
   const broadcast = f >= 88e6 && f < 108e6;
   if (m === 'fm') return broadcast ? 'wfm' : 'nfm';
   if (/^(dmr|p25(p[12])?|nxdn(48|96)?|ysf|dstar|digital_?voice|aprs)$/.test(m)) return 'nfm';
+  if (hf) return ham ? ham.sideband : 'am';
   if (broadcast) return 'wfm';
   if (f >= 108e6 && f < 137e6) return 'am';
   return 'nfm';
+}
+
+export function bwChoicesHz(mode) {
+  return MODE_BWS_HZ[mode] || MODE_BWS_HZ.nfm;
 }
 
 export function defaultBwHz(mode) {
   return DEFAULT_BW_HZ[mode] || DEFAULT_BW_HZ.nfm;
 }
 
-function snapBw(bwHz, mode) {
+export function snapBw(bwHz, mode) {
   const b = Number(bwHz);
   if (!Number.isFinite(b) || b <= 0) return defaultBwHz(mode);
-  return LIVE_BWS_HZ.reduce((a, c) => (Math.abs(c - b) < Math.abs(a - b) ? c : a), LIVE_BWS_HZ[0]);
+  const list = bwChoicesHz(mode);
+  return list.reduce((a, c) => (Math.abs(c - b) < Math.abs(a - b) ? c : a), list[0]);
 }
 
-// Voice/FM bands only: ADS-B, UAT and DME (960-1215 MHz) carry no audio worth demodulating.
+// Voice bands, HF included: ADS-B, UAT and DME (960-1215 MHz) carry no audio worth demodulating.
 export function isListenableCenter(centerHz) {
   const f = Number(centerHz);
   return Number.isFinite(f) && f > 0 && !(f >= 960e6 && f <= 1215e6);
@@ -560,7 +589,6 @@ function renderBar() {
   }
   const o = s.o;
   const opt = (v, label, cur) => `<option value="${esc(v)}"${String(v) === String(cur) ? ' selected' : ''}>${esc(label)}</option>`;
-  const bwLabel = hz => (hz >= 1e5 ? `${hz / 1e3} kHz` : `${parseFloat((hz / 1e3).toFixed(1))} kHz`);
   bar.hidden = false;
   bar.className = 'la-bar';
   bar.setAttribute('role', 'region');
@@ -581,11 +609,11 @@ function renderBar() {
       `<span class="la-pill la-pl" data-la="pl" hidden></span>` +
     `</div>` +
     `<div class="la-row la-ctl">` +
-      `<label class="la-field"><span>Mode</span><select data-la="mode" aria-label="Demodulator mode">` +
-        LIVE_MODES.map(m => opt(m, m.toUpperCase(), o.mode)).join('') +
-      `</select></label>` +
-      `<label class="la-field"><span>IF BW</span><select data-la="bw" aria-label="IF bandwidth">` +
-        LIVE_BWS_HZ.map(b => opt(b, bwLabel(b), snapBw(o.bwHz, o.mode))).join('') +
+      `<span class="la-field"><span>Mode</span><span class="la-modes" role="radiogroup" aria-label="Demodulator mode" data-la="mode">` +
+        LIVE_MODES.map(m => modeBtnHtml(m, o.mode)).join('') +
+      `</span></span>` +
+      `<label class="la-field"><span>IF BW</span><select data-la="bw" aria-label="IF bandwidth" data-choices="${esc(bwChoicesHz(o.mode).join(','))}">` +
+        bwOptionsHtml(o.mode, o.bwHz, opt) +
       `</select></label>` +
       `<label class="la-field la-sq"><span>SQL</span>` +
         `<input type="range" min="-5" max="30" step="0.5" value="${esc(o.squelchSnrDb)}" data-la="sq" aria-label="Squelch SNR threshold in dB">` +
@@ -604,10 +632,25 @@ function renderBar() {
   setBodyPad(bar);
 }
 
+const bwLabel = hz => (hz < 1e3 ? `${hz} Hz` : hz >= 1e5 ? `${hz / 1e3} kHz` : `${parseFloat((hz / 1e3).toFixed(1))} kHz`);
+
+function bwOptionsHtml(mode, bwHz, opt) {
+  const cur = snapBw(bwHz, mode);
+  return bwChoicesHz(mode).map(b => opt(b, bwLabel(b), cur)).join('');
+}
+
+function modeBtnHtml(m, cur) {
+  const on = m === cur;
+  return `<button type="button" class="la-mode${on ? ' on' : ''}" role="radio" aria-checked="${on}" data-la-mode="${esc(m)}">${esc(m.toUpperCase())}</button>`;
+}
+
 function bindControls(s) {
   const o = s.o;
-  q('[data-la="mode"]').onchange = ev => {
-    const mode = LIVE_MODES.includes(ev.target.value) ? ev.target.value : 'nfm';
+  q('[data-la="mode"]').onclick = ev => {
+    const btn = ev.target.closest('[data-la-mode]');
+    if (!btn) return;
+    const mode = LIVE_MODES.includes(btn.dataset.laMode) ? btn.dataset.laMode : 'nfm';
+    if (mode === o.mode) return;
     o.mode = mode;
     o.bwHz = defaultBwHz(mode);
     const patch = { mode, bw_hz: o.bwHz };
@@ -664,8 +707,20 @@ function syncControls(s) {
   const o = s.o;
   const mode = q('[data-la="mode"]');
   if (!mode) return;
-  mode.value = o.mode;
-  q('[data-la="bw"]').value = String(snapBw(o.bwHz, o.mode));
+  mode.querySelectorAll('[data-la-mode]').forEach(b => {
+    const on = b.dataset.laMode === o.mode;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', String(on));
+  });
+  const opt = (v, label, cur) => `<option value="${esc(v)}"${String(v) === String(cur) ? ' selected' : ''}>${esc(label)}</option>`;
+  const bw = q('[data-la="bw"]');
+  const choices = bwChoicesHz(o.mode).join(',');
+  if (bw.dataset.choices !== choices) {
+    bw.innerHTML = bwOptionsHtml(o.mode, o.bwHz, opt);
+    bw.dataset.choices = choices;
+  }
+  const bwVal = String(snapBw(o.bwHz, o.mode));
+  if (bw.value !== bwVal) bw.value = bwVal;
   const sq = q('[data-la="sq"]');
   if (typeof document === 'undefined' || document.activeElement !== sq) sq.value = String(o.squelchSnrDb);
   q('[data-la="sqval"]').textContent = `${fmtNum(o.squelchSnrDb, 1)} dB`;

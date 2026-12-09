@@ -17,7 +17,7 @@ use sparks_dsp::{
     WfmMpxDemodulator, decode_wav_pcm_mono, encode_wav_16k, mpx_to_s16le, pilot_19khz_snr_db,
     upsample_8k_to_16k,
 };
-use sparks_proto::{APRS_NA_FREQ_HZ, pb};
+use sparks_proto::{APRS_NA_FREQ_HZ, FT4_DIAL_FREQS_HZ, FT8_DIAL_FREQS_HZ, WSPR_DIAL_FREQS_HZ, pb};
 use tracing::{info, warn};
 
 use crate::aprs::{AprsDedup, AprsPacket, parse_aprs_tnc2_line};
@@ -52,6 +52,9 @@ pub struct DecoderContext {
     pub band: String,
     pub freq_hz: u64,
     pub gain_db: f32,
+    /// Hardware tuner LO behind the receiver's RF center (differs from RF behind an upconverter).
+    pub tuner_freq_hz: u64,
+    pub hf_frontend_mode: String,
 }
 
 /// Keeps only frames Core can place on a map: a freshly decoded position (or an emergency squawk
@@ -111,7 +114,7 @@ impl AdsbPipeline {
 /// Splits `stdout` into lines of raw bytes, never trusting the child to emit UTF-8 (direwolf
 /// passes Latin-1 comment bytes straight through). A line longer than [`MAX_LINE_BYTES`] is
 /// discarded up to its newline without being buffered. Stops when `emit` returns `false`.
-fn read_lossy_lines(mut stdout: impl Read, mut emit: impl FnMut(String) -> bool) {
+pub(crate) fn read_lossy_lines(mut stdout: impl Read, mut emit: impl FnMut(String) -> bool) {
     let mut buf = [0u8; 8 * 1024];
     let mut line = Vec::new();
     let mut oversized = false;
@@ -156,7 +159,7 @@ fn read_lossy_lines(mut stdout: impl Read, mut emit: impl FnMut(String) -> bool)
     }
 }
 
-fn warn_missing_once(name: &str, program: &str) {
+pub(crate) fn warn_missing_once(name: &str, program: &str) {
     static WARNED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let mut warned = crate::util::lock(WARNED.get_or_init(|| Mutex::new(Vec::new())));
     if !warned.iter().any(|w| w == program) {
@@ -357,7 +360,7 @@ impl Drop for SupervisedChild {
     }
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     let clean: String = s.chars().filter(|c| !c.is_control()).collect();
     match clean.char_indices().nth(max) {
         Some((i, _)) => clean[..i].to_string(),
@@ -887,6 +890,17 @@ const FRONT_END_BLOCK_BYTES: usize = 1 << 20;
 pub enum DecoderInputFormat {
     /// Raw (unfiltered, no de-emphasis) FM discriminator audio, s16le mono.
     FmDiscriminatorS16le,
+    /// Linear (no AGC) USB audio `200..3100 Hz` above the dial frequency, s16le mono.
+    UsbAudioS16Le,
+}
+
+impl DecoderInputFormat {
+    /// Rate the shared channelizer front end produces; the receiver rate must be a multiple.
+    pub fn front_end_rate_hz(self) -> u32 {
+        match self {
+            Self::FmDiscriminatorS16le | Self::UsbAudioS16Le => BASEBAND_RATE_HZ,
+        }
+    }
 }
 
 /// When a decoder attaches to a receiver, keyed by frequency or explicit tap mode, never by band.
@@ -894,6 +908,13 @@ pub enum DecoderInputFormat {
 pub enum DecoderTrigger {
     /// The window `center_hz ± half_bw_hz` lies inside the receiver's usable span.
     FreqWindowHz { center_hz: u64, half_bw_hz: u64 },
+    /// Each USB dial frequency whose audio window `dial + audio_lo_hz ..= dial + audio_hi_hz` lies
+    /// inside the receiver's usable span.
+    DialFreqsHz {
+        dial_freqs_hz: &'static [u64],
+        audio_lo_hz: u64,
+        audio_hi_hz: u64,
+    },
     /// A scheduled tap in span asks for one of these modes.
     ExplicitModes(&'static [pb::DemodMode]),
     /// Any listed trigger matches; earlier entries win when instances are capped.
@@ -922,6 +943,54 @@ pub const APRS_CONTRACT: DecoderContract = DecoderContract {
         },
     ]),
     max_instances: 1,
+};
+
+const WEAK_SIGNAL_AUDIO_LO_HZ: u64 = sparks_dsp::WEAK_SIGNAL_AUDIO_LO_HZ as u64;
+const WEAK_SIGNAL_AUDIO_HI_HZ: u64 = sparks_dsp::WEAK_SIGNAL_AUDIO_HI_HZ as u64;
+
+pub const FT8_CONTRACT: DecoderContract = DecoderContract {
+    name: "ft8_lib",
+    input: DecoderInputFormat::UsbAudioS16Le,
+    sample_rate_hz: sparks_dsp::WEAK_SIGNAL_RATE_HZ,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::Ft8]),
+        DecoderTrigger::DialFreqsHz {
+            dial_freqs_hz: FT8_DIAL_FREQS_HZ,
+            audio_lo_hz: WEAK_SIGNAL_AUDIO_LO_HZ,
+            audio_hi_hz: WEAK_SIGNAL_AUDIO_HI_HZ,
+        },
+    ]),
+    max_instances: 3,
+};
+
+pub const FT4_CONTRACT: DecoderContract = DecoderContract {
+    name: "ft8_lib",
+    input: DecoderInputFormat::UsbAudioS16Le,
+    sample_rate_hz: sparks_dsp::WEAK_SIGNAL_RATE_HZ,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::Ft4]),
+        DecoderTrigger::DialFreqsHz {
+            dial_freqs_hz: FT4_DIAL_FREQS_HZ,
+            audio_lo_hz: WEAK_SIGNAL_AUDIO_LO_HZ,
+            audio_hi_hz: WEAK_SIGNAL_AUDIO_HI_HZ,
+        },
+    ]),
+    max_instances: 3,
+};
+
+pub const WSPR_CONTRACT: DecoderContract = DecoderContract {
+    name: "wsprd",
+    input: DecoderInputFormat::UsbAudioS16Le,
+    sample_rate_hz: sparks_dsp::WEAK_SIGNAL_RATE_HZ,
+    trigger: DecoderTrigger::AnyOf(&[
+        DecoderTrigger::ExplicitModes(&[pb::DemodMode::Wspr]),
+        DecoderTrigger::DialFreqsHz {
+            dial_freqs_hz: WSPR_DIAL_FREQS_HZ,
+            audio_lo_hz: WEAK_SIGNAL_AUDIO_LO_HZ,
+            audio_hi_hz: WEAK_SIGNAL_AUDIO_HI_HZ,
+        },
+    ]),
+    max_instances: 3,
 };
 
 pub const DSD_FME_CONTRACT: DecoderContract = DecoderContract {
@@ -954,7 +1023,8 @@ impl DecoderContract {
         sample_rate_hz: u32,
         taps: &[pb::TapSpec],
     ) -> Vec<DecoderTarget> {
-        if sample_rate_hz == 0 || !sample_rate_hz.is_multiple_of(self.sample_rate_hz) {
+        let front_end_rate = self.input.front_end_rate_hz();
+        if sample_rate_hz == 0 || !sample_rate_hz.is_multiple_of(front_end_rate) {
             return Vec::new();
         }
         let half_span = usable_half_span_hz(sample_rate_hz);
@@ -989,6 +1059,22 @@ fn collect_targets(
                     tap: None,
                 });
             }
+        }
+        DecoderTrigger::DialFreqsHz {
+            dial_freqs_hz,
+            audio_lo_hz,
+            audio_hi_hz,
+        } => {
+            let (lo, hi) = (center_hz.saturating_sub(half_span), center_hz + half_span);
+            out.extend(
+                dial_freqs_hz
+                    .iter()
+                    .filter(|&&dial| dial + audio_lo_hz >= lo && dial + audio_hi_hz <= hi)
+                    .map(|&dial| DecoderTarget {
+                        freq_hz: dial,
+                        tap: None,
+                    }),
+            );
         }
         DecoderTrigger::ExplicitModes(modes) => out.extend(
             taps.iter()
@@ -1907,6 +1993,7 @@ mod tests {
             band: band.into(),
             freq_hz,
             gain_db: 32.8,
+            ..Default::default()
         }
     }
 
@@ -2413,6 +2500,70 @@ cat > /dev/null"#,
         }
         assert_eq!(dsdfme_flag(pb::DemodMode::Aprs), None);
         assert_eq!(dsdfme_flag(pb::DemodMode::Nfm), None);
+    }
+
+    #[test]
+    fn weak_signal_contracts_trigger_on_dial_hz_or_explicit_taps() {
+        for contract in [FT8_CONTRACT, FT4_CONTRACT, WSPR_CONTRACT] {
+            assert_eq!(contract.input, DecoderInputFormat::UsbAudioS16Le);
+            assert_eq!(contract.sample_rate_hz, 12_000);
+        }
+        let dials = |contract: &DecoderContract, center: u64, rate: u32| -> Vec<u64> {
+            contract
+                .targets(center, rate, &[])
+                .into_iter()
+                .map(|t| t.freq_hz)
+                .collect()
+        };
+        assert_eq!(dials(&FT8_CONTRACT, 14_100_000, 240_000), [14_074_000]);
+        assert_eq!(dials(&FT4_CONTRACT, 14_100_000, 240_000), [14_080_000]);
+        assert_eq!(dials(&WSPR_CONTRACT, 14_100_000, 240_000), [14_095_600]);
+        assert_eq!(
+            dials(&FT8_CONTRACT, 3_574_000, 240_000),
+            [3_573_000],
+            "80m and 160m tables are Hz-keyed, not band-keyed"
+        );
+        assert!(dials(&FT8_CONTRACT, 14_180_000, 240_000).is_empty());
+        assert!(
+            dials(&FT8_CONTRACT, 14_074_000 - 98_000, 240_000).is_empty(),
+            "audio window must sit fully inside the usable span"
+        );
+        assert_eq!(
+            dials(&FT8_CONTRACT, 14_074_000 - 96_000, 240_000),
+            [14_074_000]
+        );
+        assert!(
+            dials(&FT8_CONTRACT, 14_074_000, 250_000).is_empty(),
+            "rate not a 48 kHz multiple"
+        );
+        assert_eq!(
+            dials(&WSPR_CONTRACT, 7_000_000, 2_400_000),
+            [7_038_600],
+            "40m WSPR in a 2.4 MS/s span"
+        );
+
+        let explicit = tap("ft8-tap", 14_090_000, pb::DemodMode::Ft8);
+        let targets = FT8_CONTRACT.targets(14_100_000, 240_000, std::slice::from_ref(&explicit));
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| (t.freq_hz, t.tap.as_ref().map(|t| t.tap_id.clone())))
+                .collect::<Vec<_>>(),
+            [
+                (14_090_000, Some("ft8-tap".to_string())),
+                (14_074_000, None)
+            ]
+        );
+        assert!(
+            WSPR_CONTRACT
+                .targets(146_000_000, 240_000, std::slice::from_ref(&explicit))
+                .is_empty()
+        );
+        let wspr = tap("wspr", 146_000_000, pb::DemodMode::Wspr);
+        assert_eq!(
+            WSPR_CONTRACT.targets(146_000_000, 240_000, &[wspr]).len(),
+            1
+        );
     }
 
     #[test]

@@ -333,3 +333,21 @@
 .mx-pop .rf-untrusted-h { color: var(--wire-hold); }
 .mx-pop .rf-untrusted blockquote { color: var(--canvas-ink); }
 .mx-pop.mx-pop-aprs { max-height: min(300px, 45vh); overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
+
+/* HF propagation (FT8 / FT4 / WSPR) popups */
+.mx-pop-h .prop-chips { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.mx-pop-h .prop-mode {
+  padding: 0 5px;
+  border-radius: 3px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: #0e181b;
+  background: #5fb8f0;
+}
+.mx-pop-h .prop-mode.m-ft4 { background: #9fb3e8; }
+.mx-pop-h .prop-mode.m-wspr { background: #c3a6f0; }
+.mx-pop-h .prop-band { display: inline-flex; align-items: center; gap: 4px; color: var(--canvas-ink); }
+.mx-pop-h .prop-band i { width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
+.mx-pop .prop-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.mx-pop .prop-acts .mx-pop-btn { margin-top: 8px; margin-left: 0; }
+.mx-pop.mx-pop-prop { min-width: 220px; }

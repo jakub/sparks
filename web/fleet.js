@@ -3,6 +3,7 @@ import {
 } from './api.js';
 import { state, emit, actions, MODE_FLEET, MODE_STATIONS } from './state.js';
 import { receiverTapFit } from './live_audio.js';
+import { hfFrontendLabel, isUpconverterMode } from './rf_meta.js';
 
 let fleetReqSeq = 0;
 let fleetAppliedSeq = 0;
@@ -99,7 +100,23 @@ function calibrationPills(r, dark) {
   if (r.rtl_agc_enabled === true) pills.push(`<span class="cal-pill${cls}" title="RTL2832 digital AGC enabled">RTL AGC</span>`);
   const ds = Number(r.direct_sampling_mode);
   if (ds === 1 || ds === 2) pills.push(`<span class="cal-pill${cls}" title="Direct sampling (HF) on the ${ds === 1 ? 'I' : 'Q'} branch">DS-${ds === 1 ? 'I' : 'Q'}</span>`);
+  const fe = hfFrontendPill(r, cls);
+  if (fe) pills.push(fe);
   return pills.join('');
+}
+
+// Upconverted HF: status.center_freq_hz is the RF centre, status.tuner_freq_hz the tuner LO it maps to.
+export function hfFrontendPill(r, cls = '') {
+  const mode = String(r?.status?.hf_frontend_mode ?? '').trim().toLowerCase();
+  if (!isUpconverterMode(mode)) return '';
+  const rf = Number(r.status?.center_freq_hz);
+  const lo = Number(r.status?.tuner_freq_hz);
+  const offset = Number(r.upconverter_offset_hz ?? r.capabilities?.upconverter_offset_hz);
+  const parts = [hfFrontendLabel(mode, { long: true })];
+  if (rf > 0 && lo > 0 && lo !== rf) parts.push(`RF ${fmtMHz(rf, 4)} · Tuner LO ${fmtMHz(lo, 4)}`);
+  else if (rf > 0) parts.push(`RF ${fmtMHz(rf, 4)}`);
+  if (Number.isFinite(offset) && offset !== 0) parts.push(`upconverter offset ${offset > 0 ? '+' : '−'}${(Math.abs(offset) / 1e6).toFixed(3)} MHz`);
+  return `<span class="cal-pill cal-hf${cls}" title="${esc(parts.join(' · '))}">${esc(hfFrontendLabel(mode))}</span>`;
 }
 
 // Listen Live on a receiver: its first in-span watch target, else its centre, under Core/Node gating.
