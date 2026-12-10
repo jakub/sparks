@@ -93,7 +93,7 @@ pub struct EmissionRecord {
     pub hit_count: u64,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
-    /// Store-wide change counter at this record's last change; `0` for a restored record.
+    /// Store-wide change counter at this record's last change, persisted with the record.
     #[serde(skip)]
     pub revision: u64,
     /// Emissions merged into this one, whose persisted rows this record replaces.
@@ -841,8 +841,10 @@ impl EmissionStore {
         true
     }
 
-    /// Replaces the ledger with persisted emissions, as on core start.
+    /// Replaces the ledger with persisted emissions, as on core start. The change counter
+    /// continues past every restored revision so later saves still supersede the stored rows.
     pub fn restore(&mut self, records: Vec<EmissionRecord>) {
+        self.revision = records.iter().map(|e| e.revision).max().unwrap_or(0);
         self.emissions = records;
         self.evict(None);
     }

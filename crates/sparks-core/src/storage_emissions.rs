@@ -36,6 +36,7 @@ struct EmissionRow {
     hit_count: i64,
     first_seen_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
+    revision: i64,
 }
 
 #[derive(FromRow)]
@@ -63,7 +64,8 @@ fn family_spacing(freqs: &mut [u64]) -> Option<u64> {
 
 impl Storage {
     /// Upserts one emission, links `observation` to it, and folds any emissions it absorbed
-    /// into it: their observation links move over and their rows are deleted.
+    /// into it: their observation links move over and their rows are deleted. The row changes
+    /// only when `e` is newer than it by revision, so concurrent saves never roll it back.
     pub async fn save_emission(
         &self,
         e: &EmissionRecord,
@@ -74,9 +76,9 @@ impl Storage {
             "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
              confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
              snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at, source) \
+             first_seen_at, last_seen_at, source, revision) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20, $21, $22, $23) \
+             $19, $20, $21, $22, $23, $24) \
              ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
              receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
              band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
@@ -87,7 +89,9 @@ impl Storage {
              peak_power_dbfs = EXCLUDED.peak_power_dbfs, status = EXCLUDED.status, \
              identity_label = EXCLUDED.identity_label, identity_source = EXCLUDED.identity_source, \
              cluster_id = EXCLUDED.cluster_id, hit_count = EXCLUDED.hit_count, \
-             first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at",
+             first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at, \
+             revision = EXCLUDED.revision \
+             WHERE emissions.revision < EXCLUDED.revision",
         )
         .bind(e.id)
         .bind(&e.site_tag)
@@ -112,6 +116,7 @@ impl Storage {
         .bind(e.first_seen_at)
         .bind(e.last_seen_at)
         .bind(e.source.as_str())
+        .bind(i64::try_from(e.revision).unwrap_or(i64::MAX))
         .execute(&mut *tx)
         .await?;
         if !e.absorbed_ids.is_empty() {
@@ -151,7 +156,7 @@ impl Storage {
             "SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
              symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
              peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at \
+             first_seen_at, last_seen_at, revision \
              FROM emissions ORDER BY last_seen_at DESC LIMIT $1",
         )
         .bind(limit)
@@ -229,7 +234,7 @@ impl Storage {
                     hit_count: r.hit_count.max(0) as u64,
                     first_seen_at: r.first_seen_at,
                     last_seen_at: r.last_seen_at,
-                    revision: 0,
+                    revision: r.revision.max(0) as u64,
                     absorbed_ids: Vec::new(),
                     burst_times_ms: VecDeque::new(),
                     hint_votes: Vec::new(),

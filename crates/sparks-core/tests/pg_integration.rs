@@ -9633,3 +9633,85 @@ async fn corpus_replay_hits_never_change_a_physical_emission() {
     );
     env.close().await;
 }
+
+fn ledger_hit(
+    freq_hz: u64,
+    receiver_id: &str,
+    ts: chrono::DateTime<Utc>,
+) -> sparks_core::emissions::EmissionInput {
+    sparks_core::emissions::EmissionInput {
+        observation_id: Uuid::now_v7(),
+        source: sparks_core::storage::SourceClass::Physical,
+        site_tag: "PHX".into(),
+        receiver_id: receiver_id.into(),
+        freq_hz,
+        bw_hz: 12_000,
+        band: "noaa".into(),
+        modulation_hint: "FM".into(),
+        confidence: 0.8,
+        symbol_rate_sps: None,
+        deviation_hz: None,
+        ctcss_hz: None,
+        burst_duration_ms: Some(120.0),
+        is_burst: true,
+        snr_db: 15.0,
+        peak_power_dbfs: -45.0,
+        gain_db: None,
+        receiver_settled: true,
+        identity_label: None,
+        identity_source: None,
+        ts,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_emission_snapshot_never_overwrites_a_newer_one() {
+    use sparks_core::emissions::EmissionStore;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now() - chrono::Duration::minutes(1);
+    let mut store = EmissionStore::default();
+    let first = ledger_hit(162_719_900, "rx-a", t0);
+    let second = ledger_hit(162_719_900, "rx-b", t0 + chrono::Duration::seconds(1));
+    let (first_obs, second_obs) = (first.observation_id, second.observation_id);
+    store.record(first);
+    let older = store.list(1).remove(0);
+    store.record(second);
+    let newer = store.list(1).remove(0);
+    assert_eq!((older.hit_count, newer.hit_count), (1, 2));
+
+    env.storage
+        .save_emission(&newer, Some((second_obs, newer.last_seen_at)))
+        .await
+        .unwrap();
+    env.storage
+        .save_emission(&older, Some((first_obs, older.first_seen_at)))
+        .await
+        .unwrap();
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].hit_count, 2,
+        "the older snapshot rolled the row back"
+    );
+    assert_eq!(
+        rows[0].last_seen_at.timestamp_micros(),
+        newer.last_seen_at.timestamp_micros()
+    );
+    assert_eq!(rows[0].observation_ids.len(), 2);
+
+    // A restarted core continues the revision sequence, so its next save still lands.
+    let mut restarted = EmissionStore::default();
+    restarted.restore(rows);
+    restarted.record(ledger_hit(
+        162_719_900,
+        "rx-a",
+        t0 + chrono::Duration::seconds(2),
+    ));
+    let third = restarted.list(1).remove(0);
+    env.storage.save_emission(&third, None).await.unwrap();
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows[0].hit_count, 3);
+    env.close().await;
+}
