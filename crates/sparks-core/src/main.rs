@@ -173,6 +173,20 @@ async fn main() -> anyhow::Result<()> {
     let merit_cells = sparks_core::storage_merit::restore_fleet_merit(&state.storage, &state.fleet)
         .await
         .context("loading receiver merit")?;
+    let emissions = state
+        .storage
+        .load_emissions(2048)
+        .await
+        .context("loading emissions")?;
+    let restored_emissions = emissions.len();
+    state.fleet.restore_emissions(emissions);
+    state.fleet.restore_power_offsets(
+        state
+            .storage
+            .load_power_offsets()
+            .await
+            .context("loading power offsets")?,
+    );
     sparks_core::storage_merit::spawn_merit_persister(
         state.storage.clone(),
         state.fleet.clone(),
@@ -186,6 +200,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         restored,
         merit_cells,
+        restored_emissions,
         seeded_profiles = seeded.profiles_seeded,
         seeded_triggers = seeded.triggers_seeded,
         seeded_watches = seeded.watches_seeded,

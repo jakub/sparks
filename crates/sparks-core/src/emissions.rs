@@ -964,6 +964,17 @@ impl EmissionStore {
         out
     }
 
+    pub fn restore_calibrations(&mut self, cals: Vec<PowerCalibration>) {
+        for c in cals {
+            let key = (
+                c.site_tag.clone(),
+                c.receiver_a.clone(),
+                c.receiver_b.clone(),
+            );
+            self.calibrations.insert(key, c);
+        }
+    }
+
     pub fn calibrations(&self) -> Vec<PowerCalibration> {
         let mut out: Vec<PowerCalibration> = self.calibrations.values().cloned().collect();
         out.sort_by(|a, b| {

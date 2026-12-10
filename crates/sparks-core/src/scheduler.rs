@@ -3777,6 +3777,14 @@ impl FleetState {
 
     /// Replaces the merit store with persisted state and refreshes every known receiver's
     /// `freq_merit_table` from it.
+    pub fn restore_emissions(&self, records: Vec<crate::emissions::EmissionRecord>) {
+        self.write().emissions.restore(records);
+    }
+
+    pub fn restore_power_offsets(&self, cals: Vec<crate::emissions::PowerCalibration>) {
+        self.write().emissions.restore_calibrations(cals);
+    }
+
     pub fn restore_merit(&self, snap: crate::merit::MeritSnapshot) {
         let mut inner = self.write();
         let inner = &mut *inner;
