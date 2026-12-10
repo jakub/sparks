@@ -1695,40 +1695,30 @@ pub(crate) fn rf_hit_events(
     cu8: &[u8],
     source: &RfHitSource<'_>,
 ) -> Vec<pb::RfHitEvent> {
-    summary
-        .rf_hits
-        .iter()
-        .filter(|hit| {
-            !hit.is_static_spur
-                && !source
-                    .birdies
-                    .iter()
-                    .any(|m| hit.freq_hz.abs_diff(m.freq_hz) <= u64::from(m.half_bw_hz))
+    sparks_dsp::demod::classified_rf_hits(summary, cu8)
+        .into_iter()
+        .filter(|(hit, _, _)| {
+            !source
+                .birdies
+                .iter()
+                .any(|m| hit.freq_hz.abs_diff(m.freq_hz) <= u64::from(m.half_bw_hz))
         })
-        .map(|hit| {
-            let (hint, confidence) = sparks_dsp::demod::classify_rf_hit(
-                cu8,
-                summary.sample_rate_hz,
-                summary.center_freq_hz,
-                hit,
-            );
-            pb::RfHitEvent {
-                event_id: event_id(),
-                ts_unix_ms: source.start_unix_ms + i64::from(hit.start_offset_ms),
-                receiver_id: source.receiver_id.to_owned(),
-                site_tag: source.site_tag.to_owned(),
-                watch_id: source.watch_id.to_owned(),
-                band: band_for_freq(hit.freq_hz).unwrap_or_default().to_string(),
-                freq_hz: hit.freq_hz,
-                bw_hz: hit.bw_hz,
-                peak_power_dbfs: hit.peak_power_dbfs,
-                snr_db: hit.snr_db,
-                duration_ms: hit.duration_ms,
-                tune_epoch_id: source.epoch_id,
-                modulation_hint: hint.as_str().to_owned(),
-                confidence,
-                is_burst: hit.is_burst,
-            }
+        .map(|(hit, hint, confidence)| pb::RfHitEvent {
+            event_id: event_id(),
+            ts_unix_ms: source.start_unix_ms + i64::from(hit.start_offset_ms),
+            receiver_id: source.receiver_id.to_owned(),
+            site_tag: source.site_tag.to_owned(),
+            watch_id: source.watch_id.to_owned(),
+            band: band_for_freq(hit.freq_hz).unwrap_or_default().to_string(),
+            freq_hz: hit.freq_hz,
+            bw_hz: hit.bw_hz,
+            peak_power_dbfs: hit.peak_power_dbfs,
+            snr_db: hit.snr_db,
+            duration_ms: hit.duration_ms,
+            tune_epoch_id: source.epoch_id,
+            modulation_hint: hint.as_str().to_owned(),
+            confidence,
+            is_burst: hit.is_burst,
         })
         .collect()
 }

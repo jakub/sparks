@@ -1859,6 +1859,24 @@ pub fn classify_rf_hit(
     classify_event(&stats, &span, bin_hz, hit.snr_db, in_channel_snr_db)
 }
 
+/// The events of one PSD window that leave the node as RF hits, each with its modulation hint
+/// and confidence. Confirmed spurs are dropped; `cu8` is the IQ the summary was built from.
+pub fn classified_rf_hits<'a>(
+    summary: &'a crate::psd::PsdSummary,
+    cu8: &[u8],
+) -> Vec<(&'a crate::psd::RfHit, ModulationHint, f32)> {
+    summary
+        .rf_hits
+        .iter()
+        .filter(|hit| !hit.is_static_spur)
+        .map(|hit| {
+            let (hint, confidence) =
+                classify_rf_hit(cu8, summary.sample_rate_hz, summary.center_freq_hz, hit);
+            (hit, hint, confidence)
+        })
+        .collect()
+}
+
 /// [`classify`] for a detected event. Spectral shape decides a carrier first and envelope gaps
 /// decide keying next, because both survive low in-channel SNR; below
 /// [`RF_HIT_MIN_IN_CHANNEL_SNR_DB`] the discriminator statistics are mostly noise and the event
