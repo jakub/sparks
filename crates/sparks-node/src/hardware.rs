@@ -1424,12 +1424,17 @@ impl Dongle {
         if alloc.taps.is_empty() {
             deferred = window;
         } else {
-            let psd = window.map(|window| self.cell_psd(&state, &window, now, &mut out));
+            let psd = window.map(|window| {
+                let (summary, _, emissions) = self.psd_emissions(&state, &window, now);
+                out.extend(emissions);
+                summary
+            });
             out.extend(self.run_taps(&state, now, psd.as_ref()));
             if lock(&self.taps).hold.is_some() {
                 lock(&self.sweep).deadline = Some(now_at + HOLD_RECHECK);
                 return out;
             }
+            self.release_cell_hits(&state, &mut out);
         }
         let (index, tuning, view) = sweep.next_cell(alloc);
         if let Err(error) = self.realize(&tuning) {
@@ -1511,13 +1516,18 @@ impl Dongle {
         window: &(DrainWindow, f32),
         now: i64,
         out: &mut Vec<Emission>,
-    ) -> PsdSummary {
-        let (summary, _, emissions) = self.psd_emissions(state, window, now);
+    ) {
+        let (_, _, emissions) = self.psd_emissions(state, window, now);
         out.extend(emissions);
+        self.release_cell_hits(state, out);
+    }
+
+    /// Releases the hits held at the edge of a cell the node is leaving; a squelch hold that keeps
+    /// it on the cell keeps them open for their continuation.
+    fn release_cell_hits(&self, state: &ReceiverState, out: &mut Vec<Emission>) {
         let held = lock(&self.bursts).flush();
         self.try_decoders_on(state, &held);
         out.extend(held.into_iter().map(rf_hit_emission));
-        summary
     }
 
     fn run_taps(&self, state: &ReceiverState, now: i64, psd: Option<&PsdSummary>) -> Vec<Emission> {
@@ -5431,6 +5441,63 @@ mod tests {
                 "{windows} windows"
             );
         }
+    }
+
+    fn hits_near(out: &[Emission], freq_hz: u64) -> Vec<pb::RfHitEvent> {
+        out.iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::RfHit(h) if h.freq_hz.abs_diff(freq_hz) <= 5_000 => {
+                        Some(h.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A transmission keyed across the dwell deadline holds the receiver on its window, and is
+    /// one hit once it ends, not a first part cut off at the deadline and a continuation.
+    #[test]
+    fn a_transmission_held_across_the_dwell_deadline_is_one_hit() {
+        let centers = [146_000_000u64, 148_000_000];
+        let mut cells = cells(&centers, SURVEY_CELL_MS);
+        for cell in &mut cells {
+            cell.band = "2m".into();
+            cell.taps[0].mode = pb::DemodMode::Nfm as i32;
+        }
+        let tone_hz = centers[0] + 100_000;
+        let keyed = |seed, secs: f64| {
+            VirtualIq::new(RIG_RATE, seed)
+                .noise_floor_dbfs(-45.0)
+                .tone(100_000.0, -25.0)
+                .next_cu8((f64::from(RIG_RATE) * secs) as usize)
+        };
+        let rig = step_rig(cells, &keyed(7, 0.5), &[]);
+        let t_end = {
+            let ring = lock(&rig.dongle.ring);
+            let epoch = ring.current_epoch().unwrap();
+            epoch.start_unix_ms + (epoch.end_seq - epoch.start_seq) as i64 * 1_000 / 960_000
+        };
+
+        let mut out = rig.dongle.step(&rig.plane);
+        assert!(lock(&rig.retunes).is_empty(), "the hold keeps the window");
+        let mut more = keyed(8, 0.3);
+        more.extend(noise(RIG_RATE as usize * 6 / 10));
+        lock(&rig.dongle.ring).push_samples(&more, t_end).unwrap();
+        for _ in 0..20 {
+            out.extend(rig.dongle.tick(&rig.plane));
+            out.extend(rig.step_due());
+            if !lock(&rig.retunes).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!lock(&rig.retunes).is_empty(), "the window was left");
+        let hits = hits_near(&out, tone_hz);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].duration_ms.abs_diff(800) <= 80, "{hits:?}");
     }
 
     #[test]
