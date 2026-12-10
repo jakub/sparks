@@ -1016,8 +1016,13 @@ fn spec_bands(spec: &WatchSpec) -> Vec<&str> {
 const FAIR_SHARE_VIRTUAL_PENALTY_DB: f64 = 100.0;
 /// Bias toward a receiver the watch already holds, so equal merit never moves work.
 const FAIR_SHARE_HOLD_BONUS_DB: f64 = 0.5;
-/// Lowest merit term a pair can score: clamped merit less the virtual penalty.
-const FAIR_SHARE_MERIT_FLOOR_DB: f64 = -50.0 - FAIR_SHARE_VIRTUAL_PENALTY_DB;
+/// Charged to a watch that already holds a receiver for taking one another watch of the same
+/// priority holds, outside the periodic merit pass. It exceeds the whole clamped merit range, so
+/// only that pass swaps placed watches for merit.
+const FAIR_SHARE_SWAP_PENALTY_DB: f64 = 101.0;
+/// Lowest merit term a pair can score: clamped merit less the virtual and swap penalties.
+const FAIR_SHARE_MERIT_FLOOR_DB: f64 =
+    -50.0 - FAIR_SHARE_VIRTUAL_PENALTY_DB - FAIR_SHARE_SWAP_PENALTY_DB;
 /// Highest merit term, in centi-dB above the floor.
 const FAIR_SHARE_MERIT_SPAN_CDB: i128 =
     ((50.0 + FAIR_SHARE_HOLD_BONUS_DB - FAIR_SHARE_MERIT_FLOOR_DB) * 100.0) as i128;
@@ -1060,11 +1065,13 @@ fn may_share(v: &ReceiverView, w: &Watch) -> bool {
 /// could use it. A watch on hold is matched to its held receiver.
 /// Below every watch, the idle survey takes one receiver left over, the widest it can sweep,
 /// and merit ties among watches leave that receiver to it. A receiver nobody's fair share
-/// includes is free for continuity.
+/// includes is free for continuity. Unless `merit_swaps`, merit never moves a placed watch onto
+/// a receiver another placed watch of the same priority holds.
 fn fair_share(
     views: &[ReceiverView],
     watches: &[&Watch],
     policy: &BandPolicy,
+    merit_swaps: bool,
 ) -> HashMap<String, Claimant> {
     let mut reserved: HashMap<String, Claimant> = HashMap::new();
     let mut survey_order: Vec<usize> = (0..views.len())
@@ -1152,6 +1159,11 @@ fn fair_share(
                             let v = &views[vi];
                             let merit = if w.priority == level {
                                 let mine = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
+                                let swap = !merit_swaps
+                                    && incumbent[wi]
+                                    && v.busy.as_ref().is_some_and(|b| {
+                                        b.watch_id != w.id && b.priority == w.priority
+                                    });
                                 let db =
                                     f64::from(antenna_merit_for_freqs(&v.caps, &freqs, &bands))
                                         .clamp(-50.0, 50.0)
@@ -1160,7 +1172,12 @@ fn fair_share(
                                         } else {
                                             0.0
                                         }
-                                        + if mine { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 };
+                                        + if mine { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 }
+                                        - if swap {
+                                            FAIR_SHARE_SWAP_PENALTY_DB
+                                        } else {
+                                            0.0
+                                        };
                                 ((db - FAIR_SHARE_MERIT_FLOOR_DB) * 100.0).round() as i128
                                     * tie_radix
                                     + survey_rank(vi)
@@ -2633,6 +2650,8 @@ struct PendingCommand {
 
 #[derive(Default)]
 struct FleetInner {
+    /// Set while the periodic merit pass re-plans, the only time merit may swap watches.
+    merit_pass: bool,
     nodes: HashMap<String, NodeEntry>,
     receivers: HashMap<String, ReceiverEntry>,
     watches: HashMap<Uuid, WatchState>,
@@ -3878,7 +3897,7 @@ impl FleetState {
             .filter(|w| w.status == WatchStatus::Active && extra.is_none_or(|x| x.id != w.id))
             .collect();
         watches.extend(extra);
-        fair_share(views, &watches, band_policy)
+        fair_share(views, &watches, band_policy, inner.merit_pass)
     }
 
     fn release_watch_receivers(
@@ -4259,7 +4278,14 @@ impl FleetState {
     /// a watch is placed, and with every receiver busy nothing else re-plans. A receiver on a
     /// hold or cover, or one this pass moved within [`REOPTIMIZE_COOLDOWN`], stays put.
     fn reoptimize_merit(&self, inner: &mut FleetInner, now: Instant) -> Vec<Outbound> {
-        let fair = Self::fair_share_with(inner, &Self::views(inner), None, &self.policy);
+        let views = Self::views(inner);
+        let watches: Vec<&Watch> = inner
+            .watches
+            .values()
+            .map(|w| &w.watch)
+            .filter(|w| w.status == WatchStatus::Active)
+            .collect();
+        let fair = fair_share(&views, &watches, &self.policy, true);
         let merit = |watch: &Watch, rids: &[&str]| {
             let freqs: Vec<u64> = watch.spec.targets.iter().map(|t| t.freq_hz).collect();
             let bands = spec_bands(&watch.spec);
@@ -4316,7 +4342,9 @@ impl FleetState {
             return Vec::new();
         }
         let before = Self::assignment_fingerprint(inner);
+        inner.merit_pass = true;
         let out = self.rebalance_in(inner);
+        inner.merit_pass = false;
         let after = Self::assignment_fingerprint(inner);
         for ((rid, was), (_, now_alloc)) in before.iter().zip(&after) {
             if was != now_alloc
@@ -10184,5 +10212,59 @@ mod tests {
             })
             .collect();
         assert_eq!(expected, [3, 4]);
+    }
+
+    #[test]
+    fn a_routine_snapshot_never_reverses_a_merit_swap_inside_its_cooldown() {
+        let fleet = zero_cooldown_fleet();
+        let receivers = vec![
+            caps("rx-a", &[], 24_000_000, 1_766_000_000, 0),
+            caps("rx-b", &[], 24_000_000, 1_766_000_000, 0),
+        ];
+        let conn_id = connect_as(&fleet, "node-a", receivers.clone());
+        let (two, seventy) = two_metre_and_seventy();
+        let two_id = two.id;
+        activate(&fleet, two);
+        activate(&fleet, seventy);
+        let stub = receivers_of(&fleet, two_id).remove(0);
+        let whip = if stub == "rx-a" { "rx-b" } else { "rx-a" }.to_string();
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 5.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        let t0 = Instant::now();
+        fleet.hop_tick(t0);
+        assert_eq!(receivers_of(&fleet, two_id), std::slice::from_ref(&whip));
+
+        measure(&fleet, &whip, 144.0, 148.0, -5.0);
+        assert!(applied(&fleet.hop_tick(t0 + Duration::from_secs(6))).is_empty());
+        fleet.refresh_node(&snapshot(receivers), conn_id);
+        assert_eq!(receivers_of(&fleet, two_id), [whip]);
+    }
+
+    #[test]
+    fn a_spare_receiver_never_lets_a_small_merit_gain_swap_watches() {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![
+                caps("rx-a", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-b", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-adsb", &["adsb"], 24_000_000, 1_766_000_000, 0),
+            ],
+        );
+        let (two, seventy) = two_metre_and_seventy();
+        let two_id = two.id;
+        activate(&fleet, two);
+        activate(&fleet, seventy);
+        let stub = receivers_of(&fleet, two_id).remove(0);
+        let whip = if stub == "rx-a" { "rx-b" } else { "rx-a" }.to_string();
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 3.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        assert!(applied(&fleet.hop_tick(Instant::now())).is_empty());
+        assert_eq!(receivers_of(&fleet, two_id), [stub]);
     }
 }
