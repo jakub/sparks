@@ -213,9 +213,8 @@ pub struct MeritObservation<'a> {
 }
 
 impl MeritStore {
-    /// Folds one node survey into the store. Each `(receiver_id, revision)` folds once; a repeat
-    /// snapshot of the same survey, or a receiver with no survey (`revision == 0`), changes
-    /// nothing. Cells with zero samples are priors (e.g. a SAW filter exclusion), never evidence.
+    /// Folds one node survey into the store. A receiver's revisions fold in increasing order; a
+    /// repeat or older snapshot, or a receiver with no survey (`revision == 0`), changes nothing. Cells with zero samples are priors (e.g. a SAW filter exclusion), never evidence.
     /// Returns true when the survey was folded.
     pub fn fold_survey(
         &mut self,
@@ -225,7 +224,12 @@ impl MeritStore {
         cells: &[pb::FreqRangeValue],
         now: DateTime<Utc>,
     ) -> bool {
-        if revision == 0 || self.survey_revisions.get(receiver_id) == Some(&revision) {
+        if revision == 0
+            || self
+                .survey_revisions
+                .get(receiver_id)
+                .is_some_and(|&last| revision <= last)
+        {
             return false;
         }
         self.survey_revisions
@@ -790,6 +794,38 @@ mod tests {
         let later = start + chrono::Duration::seconds(STREAM_FOLD_INTERVAL_SECS);
         store.observe_adsb_fix("phx-pi-fa-01", "PHX", 45.0, 180.0, later);
         assert_eq!(cell(&store).sample_count, 2);
+    }
+
+    fn vhf_samples(store: &MeritStore) -> u32 {
+        store
+            .freq_merit_pb("phx-pi-vhf-01")
+            .into_iter()
+            .find(|c| c.start_hz == 144_000_000)
+            .map_or(0, |c| c.sample_count)
+    }
+
+    #[test]
+    fn an_older_survey_revision_replayed_after_a_newer_one_folds_nothing() {
+        let now = Utc::now();
+        let mut in_order = MeritStore::default();
+        in_order.fold_survey("phx-pi-vhf-01", "PHX", 41, &survey_cells(), now);
+        in_order.fold_survey("phx-pi-vhf-01", "PHX", 42, &survey_cells(), now);
+
+        let mut replayed = MeritStore::default();
+        let folded: Vec<bool> = [41, 42, 41, 42]
+            .into_iter()
+            .map(|rev| replayed.fold_survey("phx-pi-vhf-01", "PHX", rev, &survey_cells(), now))
+            .collect();
+        assert_eq!(folded, [true, true, false, false]);
+        assert_eq!(vhf_samples(&replayed), vhf_samples(&in_order));
+        assert_eq!(
+            replayed.snapshot().survey_revisions,
+            [("phx-pi-vhf-01".into(), 42)]
+        );
+
+        // The stale replay did not rewind the revision, so the current one stays folded.
+        assert!(!replayed.fold_survey("phx-pi-vhf-01", "PHX", 42, &survey_cells(), now));
+        assert_eq!(vhf_samples(&replayed), vhf_samples(&in_order));
     }
 
     #[test]
