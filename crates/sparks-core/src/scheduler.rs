@@ -3784,14 +3784,23 @@ impl FleetState {
                 .get(&id)
                 .map(|w| w.plan.clone())
                 .unwrap_or_else(|| CoveragePlan::empty(PlanStatus::Degraded));
+            let on_watch = |r: &ReceiverEntry| {
+                r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
+                    || r.shared_assignments.iter().any(|a| a.watch_id == id)
+            };
+            // A watch keeps every receiver as tuned until its hold ends; re-planning now would
+            // release or retune a receiver that is still following a transmission.
+            if inner
+                .receivers
+                .values()
+                .any(|r| r.is_available() && r.hold_id.is_some() && on_watch(r))
+            {
+                continue;
+            }
             let live: HashSet<String> = inner
                 .receivers
                 .iter()
-                .filter(|(_, r)| {
-                    r.is_available()
-                        && (r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
-                            || r.shared_assignments.iter().any(|a| a.watch_id == id))
-                })
+                .filter(|(_, r)| r.is_available() && on_watch(r))
                 .map(|(rid, _)| rid.clone())
                 .collect();
             let lost = current
@@ -7909,6 +7918,112 @@ mod tests {
             ["rx-b"],
             "the upgrade waits for the hold to end"
         );
+    }
+
+    fn hold_on(receiver_id: &str, watch_id: Uuid, center_freq_hz: u64) -> pb::HoldStateChange {
+        pb::HoldStateChange {
+            receiver_id: receiver_id.into(),
+            receiver_generation: 3,
+            hold_id: format!("hold-{receiver_id}"),
+            active: true,
+            center_freq_hz,
+            watch_id: watch_id.to_string(),
+            timestamp_unix_ms: 0,
+        }
+    }
+
+    fn allocation_of(fleet: &FleetState, receiver_id: &str) -> Option<String> {
+        fleet
+            .snapshot()
+            .1
+            .into_iter()
+            .find(|r| r.receiver_id == receiver_id)
+            .and_then(|r| r.assignment.map(|a| a.allocation_id))
+    }
+
+    fn connect_second_node(fleet: &FleetState, rx: pb::ReceiverCapabilities) -> Vec<Outbound> {
+        let (tx, _rx) = mpsc::channel(64);
+        let mut snap = snapshot(vec![rx]);
+        snap.node_id = "node-b".into();
+        fleet.connect_node(&snap, tx).1
+    }
+
+    #[test]
+    fn a_wider_receiver_never_cuts_an_active_hold_on_a_degraded_hop_watch() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        let mut narrow = caps("rx-narrow", &["airband"], 24_000_000, 1_766_000_000, 0);
+        narrow.usable_bw_hz = 200_000;
+        fleet.connect_node(&snapshot(vec![narrow]), tx);
+        let w = watch(
+            vec![chan("A", 119.1), chan("B", 119.7)],
+            "airband",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let id = w.id;
+        activate(&fleet, w);
+        assert_eq!(fleet.watch(id).unwrap().plan.status, PlanStatus::Degraded);
+        let before = allocation_of(&fleet, "rx-narrow");
+        fleet.handle_hold_change("node-a", &hold_on("rx-narrow", id, 119_100_000));
+
+        let out = connect_second_node(
+            &fleet,
+            caps("rx-wide", &["airband"], 24_000_000, 1_766_000_000, 0),
+        );
+        assert!(
+            !out.iter().any(|o| o.node_id == "node-a"),
+            "{:?}",
+            payloads(&out)
+        );
+        assert_eq!(allocation_of(&fleet, "rx-narrow"), before);
+        assert_eq!(receivers_of(&fleet, id), ["rx-narrow"]);
+
+        let end = pb::HoldStateChange {
+            active: false,
+            ..hold_on("rx-narrow", id, 119_100_000)
+        };
+        fleet.handle_hold_change("node-a", &end);
+        fleet.rebalance();
+        assert_eq!(
+            continuous_pct(&fleet, id),
+            100.0,
+            "the upgrade waits for the hold"
+        );
+    }
+
+    #[test]
+    fn rebalancing_during_a_hold_never_reports_coverage_the_held_receiver_lacks() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![caps("rx-a", &[], 24_000_000, 1_766_000_000, 0)]),
+            tx,
+        );
+        let mut w = watch(
+            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        w.spec.band = None;
+        let id = w.id;
+        activate(&fleet, w);
+        let before = allocation_of(&fleet, "rx-a");
+        fleet.handle_hold_change("node-a", &hold_on("rx-a", id, 146_520_000));
+
+        connect_second_node(&fleet, caps("rx-2m", &[], 24_000_000, 300_000_000, 0));
+        assert_eq!(allocation_of(&fleet, "rx-a"), before);
+        assert!(continuous_pct(&fleet, id) < 100.0);
+
+        let end = pb::HoldStateChange {
+            active: false,
+            ..hold_on("rx-a", id, 146_520_000)
+        };
+        fleet.handle_hold_change("node-a", &end);
+        fleet.rebalance();
+        assert_eq!(receivers_of(&fleet, id), ["rx-2m", "rx-a"]);
+        assert_eq!(continuous_pct(&fleet, id), 100.0);
     }
 
     #[test]
