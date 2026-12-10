@@ -2371,7 +2371,9 @@ fn prompts_get(params: &Value) -> Result<Value, RpcError> {
         }
         "fleet_doctor" => {
             let focus = match arg("receiver_id") {
-                Some(rid) => format!("Focus primarily on receiver `{rid}` while still checking site peers for floor_outlier and power_calibrations.\n\n"),
+                Some(rid) => format!(
+                    "Focus primarily on receiver `{rid}` while still checking site peers for floor_outlier and power_calibrations.\n\n"
+                ),
                 None => String::new(),
             };
             format!("{focus}{FLEET_DOCTOR_SKILL_MD}")
