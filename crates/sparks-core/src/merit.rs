@@ -7,6 +7,17 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sparks_proto::pb;
 
+/// Uncertainty of a merit prior that has no measured samples (unmeasured cell, configured filter
+/// exclusion). Routing subtracts it, so any receiver with real evidence outranks a bare prior.
+pub const PRIOR_UNCERTAINTY_DB: f32 = 6.0;
+
+/// Minimum spacing between two folds of the same per-frame source (ADS-B fixes, HF decodes)
+/// into one cell, so a frame stream cannot collapse the estimate's uncertainty.
+pub const STREAM_FOLD_INTERVAL_SECS: i64 = 300;
+
+/// Finding kinds raised by [`MeritStore`]; persistence owns exactly these rows.
+pub const MERIT_FINDING_KINDS: [&str; 2] = ["antenna_change", "floor_outlier"];
+
 /// Bayesian / inverse-variance estimate of antenna merit for one `(receiver_id, frequency cell)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeritEstimate {
@@ -27,7 +38,7 @@ impl MeritEstimate {
             start_hz,
             end_hz,
             mean_db: prior_db,
-            uncertainty_db: 6.0,
+            uncertainty_db: PRIOR_UNCERTAINTY_DB,
             sample_count: 0,
             sources: vec!["prior".into()],
             updated_at: Utc::now(),
@@ -163,6 +174,7 @@ const FLOOR_PEER_MAX_AGE_SECS: i64 = 600;
 const FINDING_TTL_SECS: i64 = 900;
 
 type SiteFloorMap = HashMap<(String, u64), HashMap<String, (f32, DateTime<Utc>)>>;
+type StreamFoldKey = (String, u64, u64, String);
 
 #[derive(Debug, Default)]
 pub struct MeritStore {
@@ -174,6 +186,18 @@ pub struct MeritStore {
     adsb_patterns: HashMap<String, AdsbBearingPattern>,
     /// Active health findings keyed by `(receiver_id, kind)`.
     findings: HashMap<(String, String), HealthFinding>,
+    /// Last node survey revision folded per receiver.
+    survey_revisions: HashMap<String, u64>,
+    /// Last fold time per `(receiver_id, start_hz, end_hz, source)` for per-frame sources.
+    stream_folds: HashMap<StreamFoldKey, DateTime<Utc>>,
+}
+
+/// Persistable state of a [`MeritStore`]: estimates, live findings and folded survey revisions.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeritSnapshot {
+    pub estimates: Vec<(String, MeritEstimate)>,
+    pub findings: Vec<HealthFinding>,
+    pub survey_revisions: Vec<(String, u64)>,
 }
 
 /// One measurement folded into a receiver's per-cell Bayesian merit estimate.
@@ -189,6 +213,137 @@ pub struct MeritObservation<'a> {
 }
 
 impl MeritStore {
+    /// Folds one node survey into the store. Each `(receiver_id, revision)` folds once; a repeat
+    /// snapshot of the same survey, or a receiver with no survey (`revision == 0`), changes
+    /// nothing. Cells with zero samples are priors (e.g. a SAW filter exclusion), never evidence.
+    /// Returns true when the survey was folded.
+    pub fn fold_survey(
+        &mut self,
+        receiver_id: &str,
+        site_tag: &str,
+        revision: u64,
+        cells: &[pb::FreqRangeValue],
+        now: DateTime<Utc>,
+    ) -> bool {
+        if revision == 0 || self.survey_revisions.get(receiver_id) == Some(&revision) {
+            return false;
+        }
+        self.survey_revisions
+            .insert(receiver_id.to_string(), revision);
+        if !cells.is_empty() {
+            self.clear_floor_outlier(receiver_id);
+        }
+        for cell in cells {
+            if cell.sample_count == 0 {
+                self.seed_prior(
+                    receiver_id,
+                    cell.start_hz,
+                    cell.end_hz,
+                    cell.value_db,
+                    cell.uncertainty_db.max(PRIOR_UNCERTAINTY_DB),
+                    now,
+                );
+            } else {
+                self.observe_merit(MeritObservation {
+                    receiver_id,
+                    site_tag,
+                    start_hz: cell.start_hz,
+                    end_hz: cell.end_hz,
+                    obs_db: cell.value_db,
+                    obs_uncertainty_db: cell.uncertainty_db.max(1.5),
+                    source: "startup_survey",
+                    now,
+                });
+            }
+        }
+        true
+    }
+
+    /// Sets a zero-sample prior on a cell. A cell that already holds measurements keeps them.
+    fn seed_prior(
+        &mut self,
+        receiver_id: &str,
+        start_hz: u64,
+        end_hz: u64,
+        prior_db: f32,
+        uncertainty_db: f32,
+        now: DateTime<Utc>,
+    ) {
+        if !prior_db.is_finite() || !uncertainty_db.is_finite() {
+            return;
+        }
+        let list = self.cells.entry(receiver_id.to_string()).or_default();
+        let mut prior = MeritEstimate::prior(start_hz, end_hz, prior_db);
+        prior.uncertainty_db = uncertainty_db;
+        prior.updated_at = now;
+        match list
+            .iter_mut()
+            .find(|c| c.start_hz == start_hz && c.end_hz == end_hz)
+        {
+            Some(existing) if existing.sample_count == 0 => *existing = prior,
+            Some(_) => {}
+            None => list.push(prior),
+        }
+    }
+
+    /// Folds a per-frame observation at most once per [`STREAM_FOLD_INTERVAL_SECS`] per cell and
+    /// source.
+    fn observe_stream_merit(&mut self, obs: MeritObservation<'_>) {
+        let key = (
+            obs.receiver_id.to_string(),
+            obs.start_hz,
+            obs.end_hz,
+            obs.source.to_string(),
+        );
+        if self
+            .stream_folds
+            .get(&key)
+            .is_some_and(|last| (obs.now - *last).num_seconds() < STREAM_FOLD_INTERVAL_SECS)
+        {
+            return;
+        }
+        self.stream_folds.insert(key, obs.now);
+        self.observe_merit(obs);
+    }
+
+    pub fn snapshot(&self) -> MeritSnapshot {
+        let mut estimates: Vec<(String, MeritEstimate)> = self
+            .cells
+            .iter()
+            .flat_map(|(rx, list)| list.iter().map(move |c| (rx.clone(), c.clone())))
+            .collect();
+        estimates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.start_hz.cmp(&b.1.start_hz))
+                .then(a.1.end_hz.cmp(&b.1.end_hz))
+        });
+        let mut survey_revisions: Vec<(String, u64)> = self
+            .survey_revisions
+            .iter()
+            .map(|(rx, rev)| (rx.clone(), *rev))
+            .collect();
+        survey_revisions.sort();
+        MeritSnapshot {
+            estimates,
+            findings: self.findings(),
+            survey_revisions,
+        }
+    }
+
+    /// Replaces the store's estimates, findings and survey revisions with `snap`.
+    pub fn restore(&mut self, snap: MeritSnapshot) {
+        self.cells.clear();
+        for (rx, est) in snap.estimates {
+            self.cells.entry(rx).or_default().push(est);
+        }
+        self.findings = snap
+            .findings
+            .into_iter()
+            .map(|f| ((f.receiver_id.clone(), f.kind.clone()), f))
+            .collect();
+        self.survey_revisions = snap.survey_revisions.into_iter().collect();
+    }
+
     pub fn observe_merit(&mut self, obs: MeritObservation<'_>) {
         let MeritObservation {
             receiver_id,
@@ -328,7 +483,7 @@ impl MeritStore {
         let median_km = pattern.median_range_km();
         // Map median ADS-B range (0..300 km) to a relative merit estimate (-2..+10 dB).
         let merit_db = ((median_km / 25.0) - 2.0).clamp(-2.0, 10.0) as f32;
-        self.observe_merit(MeritObservation {
+        self.observe_stream_merit(MeritObservation {
             receiver_id,
             site_tag,
             start_hz: 1_089_000_000,
@@ -352,7 +507,7 @@ impl MeritStore {
         let cell_start = (freq_hz / 2_000_000) * 2_000_000;
         let cell_end = cell_start + 2_000_000;
         let merit_db = ((snr_db + 20.0) / 5.0).clamp(0.0, 8.0);
-        self.observe_merit(MeritObservation {
+        self.observe_stream_merit(MeritObservation {
             receiver_id,
             site_tag,
             start_hz: cell_start,
@@ -503,5 +658,154 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, "antenna_change");
         assert!(findings[0].delta_db <= -10.0);
+    }
+
+    fn survey_cells() -> Vec<pb::FreqRangeValue> {
+        vec![
+            pb::FreqRangeValue {
+                start_hz: 144_000_000,
+                end_hz: 148_000_000,
+                value_db: 4.6,
+                uncertainty_db: 2.0,
+                sample_count: 3,
+            },
+            pb::FreqRangeValue {
+                start_hz: 462_500_000,
+                end_hz: 467_750_000,
+                value_db: 1.8,
+                uncertainty_db: 2.0,
+                sample_count: 3,
+            },
+            pb::FreqRangeValue {
+                start_hz: 1_089_000_000,
+                end_hz: 1_091_000_000,
+                value_db: -4.0,
+                uncertainty_db: PRIOR_UNCERTAINTY_DB,
+                sample_count: 0,
+            },
+        ]
+    }
+
+    #[test]
+    fn replaying_one_survey_revision_100_times_changes_nothing() {
+        let now = Utc::now();
+        let mut store = MeritStore::default();
+        store.observe_noise_floor("phx-v4-01", "PHX", 146_520_000, -72.0, now);
+        assert!(store.fold_survey("phx-pi-vhf-01", "PHX", 41, &survey_cells(), now));
+        store.observe_noise_floor("phx-pi-vhf-01", "PHX", 146_520_000, -58.5, now);
+        let cells_once = store.freq_merit_pb("phx-pi-vhf-01");
+        let findings_once = store.findings();
+        assert_eq!(findings_once.len(), 1, "{findings_once:?}");
+
+        for _ in 0..100 {
+            assert!(!store.fold_survey("phx-pi-vhf-01", "PHX", 41, &survey_cells(), now));
+        }
+        assert_eq!(store.freq_merit_pb("phx-pi-vhf-01"), cells_once);
+        assert_eq!(store.findings(), findings_once);
+
+        // A new survey run folds exactly once more.
+        assert!(store.fold_survey("phx-pi-vhf-01", "PHX", 42, &survey_cells(), now));
+        let vhf = store
+            .freq_merit_pb("phx-pi-vhf-01")
+            .into_iter()
+            .find(|c| c.start_hz == 144_000_000)
+            .unwrap();
+        let vhf_once = cells_once
+            .iter()
+            .find(|c| c.start_hz == 144_000_000)
+            .unwrap();
+        assert_eq!(vhf.sample_count, vhf_once.sample_count + 1);
+        assert!(vhf.uncertainty_db < vhf_once.uncertainty_db);
+    }
+
+    #[test]
+    fn receiver_without_a_survey_revision_folds_nothing() {
+        let mut store = MeritStore::default();
+        assert!(!store.fold_survey("rx-1", "PHX", 0, &survey_cells(), Utc::now()));
+        assert!(store.freq_merit_pb("rx-1").is_empty());
+    }
+
+    #[test]
+    fn filter_exclusion_is_a_zero_sample_prior_and_never_overrides_measurement() {
+        let now = Utc::now();
+        let mut store = MeritStore::default();
+        store.fold_survey("phx-pi-fa-01", "PHX", 1, &survey_cells(), now);
+        let adsb = store
+            .freq_merit_pb("phx-pi-fa-01")
+            .into_iter()
+            .find(|c| c.start_hz == 1_089_000_000)
+            .unwrap();
+        assert_eq!(adsb.sample_count, 0);
+        assert!(adsb.uncertainty_db >= PRIOR_UNCERTAINTY_DB);
+
+        // A measurement on that cell becomes evidence; a later survey's prior leaves it alone.
+        store.observe_merit(MeritObservation {
+            receiver_id: "phx-pi-fa-01",
+            site_tag: "PHX",
+            start_hz: 1_089_000_000,
+            end_hz: 1_091_000_000,
+            obs_db: 7.0,
+            obs_uncertainty_db: 1.5,
+            source: "gain_ladder",
+            now,
+        });
+        let measured = store
+            .freq_merit_pb("phx-pi-fa-01")
+            .into_iter()
+            .find(|c| c.start_hz == 1_089_000_000)
+            .unwrap();
+        store.fold_survey("phx-pi-fa-01", "PHX", 2, &survey_cells()[2..], now);
+        let after = store
+            .freq_merit_pb("phx-pi-fa-01")
+            .into_iter()
+            .find(|c| c.start_hz == 1_089_000_000)
+            .unwrap();
+        assert_eq!(measured.sample_count, 1);
+        assert_eq!(after, measured);
+    }
+
+    #[test]
+    fn adsb_frame_stream_folds_merit_at_a_bounded_rate() {
+        let start = Utc::now();
+        let mut store = MeritStore::default();
+        for i in 0..1_000 {
+            let now = start + chrono::Duration::milliseconds(i * 50);
+            store.observe_adsb_fix("phx-pi-fa-01", "PHX", f64::from(i as i32 % 360), 180.0, now);
+        }
+        let cell = |store: &MeritStore| {
+            store
+                .freq_merit_pb("phx-pi-fa-01")
+                .into_iter()
+                .find(|c| c.start_hz == 1_089_000_000)
+                .unwrap()
+        };
+        let burst = cell(&store);
+        assert_eq!(burst.sample_count, 1, "{burst:?}");
+        assert!(burst.uncertainty_db > 1.0, "{burst:?}");
+        assert_eq!(
+            store.adsb_pattern("phx-pi-fa-01").unwrap().total_fixes,
+            1_000
+        );
+
+        let later = start + chrono::Duration::seconds(STREAM_FOLD_INTERVAL_SECS);
+        store.observe_adsb_fix("phx-pi-fa-01", "PHX", 45.0, 180.0, later);
+        assert_eq!(cell(&store).sample_count, 2);
+    }
+
+    #[test]
+    fn snapshot_restores_estimates_findings_and_revisions() {
+        let now = Utc::now();
+        let mut store = MeritStore::default();
+        store.fold_survey("phx-pi-vhf-01", "PHX", 9, &survey_cells(), now);
+        store.observe_noise_floor("phx-v4-01", "PHX", 146_520_000, -72.0, now);
+        store.observe_noise_floor("phx-pi-vhf-01", "PHX", 146_520_000, -58.5, now);
+        let snap = store.snapshot();
+        assert!(!snap.findings.is_empty());
+
+        let mut restored = MeritStore::default();
+        restored.restore(snap.clone());
+        assert_eq!(restored.snapshot(), snap);
+        assert!(!restored.fold_survey("phx-pi-vhf-01", "PHX", 9, &survey_cells(), now));
+        assert_eq!(restored.snapshot(), snap);
     }
 }

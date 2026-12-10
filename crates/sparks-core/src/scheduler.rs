@@ -2231,23 +2231,14 @@ impl FleetState {
             if force_reconcile {
                 entry.last_reconcile = None;
             }
-            // Fold any node-measured startup survey merit cells into Core's Bayesian MeritStore.
-            if !caps.freq_merit_table.is_empty() {
-                inner.merit.clear_floor_outlier(&caps.receiver_id);
-            }
-            let now = Utc::now();
-            for cell in &caps.freq_merit_table {
-                inner.merit.observe_merit(crate::merit::MeritObservation {
-                    receiver_id: &caps.receiver_id,
-                    site_tag: &caps.site_tag,
-                    start_hz: cell.start_hz,
-                    end_hz: cell.end_hz,
-                    obs_db: cell.value_db,
-                    obs_uncertainty_db: cell.uncertainty_db.max(1.5),
-                    source: "startup_survey",
-                    now,
-                });
-            }
+            inner.merit.fold_survey(
+                &caps.receiver_id,
+                &caps.site_tag,
+                caps.survey_revision,
+                &caps.freq_merit_table,
+                Utc::now(),
+            );
+            entry.caps.freq_merit_table = inner.merit.freq_merit_pb(&caps.receiver_id);
         }
         let mut faulted_holds: Vec<String> = Vec::new();
         let mut faulted_watches: HashSet<Uuid> = HashSet::new();
@@ -3688,6 +3679,22 @@ impl FleetState {
             && !merit_pb.is_empty()
         {
             r.caps.freq_merit_table = merit_pb;
+        }
+    }
+
+    /// Persistable merit state: estimates, merit findings and folded survey revisions.
+    pub fn merit_snapshot(&self) -> crate::merit::MeritSnapshot {
+        self.read().merit.snapshot()
+    }
+
+    /// Replaces the merit store with persisted state and refreshes every known receiver's
+    /// `freq_merit_table` from it.
+    pub fn restore_merit(&self, snap: crate::merit::MeritSnapshot) {
+        let mut inner = self.write();
+        let inner = &mut *inner;
+        inner.merit.restore(snap);
+        for (id, r) in inner.receivers.iter_mut() {
+            r.caps.freq_merit_table = inner.merit.freq_merit_pb(id);
         }
     }
 
@@ -6357,5 +6364,59 @@ mod tests {
         let alloc = apply.allocation.unwrap();
         assert_eq!(alloc.hold_id, "hold-cue-1");
         assert_eq!(alloc.center_freq_hz, 146_940_000);
+    }
+
+    fn merit_rows(fleet: &FleetState, receiver_id: &str) -> Vec<(u64, u64, f32, f32, u32)> {
+        fleet
+            .snapshot()
+            .1
+            .into_iter()
+            .find(|r| r.receiver_id == receiver_id)
+            .map(|r| {
+                r.freq_merit_table
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.start_hz,
+                            c.end_hz,
+                            c.value_db,
+                            c.uncertainty_db,
+                            c.sample_count,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn repeated_node_snapshots_of_one_survey_fold_it_once() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let mut vhf = caps("phx-pi-vhf-01", &["2m"], 24_000_000, 1_766_000_000, 0);
+        vhf.survey_revision = 1_765_000_000_123;
+        vhf.freq_merit_table = vec![pb::FreqRangeValue {
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            value_db: 4.6,
+            uncertainty_db: 2.0,
+            sample_count: 3,
+        }];
+        let peer = caps("phx-v4-01", &["2m"], 24_000_000, 1_766_000_000, 0);
+        let snap = snapshot(vec![vhf, peer]);
+        let (conn_id, _) = fleet.connect_node(&snap, tx);
+        fleet.observe_noise_floor("phx-v4-01", "phx", 146_520_000, -72.0);
+        fleet.observe_noise_floor("phx-pi-vhf-01", "phx", 146_520_000, -58.5);
+
+        let rows_once = merit_rows(&fleet, "phx-pi-vhf-01");
+        let findings_once = fleet.health_findings();
+        assert_eq!(rows_once.len(), 1);
+        assert_eq!(findings_once.len(), 1, "{findings_once:?}");
+
+        for _ in 0..100 {
+            fleet.refresh_node(&snap, conn_id);
+        }
+        assert_eq!(merit_rows(&fleet, "phx-pi-vhf-01"), rows_once);
+        assert_eq!(fleet.health_findings(), findings_once);
     }
 }
