@@ -187,10 +187,11 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("loading power offsets")?,
     );
-    sparks_core::storage_merit::spawn_merit_persister(
+    let merit_persister = sparks_core::storage_merit::spawn_merit_persister(
         state.storage.clone(),
         state.fleet.clone(),
         Duration::from_secs(60),
+        state.shutdown_rx(),
     );
     state
         .reload_birdie_masks()
@@ -265,6 +266,9 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     grpc_task.await??;
+    if let Err(err) = merit_persister.await {
+        tracing::warn!(error = %err, "receiver merit persister failed");
+    }
     if let Err(err) =
         sparks_core::storage_merit::persist_fleet_merit(&state.storage, &state.fleet).await
     {

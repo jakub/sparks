@@ -25,6 +25,10 @@ type FindingRow = (
     DateTime<Utc>,
 );
 
+/// Transaction-scoped advisory lock that serializes merit saves, so one save's DELETE never
+/// misses rows another save inserted after the DELETE's snapshot.
+const MERIT_SAVE_LOCK: i64 = 0x5350_4b4d_4552_4954;
+
 fn to_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
@@ -38,6 +42,10 @@ impl Storage {
     /// kinds the merit store does not raise are left alone.
     pub async fn save_merit(&self, snap: &MeritSnapshot) -> Result<()> {
         let mut tx = self.pool().begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MERIT_SAVE_LOCK)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM receiver_merit_estimates")
             .execute(&mut *tx)
             .await?;
@@ -235,21 +243,133 @@ pub async fn persist_fleet_merit(storage: &Storage, fleet: &FleetState) -> Resul
         .await
 }
 
-/// Saves merit state every `period` until the process exits.
+/// Saves merit state every `period` until `shutdown` turns true. The task ends after any save
+/// in progress commits, so awaiting it before the final save keeps an older periodic snapshot
+/// from landing after the final one.
 pub fn spawn_merit_persister(
     storage: Storage,
     fleet: Arc<FleetState>,
     period: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = shutdown.wait_for(|&stopped| stopped) => return,
+            }
             if let Err(err) = persist_fleet_merit(&storage, &fleet).await {
                 tracing::warn!(error = %err, "persisting receiver merit failed");
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{SubsecRound, Utc};
+    use sqlx::postgres::{PgPool, PgPoolOptions};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::merit::MeritObservation;
+    use crate::storage::BlobStore;
+
+    async fn fresh_storage() -> Option<Storage> {
+        let Ok(admin_url) = std::env::var("SPARKS_TEST_DATABASE_URL") else {
+            eprintln!("SPARKS_TEST_DATABASE_URL unset; skipping Postgres test");
+            return None;
+        };
+        let admin = PgPool::connect(&admin_url).await.expect("admin connect");
+        let db = format!("sparks_merit_{}", Uuid::now_v7().simple());
+        sqlx::raw_sql(&format!("CREATE DATABASE {db}"))
+            .execute(&admin)
+            .await
+            .expect("create db");
+        let (base, _) = admin_url.rsplit_once('/').expect("url has a database path");
+        let pool = PgPoolOptions::new()
+            .max_connections(16)
+            .connect(&format!("{base}/{db}"))
+            .await
+            .expect("db connect");
+        let blobs = std::env::temp_dir().join(format!("sparks-merit-{db}"));
+        let storage = Storage::new(pool, BlobStore::new(&blobs));
+        storage.migrate().await.expect("migrate");
+        Some(storage)
+    }
+
+    fn fleet_with_cells(cells: u64, mean_db: f32) -> FleetState {
+        let fleet = FleetState::new(sparks_proto::BandPolicy::default_rx_only());
+        for i in 0..cells {
+            fleet.observe_merit_cell(MeritObservation {
+                receiver_id: "rx-1",
+                site_tag: "PHX",
+                start_hz: 100_000_000 + i * 1_000_000,
+                end_hz: 101_000_000 + i * 1_000_000,
+                obs_db: mean_db,
+                obs_uncertainty_db: 2.0,
+                source: "gain_ladder",
+                now: Utc::now().trunc_subsecs(6),
+            });
+        }
+        fleet
+    }
+
+    #[tokio::test]
+    async fn concurrent_merit_saves_all_commit() {
+        let Some(storage) = fresh_storage().await else {
+            return;
+        };
+        let fleet = Arc::new(fleet_with_cells(200, 1.0));
+        persist_fleet_merit(&storage, &fleet).await.unwrap();
+
+        let saves: Vec<_> = (0..12)
+            .map(|_| {
+                let (storage, fleet) = (storage.clone(), fleet.clone());
+                tokio::spawn(async move { persist_fleet_merit(&storage, &fleet).await })
+            })
+            .collect();
+        for save in saves {
+            save.await.unwrap().expect("a concurrent merit save failed");
+        }
+        assert_eq!(storage.load_merit().await.unwrap(), fleet.merit_snapshot());
+    }
+
+    #[tokio::test]
+    async fn the_persister_stops_before_the_final_save() {
+        let Some(storage) = fresh_storage().await else {
+            return;
+        };
+        let fleet = Arc::new(fleet_with_cells(200, 1.0));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let persister = spawn_merit_persister(
+            storage.clone(),
+            fleet.clone(),
+            Duration::from_millis(1),
+            shutdown,
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), persister)
+            .await
+            .expect("persister stops on shutdown")
+            .unwrap();
+
+        fleet.observe_merit_cell(MeritObservation {
+            receiver_id: "rx-2",
+            site_tag: "PHX",
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            obs_db: 4.0,
+            obs_uncertainty_db: 2.0,
+            source: "gain_ladder",
+            now: Utc::now().trunc_subsecs(6),
+        });
+        persist_fleet_merit(&storage, &fleet).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(storage.load_merit().await.unwrap(), fleet.merit_snapshot());
+    }
 }
