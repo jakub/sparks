@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sparks_proto::{BandPlan, ItuRegion, pb};
 use uuid::Uuid;
 
+use crate::cascade::{IDENTITY_SOURCE_BAND_PLAN, IDENTITY_SOURCE_DECODER, band_plan_identity};
 use crate::merit::HealthFinding;
 use crate::storage::SourceClass;
 
@@ -632,6 +633,7 @@ impl EmissionStore {
         self.apply_prior(idx, prior);
         self.detect_family(idx);
         let idx = self.absorb_fm_sidebands(idx);
+        self.apply_band_plan(idx, &plan);
         self.refresh_sigmf(idx);
         self.bump_family(idx);
         let id = self.emissions[idx].id;
@@ -731,17 +733,45 @@ impl EmissionStore {
         self.emissions.len() - 1
     }
 
-    /// A directory or protocol prior identifies an emission only when no judgment is recorded
-    /// and the emission is not a tooth of an interference family.
+    /// A decoder, directory or protocol prior identifies an emission only when no judgment is
+    /// recorded and the emission is not a tooth of an interference family. Once a decoder has
+    /// identified an emission, only another decoder relabels it.
     fn apply_prior(&mut self, idx: usize, prior: Option<(String, String)>) {
         let e = &mut self.emissions[idx];
         if e.judged() || e.is_family_member() {
             return;
         }
         if let Some((label, source)) = prior {
+            if e.identity_source == IDENTITY_SOURCE_DECODER && source != IDENTITY_SOURCE_DECODER {
+                return;
+            }
             e.status = EmissionStatus::Identified;
             e.identity_label = label;
             e.identity_source = source;
+        }
+    }
+
+    /// The cascade's band-plan stage, for an emission nothing better has identified: the band's
+    /// service when the emission's measured modulation and width agree with it. A band-plan label
+    /// follows the emission's features, so it goes when they stop agreeing.
+    fn apply_band_plan(&mut self, idx: usize, plan: &BandPlan) {
+        let e = &mut self.emissions[idx];
+        let by_band_plan = e.identity_source == IDENTITY_SOURCE_BAND_PLAN;
+        if e.is_family_member() || (e.status == EmissionStatus::Identified && !by_band_plan) {
+            return;
+        }
+        match band_plan_identity(plan, e.freq_hz, &e.modulation_hint, e.bw_hz) {
+            Some(label) => {
+                e.status = EmissionStatus::Identified;
+                e.identity_label = label;
+                e.identity_source = IDENTITY_SOURCE_BAND_PLAN.into();
+            }
+            None if by_band_plan => {
+                e.status = EmissionStatus::Unknown;
+                e.identity_label.clear();
+                e.identity_source.clear();
+            }
+            None => {}
         }
     }
 
@@ -1672,5 +1702,63 @@ mod tests {
         let e = store.list(1).remove(0);
         assert_eq!(e.modulation_hint, "OOK/ASK");
         assert!((e.confidence - 0.4).abs() < 1e-6);
+    }
+
+    fn voice(hint: &str, conf: f32, ms: i64) -> EmissionInput {
+        let mut h = hit(147_289_336, "rx-1", -40.0, at(base(), ms));
+        h.band = String::new();
+        h.bw_hz = 21_094;
+        h.modulation_hint = hint.into();
+        h.confidence = conf;
+        h.is_burst = false;
+        h
+    }
+
+    #[test]
+    fn the_band_plan_names_an_emission_while_its_features_agree_and_lets_go_when_they_stop() {
+        let mut store = EmissionStore::default();
+        store.record(voice("FM", 0.4, 0));
+        let e = store.list(1).remove(0);
+        assert_eq!(e.status, EmissionStatus::Identified);
+        assert_eq!(e.identity_source, IDENTITY_SOURCE_BAND_PLAN);
+        assert_eq!(e.identity_label, "Amateur FM voice");
+        assert!(store.unknown_clusters(10).is_empty());
+
+        store.record(voice("CW/Carrier", 0.9, 1_000));
+        let e = store.list(1).remove(0);
+        assert_eq!(e.modulation_hint, "CW/Carrier");
+        assert_eq!(e.status, EmissionStatus::Unknown);
+        assert!(e.identity_label.is_empty() && e.identity_source.is_empty());
+        assert_eq!(store.unknown_clusters(10).len(), 1);
+    }
+
+    #[test]
+    fn a_decoder_outranks_priors_and_the_band_plan_but_never_a_judgment() {
+        let mut store = EmissionStore::default();
+        let id = store.record(voice("FM", 0.4, 0));
+        let mut directory = voice("FM", 0.4, 1_000);
+        directory.identity_label = Some("W7XYZ (repeater)".into());
+        directory.identity_source = Some("ham_directory".into());
+        store.record(directory.clone());
+        assert_eq!(store.list(1)[0].identity_label, "W7XYZ (repeater)");
+
+        let mut decoded = voice("FM", 0.4, 2_000);
+        decoded.identity_label = Some("Digital voice (dsd-fme)".into());
+        decoded.identity_source = Some(IDENTITY_SOURCE_DECODER.into());
+        assert_eq!(store.record(decoded.clone()), id);
+        directory.ts = at(base(), 3_000);
+        directory.observation_id = Uuid::now_v7();
+        store.record(directory);
+        let e = store.list(1).remove(0);
+        assert_eq!(e.identity_label, "Digital voice (dsd-fme)");
+        assert_eq!(e.identity_source, IDENTITY_SOURCE_DECODER);
+
+        assert!(store.apply_judgment(id, "Club net control"));
+        decoded.ts = at(base(), 4_000);
+        decoded.observation_id = Uuid::now_v7();
+        store.record(decoded);
+        let e = store.list(1).remove(0);
+        assert_eq!(e.identity_label, "Club net control");
+        assert_eq!(e.identity_source, IDENTITY_SOURCE_JUDGMENT);
     }
 }
