@@ -4612,14 +4612,14 @@ mod tests {
         replacements: Vec<MockSdr>,
     ) -> (LiveRig, Arc<Mutex<Vec<Instant>>>) {
         let mut rx = crate::control::tests::state();
-        rx.tuning.sample_rate_hz = RIG_RATE;
+        rx.tuning.sample_rate_hz = WATCHDOG_RATE;
         let (tx, commands) = channel();
         let mut dongle = test_dongle(&rx);
         dongle.commands = Mutex::new(tx);
         let mut reader = mock_reader(Some(first), rx.tuning);
         reader.ring = dongle.ring.clone();
         reader.live = dongle.live.clone();
-        reader.begin_settle(RIG_RATE);
+        reader.begin_settle(WATCHDOG_RATE);
         let opens = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(std::collections::VecDeque::from(replacements)));
         let log = opens.clone();
@@ -4654,13 +4654,16 @@ mod tests {
         (rig, opens)
     }
 
+    /// The watchdog rigs stream slowly so four of them beside the rest of the suite stay cheap.
+    const WATCHDOG_RATE: u32 = 240_000;
+
     fn streaming_sdr() -> MockSdr {
         let mut sdr = MockSdr::new(Tuning {
             center_freq_hz: 162_475_000,
-            sample_rate_hz: RIG_RATE,
+            sample_rate_hz: WATCHDOG_RATE,
             gain_db: 29.7,
         });
-        sdr.stream = Some(MockStream::new(RIG_RATE, RIG_TRANSIENT_MS));
+        sdr.stream = Some(MockStream::new(WATCHDOG_RATE, RIG_TRANSIENT_MS));
         sdr
     }
 
@@ -4713,8 +4716,9 @@ mod tests {
         );
     }
 
-    /// A dongle on the air: NOAA carriers at 162.400 and 162.550 MHz, read through one crystal
-    /// `clock_ppm` fast that drives both the LO and the ADC, less whatever correction is applied.
+    /// A dongle on the air: NOAA carriers at 162.400 and 162.550 MHz (those inside the sampled
+    /// span), read through one crystal `clock_ppm` fast that drives both the LO and the ADC, less
+    /// whatever correction is applied.
     struct MockRadio {
         clock_ppm: f64,
         ppm: i32,
@@ -4730,7 +4734,7 @@ mod tests {
                 clock_ppm,
                 ppm: 0,
                 freq_hz: 162_475_000,
-                rate_hz: 960_000,
+                rate_hz: 240_000,
                 samples: 0,
                 seed: 0x9E37_79B9_7F4A_7C15,
             }
@@ -4782,6 +4786,9 @@ mod tests {
                 self.samples += 1;
                 let (mut re, mut im) = (0.0, 0.0);
                 for rf in [162_400_000.0, 162_550_000.0] {
+                    if (rf - lo).abs() >= fs / 2.0 {
+                        continue;
+                    }
                     let ph = TAU * (rf - lo) * t;
                     re += 0.2 * ph.cos();
                     im += 0.2 * ph.sin();
@@ -4807,14 +4814,14 @@ mod tests {
         for clock_ppm in [3.2f64, -2.1] {
             let tuning = Tuning {
                 center_freq_hz: 162_475_000,
-                sample_rate_hz: 960_000,
+                sample_rate_hz: 240_000,
                 gain_db: 29.7,
             };
             let mut reader = reader_of::<MockRadio>(None, tuning);
             let mut caps = crate::control::tests::caps();
             caps.freq_min_hz = 162_000_000;
             caps.freq_max_hz = 163_000_000;
-            caps.supported_sample_rates_hz = vec![960_000];
+            caps.supported_sample_rates_hz = vec![240_000];
             reader.survey_caps = caps;
             let expected = clock_ppm.round() as i32;
             for plug in ["first plug", "replug"] {
