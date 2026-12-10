@@ -10,3 +10,7 @@ ALTER TABLE emissions ADD COLUMN revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE emissions
     ADD COLUMN burst_times_ms BIGINT[] NOT NULL DEFAULT '{}',
     ADD COLUMN hint_votes JSONB NOT NULL DEFAULT '[]';
+
+-- Restore reads each emission's newest links only.
+CREATE INDEX IF NOT EXISTS idx_emission_observations_recent
+    ON emission_observations (emission_id, observation_ts DESC, observation_id DESC);

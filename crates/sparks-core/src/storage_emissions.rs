@@ -170,15 +170,20 @@ impl Storage {
         .await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let links: Vec<LinkRow> = sqlx::query_as(
-            "SELECT emission_id, observation_id FROM emission_observations \
-             WHERE emission_id = ANY($1) ORDER BY observation_ts, observation_id",
+            "SELECT l.emission_id, l.observation_id FROM unnest($1::uuid[]) AS e(id) \
+             CROSS JOIN LATERAL (SELECT emission_id, observation_id FROM emission_observations \
+             WHERE emission_id = e.id ORDER BY observation_ts DESC, observation_id DESC LIMIT $2) l",
         )
         .bind(&ids)
+        .bind(RESTORED_OBSERVATION_IDS as i64)
         .fetch_all(self.pool())
         .await?;
-        let mut by_emission: HashMap<Uuid, Vec<LinkRow>> = HashMap::new();
+        let mut by_emission: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
         for link in links {
-            by_emission.entry(link.emission_id).or_default().push(link);
+            by_emission
+                .entry(link.emission_id)
+                .or_default()
+                .push(link.observation_id);
         }
 
         let mut family_freqs: HashMap<Uuid, Vec<u64>> = HashMap::new();
@@ -201,14 +206,8 @@ impl Storage {
                 let source = SourceClass::parse(&r.source).ok_or_else(|| {
                     StorageError::Invalid(format!("emission {} has source '{}'", r.id, r.source))
                 })?;
-                let links = by_emission.remove(&r.id).unwrap_or_default();
-                let observation_ids = links
-                    .iter()
-                    .rev()
-                    .take(RESTORED_OBSERVATION_IDS)
-                    .rev()
-                    .map(|l| l.observation_id)
-                    .collect();
+                let mut observation_ids = by_emission.remove(&r.id).unwrap_or_default();
+                observation_ids.reverse();
                 Ok(EmissionRecord {
                     id: r.id,
                     source,

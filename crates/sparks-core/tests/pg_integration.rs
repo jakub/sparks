@@ -9752,3 +9752,33 @@ async fn a_restart_keeps_the_evidence_behind_burst_interval_and_modulation() {
     assert_eq!(restored.burst_interval_s, live.burst_interval_s);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_reads_only_the_newest_observation_links() {
+    use sparks_core::emissions::EmissionStore;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now() - chrono::Duration::hours(1);
+    let mut store = EmissionStore::default();
+    let mut linked = Vec::new();
+    for k in 0..300 {
+        let mut h = ledger_hit(146_520_000, "rx-a", t0 + chrono::Duration::seconds(k * 5));
+        h.is_burst = false;
+        let (obs, ts) = (h.observation_id, h.ts);
+        store.record(h);
+        linked.push((obs, ts));
+    }
+    let e = store.list(1).remove(0);
+    for &(obs, ts) in &linked {
+        env.storage
+            .save_emission(&e, Some((obs, ts)))
+            .await
+            .unwrap();
+    }
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    let newest: Vec<Uuid> = linked[linked.len() - 128..].iter().map(|l| l.0).collect();
+    assert_eq!(rows[0].observation_ids, newest);
+    assert_eq!(rows[0].hit_count, 300);
+    env.close().await;
+}
