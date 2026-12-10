@@ -862,3 +862,43 @@ async fn a_hit_retried_after_a_snippet_failure_still_asks_for_it() {
     db.drop_db().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cue_no_receiver_could_take_starts_no_cooldown() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let mut commands = connect(&state.fleet, &["rx-only"], 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 9_000;
+
+    for k in 0..2 {
+        ingest
+            .process_item(rf_hit("rx-only", 162_719_000, t0 + k * 1_000, "CW/Carrier"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(cues(&mut commands).await.len(), 1);
+    for k in 0..2 {
+        ingest
+            .process_item(rf_hit("rx-only", 162_300_000, t0 + k * 1_000, "CW/Carrier"))
+            .await
+            .unwrap();
+    }
+    assert!(
+        cues(&mut commands).await.is_empty(),
+        "the only receiver is dwelling elsewhere"
+    );
+
+    let ended = state
+        .fleet
+        .expire_cues(Utc::now() + chrono::Duration::minutes(2));
+    assert_eq!(ended.len(), 1);
+    ingest
+        .process_item(rf_hit("rx-only", 162_300_000, t0 + 2_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    let cued = cues(&mut commands).await;
+    assert_eq!(cued.len(), 1, "{cued:?}");
+    assert_eq!(cued[0].2, emission_at(&state, 162_300_000).freq_hz);
+
+    db.drop_db().await;
+}

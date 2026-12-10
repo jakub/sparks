@@ -464,6 +464,7 @@ pub struct Ingestor {
     verify_last: VerifyCache,
     flight_trigger_last: FlightTriggerCache,
     cue_last: CueCache,
+    cue_dwell: StdDuration,
 }
 
 impl Ingestor {
@@ -473,6 +474,7 @@ impl Ingestor {
             verify_last: Arc::new(Mutex::new(HashMap::new())),
             flight_trigger_last: Arc::new(Mutex::new(HashMap::new())),
             cue_last: Arc::new(Mutex::new(HashMap::new())),
+            cue_dwell: crate::cascade::CUE_DWELL,
         }
     }
 
@@ -613,8 +615,8 @@ impl Ingestor {
         row.band = band_or_infer(&tile.band, tile.center_freq_hz);
         let src = self.source_of(Some(&tile.receiver_id));
         row.source = src.as_str().into();
-        self.state.storage.insert_spectrum_tile(&row).await?;
         dispatch(self.state.fleet.expire_cues(Utc::now())).await;
+        self.state.storage.insert_spectrum_tile(&row).await?;
         if src == SourceClass::Physical {
             let floor_source = if !tile.floor_db_x10.is_empty() {
                 &tile.floor_db_x10
@@ -1496,7 +1498,9 @@ impl Ingestor {
     }
 
     /// Cues the best free receiver onto `h`'s emission when the detection matches the cue rule
-    /// and the emission was not cued within [`crate::cascade::CUE_COOLDOWN`].
+    /// and the emission was not cued within [`crate::cascade::CUE_COOLDOWN`]. Only a cue that
+    /// started counts toward the cooldown. A timer ends the cue after its dwell, since spectrum
+    /// tiles, which also end overdue cues, can stop arriving while the node stays connected.
     async fn cue_on_rule_match(&self, h: &pb::RfHitEvent, emission_id: Uuid) {
         let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
         let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
@@ -1505,27 +1509,40 @@ impl Ingestor {
         if !crate::cascade::matches_cue_rule(record, h) {
             return;
         }
-        let now = Instant::now();
-        {
+        let site = (!h.site_tag.is_empty()).then_some(h.site_tag.as_str());
+        let started = Utc::now();
+        let cued = {
+            let now = Instant::now();
             let mut last = self.cue_last.lock().unwrap_or_else(|e| e.into_inner());
             last.retain(|_, at| now.duration_since(*at) < crate::cascade::CUE_COOLDOWN);
             if last.contains_key(&emission_id) {
                 return;
             }
-            last.insert(emission_id, now);
-        }
-        let site = (!h.site_tag.is_empty()).then_some(h.site_tag.as_str());
-        if let Some((receiver_id, outbound)) = self.state.fleet.cue_rule_match(
-            record.freq_hz,
-            record.bw_hz,
-            site,
-            crate::cascade::CUE_DWELL,
-            Utc::now(),
-        ) {
-            tracing::info!(%receiver_id, %emission_id, freq_hz = record.freq_hz, "cued a free receiver onto an unknown emission");
-            self.state.notify_fleet_changed("cue");
-            dispatch(vec![outbound]).await;
-        }
+            let cued = self.state.fleet.cue_rule_match(
+                record.freq_hz,
+                record.bw_hz,
+                site,
+                self.cue_dwell,
+                started,
+            );
+            if cued.is_some() {
+                last.insert(emission_id, now);
+            }
+            cued
+        };
+        let Some((receiver_id, outbound)) = cued else {
+            return;
+        };
+        tracing::info!(%receiver_id, %emission_id, freq_hz = record.freq_hz, "cued a free receiver onto an unknown emission");
+        self.state.notify_fleet_changed("cue");
+        dispatch(vec![outbound]).await;
+        let fleet = self.state.fleet.clone();
+        let dwell = self.cue_dwell;
+        tokio::spawn(async move {
+            tokio::time::sleep(dwell).await;
+            let ended = chrono::Duration::from_std(dwell).map_or(started, |d| started + d);
+            dispatch(fleet.expire_cues(ended.max(Utc::now()))).await;
+        });
     }
 
     /// Asks the receiver that heard `h` for a SigMF snippet of it when its emission is still
@@ -2005,6 +2022,140 @@ mod tests {
         assert_eq!(c(Some("sim-corpus")), SourceClass::Replay);
         assert_eq!(c(None), SourceClass::Physical);
         assert_eq!(c(Some("  ")), SourceClass::Physical);
+    }
+
+    fn cue_state() -> (AppState, tokio::sync::mpsc::Receiver<pb::ControlCommand>) {
+        let state = crate::mcp::tests::test_state(None);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let receivers = ["rx-search", "rx-free"];
+        state.fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-1".into(),
+                site_tag: "phx".into(),
+                receivers: receivers
+                    .iter()
+                    .map(|id| pb::ReceiverCapabilities {
+                        receiver_id: (*id).into(),
+                        node_id: "node-1".into(),
+                        site_tag: "phx".into(),
+                        freq_min_hz: 24_000_000,
+                        freq_max_hz: 1_766_000_000,
+                        usable_bw_hz: 2_000_000,
+                        supported_sample_rates_hz: vec![2_400_000],
+                        ..Default::default()
+                    })
+                    .collect(),
+                statuses: receivers
+                    .iter()
+                    .map(|id| pb::ReceiverStatus {
+                        receiver_id: (*id).into(),
+                        receiver_generation: 1,
+                        center_freq_hz: 162_500_000,
+                        sample_rate_hz: 2_400_000,
+                        settled: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            tx,
+        );
+        (state, rx)
+    }
+
+    /// The cue holds and hold revocations sent so far.
+    fn cue_commands(rx: &mut tokio::sync::mpsc::Receiver<pb::ControlCommand>) -> (usize, usize) {
+        use pb::control_command::Payload;
+        let (mut cued, mut revoked) = (0, 0);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd.payload {
+                Some(Payload::ApplyAllocation(a))
+                    if a.allocation
+                        .as_ref()
+                        .is_some_and(|a| a.hold_id.starts_with("cue-")) =>
+                {
+                    cued += 1
+                }
+                Some(Payload::RevokeHoldCover(r)) if r.hold_id.starts_with("cue-") => revoked += 1,
+                _ => {}
+            }
+        }
+        (cued, revoked)
+    }
+
+    #[tokio::test]
+    async fn a_cue_ends_after_its_dwell_when_no_spectrum_arrives() {
+        let (state, mut commands) = cue_state();
+        let mut ingestor = Ingestor::new(state.clone());
+        ingestor.cue_dwell = StdDuration::from_millis(300);
+        let hit = pb::RfHitEvent {
+            receiver_id: "rx-search".into(),
+            site_tag: "phx".into(),
+            freq_hz: 162_719_000,
+            bw_hz: 4_688,
+            peak_power_dbfs: -38.0,
+            snr_db: 21.0,
+            duration_ms: 360,
+            modulation_hint: "CW/Carrier".into(),
+            confidence: 0.6,
+            is_burst: true,
+            ..Default::default()
+        };
+        let mut emission = Uuid::nil();
+        for _ in 0..2 {
+            emission = state
+                .fleet
+                .record_emission(crate::emissions::EmissionInput::from_rf_hit(
+                    &hit,
+                    Uuid::now_v7(),
+                    SourceClass::Physical,
+                    String::new(),
+                    Utc::now(),
+                ));
+        }
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        assert_eq!(cue_commands(&mut commands), (1, 0));
+
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        assert_eq!(cue_commands(&mut commands), (0, 0), "the dwell is not over");
+        tokio::time::sleep(StdDuration::from_millis(1_000)).await;
+        assert_eq!(cue_commands(&mut commands), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_spectrum_outage_still_ends_an_overdue_cue() {
+        let (state, mut commands) = cue_state();
+        let ingestor = Ingestor::new(state.clone());
+        let now = Utc::now();
+        assert!(
+            state
+                .fleet
+                .cue_rule_match(
+                    162_719_000,
+                    4_688,
+                    Some("phx"),
+                    StdDuration::ZERO,
+                    now - Duration::minutes(1)
+                )
+                .is_some()
+        );
+        assert_eq!(cue_commands(&mut commands), (0, 0), "the cue was not sent");
+
+        let tile = pb::PsdTile {
+            event_id: Uuid::now_v7().to_string(),
+            ts_unix_ms: now.timestamp_millis(),
+            receiver_id: "rx-search".into(),
+            site_tag: "phx".into(),
+            center_freq_hz: 162_500_000,
+            p50_db_x10: vec![-900],
+            p95_db_x10: vec![-850],
+            max_db_x10: vec![-800],
+            occ_pct: vec![0],
+            ..Default::default()
+        };
+        let stored = ingestor.psd(tile).await;
+        assert!(stored.is_err(), "spectrum storage is down");
+        assert_eq!(cue_commands(&mut commands), (0, 1));
     }
 
     #[test]
