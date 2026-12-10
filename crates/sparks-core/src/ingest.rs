@@ -420,6 +420,7 @@ fn evidence_audio(obs: &ObservationRow) -> Option<(String, &'static str, &'stati
 
 type VerifyCache = Arc<Mutex<HashMap<(i64, Option<String>), Instant>>>;
 type FlightTriggerCache = Arc<Mutex<HashMap<FlightTriggerKey, Instant>>>;
+type CueCache = Arc<Mutex<HashMap<Uuid, Instant>>>;
 /// `(source, lowercased site, icao, callsign)`: one source class or site never throttles another.
 type FlightTriggerKey = (SourceClass, String, String, String);
 
@@ -428,6 +429,7 @@ pub struct Ingestor {
     state: AppState,
     verify_last: VerifyCache,
     flight_trigger_last: FlightTriggerCache,
+    cue_last: CueCache,
 }
 
 impl Ingestor {
@@ -436,6 +438,7 @@ impl Ingestor {
             state,
             verify_last: Arc::new(Mutex::new(HashMap::new())),
             flight_trigger_last: Arc::new(Mutex::new(HashMap::new())),
+            cue_last: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -577,6 +580,7 @@ impl Ingestor {
         let src = self.source_of(Some(&tile.receiver_id));
         row.source = src.as_str().into();
         self.state.storage.insert_spectrum_tile(&row).await?;
+        dispatch(self.state.fleet.expire_cues(Utc::now())).await;
         if src == SourceClass::Physical {
             let floor_source = if !tile.floor_db_x10.is_empty() {
                 &tile.floor_db_x10
@@ -1183,6 +1187,7 @@ impl Ingestor {
                 include_iq: false,
                 include_spectrogram: true,
                 reflex_bundle_id: bundle.to_string(),
+                snippet: false,
             };
             if let Some(granted) = self.state.fleet.request_capture(req, band) {
                 records.push(granted);
@@ -1297,7 +1302,51 @@ impl Ingestor {
             self.mark_directory_verified(source, freq_hz as i64, snr, obs.site_tag.as_deref())
                 .await;
         }
+        let decoded = serde_json::from_str::<Value>(&p.payload_json).ok();
+        if let Some(label) =
+            crate::cascade::decoder_identity(&obs.kind, &p.decoder, decoded.as_ref())
+            && freq_hz > 0
+        {
+            self.label_decoded_emission(&obs, source, label).await?;
+        }
         Ok(())
+    }
+
+    /// The cascade's trial-decode stage: a decoded packet joins the emission it was heard on and
+    /// names it, and the label is saved with the emission.
+    async fn label_decoded_emission(
+        &self,
+        obs: &NewObservation,
+        source: SourceClass,
+        label: String,
+    ) -> Result<(), IngestError> {
+        let emission_id = self
+            .state
+            .fleet
+            .record_emission(crate::emissions::EmissionInput {
+                observation_id: obs.id,
+                source,
+                site_tag: obs.site_tag.clone().unwrap_or_default(),
+                receiver_id: obs.receiver_id.clone().unwrap_or_default(),
+                freq_hz: obs.freq_hz.unwrap_or_default() as u64,
+                bw_hz: 0,
+                band: obs.band.clone(),
+                modulation_hint: String::new(),
+                confidence: 0.0,
+                symbol_rate_sps: None,
+                deviation_hz: None,
+                ctcss_hz: None,
+                burst_duration_ms: None,
+                is_burst: false,
+                snr_db: obs.snr_db.filter(|v| *v != 0.0).unwrap_or(f32::NAN),
+                peak_power_dbfs: f32::NAN,
+                gain_db: None,
+                receiver_settled: true,
+                identity_label: Some(label),
+                identity_source: Some(crate::cascade::IDENTITY_SOURCE_DECODER.into()),
+                ts: obs.ts,
+            });
+        self.persist_emission(emission_id, obs.id, obs.ts).await
     }
 
     async fn gap(&self, g: pb::GapEvent) -> Result<(), IngestError> {
@@ -1382,7 +1431,84 @@ impl Ingestor {
                 )
             });
         self.persist_emission(emission_id, id, obs.ts).await?;
-        self.apply_recorded_judgment(id).await
+        self.apply_recorded_judgment(id).await?;
+        if source != SourceClass::Replay {
+            self.keep_snippet(&h, emission_id, &obs.band).await?;
+        }
+        self.cue_on_rule_match(&h, emission_id).await;
+        Ok(())
+    }
+
+    /// Cues the best free receiver onto `h`'s emission when the detection matches the cue rule
+    /// and the emission was not cued within [`crate::cascade::CUE_COOLDOWN`].
+    async fn cue_on_rule_match(&self, h: &pb::RfHitEvent, emission_id: Uuid) {
+        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
+        let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
+            return;
+        };
+        if !crate::cascade::matches_cue_rule(record, h) {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut last = self.cue_last.lock().unwrap_or_else(|e| e.into_inner());
+            last.retain(|_, at| now.duration_since(*at) < crate::cascade::CUE_COOLDOWN);
+            if last.contains_key(&emission_id) {
+                return;
+            }
+            last.insert(emission_id, now);
+        }
+        let site = (!h.site_tag.is_empty()).then_some(h.site_tag.as_str());
+        if let Some((receiver_id, outbound)) = self.state.fleet.cue_rule_match(
+            record.freq_hz,
+            record.bw_hz,
+            site,
+            crate::cascade::CUE_DWELL,
+            Utc::now(),
+        ) {
+            tracing::info!(%receiver_id, %emission_id, freq_hz = record.freq_hz, "cued a free receiver onto an unknown emission");
+            self.state.notify_fleet_changed("cue");
+            dispatch(vec![outbound]).await;
+        }
+    }
+
+    /// Asks the receiver that heard `h` for a SigMF snippet of it when its emission is still
+    /// unknown and has no snippet, and links the capture to the emission. A replayed recording
+    /// has no ring to rewind.
+    async fn keep_snippet(
+        &self,
+        h: &pb::RfHitEvent,
+        emission_id: Uuid,
+        band: &str,
+    ) -> Result<(), IngestError> {
+        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
+        let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
+            return Ok(());
+        };
+        if record.status != crate::emissions::EmissionStatus::Unknown
+            || !crate::snippets::wants_snippet(&self.state, emission_id).await?
+        {
+            return Ok(());
+        }
+        let Some((grant, outbound)) = self
+            .state
+            .fleet
+            .request_capture(crate::snippets::snippet_request(h), band)
+        else {
+            return Ok(());
+        };
+        if let Err(err) = self.state.persist_capture_grant(&grant).await {
+            tracing::warn!(capture_id = %grant.capture_id, error = %err, "snippet capture not dispatched: grant not persisted");
+            return Ok(());
+        }
+        let capture_id = Uuid::parse_str(&grant.capture_id)
+            .map_err(|_| IngestError::Invalid("capture id is not a UUID".into()))?;
+        self.state
+            .storage
+            .save_emission(record, Some((capture_id, grant.t0)))
+            .await?;
+        dispatch(vec![outbound]).await;
+        Ok(())
     }
 
     /// A judgment can be recorded while its observation still waits for the emission link that

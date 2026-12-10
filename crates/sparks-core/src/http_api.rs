@@ -287,6 +287,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/activity", get(activity_map))
         .route("/api/v1/emissions", get(list_emissions))
         .route("/api/v1/emissions/unknowns", get(list_unknown_emissions))
+        .route("/api/v1/emissions/{id}/snippet", get(emission_snippet))
+        .route(
+            "/api/v1/emissions/{id}/snippet.sigmf-meta",
+            get(emission_snippet_meta),
+        )
+        .route(
+            "/api/v1/emissions/{id}/snippet.sigmf-data",
+            get(emission_snippet_data),
+        )
         .route("/api/v1/calibration/power", get(power_calibrations))
         .route("/api/v1/stream", get(stream))
         .route("/api/v1/live-audio", get(live_audio))
@@ -506,6 +515,63 @@ async fn list_unknown_emissions(
         .take(100)
         .collect();
     Ok(Json(json!({ "unknowns": unknowns })))
+}
+
+/// An emission's SigMF snippet: the capture's lifecycle and, once delivered, its `.sigmf-meta`
+/// and the URL of its `.sigmf-data`.
+async fn emission_snippet(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<Uuid>,
+) -> ApiResult<Json<Value>> {
+    crate::snippets::snippet_view(&state, id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("emission {id} has no snippet"),
+            )
+        })
+}
+
+async fn delivered_snippet(state: &AppState, id: Uuid) -> ApiResult<Value> {
+    let view = crate::snippets::snippet_view(state, id)
+        .await?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("emission {id} has no snippet"),
+            )
+        })?;
+    if view.get("sigmf_data_key").is_none() {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("the snippet of emission {id} is {}", view["status"]),
+        ));
+    }
+    Ok(view)
+}
+
+async fn emission_snippet_meta(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let mut view = delivered_snippet(&state, id).await?;
+    Ok(Json(view["sigmf_meta"].take()))
+}
+
+async fn emission_snippet_data(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<Uuid>,
+    method: Method,
+    req_headers: HeaderMap,
+) -> ApiResult<Response> {
+    let view = delivered_snippet(&state, id).await?;
+    let key = view["sigmf_data_key"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    artifact(State(state), AxPath(key), method, req_headers).await
 }
 
 async fn power_calibrations(State(state): State<AppState>) -> Json<Value> {

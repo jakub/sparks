@@ -1879,6 +1879,7 @@ fn resource_templates() -> Value {
         t("sparks://sightings/{sighting_id}", "sighting", "One sighting with its newest member observations and downsampled track"),
         t("sparks://emitters/{emitter_id}", "emitter", "One emitter with its judgment history"),
         t("sparks://captures/{capture_id}", "capture", "Capture lifecycle, features and evidence URLs"),
+        t("sparks://emissions/{emission_id}/sigmf", "emission_sigmf", "An emission's SigMF IQ snippet: capture status, .sigmf-meta and the .sigmf-data URL"),
     ] })
 }
 
@@ -2026,6 +2027,15 @@ fn unknowns_resource(state: &AppState) -> Value {
         .into_iter()
         .filter(|u| u.source == crate::storage::SourceClass::Physical)
         .take(100)
+        .map(|u| {
+            let snippet = u
+                .emission_ids
+                .first()
+                .map(|id| format!("sparks://emissions/{id}/sigmf"));
+            let mut row = json!(u);
+            row["sigmf_snippet_uri"] = json!(snippet);
+            row
+        })
         .collect();
     json!({
         "count": unknowns.len(),
@@ -2159,6 +2169,15 @@ async fn resources_read(state: &AppState, params: &Value) -> Result<Value, RpcEr
                     .await
                     .map_err(from_tool)?
                     .structured
+            } else if let Some(raw) = uri
+                .strip_prefix("sparks://emissions/")
+                .and_then(|rest| rest.strip_suffix("/sigmf"))
+            {
+                let id = parse_id(raw)?;
+                crate::snippets::snippet_view(state, id)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(|| RpcError::new(-32002, format!("resource not found: {uri}")))?
             } else if let Some(raw) = uri.strip_prefix("sparks://emitters/") {
                 let id = parse_id(raw)?;
                 let emitter = state
@@ -3237,6 +3256,7 @@ async fn capture(state: &AppState, args: &Value) -> ToolResult {
             include_iq: arg_bool(args, "include_iq")?.unwrap_or(false),
             include_spectrogram: arg_bool(args, "include_spectrogram")?.unwrap_or(true),
             reflex_bundle_id: bundle.map(|b| b.to_string()).unwrap_or_default(),
+            snippet: false,
         };
         match state.fleet.request_capture(req, &band) {
             Some((record, outbound)) => {
@@ -6468,6 +6488,7 @@ pub(crate) mod tests {
             "sparks://watches/{watch_id}",
             "sparks://sightings/{sighting_id}",
             "sparks://emitters/{emitter_id}",
+            "sparks://emissions/{emission_id}/sigmf",
         ] {
             assert!(uris.contains(&want), "{want}");
         }

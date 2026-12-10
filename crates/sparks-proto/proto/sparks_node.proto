@@ -234,6 +234,9 @@ message CaptureRequest {
   bool include_iq = 7;
   bool include_spectrogram = 8;
   string reflex_bundle_id = 9;
+  // IQ channelized around freq_hz to the narrowest rate that holds bw_hz, with SigMF metadata,
+  // instead of the receiver's whole span.
+  bool snippet = 10;
 }
 
 message LiveAudioSpec {
