@@ -324,6 +324,8 @@ pub fn run_live_rtl_survey(
                 if est.snr_db >= 12.0 && est.uncertainty_ppm <= 1.0 {
                     let ppm_int = est.ppm.round() as i32;
                     if ppm_int != 0 && ppm_int.abs() <= 150 {
+                        // Reset USB FIFO before demod register writes after bulk reads (Blog V4 EP0).
+                        let _ = sdr.reset_buffer();
                         match sdr.set_freq_correction(ppm_int) {
                             Ok(()) => info!(
                                 receiver_id = %caps.receiver_id,
