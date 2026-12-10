@@ -261,16 +261,7 @@ impl Storage {
     }
 
     pub async fn load_drift_findings(&self) -> Result<Vec<HealthFinding>> {
-        let rows: Vec<(
-            String,
-            String,
-            String,
-            String,
-            Option<i64>,
-            f32,
-            String,
-            DateTime<Utc>,
-        )> = sqlx::query_as(
+        let rows: Vec<FindingRow> = sqlx::query_as(
             "SELECT receiver_id, kind, site_tag, severity, freq_hz, delta_db, summary, detected_at \
                  FROM receiver_health_findings WHERE kind = $1",
         )

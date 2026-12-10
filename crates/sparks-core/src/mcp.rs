@@ -2020,7 +2020,13 @@ fn health_resource(state: &AppState) -> Value {
 }
 
 fn unknowns_resource(state: &AppState) -> Value {
-    let unknowns = state.fleet.unknown_emissions(100);
+    let unknowns: Vec<_> = state
+        .fleet
+        .unknown_emissions(usize::MAX)
+        .into_iter()
+        .filter(|u| u.source == crate::storage::SourceClass::Physical)
+        .take(100)
+        .collect();
     json!({
         "count": unknowns.len(),
         "unknowns": unknowns,

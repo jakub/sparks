@@ -473,16 +473,39 @@ async fn activity_map(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn list_emissions(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "emissions": state.fleet.emissions(200),
-    }))
+#[derive(Debug, Default, Deserialize)]
+pub struct EmissionParams {
+    pub source: Option<String>,
 }
 
-async fn list_unknown_emissions(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "unknowns": state.fleet.unknown_emissions(100),
-    }))
+async fn list_emissions(
+    State(state): State<AppState>,
+    Query(p): Query<EmissionParams>,
+) -> ApiResult<Json<Value>> {
+    let want = source_filter(p.source.as_deref())?;
+    let emissions: Vec<_> = state
+        .fleet
+        .emissions(usize::MAX)
+        .into_iter()
+        .filter(|e| want.is_none_or(|w| e.source == w))
+        .take(200)
+        .collect();
+    Ok(Json(json!({ "emissions": emissions })))
+}
+
+async fn list_unknown_emissions(
+    State(state): State<AppState>,
+    Query(p): Query<EmissionParams>,
+) -> ApiResult<Json<Value>> {
+    let want = source_filter(p.source.as_deref())?;
+    let unknowns: Vec<_> = state
+        .fleet
+        .unknown_emissions(usize::MAX)
+        .into_iter()
+        .filter(|u| want.is_none_or(|w| u.source == w))
+        .take(100)
+        .collect();
+    Ok(Json(json!({ "unknowns": unknowns })))
 }
 
 async fn power_calibrations(State(state): State<AppState>) -> Json<Value> {
