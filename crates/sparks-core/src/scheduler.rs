@@ -317,6 +317,29 @@ fn looks_virtual(receiver_id: &str) -> bool {
     id.contains("-sim-") || id.contains("virtual")
 }
 
+/// Where `caps` tunes to dwell on a `tap_bw_hz` channel at `freq_hz`: just below or above it,
+/// so the whole channel sits outside the DC notch and inside the tuning range and band policy.
+fn cue_center(
+    caps: &pb::ReceiverCapabilities,
+    policy: &BandPolicy,
+    freq_hz: u64,
+    tap_bw_hz: u32,
+    sample_rate_hz: u32,
+) -> Option<u64> {
+    let offset = if caps.dc_notch_hz == 0 {
+        0
+    } else {
+        u64::from(caps.dc_notch_hz).div_ceil(2) + u64::from(tap_bw_hz).div_ceil(2)
+    };
+    [freq_hz.checked_sub(offset), freq_hz.checked_add(offset)]
+        .into_iter()
+        .flatten()
+        .find(|&center| {
+            (caps.freq_min_hz..=caps.freq_max_hz).contains(&center)
+                && policy.check_span(center, sample_rate_hz).is_ok()
+        })
+}
+
 fn fixed_gain_for(caps: &pb::ReceiverCapabilities, band: &str) -> f32 {
     let table = &caps.fixed_gain_table;
     let finite = |v: &f32| v.is_finite();
@@ -4975,12 +4998,14 @@ impl FleetState {
             .map(|b| b.default_mode)
             .unwrap_or(pb::DemodMode::Nfm);
 
-        // Pick the best free receiver by measured merit.
-        let mut candidates: Vec<(String, i32, u32)> = inner
+        let tap_bw_hz = bw_hz.max(12_500);
+        let mut candidates: Vec<(String, i32, u32, u64)> = inner
             .receivers
             .iter()
             .filter_map(|(id, r)| {
                 if !r.is_available()
+                    || r.caps.is_virtual
+                    || looks_virtual(id)
                     || r.assignment.is_some()
                     || r.cover.is_some()
                     || r.hold_id.is_some()
@@ -5000,15 +5025,13 @@ impl FleetState {
                     .copied()
                     .max()
                     .unwrap_or(2_400_000);
-                if self.policy.check_span(freq_hz, rate).is_err() {
-                    return None;
-                }
+                let center = cue_center(&r.caps, &self.policy, freq_hz, tap_bw_hz, rate)?;
                 let merit = antenna_merit_for_freqs(&r.caps, &[freq_hz], band_opt.as_slice());
-                Some((id.clone(), (-merit * 100.0).round() as i32, rate))
+                Some((id.clone(), (-merit * 100.0).round() as i32, rate, center))
             })
             .collect();
         candidates.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        let (rx_id, _, sample_rate_hz) = candidates.into_iter().next()?;
+        let (rx_id, _, sample_rate_hz, center_freq_hz) = candidates.into_iter().next()?;
 
         let alloc = {
             let r = inner.receivers.get_mut(&rx_id)?;
@@ -5019,7 +5042,7 @@ impl FleetState {
                 allocation_id: alloc_id,
                 receiver_id: rx_id.clone(),
                 receiver_generation: r.generation(),
-                center_freq_hz: freq_hz,
+                center_freq_hz,
                 sample_rate_hz,
                 fixed_gain_db: fixed_gain_for_freq(&r.caps, freq_hz, &band),
                 priority: pb::Priority::P3Active as i32,
@@ -5029,7 +5052,7 @@ impl FleetState {
                     tap_id: format!("cue:{hold_id}"),
                     watch_id: format!("cue:{hold_id}"),
                     freq_hz,
-                    bw_hz: bw_hz.max(12_500),
+                    bw_hz: tap_bw_hz,
                     mode: mode as i32,
                     label: format!("Cue {:.4} MHz", freq_hz as f64 / 1e6),
                     dynamic_energy: false,
@@ -5040,7 +5063,12 @@ impl FleetState {
                     hang_time_ms: 1_500,
                 }],
                 band,
-                birdie_masks: masks_in_span(&inner.birdie_masks, &rx_id, freq_hz, sample_rate_hz),
+                birdie_masks: masks_in_span(
+                    &inner.birdie_masks,
+                    &rx_id,
+                    center_freq_hz,
+                    sample_rate_hz,
+                ),
                 sweep_cells: Vec::new(),
             }
         };
@@ -9553,5 +9581,95 @@ mod tests {
             hops_alone_and_leaves(fleet, hop_id, air_id, "rx-wide");
             assert_eq!(receivers_of(fleet, air_id), ["rx-vhf"]);
         });
+    }
+
+    fn cued_allocation(out: Outbound) -> pb::AllocationSpec {
+        let Some(pb::control_command::Payload::ApplyAllocation(apply)) = out.command.payload else {
+            panic!("expected ApplyAllocation");
+        };
+        apply.allocation.unwrap()
+    }
+
+    #[test]
+    fn a_cue_tunes_a_narrow_signal_clear_of_the_dc_notch() {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![caps("rx-1", &[], 24_000_000, 1_766_000_000, 10_000)],
+        );
+        let (_, out) = fleet
+            .cue_rule_match(
+                162_719_000,
+                1_758,
+                None,
+                Duration::from_secs(60),
+                Utc::now(),
+            )
+            .expect("the free receiver is cued");
+        let alloc = cued_allocation(out);
+        let tap = &alloc.taps[0];
+        assert_eq!(tap.freq_hz, 162_719_000);
+        let notch_half = 10_000 / 2;
+        let gap = tap.freq_hz.abs_diff(alloc.center_freq_hz);
+        assert!(
+            gap >= notch_half + u64::from(tap.bw_hz) / 2,
+            "center {} leaves the tap within the notch",
+            alloc.center_freq_hz
+        );
+        assert!(
+            gap + u64::from(tap.bw_hz) / 2 <= u64::from(alloc.sample_rate_hz) / 2,
+            "the tap stays inside the passband"
+        );
+    }
+
+    #[test]
+    fn a_cue_at_the_bottom_of_a_receiver_range_still_clears_the_dc_notch() {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![caps("rx-1", &[], 24_000_000, 1_766_000_000, 10_000)],
+        );
+        let (_, out) = fleet
+            .cue_detection(24_000_000, 1_758, None, "hold-edge")
+            .expect("the free receiver is cued");
+        let alloc = cued_allocation(out);
+        assert!(alloc.center_freq_hz >= 24_000_000);
+        assert!(alloc.center_freq_hz.abs_diff(24_000_000) >= 5_000 + 12_500 / 2);
+    }
+
+    #[test]
+    fn a_physical_detection_never_cues_a_simulated_receiver() {
+        let fleet = zero_cooldown_fleet();
+        let mut sim = caps("rx-sim", &[], 24_000_000, 1_766_000_000, 10_000);
+        sim.is_virtual = true;
+        connect_as(&fleet, "node-sim", vec![sim]);
+        assert!(
+            fleet
+                .cue_rule_match(
+                    162_719_000,
+                    1_758,
+                    None,
+                    Duration::from_secs(60),
+                    Utc::now()
+                )
+                .is_none()
+        );
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![caps("rx-1", &[], 24_000_000, 1_766_000_000, 10_000)],
+        );
+        let (chosen, _) = fleet
+            .cue_rule_match(
+                162_719_000,
+                1_758,
+                None,
+                Duration::from_secs(60),
+                Utc::now(),
+            )
+            .expect("the physical receiver is cued");
+        assert_eq!(chosen, "rx-1");
     }
 }
