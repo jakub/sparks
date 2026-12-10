@@ -166,8 +166,9 @@ pub const NOAA_SEARCH_HALF_BW_HZ: f64 = 6_000.0;
 /// Least carrier SNR a NOAA channel needs: the search spans thousands of bins, and the largest
 /// noise bin among them sits 10–15 dB over the floor.
 pub const MIN_NOAA_SNR_DB: f32 = 20.0;
-/// Two references agree when their estimates lie this close.
-pub const REFERENCE_AGREEMENT_PPM: f64 = 1.0;
+/// Two references agree when their estimates lie this close. Broadcast and NOAA transmitters
+/// themselves sit a ppm or two off, so a tighter window splits honest references.
+pub const REFERENCE_AGREEMENT_PPM: f64 = 3.0;
 const PILOT_HZ: f64 = 19_000.0;
 /// Least 19 kHz pilot SNR in the multiplex for a station to serve as a clock reference.
 const MIN_PILOT_SNR_DB: f32 = 20.0;
@@ -324,17 +325,21 @@ pub fn noaa_ppm_estimates(
 }
 
 /// One clock error from several references, or `None` when they do not agree. Transmitters are
-/// not perfect references: a NOAA transmitter or a stereo generator can sit a few ppm off. A
-/// cluster is a set of estimates spanning at most [`REFERENCE_AGREEMENT_PPM`] from lowest to
-/// highest; the largest must hold a strict majority, and its inverse-variance mean is the result.
-/// A lone reference is taken as it is.
+/// not perfect references: a NOAA transmitter or a stereo generator can sit a few ppm off, and a
+/// carrier estimate can lock onto FM deviation tens of ppm away. A cluster is a set of estimates
+/// spanning at most [`REFERENCE_AGREEMENT_PPM`]. With two or more references, the largest cluster
+/// must hold at least two estimates and be the only cluster of that size; its median is the
+/// result. A lone reference is taken as it is.
 pub fn combine_ppm_estimates(estimates: &[PpmEstimate]) -> Option<PpmEstimate> {
     let mut usable: Vec<&PpmEstimate> = estimates
         .iter()
         .filter(|e| e.ppm.is_finite() && e.uncertainty_ppm.is_finite())
         .collect();
     usable.sort_by(|a, b| a.ppm.total_cmp(&b.ppm));
-    let cluster = (0..usable.len())
+    if usable.len() == 1 {
+        return Some(*usable[0]);
+    }
+    let clusters: Vec<&[&PpmEstimate]> = (0..usable.len())
         .map(|lo| {
             let hi = usable[lo..]
                 .iter()
@@ -342,23 +347,30 @@ pub fn combine_ppm_estimates(estimates: &[PpmEstimate]) -> Option<PpmEstimate> {
                 .count();
             &usable[lo..lo + hi]
         })
-        .max_by_key(|c| c.len())?;
-    if cluster.len() * 2 <= usable.len() && usable.len() > 1 {
+        .collect();
+    let largest = clusters.iter().map(|c| c.len()).max()?;
+    if largest < 2 {
         return None;
     }
-    let weight = |e: &PpmEstimate| 1.0 / e.uncertainty_ppm.max(0.02).powi(2);
-    let total: f64 = cluster.iter().map(|e| weight(e)).sum();
-    let ppm = cluster.iter().map(|e| e.ppm * weight(e)).sum::<f64>() / total;
-    let spread = cluster
-        .iter()
-        .map(|e| (e.ppm - ppm).abs())
-        .fold(0.0, f64::max);
+    let mut biggest = clusters.iter().filter(|c| c.len() == largest);
+    let cluster = *biggest.next()?;
+    let disjoint_rival = biggest.any(|c| c[0].ppm > cluster[largest - 1].ppm);
+    if disjoint_rival {
+        return None;
+    }
+    let mid = cluster.len() / 2;
+    let ppm = if cluster.len() % 2 == 1 {
+        cluster[mid].ppm
+    } else {
+        (cluster[mid - 1].ppm + cluster[mid].ppm) / 2.0
+    };
+    let spread = cluster[largest - 1].ppm - cluster[0].ppm;
     let best = cluster
         .iter()
-        .max_by(|a, b| weight(a).total_cmp(&weight(b)))?;
+        .min_by(|a, b| a.uncertainty_ppm.total_cmp(&b.uncertainty_ppm))?;
     Some(PpmEstimate {
         ppm,
-        uncertainty_ppm: total.sqrt().recip().max(spread),
+        uncertainty_ppm: (spread / 2.0).max(best.uncertainty_ppm),
         ..**best
     })
 }
@@ -675,30 +687,34 @@ mod tests {
     }
 
     #[test]
-    fn references_that_disagree_without_a_majority_give_no_clock_error() {
+    fn references_that_disagree_give_no_clock_error() {
         let lone = combine_ppm_estimates(&[estimate(-1.2, 0.05)]).unwrap();
         assert_eq!(lone.ppm, -1.2);
-        assert!(combine_ppm_estimates(&[estimate(-1.2, 0.05), estimate(1.26, 0.07)]).is_none());
-        let majority = combine_ppm_estimates(&[
-            estimate(-1.2, 0.05),
-            estimate(1.26, 0.07),
-            estimate(1.1, 0.1),
-        ])
-        .unwrap();
-        assert!((1.1..=1.26).contains(&majority.ppm), "{majority:?}");
         assert!(combine_ppm_estimates(&[]).is_none());
+        let pair = combine_ppm_estimates(&[estimate(-1.2, 0.05), estimate(1.26, 0.07)]).unwrap();
+        assert!((pair.ppm - 0.03).abs() < 1e-9, "{pair:?}");
+        assert!(
+            combine_ppm_estimates(&[estimate(-1.2, 0.05), estimate(9.0, 0.05)]).is_none(),
+            "two references that disagree name no clock error"
+        );
+        assert!(
+            combine_ppm_estimates(&[-1.0, -0.5, 8.0, 8.5].map(|p| estimate(p, 0.05))).is_none(),
+            "two equal clusters tie"
+        );
+        let spread = [-0.9, 0.0, 0.9, 5.0, 9.0].map(|ppm| estimate(ppm, 0.05));
+        assert_eq!(combine_ppm_estimates(&spread).unwrap().ppm, 0.0);
     }
 
     #[test]
-    fn a_majority_must_agree_within_the_tolerance_end_to_end() {
-        let spread = [-0.9, 0.0, 0.9, 5.0, 9.0].map(|ppm| estimate(ppm, 0.05));
-        assert!(
-            combine_ppm_estimates(&spread).is_none(),
-            "no three of these agree within {REFERENCE_AGREEMENT_PPM} ppm"
-        );
-        let tight = [-0.4, 0.0, 0.5, 5.0, 9.0].map(|ppm| estimate(ppm, 0.05));
-        let agreed = combine_ppm_estimates(&tight).unwrap();
-        assert!((-0.4..=0.5).contains(&agreed.ppm), "{agreed:?}");
+    fn live_references_with_fm_deviation_locks_still_name_the_clock() {
+        // Readings logged by phx-v4-01 and phx-pi-vhf-01 on 2026-12-10: two NOAA estimates
+        // locked onto voice deviation (+/-34 ppm) and two FM pilots read 10-15 ppm off.
+        let v4 = [1.09, 35.21, -1.35, -13.56, -0.73, 1.24].map(|p| estimate(p, 0.05));
+        let v4 = combine_ppm_estimates(&v4).unwrap();
+        assert!(v4.ppm.abs() < 1.0, "{v4:?}");
+        let vhf = [0.28, -34.22, 33.9, -0.67, -14.96, -10.26].map(|p| estimate(p, 0.05));
+        let vhf = combine_ppm_estimates(&vhf).unwrap();
+        assert!(vhf.ppm.abs() < 1.0, "{vhf:?}");
     }
 
     #[test]
