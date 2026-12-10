@@ -314,6 +314,7 @@ impl ReceiverProfile {
             freq_gain_table: Vec::new(),
             freq_merit_table: Vec::new(),
             survey_revision: 0,
+            survey_overload_cells: Vec::new(),
         }
     }
 }

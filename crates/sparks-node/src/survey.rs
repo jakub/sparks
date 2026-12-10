@@ -44,6 +44,7 @@ pub struct SurveyReport {
     pub cells_swept: usize,
     pub freq_gain_table: Vec<pb::FreqRangeValue>,
     pub freq_merit_table: Vec<pb::FreqRangeValue>,
+    pub overload_cells: Vec<pb::FreqRangeValue>,
     pub learned_birdies: Vec<LearnedBirdie>,
     pub ppm_estimate: Option<PpmEstimate>,
     /// Unique per survey run (completion time in Unix milliseconds); 0 until the run completes.
@@ -99,6 +100,7 @@ impl SurveyReport {
         }
         if self.revision != 0 {
             caps.survey_revision = self.revision;
+            caps.survey_overload_cells = self.overload_cells.clone();
         }
         if let Some(est) = self.ppm_estimate
             && est.snr_db >= 10.0
@@ -349,6 +351,13 @@ pub fn run_live_rtl_survey(
                 rec_gain_db = format_args!("{:.1}", result.recommended_gain_db),
                 "survey cell overloaded at every gain step; merit unknown"
             );
+            report.overload_cells.push(pb::FreqRangeValue {
+                start_hz: cell.start_hz,
+                end_hz: cell.end_hz,
+                value_db: result.recommended_gain_db,
+                uncertainty_db: 0.0,
+                sample_count: points.len() as u32,
+            });
         } else {
             info!(
                 receiver_id = %caps.receiver_id,
@@ -693,6 +702,13 @@ mod tests {
                 uncertainty_db: 1.5,
                 sample_count: 3,
             }],
+            overload_cells: vec![pb::FreqRangeValue {
+                start_hz: 87_500_000,
+                end_hz: 108_000_000,
+                value_db: 12.5,
+                uncertainty_db: 0.0,
+                sample_count: 3,
+            }],
             learned_birdies: vec![],
             ppm_estimate: Some(PpmEstimate {
                 nominal_freq_hz: 162_550_000,
@@ -708,6 +724,9 @@ mod tests {
         assert_eq!(caps.ppm, -1);
         assert_eq!(caps.freq_gain_table.len(), 1);
         assert_eq!(caps.freq_merit_table.len(), 1);
+        assert_eq!(caps.survey_revision, 7);
+        assert_eq!(caps.survey_overload_cells.len(), 1);
+        assert_eq!(caps.survey_overload_cells[0].start_hz, 87_500_000);
         assert!(!caps.bias_t_allowed);
         assert!(!caps.bias_t_enabled);
     }

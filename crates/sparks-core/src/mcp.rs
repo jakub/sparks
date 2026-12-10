@@ -1950,7 +1950,10 @@ fn health_resource(state: &AppState) -> Value {
                 .collect();
             let deaf_bands: Vec<Value> = merit_bands
                 .iter()
-                .filter(|b| b["merit_db"].as_f64().unwrap_or(0.0) <= -1.5)
+                .filter(|b| {
+                    b["merit_db"].as_f64().unwrap_or(0.0) <= -1.5
+                        && b["sample_count"].as_u64().unwrap_or(0) > 0
+                })
                 .cloned()
                 .collect();
             json!({
@@ -1969,6 +1972,19 @@ fn health_resource(state: &AppState) -> Value {
                 "surveyed_bands": r.freq_merit_table.len(),
                 "top_merit_bands": top_merit_bands,
                 "deaf_bands": deaf_bands,
+                "overloaded_bands": r
+                    .survey_overload_cells
+                    .iter()
+                    .map(|c| json!({
+                        "band": plan
+                            .band_for_freq(c.start_hz.saturating_add(c.end_hz) / 2)
+                            .map(|b| b.tag)
+                            .unwrap_or(""),
+                        "start_hz": c.start_hz,
+                        "end_hz": c.end_hz,
+                        "fallback_gain_db": c.value_db,
+                    }))
+                    .collect::<Vec<_>>(),
                 "clip_alarm": r.clip_alarm,
                 "last_error": r.last_error,
                 "status": r.status.as_ref().map(|s| json!({

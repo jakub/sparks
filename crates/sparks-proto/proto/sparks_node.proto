@@ -88,6 +88,8 @@ message ReceiverCapabilities {
   // Identifies the node survey run that produced freq_merit_table. Core folds each revision
   // once; 0 means the receiver carries no survey.
   uint64 survey_revision = 28;
+  // Survey cells that overloaded at every gain step; value_db is the gain the node fell back to.
+  repeated FreqRangeValue survey_overload_cells = 29;
 }
 
 message TapSpec {

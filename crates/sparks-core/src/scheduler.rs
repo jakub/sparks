@@ -2082,6 +2082,7 @@ pub struct ReceiverInfo {
     pub antenna_band_gain_db: BTreeMap<String, f32>,
     pub freq_gain_table: Vec<FreqRangeView>,
     pub freq_merit_table: Vec<FreqRangeView>,
+    pub survey_overload_cells: Vec<FreqRangeView>,
     pub supported_bands: Vec<String>,
     pub filters: Vec<String>,
     pub freq_min_hz: u64,
@@ -4046,6 +4047,18 @@ impl FleetState {
                     freq_merit_table: r
                         .caps
                         .freq_merit_table
+                        .iter()
+                        .map(|f| FreqRangeView {
+                            start_hz: f.start_hz,
+                            end_hz: f.end_hz,
+                            value_db: f.value_db,
+                            uncertainty_db: f.uncertainty_db,
+                            sample_count: f.sample_count,
+                        })
+                        .collect(),
+                    survey_overload_cells: r
+                        .caps
+                        .survey_overload_cells
                         .iter()
                         .map(|f| FreqRangeView {
                             start_hz: f.start_hz,

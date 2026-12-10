@@ -798,6 +798,7 @@ mod tests {
             antenna_band_gain_db: Default::default(),
             freq_gain_table: vec![],
             freq_merit_table: vec![],
+            survey_overload_cells: vec![],
             supported_bands: vec![],
             filters: vec![],
             freq_min_hz: 0,
