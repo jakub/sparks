@@ -1269,8 +1269,8 @@ impl Ingestor {
             "confidence": h.confidence,
             "is_burst": h.is_burst,
         });
-        self.state.storage.insert_observation(&obs).await?;
-        if h.freq_hz > 0 {
+        let inserted = self.state.storage.insert_observation(&obs).await?;
+        if inserted && h.freq_hz > 0 {
             self.state.fleet.record_detection(
                 h.freq_hz,
                 h.snr_db,
@@ -1307,6 +1307,7 @@ impl Ingestor {
                     deviation_hz: None,
                     ctcss_hz: None,
                     burst_duration_ms: (h.duration_ms > 0).then_some(h.duration_ms as f32),
+                    is_burst: h.is_burst,
                     snr_db: h.snr_db,
                     peak_power_dbfs: h.peak_power_dbfs,
                     gain_db: None,
