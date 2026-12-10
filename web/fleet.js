@@ -53,7 +53,7 @@ export async function loadFleet(forceRender = false) {
     const site =
       (fleet.nodes || []).find(n => n.site_tag)?.site_tag ||
       (fleet.receivers || []).find(r => r.site_tag)?.site_tag ||
-      'PHX';
+      '—';
     const siteEl = $('#site-tag');
     if (siteEl) siteEl.textContent = site.toUpperCase();
 

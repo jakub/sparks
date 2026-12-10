@@ -1,8 +1,17 @@
 target/
 .git/
 data/
+docs/
+.env
+.env.*
+.flow-scratch/
+.flow-worktrees/
+.agents/
+.codex/
 *.iq
 *.cu8
 *.cf32
 *.wav
 *.opus
+*.sigmf-data
+*.sigmf-meta

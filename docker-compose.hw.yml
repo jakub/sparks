@@ -13,8 +13,9 @@
 #   RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 #     docker compose -f docker-compose.yml -f docker-compose.hw.yml --profile sim up -d
 #
-# To accept remote Raspberry Pi nodes over LAN/Tailscale:
-#   SPARKS_GRPC_BIND=0.0.0.0 SPARKS_NODE_TOKEN=<secret> RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
+# To accept remote Raspberry Pi nodes over Tailscale / WireGuard (recommended, since
+# gRPC is plaintext HTTP/2) or a trusted LAN:
+#   SPARKS_GRPC_BIND=100.x.y.z SPARKS_NODE_TOKEN=<secret> RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 #     docker compose -f docker-compose.yml -f docker-compose.hw.yml up -d
 x-logging: &logging
   driver: json-file
@@ -38,7 +39,7 @@ services:
   sparks-node:
     restart: unless-stopped
     group_add:
-      - "${RTLSDR_GID:-957}"
+      - "${RTLSDR_GID:?Export RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) before starting hardware mode}"
     device_cgroup_rules:
       - "c 189:* rwm"
     environment:
@@ -52,7 +53,6 @@ services:
     volumes:
       - /dev/bus/usb:/dev/bus/usb
       - ./config/receivers.example.json:/etc/sparks/receivers.json:ro
-      - ./data/corpus:/corpus:ro
     command:
       - run
       - --mode=hardware

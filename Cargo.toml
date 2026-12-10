@@ -11,8 +11,14 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 authors = ["Jakub Burgis <mail@jakub.me>"]
+repository = "https://github.com/jakub/sparks"
+readme = "README.md"
+description = "Agent-first, containerized Software Defined Radio (SDR) and passive RF situational-awareness platform"
+keywords = ["sdr", "rtlsdr", "dsp", "mcp", "radio"]
+categories = ["science", "multimedia::audio", "command-line-utilities"]
 
 [workspace.dependencies]
 anyhow = "1.0"

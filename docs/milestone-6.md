@@ -1,12 +1,10 @@
 # Milestone 6: close the loops
 
-Milestone 6 connects and corrects what Milestone 5 built. The round-2 council review of `27a2cfe` scored the foundation 5 to 6.5 out of 10. The reviewers agreed on three causes:
+Milestone 6 connects and corrects what Milestone 5 built. A follow-up review of `27a2cfe` identified three root causes:
 
 - **Built but unconnected.** `plan_free_sweep`, `record_visit`, `cue_detection`, `judge_emission`, `trial_decoders_for_emission`, `run_survey_with` (offset-retune birdies), ADS-B self-location and `SdrDevice` have no production caller.
 - **Bad evidence.** Core folds the same survey into `MeritStore` on every node snapshot. `analyze_gain_ladder` reports overload as a deaf antenna. A configured SAW filter becomes a measurement. The detector cuts steady signals into hundreds of bursts. Four of the six Milestone 5 tables are never read or written.
 - **Wrong clock.** The node steps sweeps on a 1 Hz tick, and core's 5-second `hop_tick` resets them. Live hopping receivers are unsettled about 24% of the time.
-
-The round-2 reports are in `.flow-scratch/council2-synthesis/reports/` in the main checkout.
 
 ## Acceptance rule
 

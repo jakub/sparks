@@ -128,7 +128,7 @@ function onGlobalWindowChanged() {
 }
 
 function updateMastheadStamp() {
-  const site = $('#site-tag').textContent || 'PHX';
+  const site = $('#site-tag').textContent || '—';
   const d = new Date();
   const dateStr = d.toLocaleDateString([], { day: '2-digit', month: 'short', year: 'numeric' });
   const rxList = state.fleet?.receivers || [];

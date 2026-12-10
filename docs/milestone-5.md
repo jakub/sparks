@@ -6,17 +6,15 @@ Everything that 4A to 4D builds stays. Milestone 5 changes how the system learns
 
 ## Why this milestone exists
 
-A six-model review of the foundation at `82ee482` scored it 4 to 5.5 out of 10 against the goal of hands-off, full-spectrum collection. After re-checking against `2fe23fc`, every core finding still holds (4C and 4D synchronized band edges between core and node and laid down RF-vs-LO provenance and declarative decoder contracts, but none of the measurement, detection, squelch, or search gaps were touched):
+A foundation review at `82ee482` identified seven structural gaps against the goal of hands-off, full-spectrum collection. After re-checking against `2fe23fc`, every core finding still held (4C and 4D synchronized band edges between core and node and laid down RF-vs-LO provenance and declarative decoder contracts, but none of the measurement, detection, squelch, or search gaps were touched):
 
 - Every RF fact the scheduler acts on is typed in: gain, antenna merit, PPM, usable bandwidth, sample rate, and site location. The node measures noise floor and ADC clipping, and nothing acts on those measurements.
-- The detector reports the RTL-SDR's own artifacts as signals. `cu8_level` still has no DC blocker and `psd.rs` has no DC mask. On the nine-capture Phoenix corpus (`data/corpus/`, unchanged since the review), the DC spike is reported as a signal in 7 captures, and the detector finds 0 of the 2 real burst emitters.
+- The detector reports the RTL-SDR's own artifacts as signals. `cu8_level` still has no DC blocker and `psd.rs` has no DC mask. On the nine-capture reference corpus, the DC spike is reported as a signal in 7 captures, and the detector finds 0 of the 2 real burst emitters.
 - The AM squelch opens on noise. An empty 20-second airband capture produces 55.8 seconds of clips. 4B also landed a second squelch path in `LiveDemodulator` (`crates/sparks-dsp/src/live.rs`), and 4D extended both paths to USB/LSB/CW.
 - Band names (now 20, including `hf` and `160m`..`10m`) are still the key for gain, merit, compatibility, and legacy decoder choice (`rtl_433`, `redsea`, ADS-B). 4C/4D synced edges between core and node via `sparks_proto::CANONICAL_BAND_EDGES` (both now start FM at 87.5 MHz), but core still duplicates `NAMED_BANDS` for mode/bandwidth, `web/bandplan.js` keeps a third hardcoded US-only table (still starting FM at 88.0 MHz), and nothing is ITU-region-aware (including `APRS_NA_FREQ_HZ = 144.390 MHz`).
 - There is no search function. Core sends one allocation per hop at 1 Hz with a fixed 5-second dwell, and `span_targets` still caps surveys at 96 slices.
 - A receiver belongs to one watch at a time (`ReceiverEntry.assignment: Option<Assignment>`).
 - Phoenix and NOAA defaults are still wired into node and core (`DEFAULT_SITE_LAT`/`DEFAULT_SITE_LON`, `DEFAULT_SITE_CENTER`, `DEFAULT_CENTER_HZ`, and the unsquelched `default-noaa` periodic clip when idle).
-
-The full council synthesis and the six reports are in `.flow-scratch/council-synthesis/` in the main checkout.
 
 ## Capability discovery: measure, with config as a prior
 
@@ -55,7 +53,7 @@ The survey depends on 5A. On today's detector, a survey would learn the DC spike
 
 ## Work packages
 
-Each package ships alone and has acceptance evidence. The baseline numbers come from the council's runs of the production `sparks-dsp` code over `data/corpus/`.
+Each package ships alone and has acceptance evidence. The baseline numbers come from runs of the production `sparks-dsp` code over the local reference IQ corpus (`data/corpus/`, not tracked in git).
 
 ### 5A: honest detector and a labelled corpus
 
@@ -166,7 +164,7 @@ Accept when:
 
 ## Status of the 4C and 4D compatibility rules
 
-These five rules were sent to the feature thread on 2026-12-09 and verified against `2fe23fc`:
+These five compatibility rules were verified against `2fe23fc`:
 
 | # | Rule | Status at `2fe23fc` | Remaining in Milestone 5 |
 |---|---|---|---|
