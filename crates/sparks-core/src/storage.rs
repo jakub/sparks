@@ -6541,6 +6541,29 @@ impl Storage {
         Ok(rows)
     }
 
+    /// The callsign and label of the first directory channel within `tol_hz` of `freq_hz` whose
+    /// profile belongs to `site_tag` or to no site. A reception with no site matches only
+    /// site-less profiles.
+    pub async fn directory_identity_near(
+        &self,
+        freq_hz: i64,
+        tol_hz: i64,
+        site_tag: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT c.callsign, c.label FROM directory_channels c \
+             JOIN directory_profiles p ON p.name = c.profile_name \
+             WHERE abs(c.freq_hz - $1) <= $2 \
+               AND (p.site_tag IS NULL OR lower(p.site_tag) = lower($3)) \
+             ORDER BY c.profile_name, c.freq_hz LIMIT 1",
+        )
+        .bind(freq_hz)
+        .bind(tol_hz.max(0))
+        .bind(site_tag)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     /// Callsigns to bias amateur/GMRS ASR toward: directory callsigns in `[lo, hi]` for the site
     /// (verified channels first, then nearest to `near_hz`), plus callsign tokens found in channel
     /// labels. Only syntactically valid callsigns survive.

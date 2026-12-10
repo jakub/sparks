@@ -1486,15 +1486,15 @@ impl Ingestor {
         let dir_prior = self
             .state
             .storage
-            .directory_channels_matching(None, Some(h.freq_hz as i64), 5_000)
+            .directory_identity_near(h.freq_hz as i64, 5_000, obs.site_tag.as_deref())
             .await
             .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .map(|r| {
-                if !r.callsign.is_empty() {
-                    format!("{} ({})", r.callsign, r.label)
+            .flatten()
+            .map(|(callsign, label)| {
+                if !callsign.is_empty() {
+                    format!("{callsign} ({label})")
                 } else {
-                    r.label
+                    label
                 }
             });
         let emission_id = self

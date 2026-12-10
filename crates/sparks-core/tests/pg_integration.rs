@@ -11133,3 +11133,72 @@ async fn a_replayed_emergency_and_orbit_raise_only_replay_evidence() {
     );
     env.close().await;
 }
+
+fn hit_at_site(site_tag: &str, item: pb::TelemetryItem) -> pb::TelemetryItem {
+    let Some(pb::telemetry_item::Item::RfHit(mut h)) = item.item else {
+        unreachable!()
+    };
+    h.site_tag = site_tag.into();
+    h.receiver_id = format!("{}-rx-01", site_tag.to_ascii_lowercase());
+    pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::RfHit(h)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hit_takes_a_directory_identity_only_from_its_own_site_or_a_siteless_profile() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES \
+         ('ham:den', 'DEN', '', 't'), ('ham:phx', 'PHX', '', 't'), ('ham:world', NULL, '', 't')",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, callsign, updated_by) VALUES \
+         ('ham:den', 146940000, 25000, 'nfm', 'denver repeater', 'K0DEN', 't'), \
+         ('ham:phx', 146940000, 25000, 'nfm', 'phoenix repeater', 'W7ARA', 't'), \
+         ('ham:world', 146940000, 25000, 'nfm', 'world calling', '', 't')",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (_, phx) = rf_hit_item(146_940_000, "2m", 12_000, -45.0, t0, false);
+    let (_, abq) = rf_hit_item(146_940_000, "2m", 12_000, -45.0, t0, false);
+    let (_, den) = rf_hit_item(146_940_000, "2m", 12_000, -45.0, t0, false);
+    let ack = env
+        .ingest()
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-sites".into(),
+            batch_seq: 1,
+            items: vec![
+                hit_at_site("PHX", phx),
+                hit_at_site("ABQ", abq),
+                hit_at_site("DEN", den),
+            ],
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 3, "{ack:?}");
+    let mut labels: Vec<(String, String)> = env
+        .storage
+        .load_emissions(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.site_tag, e.identity_label))
+        .collect();
+    labels.sort();
+    assert_eq!(
+        labels,
+        vec![
+            ("ABQ".to_string(), "world calling".to_string()),
+            ("DEN".to_string(), "K0DEN (denver repeater)".to_string()),
+            ("PHX".to_string(), "W7ARA (phoenix repeater)".to_string()),
+        ]
+    );
+    env.close().await;
+}
