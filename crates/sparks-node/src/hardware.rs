@@ -2062,6 +2062,7 @@ impl Dongle {
                     ),
                     hit: hit.clone(),
                     cu8: window.samples_cu8.clone(),
+                    start_unix_ms: window.start_unix_ms.map_or(t0, |t| t as i64),
                     sample_rate_hz: window.sample_rate_hz,
                     center_freq_hz: window.center_freq_hz,
                 };
@@ -6304,7 +6305,7 @@ pub(crate) mod trial_tests {
             r#"#!/bin/sh
 echo "$@" > "$(dirname "$0")/args"
 wc -c > "$(dirname "$0")/bytes"
-echo '{"model":"Generic-Remote","id":23100,"cmd":129,"freq":345.01}'
+echo '{"model":"Generic-Remote","id":23100,"cmd":129,"freq":345.01,"time":"@0.160000s"}'
 "#,
         )
         .unwrap();

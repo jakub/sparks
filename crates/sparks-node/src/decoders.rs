@@ -613,8 +613,12 @@ pub fn trial_window(hit: &pb::RfHitEvent) -> (i64, i64) {
     )
 }
 
-/// How far past its burst's edge `rtl_433`'s frequency estimate of the burst may land.
-const TRIAL_FREQ_SLACK_HZ: u64 = 5_000;
+/// How far past its burst's edge `rtl_433`'s frequency estimate of the burst may land: it
+/// reports frequency to the kHz.
+const TRIAL_FREQ_SLACK_HZ: u64 = 2_000;
+/// How far outside its burst's span `rtl_433` may place the start of the burst's own packet: one
+/// detector slice plus wall-clock jitter.
+const TRIAL_TIME_SLACK_MS: i64 = 50;
 const TRIAL_QUEUE_JOBS: usize = 8;
 const TRIAL_FINISH: Duration = Duration::from_secs(10);
 
@@ -624,6 +628,8 @@ pub struct TrialJob {
     pub hit: pb::RfHitEvent,
     pub ctx: DecoderContext,
     pub cu8: Vec<u8>,
+    /// Wall time of the first sample in `cu8`.
+    pub start_unix_ms: i64,
     pub sample_rate_hz: u32,
     pub center_freq_hz: u64,
 }
@@ -684,9 +690,9 @@ impl DsdTrialCooldown {
 
 /// Runs one decoder per submitted hit on a thread per decoder, off the producer's clock: an
 /// `rtl_433` per burst, and a `dsd-fme` per digital-voice channel at most every
-/// [`DSD_TRIAL_EVERY_MS`]. A packet decoded at the hit's frequency carries the hit's frequency,
-/// width and time, so core folds it into the emission the hit belongs to; a neighbour decoded in
-/// the same channel keeps its own frequency.
+/// [`DSD_TRIAL_EVERY_MS`]. An `rtl_433` packet that starts inside the hit at the hit's frequency
+/// carries the hit's frequency, width and time, so core folds it into the emission the hit belongs
+/// to; any other packet the trial decodes keeps its own frequency and start time.
 pub struct TrialDecoder {
     rtl433: SyncSender<TrialJob>,
     dsd: SyncSender<TrialJob>,
@@ -756,11 +762,19 @@ fn run_trial(program: &str, job: TrialJob) -> Vec<pb::DecodedPacketEvent> {
     pipe.feed(&job.cu8);
     let hit = job.hit;
     let reach_hz = u64::from(hit.bw_hz / 2) + TRIAL_FREQ_SLACK_HZ;
+    let span = hit.ts_unix_ms - TRIAL_TIME_SLACK_MS
+        ..=hit.ts_unix_ms + i64::from(hit.duration_ms) + TRIAL_TIME_SLACK_MS;
     pipe.finish(TRIAL_FINISH, hit.ts_unix_ms)
         .into_iter()
         .map(|p| {
-            if p.freq_hz.abs_diff(hit.freq_hz) > reach_hz {
+            let Some(at) = rtl433_packet_start_ms(&p.payload_json, job.start_unix_ms) else {
                 return p;
+            };
+            if p.freq_hz.abs_diff(hit.freq_hz) > reach_hz || !span.contains(&at) {
+                return pb::DecodedPacketEvent {
+                    ts_unix_ms: at,
+                    ..p
+                };
             }
             pb::DecodedPacketEvent {
                 freq_hz: hit.freq_hz,
@@ -769,6 +783,21 @@ fn run_trial(program: &str, job: TrialJob) -> Vec<pb::DecodedPacketEvent> {
             }
         })
         .collect()
+}
+
+/// Wall time a packet started, from the sample position `rtl_433` reports for input read from
+/// stdin (`"time": "@0.164060s"`) and the wall time of the first sample it was fed.
+fn rtl433_packet_start_ms(payload_json: &str, iq_start_ms: i64) -> Option<i64> {
+    let payload: Value = serde_json::from_str(payload_json).ok()?;
+    let secs: f64 = payload
+        .get("time")?
+        .as_str()?
+        .strip_prefix('@')?
+        .strip_suffix('s')?
+        .parse()
+        .ok()?;
+    secs.is_finite()
+        .then(|| iq_start_ms + (secs * 1_000.0).round() as i64)
 }
 
 /// `dsd-fme` in auto-detect mode on the hit's channel; every call event it logs is the hit's.
@@ -2894,25 +2923,30 @@ cat > /dev/null"#,
         std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
     }
 
-    /// rtl_433 hears the whole channel around a burst, so a neighbour can decode beside it. Only
-    /// a packet at the burst's own frequency takes the burst's frequency, width and time.
+    /// rtl_433 hears the whole channel around a burst and the padding either side of it, so a
+    /// neighbour can decode beside it. Only a packet that starts inside the burst, at the
+    /// burst's own frequency, takes the burst's frequency, width and time; any other keeps its
+    /// own frequency and the time it started.
     #[test]
     fn a_trial_labels_only_the_packet_at_its_burst_with_the_burst() {
         let script = fake_decoder(
             "rtl_433-neighbour",
             r#"cat > /dev/null
-echo '{"model":"Acurite-Tower","id":2914,"freq":433.962}'
-echo '{"model":"Generic-Remote","id":23100,"freq":433.921}'
-echo '{"model":"Bare-Sensor","id":7}'"#,
+echo '{"model":"Acurite-Tower","id":2914,"freq":433.962,"time":"@0.170000s"}'
+echo '{"model":"Adjacent-Sensor","id":31,"freq":433.928,"time":"@0.170000s"}'
+echo '{"model":"Post-Roll-Remote","id":44,"freq":433.920,"time":"@0.290000s"}'
+echo '{"model":"Generic-Remote","id":23100,"freq":433.921,"time":"@0.160000s"}'
+echo '{"model":"Untimed-Sensor","id":7,"freq":433.920}'"#,
         );
         let hit = pb::RfHitEvent {
             freq_hz: 433_920_000,
-            bw_hz: 12_000,
+            bw_hz: 7_000,
             ts_unix_ms: 1_800_000_000_000,
             duration_ms: 80,
             is_burst: true,
             ..Default::default()
         };
+        let iq_start_ms = hit.ts_unix_ms - TRIAL_PAD_MS;
         let packets = run_trial(
             script.to_str().unwrap(),
             TrialJob {
@@ -2920,6 +2954,7 @@ echo '{"model":"Bare-Sensor","id":7}'"#,
                 ctx: ctx("ism433", hit.freq_hz),
                 hit: hit.clone(),
                 cu8: vec![127u8; 4_096],
+                start_unix_ms: iq_start_ms,
                 sample_rate_hz: 2_400_000,
                 center_freq_hz: 433_920_000,
             },
@@ -2931,17 +2966,25 @@ echo '{"model":"Bare-Sensor","id":7}'"#,
                 .find(|p| p.payload_json.contains(model))
                 .unwrap_or_else(|| panic!("{model} missing: {packets:?}"))
         };
-        let neighbour = by_model("Acurite-Tower");
-        assert_eq!(neighbour.freq_hz, 433_962_000);
-        assert_ne!(neighbour.bw_hz, hit.bw_hz);
-        for own in [by_model("Generic-Remote"), by_model("Bare-Sensor")] {
-            assert_eq!(
-                (own.freq_hz, own.bw_hz),
-                (hit.freq_hz, hit.bw_hz),
-                "{own:?}"
-            );
-            assert_eq!(own.ts_unix_ms, hit.ts_unix_ms);
+        for (model, freq_hz, at_ms) in [
+            ("Acurite-Tower", 433_962_000, Some(170)),
+            ("Adjacent-Sensor", 433_928_000, Some(170)),
+            ("Post-Roll-Remote", 433_920_000, Some(290)),
+            ("Untimed-Sensor", 433_920_000, None),
+        ] {
+            let neighbour = by_model(model);
+            assert_eq!(neighbour.freq_hz, freq_hz, "{neighbour:?}");
+            assert_ne!(neighbour.bw_hz, hit.bw_hz, "{neighbour:?}");
+            if let Some(at_ms) = at_ms {
+                assert_eq!(neighbour.ts_unix_ms, iq_start_ms + at_ms, "{neighbour:?}");
+            }
         }
+        let own = by_model("Generic-Remote");
+        assert_eq!(
+            (own.freq_hz, own.bw_hz, own.ts_unix_ms),
+            (hit.freq_hz, hit.bw_hz, hit.ts_unix_ms),
+            "{own:?}"
+        );
     }
 
     fn cs16_samples(bytes: &[u8]) -> Vec<(f64, f64)> {

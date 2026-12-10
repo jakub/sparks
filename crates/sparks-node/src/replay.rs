@@ -489,8 +489,8 @@ fn trial_packets(
         let pb::telemetry_item::Item::RfHit(hit) = item else {
             continue;
         };
-        let (t0, t1) = trial_window(hit);
-        let (from, to) = (byte_at(t0), byte_at(t1));
+        let (from_ms, to_ms) = trial_window(hit);
+        let (from, to) = (byte_at(from_ms), byte_at(to_ms));
         if from >= to {
             continue;
         }
@@ -512,6 +512,7 @@ fn trial_packets(
                     ..ctx.clone()
                 },
                 cu8: iq[from..to].to_vec(),
+                start_unix_ms: t0 + (from / 2) as i64 * 1_000 / i64::from(rate),
                 sample_rate_hz: rate,
                 center_freq_hz: center,
             };
@@ -953,7 +954,7 @@ mod tests {
         let script = dir.join("rtl_433");
         std::fs::write(
             &script,
-            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\ncat > /dev/null\necho '{\"model\":\"Generic-Remote\",\"id\":23100,\"cmd\":129,\"freq\":345.01}'\n",
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\ncat > /dev/null\necho '{\"model\":\"Generic-Remote\",\"id\":23100,\"cmd\":129,\"freq\":345.01,\"time\":\"@0.160000s\"}'\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
