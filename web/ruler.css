@@ -27,7 +27,7 @@
 
 .sr-cov-gap { fill: url(#sr-hatch); }
 .sr-hatch-line { fill: #f08a7a; fill-opacity: 0.75; }
-.sr-cov-hop { fill: var(--wire-active); fill-opacity: 0.38; stroke: var(--canvas); stroke-width: 0.5; }
+.sr-cov-hop { fill: #2e695c; stroke: var(--canvas); stroke-width: 0.5; }
 .sr-cov-on { fill: var(--wire-active); fill-opacity: 0.95; }
 
 .sr-axis { stroke: var(--canvas-dim); stroke-width: 1; }
@@ -56,5 +56,5 @@
 .sr-key.ghost { border: 1px dashed var(--canvas-dim); }
 .sr-key.heard { width: 2px; background: #fff; box-shadow: 0 0 3px var(--wire-active); }
 .sr-key.on { background: var(--wire-active); }
-.sr-key.shared { background: rgba(79, 209, 165, 0.38); }
+.sr-key.shared { background: #2e695c; }
 .sr-key.gap { background: repeating-linear-gradient(45deg, rgba(240, 138, 122, 0.75) 0 2px, transparent 2px 5px); }
