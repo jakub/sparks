@@ -688,7 +688,7 @@ impl VoiceTaps {
         let spur_freqs: Vec<u64> = summary
             .rf_hits
             .iter()
-            .filter(|h| h.is_static_spur)
+            .filter(|h| h.spur_candidate)
             .map(|h| h.freq_hz)
             .collect();
         let is_spur = |f: u64| spur_freqs.iter().any(|&sf| sf.abs_diff(f) <= 3_000);
@@ -731,7 +731,7 @@ impl VoiceTaps {
             );
             // Include non-spur short burst hits that Welch averaging may have flattened.
             for hit in &summary.rf_hits {
-                if !hit.is_static_spur
+                if !hit.spur_candidate
                     && hit.snr_db >= DYNAMIC_THRESHOLD_DB
                     && eligible(hit.freq_hz)
                     && eligible(snap_to_raster(hit.freq_hz))
