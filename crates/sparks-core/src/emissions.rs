@@ -444,6 +444,24 @@ impl EmissionStore {
         self.emissions[idx].revision = self.revision;
     }
 
+    /// Bumps every other tooth of `idx`'s interference family, then `idx` itself.
+    fn bump_family(&mut self, idx: usize) {
+        let anchor = &self.emissions[idx];
+        if anchor.is_family_member() {
+            let (id, cluster) = (anchor.id, anchor.cluster_id);
+            let siblings: Vec<usize> = (0..self.emissions.len())
+                .filter(|&i| {
+                    let e = &self.emissions[i];
+                    e.id != id && e.is_family_member() && e.cluster_id == cluster
+                })
+                .collect();
+            for i in siblings {
+                self.bump(i);
+            }
+        }
+        self.bump(idx);
+    }
+
     /// Index of the emission an input belongs to: one whose footprint holds it, else the
     /// emission already carrying the same protocol identity on the same protocol channel, else
     /// the broadcast carrier of an FM sideband.
@@ -517,8 +535,9 @@ impl EmissionStore {
                 .observation_ids
                 .contains(&input.observation_id)
         {
-            // A retried observation the ledger already holds: surface it for saving, count nothing.
-            self.bump(idx);
+            // A retried observation the ledger already holds: surface it, and every tooth of its
+            // family, for saving, and count nothing.
+            self.bump_family(idx);
             return self.emissions[idx].id;
         }
 

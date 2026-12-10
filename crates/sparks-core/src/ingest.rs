@@ -26,8 +26,8 @@ const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
 /// The ledger lists most recently changed emissions first, so the one just recorded and every
-/// tooth of a family it just formed (at most 33) are near the top even when other ingest tasks
-/// record in between.
+/// tooth of a family it just formed or retried (at most 33) are near the top even when other
+/// ingest tasks record in between.
 const RECENT_EMISSION_LOOKUP: usize = 64;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;

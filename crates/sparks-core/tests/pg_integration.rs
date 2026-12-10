@@ -10124,3 +10124,94 @@ async fn a_retry_after_restart_counts_an_observation_a_later_save_already_counte
     assert_eq!(linked, expected);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_family_hit_saves_every_tooth_after_other_traffic() {
+    use sparks_core::emissions::EmissionStatus;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let teeth = [146_768_000u64, 145_847_000, 146_307_500];
+    let tooth = |round: i64, k: usize| {
+        rf_hit_item(
+            teeth[k],
+            "2m",
+            25_000,
+            -38.0,
+            t0 + round * 210 + k as i64 * 3,
+            true,
+        )
+        .1
+    };
+    let mut seq = 0u64;
+    let mut send = |items: Vec<pb::TelemetryItem>| {
+        seq += 1;
+        let ingest = ingest.clone();
+        async move {
+            ingest
+                .process_batch(pb::TelemetryBatch {
+                    node_id: "node-comb".into(),
+                    batch_seq: seq,
+                    items,
+                })
+                .await
+        }
+    };
+    let ack = send(vec![
+        tooth(0, 0),
+        tooth(0, 1),
+        tooth(0, 2),
+        tooth(1, 0),
+        tooth(1, 1),
+    ])
+    .await;
+    assert_eq!(ack.committed_event_ids.len(), 5, "{ack:?}");
+
+    // The hit that forms the family fails before any tooth is saved.
+    let forming = tooth(1, 2);
+    rename_table(&env.pool, "emissions", "emissions_hidden").await;
+    let failed = send(vec![forming.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(&env.pool, "emissions_hidden", "emissions").await;
+
+    let others: Vec<pb::TelemetryItem> = (0..70u64)
+        .map(|k| {
+            rf_hit_item(
+                430_000_000 + k * 100_000,
+                "70cm",
+                12_500,
+                -45.0,
+                t0 + 500,
+                true,
+            )
+            .1
+        })
+        .collect();
+    let ack = send(others).await;
+    assert_eq!(ack.committed_event_ids.len(), 70, "{ack:?}");
+
+    let retried = send(vec![forming]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    let rows = env.storage.load_emissions(100).await.unwrap();
+    let family: Vec<_> = rows.iter().filter(|e| e.band == "2m").collect();
+    assert_eq!(family.len(), 3, "{family:?}");
+    let cluster = family[0].cluster_id;
+    assert!(
+        family.iter().all(|e| e.cluster_id == cluster
+            && e.is_family_member()
+            && e.status == EmissionStatus::Unknown
+            && e.identity_label.is_empty()),
+        "{family:?}"
+    );
+    env.close().await;
+}
