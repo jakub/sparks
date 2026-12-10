@@ -3,7 +3,7 @@ import {
   state, MODES, RANGES, MODE_SIGHTINGS, MODE_MAP, MODE_SPECTRUM, MODE_STATIONS, MODE_FLEET, actions, on, getWindowIso,
   rangeMins, applyUrlParams, syncUrl, isAudioPlaying, normalizeDossierTarget,
 } from './state.js';
-import { loadFleet, renderFleet, redrawTopoWires, teardownFleet } from './fleet.js';
+import { loadFleet, renderFleet, teardownFleet } from './fleet.js';
 import {
   initTimelineEvents, loadSightings, loadSightingDetail, renderHist, renderTimeline, renderKindFilters, pickSighting,
   jumpToSighting, onSightingsShown, onSightingsHidden, loadCoverage,
@@ -426,8 +426,6 @@ function initEvents() {
       pickSighting(state.visibleIds[next]);
     }
   });
-
-  window.addEventListener('resize', () => redrawTopoWires());
 }
 
 // ── Bootstrap ────────────────────────────────────────────────────────────
