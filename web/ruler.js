@@ -10,6 +10,13 @@ const MIN_TOTAL = 760;
 const LANE_H = 36;
 const NAME_ROW = 14;
 const HEARD_MS = 20_000;
+const OV_Y = 30;
+const OV_H = 22;
+const CONE_H = 40;
+const BUDGET_ROW = 20;
+const STEP_HZ = 5_000;
+const LOG_TICKS = [1, 3, 10, 30, 100, 300, 1000];
+const DIAL_BANDS = [['HF', 0, 30e6], ['VHF', 30e6, 300e6], ['UHF', 300e6, 3e9]];
 
 const BAND_LABELS = {
   '2m': '2m Amateur',
@@ -30,6 +37,7 @@ let observer = null;
 let layout = null;
 let tips = new Map();
 let tipKey = null;
+let scrollX = 0;
 let heardTimer = null;
 
 on('sightings', () => paintHeard());
@@ -113,6 +121,69 @@ function subtract(span, covers) {
   return out;
 }
 
+function union(intervals) {
+  const out = [];
+  for (const v of intervals.filter(Boolean).map(i => ({ lo: i.lo, hi: i.hi })).sort((a, b) => a.lo - b.lo)) {
+    const cur = out[out.length - 1];
+    if (cur && v.lo <= cur.hi) cur.hi = Math.max(cur.hi, v.hi);
+    else out.push(v);
+  }
+  return out;
+}
+
+const total = list => list.reduce((t, v) => t + v.hi - v.lo, 0);
+
+function overlap(a, b) {
+  let t = 0;
+  for (const x of a) for (const y of b) t += Math.max(0, Math.min(x.hi, y.hi) - Math.max(x.lo, y.lo));
+  return t;
+}
+
+function meritCells(receivers) {
+  const cells = receivers.flatMap(r => r.freq_merit_table || []).filter(c => c.end_hz > c.start_hz);
+  const edges = [...new Set(cells.flatMap(c => [c.start_hz, c.end_hz]))].sort((a, b) => a - b);
+  const out = [];
+  for (let i = 1; i < edges.length; i++) {
+    const lo = edges[i - 1];
+    const hi = edges[i];
+    const hits = cells.filter(c => c.start_hz <= lo && c.end_hz >= hi);
+    if (hits.length) out.push({ lo, hi, v: Math.max(...hits.map(c => c.value_db)) });
+  }
+  return out;
+}
+
+function timeAveraged(missionUnion, receivers) {
+  const hops = receivers
+    .filter(r => r.connected && r.state !== 'faulted' && r.assignment && r.usable_bw_hz)
+    .map(r => ({
+      half: r.usable_bw_hz / 2,
+      notch: (Number(r.dc_notch_hz) || 0) / 2,
+      dwell: Number(r.assignment.dwell_fraction) || 0,
+      centers: r.assignment.window_centers_hz || [],
+    }));
+  let heard = 0;
+  for (const span of missionUnion) {
+    for (let f = span.lo; f < span.hi; f += STEP_HZ) {
+      const step = Math.min(STEP_HZ, span.hi - f);
+      const mid = f + step / 2;
+      let miss = 1;
+      for (const h of hops) {
+        const p = h.centers.filter(c => Math.abs(mid - c) <= h.half && Math.abs(mid - c) > h.notch).length * h.dwell;
+        miss *= 1 - Math.min(1, p);
+      }
+      heard += (1 - miss) * step;
+    }
+  }
+  return heard;
+}
+
+function fmtBudget(hz) {
+  const m = hz / 1e6;
+  return m >= 100 ? String(Math.round(m)) : m.toFixed(1);
+}
+
+const pct = (v, of) => (of > 0 ? ((v / of) * 100).toFixed(v / of < 0.01 ? 2 : 1) : '0');
+
 export function rulerBlockHtml() {
   return (
     `<section class="sr-block" aria-label="Spectrum ruler">` +
@@ -189,6 +260,11 @@ function render() {
     s.w = widths[i];
     x += widths[i] + BREAK;
   });
+  const plotW = W - GUTTER - PAD_R;
+  const dialLo = Math.min(...receivers.map(r => r.freq_min_hz).filter(f => f > 0));
+  const dialHi = Math.max(...receivers.map(r => r.freq_max_hz).filter(f => f > 0));
+  const hasDial = Number.isFinite(dialLo) && Number.isFinite(dialHi) && dialHi > dialLo;
+  const logX = f => GUTTER + ((Math.log10(Math.min(dialHi, Math.max(dialLo, f))) - Math.log10(dialLo)) / (Math.log10(dialHi) - Math.log10(dialLo))) * plotW;
   const segOf = f => segs.find(s => f >= s.lo && f <= s.hi) || null;
   const pxIn = (s, f) => s.x + ((Math.min(s.hi, Math.max(s.lo, f)) - s.lo) / (s.hi - s.lo)) * s.w;
 
@@ -215,18 +291,104 @@ function render() {
     placed.push({ m, s, a, b, label, cx, half, row });
   }
   const rows = Math.max(1, ...placed.map(p => p.row + 1));
-  const bracketY = 10 + rows * NAME_ROW + 4;
+  const namesTop = hasDial ? OV_Y + OV_H + 30 + CONE_H + 2 : 10;
+  const bracketY = namesTop + rows * NAME_ROW + 4;
   const lanesTop = bracketY + 14;
   const lanesBottom = lanesTop + rx.length * LANE_H;
   const covY = lanesBottom + 8;
   const axisY = covY + 22;
-  const H = axisY + 44;
+  const budgetY = axisY + 60;
+  const scaleY = budgetY + 6 * BUDGET_ROW + 22;
+  const H = hasDial ? scaleY + 34 : axisY + 44;
 
   const parts = [];
   parts.push(
     `<defs><pattern id="sr-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">` +
-      `<rect width="2" height="5" class="sr-hatch-line"/></pattern></defs>`
+      `<rect width="2" height="5" class="sr-hatch-line"/></pattern>` +
+      `<pattern id="sr-hatch-dim" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">` +
+      `<rect width="1.2" height="4" class="sr-hatch-dim-line"/></pattern></defs>`
   );
+
+  if (hasDial) {
+    const dialUnion = union(receivers.map(r => ({ lo: r.freq_min_hz, hi: r.freq_max_hz })));
+    const cells = meritCells(receivers);
+    const missionUnion = union(missions.map(m => m.span));
+    const live = rx.filter(x => x.current);
+    const nowWindows = union(live.map(x => x.current));
+    const tunable = total(dialUnion);
+    const knownGood = total(union(cells.filter(c => c.v >= 0)));
+    const missionHz = total(missionUnion);
+    const nowHz = live.reduce((t, x) => t + x.r.usable_bw_hz - (Number(x.r.dc_notch_hz) || 0), 0);
+    const insideHz = overlap(nowWindows, missionUnion);
+    const avgHz = timeAveraged(missionUnion, receivers);
+    const ovB = OV_Y + OV_H;
+
+    parts.push(`<text class="sr-gutter-head" x="8" y="${OV_Y + 9}">Whole dial</text>`);
+    parts.push(`<text class="sr-lane-sub" x="8" y="${OV_Y + 21}">log · ${mhz(dialLo, 1)}–${Math.round(dialHi / 1e6)} MHz</text>`);
+    for (const d of dialUnion) parts.push(`<rect class="sr-env" x="${logX(d.lo)}" y="${OV_Y}" width="${logX(d.hi) - logX(d.lo)}" height="${OV_H}"/>`);
+    for (const c of cells) {
+      const cls = c.v >= 3 ? 'good' : c.v >= 0 ? 'ok' : 'poor';
+      parts.push(`<rect class="sr-merit ${cls}" x="${logX(c.lo)}" y="${OV_Y}" width="${Math.max(1.5, logX(c.hi) - logX(c.lo))}" height="${OV_H}"><title>${mhz(c.lo, 2)}–${mhz(c.hi, 2)} MHz · best merit ${c.v.toFixed(1)} dB</title></rect>`);
+    }
+    for (const m of missions) {
+      const a = logX(m.span.lo);
+      const b = Math.max(logX(m.span.hi), a + 3);
+      parts.push(`<path class="sr-bracket" d="M${a},${OV_Y - 3}v-5H${b}v5"/>`);
+    }
+    for (const x of live) {
+      const c = (logX(x.current.lo) + logX(x.current.hi)) / 2;
+      const w = Math.max(2, logX(x.current.hi) - logX(x.current.lo));
+      parts.push(`<rect class="sr-now" x="${c - w / 2}" y="${OV_Y - 1}" width="${w}" height="${OV_H + 2}"/>`);
+    }
+    for (const f of LOG_TICKS) {
+      const hz = f * 1e6;
+      if (hz < dialLo || hz > dialHi) continue;
+      parts.push(`<line class="sr-axis" x1="${logX(hz)}" x2="${logX(hz)}" y1="${ovB}" y2="${ovB + 4}"/>`);
+      parts.push(`<text class="sr-freq" x="${logX(hz)}" y="${ovB + 13}" text-anchor="middle">${f}</text>`);
+    }
+    for (const [name, lo, hi] of DIAL_BANDS) {
+      if (hi <= dialLo || lo >= dialHi) continue;
+      parts.push(`<text class="sr-band-name" x="${(logX(lo) + logX(hi)) / 2}" y="${ovB + 25}" text-anchor="middle">${name}</text>`);
+    }
+    const coneTop = ovB + 30;
+    const coneBottom = coneTop + CONE_H;
+    for (const s of segs) {
+      parts.push(`<path class="sr-cone" d="M${logX(s.lo)},${coneTop}L${logX(s.hi)},${coneTop}L${s.x + s.w},${coneBottom}L${s.x},${coneBottom}Z"/>`);
+      const zoom = s.w / (s.hi - s.lo) / (plotW / (dialHi - dialLo));
+      const label = fit(`×${Math.round(zoom)} vs linear dial`, s.w, 6);
+      if (label) parts.push(`<text class="sr-freq" x="${s.x + s.w / 2}" y="${coneBottom - 4}" text-anchor="middle">${label}</text>`);
+    }
+
+    const rowsB = [
+      ['tunable dial', tunable, `${pct(tunable, tunable)}%`, false],
+      ['antenna good', knownGood, `${pct(knownGood, tunable)}% · merit ≥ 0 dB`, false],
+      ['mission span', missionHz, `${pct(missionHz, tunable)}% · ${missions.length} missions`, false],
+      ['tuned now', nowHz, `${pct(nowHz, tunable)}% · ${live.length} windows − DC notch`, true],
+      ['…in missions', insideHz, `${pct(insideHz, tunable)}% · ${pct(insideHz, missionHz)}% of missions`, true],
+      ['…time-avg', avgHz, `${pct(avgHz, tunable)}% · ${pct(avgHz, missionHz)}% of missions`, false],
+    ];
+    const barMax = Math.max(120, plotW - 300);
+    const floor = Math.log10(0.1e6);
+    const lb = v => (v > 0 ? Math.max(2, ((Math.log10(Math.max(v, 0.1e6)) - floor) / (Math.log10(tunable) - floor)) * barMax) : 0);
+    parts.push(`<text class="sr-gutter-head" x="8" y="${budgetY - 8}">Hearing budget</text>`);
+    parts.push(`<text class="sr-lane-sub" x="${GUTTER}" y="${budgetY - 8}">MHz on a log bar · % of the tunable dial</text>`);
+    rowsB.forEach(([name, v, note, hot], i) => {
+      const y = budgetY + i * BUDGET_ROW;
+      parts.push(`<text class="sr-lane-sub" x="8" y="${y + 11}">${name}</text>`);
+      parts.push(`<rect class="sr-budget${hot ? ' hot' : ''}" x="${GUTTER}" y="${y + 2}" width="${lb(v)}" height="11"/>`);
+      parts.push(`<text class="sr-budget-num" x="${GUTTER + lb(v) + 6}" y="${y + 11}">${fmtBudget(v)} MHz</text>`);
+      parts.push(`<text class="sr-freq" x="${W - PAD_R}" y="${y + 11}" text-anchor="end">${esc(note)}</text>`);
+    });
+
+    const linX = f => GUTTER + (f / dialHi) * plotW;
+    parts.push(`<text class="sr-gutter-head" x="8" y="${scaleY + 10}">To scale</text>`);
+    parts.push(`<rect class="sr-env" x="${GUTTER}" y="${scaleY}" width="${plotW}" height="12"/>`);
+    for (const m of missionUnion) parts.push(`<rect class="sr-scale-mission" x="${linX(m.lo)}" y="${scaleY}" width="${linX(m.hi) - linX(m.lo)}" height="12"/>`);
+    for (const x of live) parts.push(`<rect class="sr-now" x="${linX(x.current.lo)}" y="${scaleY - 2}" width="${Math.max(1, linX(x.current.hi) - linX(x.current.lo))}" height="16"/>`);
+    parts.push(`<text class="sr-freq" x="${GUTTER}" y="${scaleY + 25}">0</text>`);
+    parts.push(`<text class="sr-freq" x="${W - PAD_R}" y="${scaleY + 25}" text-anchor="end">${Math.round(dialHi / 1e6)} MHz</text>`);
+    parts.push(`<text class="sr-freq" x="${GUTTER + plotW / 2}" y="${scaleY + 25}" text-anchor="middle">linear dial · grey missions · teal tuned now</text>`);
+  }
 
   segs.forEach((s, i) => {
     parts.push(`<rect class="sr-seg" x="${s.x}" y="${lanesTop - 4}" width="${s.w}" height="${lanesBottom - lanesTop + 8}"/>`);
@@ -253,7 +415,7 @@ function render() {
     );
     parts.push(`<g class="sr-mission${gappy ? ' gappy' : ''}" data-tip="${key}">`);
     parts.push(`<rect class="sr-hit" x="${a - 2}" y="${bracketY - 12}" width="${b - a + 4}" height="18"/>`);
-    if (label) parts.push(`<text class="sr-mname" x="${cx}" y="${10 + row * NAME_ROW + 9}" text-anchor="middle">${esc(label)}</text>`);
+    if (label) parts.push(`<text class="sr-mname" x="${cx}" y="${namesTop + row * NAME_ROW + 9}" text-anchor="middle">${esc(label)}</text>`);
     parts.push(`<path class="sr-bracket" d="M${a},${bracketY + 5}V${bracketY}H${b}V${bracketY + 5}"/>`);
     (m.ws.watch.spec.targets || []).forEach((t, ti) => {
       const tx = pxIn(s, t.freq_hz);
@@ -357,6 +519,9 @@ function render() {
     `<div class="sr-tip" hidden></div>`;
   layout = { segOf, pxIn, laneY };
 
+  const scroller = host.querySelector('.sr-scroll');
+  scroller.scrollLeft = scrollX;
+  scroller.addEventListener('scroll', () => { scrollX = scroller.scrollLeft; });
   const svg = host.querySelector('svg');
   const tip = host.querySelector('.sr-tip');
   const show = (key, ev) => {

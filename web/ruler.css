@@ -58,3 +58,15 @@
 .sr-key.on { background: var(--wire-active); }
 .sr-key.shared { background: #2e695c; }
 .sr-key.gap { background: repeating-linear-gradient(45deg, rgba(240, 138, 122, 0.75) 0 2px, transparent 2px 5px); }
+
+.sr-env { fill: var(--canvas-2); }
+.sr-merit.good { fill: var(--wire-active); fill-opacity: 0.45; }
+.sr-merit.ok { fill: var(--wire-active); fill-opacity: 0.18; }
+.sr-merit.poor { fill: url(#sr-hatch-dim); }
+.sr-hatch-dim-line { fill: var(--canvas-dim); fill-opacity: 0.7; }
+.sr-now { fill: var(--wire-active); }
+.sr-cone { fill: var(--canvas-ink); fill-opacity: 0.045; stroke: var(--canvas-rule); stroke-width: 1; }
+.sr-budget { fill: var(--canvas-dim); fill-opacity: 0.55; }
+.sr-budget.hot { fill: var(--wire-active); fill-opacity: 0.9; }
+.sr-budget-num { fill: var(--canvas-ink); font-size: 10.5px; }
+.sr-scale-mission { fill: var(--canvas-dim); fill-opacity: 0.45; }
