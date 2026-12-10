@@ -101,11 +101,11 @@ services:
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
+      SPARKS_SITE_TAG: "${SPARKS_SITE_TAG:-}"
     command:
       - run
       - --mode=virtual
       - --node-id=node-phx-virtual
-      - --site-tag=PHX
       - --core-url=http://sparks-core:50051
 
 volumes:

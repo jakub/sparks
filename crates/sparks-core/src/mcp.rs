@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::orbit::{TriggerKind, validate_trigger_filter};
 use crate::scheduler::{
-    ContentionPolicy, CoveragePlan, PlanStatus, Priority, TapMode, Target, Watch, WatchKind,
-    WatchSpec, WatchState, WatchStatus, active_band_plan, band_aliases, band_for_freq,
+    ContentionPolicy, CoveragePlan, FreqRangeView, PlanStatus, Priority, TapMode, Target, Watch,
+    WatchKind, WatchSpec, WatchState, WatchStatus, active_band_plan, band_aliases, band_for_freq,
     canonicalize_band, dispatch, named_band, span_targets,
 };
 use crate::spectrogram;
@@ -1949,6 +1949,7 @@ fn health_resource(state: &AppState) -> Value {
                 .filter(|b| b["merit_db"].as_f64().unwrap_or(0.0) >= 1.0)
                 .cloned()
                 .collect();
+            let gain_capped = state.fleet.survey_gain_capped_cells(&r.receiver_id);
             let deaf_bands: Vec<Value> = merit_bands
                 .iter()
                 .filter(|b| {
@@ -1959,10 +1960,27 @@ fn health_resource(state: &AppState) -> Value {
                         && !r
                             .survey_overload_cells
                             .iter()
+                            .chain(&gain_capped)
                             .any(|c| start < c.end_hz && end > c.start_hz)
                 })
                 .cloned()
                 .collect();
+            let fallback_bands = |cells: &[FreqRangeView]| {
+                cells
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "band": plan
+                                .band_for_freq(c.start_hz.saturating_add(c.end_hz) / 2)
+                                .map(|b| b.tag)
+                                .unwrap_or(""),
+                            "start_hz": c.start_hz,
+                            "end_hz": c.end_hz,
+                            "fallback_gain_db": c.value_db,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
             json!({
                 "receiver_id": r.receiver_id,
                 "site_tag": r.site_tag,
@@ -1979,19 +1997,8 @@ fn health_resource(state: &AppState) -> Value {
                 "surveyed_bands": r.freq_merit_table.len(),
                 "top_merit_bands": top_merit_bands,
                 "deaf_bands": deaf_bands,
-                "overloaded_bands": r
-                    .survey_overload_cells
-                    .iter()
-                    .map(|c| json!({
-                        "band": plan
-                            .band_for_freq(c.start_hz.saturating_add(c.end_hz) / 2)
-                            .map(|b| b.tag)
-                            .unwrap_or(""),
-                        "start_hz": c.start_hz,
-                        "end_hz": c.end_hz,
-                        "fallback_gain_db": c.value_db,
-                    }))
-                    .collect::<Vec<_>>(),
+                "overloaded_bands": fallback_bands(&r.survey_overload_cells),
+                "gain_capped_bands": fallback_bands(&gain_capped),
                 "clip_alarm": r.clip_alarm,
                 "last_error": r.last_error,
                 "status": r.status.as_ref().map(|s| json!({
@@ -6673,6 +6680,56 @@ pub(crate) mod tests {
             Some(1),
             "{rx}"
         );
+        assert_eq!(rx["deaf_bands"], json!([]), "{rx}");
+    }
+
+    #[tokio::test]
+    async fn a_cell_clipped_only_at_its_top_gain_steps_is_gain_capped_not_overloaded() {
+        let state = test_state(None);
+        let cell = |start_hz: u64, end_hz: u64, value_db: f32| pb::FreqRangeValue {
+            start_hz,
+            end_hz,
+            value_db,
+            uncertainty_db: 2.0,
+            sample_count: 4,
+        };
+        let fm = |value_db| cell(87_500_000, 108_000_000, value_db);
+        let wx = |value_db| cell(162_000_000, 163_000_000, value_db);
+        let v4 = pb::ReceiverCapabilities {
+            receiver_id: "phx-v4-01".into(),
+            site_tag: "PHX".into(),
+            freq_min_hz: 24_000_000,
+            freq_max_hz: 1_766_000_000,
+            usable_bw_hz: 2_000_000,
+            survey_revision: 1,
+            // FM still measured on the lower gain steps; the weather cell clipped at every step.
+            freq_merit_table: vec![fm(-2.5)],
+            survey_overload_cells: vec![fm(28.0), wx(0.0)],
+            ..Default::default()
+        };
+        let snap = pb::ReceiverSnapshot {
+            node_id: "phx-v4".into(),
+            site_tag: "PHX".into(),
+            receivers: vec![v4],
+            ..Default::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        state.fleet.connect_node(&snap, tx);
+        let health = health_resource(&state);
+        let rx = &health["receivers"][0];
+        assert_eq!(
+            rx["gain_capped_bands"],
+            json!([{
+                "band": "fm",
+                "start_hz": 87_500_000,
+                "end_hz": 108_000_000,
+                "fallback_gain_db": 28.0,
+            }]),
+            "{rx}"
+        );
+        let overloaded = rx["overloaded_bands"].as_array().unwrap();
+        assert_eq!(overloaded.len(), 1, "{rx}");
+        assert_eq!(overloaded[0]["start_hz"], 162_000_000);
         assert_eq!(rx["deaf_bands"], json!([]), "{rx}");
     }
 }

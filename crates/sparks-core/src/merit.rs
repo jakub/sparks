@@ -194,19 +194,48 @@ pub struct MeritStore {
     /// Last fold time per `(receiver_id, start_hz, end_hz, source)` for per-frame sources.
     stream_folds: HashMap<StreamFoldKey, DateTime<Utc>>,
     /// Latest decoded position per aircraft, per receiver that has no configured site.
-    adsb_positions: HashMap<String, HashMap<String, (f64, f64)>>,
+    adsb_positions: HashMap<String, SitePositions>,
+}
+
+/// The most recently heard [`SITE_MAX_AIRCRAFT`] aircraft of one receiver, each at its latest
+/// position.
+#[derive(Debug, Default)]
+struct SitePositions {
+    heard: u64,
+    /// `icao -> (lat, lon, heard)`
+    by_icao: HashMap<String, (f64, f64, u64)>,
+}
+
+impl SitePositions {
+    fn record(&mut self, icao_hex: &str, lat: f64, lon: f64) {
+        self.heard += 1;
+        if self.by_icao.len() >= SITE_MAX_AIRCRAFT
+            && !self.by_icao.contains_key(icao_hex)
+            && let Some(oldest) = self
+                .by_icao
+                .iter()
+                .min_by_key(|(_, p)| p.2)
+                .map(|(k, _)| k.clone())
+        {
+            self.by_icao.remove(&oldest);
+        }
+        self.by_icao
+            .insert(icao_hex.to_string(), (lat, lon, self.heard));
+    }
 }
 
 /// Distinct aircraft a receiver must have positioned before its site is inferred from them.
 pub const SITE_MIN_AIRCRAFT: usize = 8;
-/// Aircraft kept per receiver for site inference.
+/// Most recently heard aircraft kept per receiver for site inference.
 const SITE_MAX_AIRCRAFT: usize = 512;
 
 /// A receiver's site from the aircraft it decoded: the median latitude and longitude of the
 /// latest position of each aircraft, which sits inside the receiver's coverage and moves little
-/// as aircraft come and go.
-fn median_site(positions: &HashMap<String, (f64, f64)>) -> Option<(f64, f64)> {
-    if positions.len() < SITE_MIN_AIRCRAFT {
+/// as aircraft come and go. Longitudes are unwrapped around their circular mean first, so a site
+/// astride the date line stays there.
+fn median_site(positions: &SitePositions) -> Option<(f64, f64)> {
+    let points = &positions.by_icao;
+    if points.len() < SITE_MIN_AIRCRAFT {
         return None;
     }
     let median = |mut v: Vec<f64>| {
@@ -218,10 +247,19 @@ fn median_site(positions: &HashMap<String, (f64, f64)>) -> Option<(f64, f64)> {
             (v[n / 2 - 1] + v[n / 2]) / 2.0
         }
     };
-    Some((
-        median(positions.values().map(|p| p.0).collect()),
-        median(positions.values().map(|p| p.1).collect()),
-    ))
+    let wrap = |deg: f64| (deg + 180.0).rem_euclid(360.0) - 180.0;
+    let (sin, cos) = points.values().fold((0.0, 0.0), |(s, c), p| {
+        let r = p.1.to_radians();
+        (s + r.sin(), c + r.cos())
+    });
+    let reference = sin.atan2(cos).to_degrees();
+    let lon = median(
+        points
+            .values()
+            .map(|p| reference + wrap(p.1 - reference))
+            .collect(),
+    );
+    Some((median(points.values().map(|p| p.0).collect()), wrap(lon)))
 }
 
 /// Persistable state of a [`MeritStore`]: estimates, live findings and folded survey revisions.
@@ -559,8 +597,8 @@ impl MeritStore {
             && lat.abs() <= 90.0
             && lon.abs() <= 180.0
             && (lat != 0.0 || lon != 0.0);
-        if valid && (positions.len() < SITE_MAX_AIRCRAFT || positions.contains_key(icao_hex)) {
-            positions.insert(icao_hex.to_string(), (lat, lon));
+        if valid {
+            positions.record(icao_hex, lat, lon);
         }
         median_site(positions)
     }
@@ -960,5 +998,35 @@ mod tests {
         assert_eq!(restored.snapshot(), snap);
         assert!(!restored.fold_survey("phx-pi-vhf-01", "PHX", 9, &survey_cells(), now));
         assert_eq!(restored.snapshot(), snap);
+    }
+
+    #[test]
+    fn a_site_astride_the_date_line_stays_at_the_date_line() {
+        let mut store = MeritStore::default();
+        for i in 0..8 {
+            let lon = if i % 2 == 0 { 179.9 } else { -179.9 };
+            store.observe_adsb_position("rx-1", &format!("a{i:05x}"), -17.0 + i as f64 * 0.01, lon);
+        }
+        let (lat, lon) = store
+            .inferred_site("rx-1")
+            .expect("eight aircraft locate the site");
+        assert!((lat + 16.965).abs() < 0.01, "{lat}");
+        assert!(lon.abs() > 179.8, "{lon}");
+    }
+
+    #[test]
+    fn a_relocated_receiver_learns_its_new_site_from_new_aircraft() {
+        let mut store = MeritStore::default();
+        for i in 0..SITE_MAX_AIRCRAFT {
+            store.observe_adsb_position("rx-1", &format!("o{i:05x}"), 30.0, -112.0);
+        }
+        let (lat, _) = store.inferred_site("rx-1").unwrap();
+        assert!((lat - 30.0).abs() < 1e-9);
+        for i in 0..600 {
+            store.observe_adsb_position("rx-1", &format!("n{i:05x}"), 50.0, 8.0);
+        }
+        let (lat, lon) = store.inferred_site("rx-1").unwrap();
+        assert!((lat - 50.0).abs() < 1e-9, "{lat}");
+        assert!((lon - 8.0).abs() < 1e-9, "{lon}");
     }
 }

@@ -29,7 +29,7 @@ services:
       RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_CORE_URL: "${SPARKS_CORE_URL:?Set SPARKS_CORE_URL, e.g. http://100.x.y.z:50051 or http://192.168.1.50:50051}"
       SPARKS_NODE_ID: "${SPARKS_NODE_ID:-node-phx-roof-pi}"
-      SPARKS_SITE_TAG: "${SPARKS_SITE_TAG:-PHX}"
+      SPARKS_SITE_TAG: "${SPARKS_SITE_TAG:-}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
       SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-}"
       SPARKS_SITE_LON: "${SPARKS_SITE_LON:-}"
