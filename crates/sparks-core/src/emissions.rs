@@ -313,11 +313,16 @@ pub struct EmissionStore {
 /// Known dedicated single-protocol RF anchors that identify bursts automatically even when
 /// no directory entry exists (keeping `/api/v1/emissions/unknowns` focused on real unknowns).
 pub fn protocol_identity_prior(freq_hz: u64, region: ItuRegion) -> Option<&'static str> {
+    protocol_channel(freq_hz, region).map(|(label, _)| label)
+}
+
+/// The protocol label for `freq_hz` and the centre of the protocol channel it falls on.
+fn protocol_channel(freq_hz: u64, region: ItuRegion) -> Option<(&'static str, u64)> {
     if (1_089_000_000..=1_091_000_000).contains(&freq_hz) {
-        return Some("ADS-B 1090ES");
+        return Some(("ADS-B 1090ES", 1_090_000_000));
     }
     if (977_500_000..=978_500_000).contains(&freq_hz) {
-        return Some("UAT 978 MHz");
+        return Some(("UAT 978 MHz", 978_000_000));
     }
     let aprs_hz = match region {
         ItuRegion::Region1 => sparks_proto::APRS_REGION1_FREQ_HZ,
@@ -325,7 +330,7 @@ pub fn protocol_identity_prior(freq_hz: u64, region: ItuRegion) -> Option<&'stat
         ItuRegion::Region3 => sparks_proto::APRS_REGION3_FREQ_HZ,
     };
     if freq_hz.abs_diff(aprs_hz) <= 10_000 {
-        return Some("APRS Packet");
+        return Some(("APRS Packet", aprs_hz));
     }
     const NOAA_CHANNELS_HZ: [u64; 7] = [
         162_400_000,
@@ -336,13 +341,10 @@ pub fn protocol_identity_prior(freq_hz: u64, region: ItuRegion) -> Option<&'stat
         162_525_000,
         162_550_000,
     ];
-    if NOAA_CHANNELS_HZ
-        .iter()
-        .any(|&c| freq_hz.abs_diff(c) <= 5_000)
-    {
-        return Some("NOAA Weather Radio");
-    }
-    None
+    NOAA_CHANNELS_HZ
+        .into_iter()
+        .find(|&c| freq_hz.abs_diff(c) <= 5_000)
+        .map(|c| ("NOAA Weather Radio", c))
 }
 
 fn sigmf_for(e: &EmissionRecord) -> Value {
@@ -391,13 +393,14 @@ impl EmissionStore {
     }
 
     /// Index of the emission an input belongs to: one whose footprint holds it, else the
-    /// emission already carrying the same protocol identity, else the broadcast carrier of an
-    /// FM sideband.
+    /// emission already carrying the same protocol identity on the same protocol channel, else
+    /// the broadcast carrier of an FM sideband.
     fn merge_target(
         &self,
         input: &EmissionInput,
         band: &str,
-        protocol: Option<&str>,
+        protocol: Option<(&str, u64)>,
+        region: ItuRegion,
     ) -> Option<usize> {
         let site = |e: &&EmissionRecord| e.site_tag == input.site_tag;
         let footprint = self
@@ -414,11 +417,12 @@ impl EmissionStore {
         if footprint.is_some() {
             return footprint;
         }
-        if let Some(label) = protocol {
+        if let Some((label, channel)) = protocol {
             let same = self.emissions.iter().position(|e| {
                 site(&e)
                     && e.identity_source == IDENTITY_SOURCE_PROTOCOL
                     && e.identity_label == label
+                    && protocol_channel(e.freq_hz, region) == Some((label, channel))
             });
             if same.is_some() {
                 return same;
@@ -477,7 +481,7 @@ impl EmissionStore {
                 .unwrap_or_default()
         };
         let carrier = input.modulation_hint == CARRIER_HINT;
-        let protocol = protocol_identity_prior(input.freq_hz, region).filter(|_| !carrier);
+        let protocol = protocol_channel(input.freq_hz, region).filter(|_| !carrier);
         let prior: Option<(String, String)> = input
             .identity_label
             .clone()
@@ -491,9 +495,11 @@ impl EmissionStore {
                         .unwrap_or_else(|| "prior".into()),
                 )
             })
-            .or_else(|| protocol.map(|label| (label.to_string(), IDENTITY_SOURCE_PROTOCOL.into())));
+            .or_else(|| {
+                protocol.map(|(label, _)| (label.to_string(), IDENTITY_SOURCE_PROTOCOL.into()))
+            });
 
-        let idx = match self.merge_target(&input, &band, protocol) {
+        let idx = match self.merge_target(&input, &band, protocol, region) {
             Some(idx) => {
                 self.merge_into(idx, &input, ts_ms);
                 idx
@@ -1294,6 +1300,29 @@ mod tests {
         assert_eq!(adsb.hit_count, 3);
         let carrier = rows.iter().find(|e| e.freq_hz == 1_090_150_000).unwrap();
         assert_eq!(carrier.status, EmissionStatus::Unknown);
+    }
+
+    #[test]
+    fn a_protocol_label_never_joins_two_weather_channels() {
+        let mut store = EmissionStore::default();
+        for (k, f) in [162_400_000u64, 162_550_000, 162_401_500]
+            .into_iter()
+            .enumerate()
+        {
+            let mut h = hit(f, "rx-1", -45.0, at(base(), k as i64 * 1_000));
+            h.bw_hz = 12_000;
+            h.modulation_hint = "FM".into();
+            h.is_burst = false;
+            store.record(h);
+        }
+        let mut rows = store.list(10);
+        rows.sort_by_key(|e| e.freq_hz);
+        let freqs: Vec<(u64, u64)> = rows.iter().map(|e| (e.freq_hz, e.hit_count)).collect();
+        assert_eq!(freqs, [(162_400_000, 2), (162_550_000, 1)]);
+        assert!(
+            rows.iter()
+                .all(|e| e.identity_label == "NOAA Weather Radio")
+        );
     }
 
     fn fm(freq_hz: u64, bw_hz: u32, power: f32, ts: DateTime<Utc>) -> EmissionInput {
