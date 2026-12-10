@@ -15,6 +15,9 @@ pub const PRIOR_UNCERTAINTY_DB: f32 = 6.0;
 /// into one cell, so a frame stream cannot collapse the estimate's uncertainty.
 pub const STREAM_FOLD_INTERVAL_SECS: i64 = 300;
 
+/// Per-frame merit sources that fold at most once per [`STREAM_FOLD_INTERVAL_SECS`].
+const STREAM_SOURCES: [&str; 2] = ["adsb_yield", "hf_decode"];
+
 /// Finding kinds raised by [`MeritStore`]; persistence owns exactly these rows.
 pub const MERIT_FINDING_KINDS: [&str; 2] = ["antenna_change", "floor_outlier"];
 
@@ -334,10 +337,20 @@ impl MeritStore {
         }
     }
 
-    /// Replaces the store's estimates, findings and survey revisions with `snap`.
+    /// Replaces the store's estimates, findings and survey revisions with `snap`. A cell that a
+    /// per-frame source has updated keeps its fold interval from the cell's last update.
     pub fn restore(&mut self, snap: MeritSnapshot) {
         self.cells.clear();
+        self.stream_folds.clear();
         for (rx, est) in snap.estimates {
+            for source in STREAM_SOURCES {
+                if est.sources.iter().any(|s| s == source) {
+                    self.stream_folds.insert(
+                        (rx.clone(), est.start_hz, est.end_hz, source.to_string()),
+                        est.updated_at,
+                    );
+                }
+            }
             self.cells.entry(rx).or_default().push(est);
         }
         self.findings = snap
@@ -494,7 +507,7 @@ impl MeritStore {
             end_hz: 1_091_000_000,
             obs_db: merit_db,
             obs_uncertainty_db: 1.5,
-            source: "adsb_yield",
+            source: STREAM_SOURCES[0],
             now,
         });
     }
@@ -518,7 +531,7 @@ impl MeritStore {
             end_hz: cell_end,
             obs_db: merit_db,
             obs_uncertainty_db: 2.0,
-            source: "hf_decode",
+            source: STREAM_SOURCES[1],
             now,
         });
     }
@@ -844,6 +857,34 @@ mod tests {
         // A survey with real measurements is fresh evidence and clears it.
         assert!(store.fold_survey("phx-pi-uat-01", "PHX", 6, &survey_cells(), now));
         assert!(store.findings().is_empty());
+    }
+
+    #[test]
+    fn a_restart_keeps_the_stream_fold_interval() {
+        let start = Utc::now();
+        let mut uninterrupted = MeritStore::default();
+        uninterrupted.observe_adsb_fix("phx-pi-fa-01", "PHX", 90.0, 180.0, start);
+        let mut restarted = MeritStore::default();
+        restarted.observe_adsb_fix("phx-pi-fa-01", "PHX", 90.0, 180.0, start);
+        let mut after_restart = MeritStore::default();
+        after_restart.restore(restarted.snapshot());
+
+        let next = start + chrono::Duration::seconds(1);
+        uninterrupted.observe_adsb_fix("phx-pi-fa-01", "PHX", 180.0, 180.0, next);
+        after_restart.observe_adsb_fix("phx-pi-fa-01", "PHX", 180.0, 180.0, next);
+        let adsb = |s: &MeritStore| {
+            s.freq_merit_pb("phx-pi-fa-01")
+                .into_iter()
+                .find(|c| c.start_hz == 1_089_000_000)
+                .map(|c| c.sample_count)
+        };
+        assert_eq!(adsb(&after_restart), adsb(&uninterrupted));
+
+        let later = start + chrono::Duration::seconds(STREAM_FOLD_INTERVAL_SECS);
+        uninterrupted.observe_adsb_fix("phx-pi-fa-01", "PHX", 45.0, 180.0, later);
+        after_restart.observe_adsb_fix("phx-pi-fa-01", "PHX", 45.0, 180.0, later);
+        assert_eq!(adsb(&after_restart), adsb(&uninterrupted));
+        assert_eq!(adsb(&uninterrupted), Some(2));
     }
 
     #[test]
