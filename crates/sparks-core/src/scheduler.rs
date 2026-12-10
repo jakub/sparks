@@ -3606,7 +3606,16 @@ impl FleetState {
         policy: ContentionPolicy,
         band_policy: &BandPolicy,
     ) -> CoveragePlan {
-        let views = Self::views(inner);
+        Self::plan_in(inner, Self::views(inner), watch, policy, band_policy)
+    }
+
+    fn plan_in(
+        inner: &FleetInner,
+        views: Vec<ReceiverView>,
+        watch: &Watch,
+        policy: ContentionPolicy,
+        band_policy: &BandPolicy,
+    ) -> CoveragePlan {
         let reserved = Self::fair_share_with(inner, &views, Some(watch), band_policy);
         let req = PlanRequest {
             watch_id: watch.id,
@@ -3621,6 +3630,80 @@ impl FleetState {
             .map(|v| reserved.get(&v.caps.receiver_id).copied())
             .collect();
         Planner::new(&req, &views, band_policy, reserved).plan()
+    }
+
+    /// Plans `watch` around its receivers frozen on a hold: each keeps its windows as tuned, and
+    /// the targets none of them tunes are planned on the rest of the fleet.
+    fn plan_around_holds(
+        inner: &FleetInner,
+        watch: &Watch,
+        frozen: &[(String, Vec<WindowAlloc>)],
+        policy: ContentionPolicy,
+        band_policy: &BandPolicy,
+    ) -> CoveragePlan {
+        let targets = &watch.spec.targets;
+        let mut windows: Vec<PlannedWindow> = Vec::new();
+        for (rid, allocs) in frozen {
+            let shared_with = inner
+                .receivers
+                .get(rid)
+                .and_then(|r| r.assignment.as_ref())
+                .filter(|a| a.watch_id != watch.id)
+                .map(|a| a.watch_id);
+            let dwell = 1.0 / allocs.len().max(1) as f64;
+            windows.extend(allocs.iter().map(|w| {
+                PlannedWindow {
+                    receiver_id: rid.clone(),
+                    center_freq_hz: w.center_freq_hz,
+                    sample_rate_hz: w.sample_rate_hz,
+                    targets: w.targets.clone(),
+                    target_labels: w
+                        .targets
+                        .iter()
+                        .filter_map(|&i| targets.get(i).map(|t| t.label.clone()))
+                        .collect(),
+                    dwell_fraction: dwell,
+                    preempts_watch_id: None,
+                    shared_with_watch_id: shared_with,
+                }
+            }));
+        }
+        let tuned: HashSet<usize> = windows
+            .iter()
+            .flat_map(|w| w.targets.iter().copied())
+            .collect();
+        let rest: Vec<usize> = (0..targets.len()).filter(|i| !tuned.contains(i)).collect();
+        let (mut exact, mut uncovered, mut contention) = (true, Vec::new(), None);
+        if !rest.is_empty() {
+            let mut sub = watch.clone();
+            sub.spec.targets = rest.iter().map(|&i| targets[i].clone()).collect();
+            let mut views = Self::views(inner);
+            for v in &mut views {
+                if frozen.iter().any(|(rid, _)| *rid == v.caps.receiver_id) {
+                    v.connected = false;
+                }
+            }
+            let plan = Self::plan_in(inner, views, &sub, policy, band_policy);
+            exact = plan.report.exact;
+            uncovered = plan.report.uncovered_targets;
+            contention = plan.contention;
+            windows.extend(plan.windows.into_iter().map(|mut w| {
+                w.targets = w.targets.iter().map(|&i| rest[i]).collect();
+                w
+            }));
+        }
+        let report = coverage_report(targets.len(), &windows, exact, uncovered);
+        CoveragePlan {
+            status: if report.continuous_pct >= 100.0 - 1e-9 && report.uncovered_targets.is_empty()
+            {
+                PlanStatus::Ok
+            } else {
+                PlanStatus::Degraded
+            },
+            windows,
+            report,
+            contention,
+        }
     }
 
     /// Fair-share receivers of the active watches, with `extra` planned as if active.
@@ -4047,15 +4130,27 @@ impl FleetState {
                 r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
                     || r.shared_assignments.iter().any(|a| a.watch_id == id)
             };
-            // A watch keeps every receiver as tuned until its hold ends; re-planning now would
+            // A receiver on hold keeps its windows until the hold ends; re-planning it now would
             // release or retune a receiver that is still following a transmission.
-            if inner
+            let frozen: Vec<(String, Vec<WindowAlloc>)> = inner
                 .receivers
-                .values()
-                .any(|r| r.is_available() && r.hold_id.is_some() && on_watch(r))
-            {
-                continue;
-            }
+                .iter()
+                .filter(|(_, r)| r.is_available() && r.hold_id.is_some() && on_watch(r))
+                .map(|(rid, r)| {
+                    let windows = r
+                        .assignment
+                        .iter()
+                        .chain(&r.shared_assignments)
+                        .find(|a| a.watch_id == id)
+                        .map(|a| a.windows.clone())
+                        .unwrap_or_default();
+                    (rid.clone(), windows)
+                })
+                .collect();
+            let policy = match watch.spec.on_contention {
+                ContentionPolicy::PreemptLower => ContentionPolicy::PreemptLower,
+                _ => ContentionPolicy::Hop,
+            };
             let live: HashSet<String> = inner
                 .receivers
                 .iter()
@@ -4077,6 +4172,14 @@ impl FleetState {
             let misfit = fair
                 .iter()
                 .any(|(rid, c)| c.is_watch(id) != held.contains(rid.as_str()));
+            if !frozen.is_empty() {
+                if lost || misfit {
+                    let plan =
+                        Self::plan_around_holds(inner, &watch, &frozen, policy, &self.policy);
+                    out.extend(self.install_plan(inner, id, plan));
+                }
+                continue;
+            }
             if current.status == PlanStatus::Ok && !lost && !misfit {
                 // Only migrate an already-satisfied watch onto a newly connected free receiver
                 // when no involved receiver is mid-HOLD, cooldown allows it, and the new receiver
@@ -4122,10 +4225,6 @@ impl FleetState {
                 }
                 continue;
             }
-            let policy = match watch.spec.on_contention {
-                ContentionPolicy::PreemptLower => ContentionPolicy::PreemptLower,
-                _ => ContentionPolicy::Hop,
-            };
             let candidate = Self::plan_with(inner, &watch, policy, &self.policy);
             if matches!(
                 candidate.status,
@@ -8832,5 +8931,49 @@ mod tests {
         assert!(sweeping(&fleet).is_empty(), "{:?}", sweeping(&fleet));
         assert_eq!(receivers_of(&fleet, fourth_id).len(), 1);
         assert_eq!(continuous_pct(&fleet, fourth_id), 100.0);
+    }
+
+    #[test]
+    fn a_hold_on_one_receiver_never_blocks_failover_for_another() {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![caps("rx-vhf", &[], 24_000_000, 300_000_000, 0)],
+        );
+        let uhf_conn = connect_as(
+            &fleet,
+            "node-b",
+            vec![caps("rx-uhf", &[], 300_000_000, 1_766_000_000, 0)],
+        );
+        let w = any_band(watch(
+            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        ));
+        let id = w.id;
+        activate(&fleet, w);
+        assert_eq!(receivers_of(&fleet, id), ["rx-uhf", "rx-vhf"]);
+        connect_as(
+            &fleet,
+            "node-c",
+            vec![caps("rx-spare", &[], 300_000_000, 1_766_000_000, 0)],
+        );
+        assert_eq!(receivers_of(&fleet, id), ["rx-uhf", "rx-vhf"]);
+        let before = allocation_of(&fleet, "rx-vhf");
+        fleet.handle_hold_change("node-a", &hold_on("rx-vhf", id, 146_520_000));
+
+        let out = fleet.disconnect_node("node-b", uhf_conn);
+        assert!(
+            applied(&out).iter().any(|a| a.receiver_id == "rx-spare"),
+            "{:?}",
+            payloads(&out)
+        );
+        assert!(!out.iter().any(|o| o.node_id == "node-a"));
+        assert_eq!(allocation_of(&fleet, "rx-vhf"), before);
+        assert_eq!(receivers_of(&fleet, id), ["rx-spare", "rx-vhf"]);
+        assert_acquired(&fleet, id);
+        assert_eq!(continuous_pct(&fleet, id), 100.0);
     }
 }
