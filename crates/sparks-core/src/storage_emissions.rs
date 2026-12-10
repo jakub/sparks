@@ -163,7 +163,7 @@ async fn write_emission(
             e.id
         }
     };
-    let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) = e.observations().chain(observation).unzip();
+    let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) = e.links().chain(observation).unzip();
     sqlx::query(
         "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
          SELECT $1, o, t FROM unnest($2::uuid[], $3::timestamptz[]) AS l(o, t) \
@@ -178,13 +178,14 @@ async fn write_emission(
 }
 
 impl Storage {
-    /// Upserts one emission, links `observation` and every observation `e` counts and still
-    /// lists, and folds any emissions it absorbed into it: their observation links move over,
-    /// their rows are deleted and each leaves a tombstone. The row changes only when `e` is newer
-    /// than it by revision, so concurrent saves never roll it back. Linking what the snapshot
-    /// counts means a hit a later save already counted is never counted again when it is
-    /// retried. A snapshot of an emission another one already absorbed only adds its links to
-    /// the absorbing emission.
+    /// Upserts one emission, links `observation`, every observation `e` lists and every one it
+    /// counts that no committed save has linked, and folds any emissions it absorbed into it:
+    /// their observation links move over, their rows are deleted and each leaves a tombstone.
+    /// The row changes only when `e` is newer than it by revision, so concurrent saves never roll
+    /// it back. Linking everything the snapshot counts means a hit a later save already counted
+    /// is never counted again when it is retried. A snapshot of an emission another one already
+    /// absorbed only adds its links to the absorbing emission. After the commit the ledger's
+    /// record learns which of its observations are linked.
     pub async fn save_emission(
         &self,
         e: &EmissionRecord,
@@ -222,6 +223,9 @@ impl Storage {
         }
         write_emission(&mut tx, e, observation).await?;
         tx.commit().await?;
+        for record in siblings.iter().chain(std::iter::once(e)) {
+            record.mark_saved();
+        }
         Ok(())
     }
 
@@ -355,6 +359,8 @@ impl Storage {
                     sigmf_meta: None,
                     observation_ids,
                     observation_ts,
+                    unsaved: Vec::new(),
+                    saved: Default::default(),
                     hit_count: r.hit_count.max(0) as u64,
                     first_seen_at: r.first_seen_at,
                     last_seen_at: r.last_seen_at,

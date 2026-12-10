@@ -10761,3 +10761,117 @@ async fn a_sibling_write_failure_leaves_the_forming_hit_unacknowledged() {
     assert_one_family(&env.storage.load_emissions(100).await.unwrap());
     env.close().await;
 }
+async fn link_count(pool: &PgPool, emission_id: Uuid) -> i64 {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM emission_observations WHERE emission_id = $1")
+            .bind(emission_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    n
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_counts_once_after_its_save_outage_outlasts_the_observation_list() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 600_000;
+    let hit = |k: i64| rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + k * 1_000, true);
+    let (_, first) = hit(0);
+    let backlog: Vec<pb::TelemetryItem> = (1..=129).map(|k| hit(k).1).collect();
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    let failed = send_rf(&ingest, 1, vec![first.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    for (n, chunk) in backlog.chunks(32).enumerate() {
+        let failed = send_rf(&ingest, 2 + n as u64, chunk.to_vec()).await;
+        assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    }
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+    let saved = send_rf(&ingest, 10, vec![hit(200).1]).await;
+    assert_eq!(saved.committed_event_ids.len(), 1, "{saved:?}");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        link_count(&env.pool, rows[0].id).await,
+        rows[0].hit_count as i64,
+        "the saved aggregate counts observations it never linked"
+    );
+
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted
+        .fleet
+        .restore_emissions(env.storage.load_emissions(10).await.unwrap());
+    let restarted = sparks_core::ingest::Ingestor::new(restarted);
+    let retried = send_rf(&restarted, 11, vec![first]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    for (n, chunk) in backlog.chunks(32).enumerate() {
+        let retried = send_rf(&restarted, 12 + n as u64, chunk.to_vec()).await;
+        assert_eq!(
+            retried.committed_event_ids.len(),
+            chunk.len(),
+            "{retried:?}"
+        );
+    }
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].hit_count, 131, "131 observations");
+    assert_eq!(link_count(&env.pool, rows[0].id).await, 131);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_without_a_restart_counts_once_after_a_long_save_outage() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 600_000;
+    let hit = |k: i64| rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + k * 1_000, true);
+    let items: Vec<pb::TelemetryItem> = (0..130).map(|k| hit(k).1).collect();
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    for (n, chunk) in items.chunks(32).enumerate() {
+        let failed = send_rf(&ingest, 1 + n as u64, chunk.to_vec()).await;
+        assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    }
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+    for (n, chunk) in items.chunks(32).enumerate() {
+        let retried = send_rf(&ingest, 10 + n as u64, chunk.to_vec()).await;
+        assert_eq!(
+            retried.committed_event_ids.len(),
+            chunk.len(),
+            "{retried:?}"
+        );
+    }
+    let live = env.state.fleet.emissions(1).remove(0);
+    assert_eq!(live.hit_count, 130, "the ledger counted a retry twice");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows[0].hit_count, 130);
+    assert_eq!(link_count(&env.pool, rows[0].id).await, 130);
+    env.close().await;
+}

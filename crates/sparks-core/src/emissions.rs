@@ -1,7 +1,8 @@
 //! Emissions ledger, SigMF unknowns queue, recurring-emitter clustering, identity priors,
 //! and cross-receiver power calibration with drift detection.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,15 @@ pub struct EmissionRecord {
     /// Timestamp of each entry in `observation_ids`, which its observation link carries.
     #[serde(skip)]
     pub(crate) observation_ts: Vec<DateTime<Utc>>,
+    /// Observations this record counts that no committed save has linked yet, listed or not.
+    /// Every save links them, so a count never reaches Postgres without its links however
+    /// many hits arrive while saves fail.
+    #[serde(skip)]
+    pub(crate) unsaved: Vec<(Uuid, DateTime<Utc>)>,
+    /// Ids a committed save of any copy of this record linked. Clones share it, so a save of a
+    /// snapshot reaches the ledger's record, which drops them from `unsaved` on its next hit.
+    #[serde(skip)]
+    pub(crate) saved: Arc<Mutex<HashSet<Uuid>>>,
     #[serde(skip)]
     pub(crate) burst_times_ms: VecDeque<i64>,
     /// Per modulation hint: summed confidence and hit count. The hint with the most summed
@@ -126,6 +136,36 @@ impl EmissionRecord {
             .iter()
             .copied()
             .zip(self.observation_ts.iter().copied())
+    }
+
+    /// Every observation a save of this snapshot must link: the listed ones and every counted
+    /// one no save has linked yet.
+    pub fn links(&self) -> impl Iterator<Item = (Uuid, DateTime<Utc>)> + '_ {
+        self.observations().chain(self.unsaved.iter().copied())
+    }
+
+    /// Records that a save of this snapshot committed its links.
+    pub fn mark_saved(&self) {
+        self.saved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(self.unsaved.iter().map(|&(id, _)| id));
+    }
+
+    fn prune_saved(&mut self) {
+        let saved = std::mem::take(&mut *self.saved.lock().unwrap_or_else(|e| e.into_inner()));
+        if !saved.is_empty() {
+            self.unsaved.retain(|(id, _)| !saved.contains(id));
+        }
+    }
+
+    fn counts(&self, id: Uuid) -> bool {
+        self.observation_ids.contains(&id) || self.unsaved.iter().any(|&(u, _)| u == id)
+    }
+
+    fn count_observation(&mut self, id: Uuid, ts: DateTime<Utc>) {
+        self.list_observation(id, ts);
+        self.unsaved.push((id, ts));
     }
 
     fn list_observation(&mut self, id: Uuid, ts: DateTime<Utc>) {
@@ -531,10 +571,11 @@ impl EmissionStore {
         let carrier = input.modulation_hint == CARRIER_HINT;
         let protocol = protocol_channel(input.freq_hz, region).filter(|_| !carrier);
         let target = self.merge_target(&input, &band, protocol, region);
+        if let Some(idx) = target {
+            self.emissions[idx].prune_saved();
+        }
         if let Some(idx) = target
-            && self.emissions[idx]
-                .observation_ids
-                .contains(&input.observation_id)
+            && self.emissions[idx].counts(input.observation_id)
         {
             // A retried observation the ledger already holds: surface it, and every tooth of its
             // family, for saving, and count nothing.
@@ -604,7 +645,7 @@ impl EmissionStore {
         existing.hit_count += 1;
         existing.last_seen_at = existing.last_seen_at.max(input.ts);
         existing.first_seen_at = existing.first_seen_at.min(input.ts);
-        existing.list_observation(input.observation_id, input.ts);
+        existing.count_observation(input.observation_id, input.ts);
         if input.snr_db.is_finite() {
             existing.snr_db = (existing.snr_db * n + input.snr_db) / (n + 1.0);
         }
@@ -677,6 +718,8 @@ impl EmissionStore {
             sigmf_meta: None,
             observation_ids: vec![input.observation_id],
             observation_ts: vec![input.ts],
+            unsaved: vec![(input.observation_id, input.ts)],
+            saved: Arc::default(),
             hit_count: 1,
             first_seen_at: input.ts,
             last_seen_at: input.ts,
@@ -837,7 +880,8 @@ impl EmissionStore {
             let Some(pos) = self.emissions.iter().position(|e| e.id == sid) else {
                 continue;
             };
-            let side = self.emissions.remove(pos);
+            let mut side = self.emissions.remove(pos);
+            side.prune_saved();
             let carrier = self
                 .emissions
                 .iter_mut()
@@ -851,6 +895,7 @@ impl EmissionStore {
                     carrier.list_observation(obs, ts);
                 }
             }
+            carrier.unsaved.extend(side.unsaved);
             carrier.absorbed_ids.push(side.id);
             carrier.absorbed_ids.extend(side.absorbed_ids);
         }
@@ -1439,6 +1484,47 @@ mod tests {
         assert_eq!(store.record(first), id);
         let e = store.list(1).remove(0);
         assert_eq!((e.id, e.hit_count, e.burst_times_ms.len()), (id, 2, 2));
+    }
+
+    #[test]
+    fn an_unsaved_observation_outlives_the_list_until_a_save_links_it() {
+        let mut store = EmissionStore::default();
+        let hits: Vec<EmissionInput> = (0..130)
+            .map(|k| hit(162_719_900, "rx-1", -45.0, at(base(), k * 1_000)))
+            .collect();
+        for h in &hits {
+            store.record(h.clone());
+        }
+        let first = hits[0].observation_id;
+        let unsaved = store.list(1).remove(0);
+        assert!(!unsaved.observation_ids.contains(&first));
+        assert!(unsaved.links().any(|(id, _)| id == first));
+        store.record(hits[0].clone());
+        assert_eq!(store.list(1)[0].hit_count, 130, "a retry was counted twice");
+
+        unsaved.mark_saved();
+        store.record(hit(162_719_900, "rx-1", -45.0, at(base(), 200_000)));
+        let saved = store.list(1).remove(0);
+        assert_eq!(saved.hit_count, 131);
+        assert!(!saved.links().any(|(id, _)| id == first));
+        assert_eq!(saved.links().count(), MAX_OBSERVATION_IDS + 1);
+    }
+
+    #[test]
+    fn an_absorbed_sideband_hands_its_unsaved_observations_to_its_station() {
+        let mut store = EmissionStore::default();
+        let side: Vec<EmissionInput> = (0..130)
+            .map(|k| fm(97_720_900, 27_000, -52.0, at(base(), k * 1_000)))
+            .collect();
+        for h in &side {
+            store.record(h.clone());
+        }
+        store.record(fm(97_902_500, 160_000, -34.0, at(base(), 200_000)));
+        let station = store.list(1).remove(0);
+        assert_eq!(station.hit_count, 131);
+        let first = side[0].observation_id;
+        assert!(!station.observation_ids.contains(&first));
+        assert!(station.links().any(|(id, _)| id == first));
     }
 
     #[test]
