@@ -1457,11 +1457,13 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// No other watch holds it and no cue holds it at another frequency.
     fn is_idle(&self, ri: usize) -> bool {
-        self.receivers[ri]
-            .busy
-            .as_ref()
-            .is_none_or(|b| b.watch_id == self.req.watch_id)
+        let r = &self.receivers[ri];
+        match r.busy.as_ref() {
+            Some(b) => b.watch_id == self.req.watch_id,
+            None => !r.on_hold,
+        }
     }
 
     /// An idle receiver reserved for a strictly lower-priority watch or the survey. A
@@ -2161,7 +2163,22 @@ impl<'a> Planner<'a> {
                         .into(),
             },
         ];
-        let reason = if blockers.is_empty() {
+        let cued = self
+            .receivers
+            .iter()
+            .enumerate()
+            .filter(|(ri, r)| self.geoms[*ri].is_some() && r.busy.is_none() && r.on_hold)
+            .count();
+        let reason = if cued > 0 {
+            format!(
+                "{cued} compatible receiver(s) are held on a cue{}",
+                if blockers.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and {} allocated to other watches", blockers.len())
+                }
+            )
+        } else if blockers.is_empty() {
             "continuous coverage needs more compatible receivers than are connected (minimum windows exceed free receivers)".to_string()
         } else {
             format!(
@@ -9363,5 +9380,44 @@ mod tests {
         assert_eq!(resent[0].receiver_id, "rx-b");
         assert_eq!(resent[0].hold_id, "hold-2");
         assert_eq!(resent[0].receiver_generation, 4);
+    }
+
+    #[test]
+    fn a_watch_never_reports_coverage_on_a_receiver_held_on_a_cue() {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![caps("rx-1", &[], 24_000_000, 1_766_000_000, 0)],
+        );
+        let now = Utc::now();
+        let (cued, _) = fleet
+            .cue_rule_match(162_719_000, 1_758, None, Duration::from_secs(60), now)
+            .expect("the free receiver is cued");
+        assert_eq!(cued, "rx-1");
+
+        let w = any_band(watch(
+            vec![nfm("2m", 146.52)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        ));
+        let id = w.id;
+        let dry_run = fleet.plan_watch(&w);
+        assert!(dry_run.windows.is_empty(), "{dry_run:?}");
+        assert_eq!(dry_run.report.continuous_pct, 0.0);
+        let reason = dry_run.contention.expect("contention").reason;
+        assert!(reason.contains("held on a cue"), "{reason}");
+        activate(&fleet, w);
+        assert_acquired(&fleet, id);
+
+        let mut out = fleet.expire_cues(now + chrono::Duration::seconds(60));
+        out.extend(fleet.rebalance());
+        let sent = applied(&out);
+        assert_eq!(sent.len(), 1, "{:?}", payloads(&out));
+        assert_eq!(sent[0].receiver_id, "rx-1");
+        assert!(sent[0].taps.iter().any(|t| t.watch_id == id.to_string()));
+        assert_acquired(&fleet, id);
+        assert_eq!(continuous_pct(&fleet, id), 100.0);
     }
 }
