@@ -11,6 +11,10 @@ use uuid::Uuid;
 pub const HOP_DWELL: Duration = Duration::from_secs(5);
 pub const PREEMPT_COOLDOWN: Duration = Duration::from_secs(5);
 pub const RECONCILE_BACKOFF: Duration = Duration::from_secs(5);
+/// Total measured merit a periodic reassignment of equal-priority watches must gain.
+pub const REOPTIMIZE_GAIN_DB: f32 = 3.0;
+/// Shortest time between two periodic merit reassignments of one receiver.
+pub const REOPTIMIZE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 pub const CLIP_ALARM_PCT: f32 = 1.0;
 const SEARCH_NODE_BUDGET: usize = 200_000;
 const MAX_TARGETS: usize = 128;
@@ -2471,6 +2475,8 @@ struct ReceiverEntry {
     cell_overhead_ms: Option<f64>,
     last_change: Option<Instant>,
     last_reconcile: Option<Instant>,
+    /// When the periodic merit pass last moved a watch onto or off this receiver.
+    last_reoptimized: Option<Instant>,
     last_error: Option<String>,
 }
 
@@ -2973,6 +2979,7 @@ impl FleetState {
                     cell_overhead_ms: None,
                     last_change: None,
                     last_reconcile: None,
+                    last_reoptimized: None,
                     last_error: None,
                 });
             if caps.survey_revision < entry.caps.survey_revision {
@@ -4171,12 +4178,89 @@ impl FleetState {
     /// Re-plans active watches until no plan changes. Reclaiming a fair-share receiver displaces
     /// its holder, which re-plans in a later pass.
     pub fn rebalance(&self) -> Vec<Outbound> {
+        self.rebalance_in(&mut self.write())
+    }
+
+    fn rebalance_in(&self, inner: &mut FleetInner) -> Vec<Outbound> {
         let mut out = Vec::new();
-        let mut inner = self.write();
         let passes = inner.watches.len() + 1;
         for _ in 0..passes {
-            if !self.rebalance_pass(&mut inner, &mut out) {
+            if !self.rebalance_pass(inner, &mut out) {
                 break;
+            }
+        }
+        out
+    }
+
+    /// Moves equal-priority watches onto the receivers their fair share now names when that
+    /// gains at least [`REOPTIMIZE_GAIN_DB`] of total measured merit. Merit keeps changing after
+    /// a watch is placed, and with every receiver busy nothing else re-plans. A receiver on a
+    /// hold or cover, or one this pass moved within [`REOPTIMIZE_COOLDOWN`], stays put.
+    fn reoptimize_merit(&self, inner: &mut FleetInner, now: Instant) -> Vec<Outbound> {
+        let fair = Self::fair_share_with(inner, &Self::views(inner), None, &self.policy);
+        let merit = |watch: &Watch, rids: &[&str]| {
+            let freqs: Vec<u64> = watch.spec.targets.iter().map(|t| t.freq_hz).collect();
+            let bands = spec_bands(&watch.spec);
+            rids.iter()
+                .filter_map(|rid| inner.receivers.get(*rid))
+                .map(|r| antenna_merit_for_freqs(&r.caps, &freqs, &bands))
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let mut level = None;
+        let mut gain = 0.0f32;
+        let mut moved: HashSet<&str> = HashSet::new();
+        for ws in inner.watches.values() {
+            let watch = &ws.watch;
+            if watch.status != WatchStatus::Active {
+                continue;
+            }
+            let held: Vec<&str> = inner
+                .receivers
+                .iter()
+                .filter(|(_, r)| {
+                    r.assignment
+                        .as_ref()
+                        .is_some_and(|a| a.watch_id == watch.id)
+                })
+                .map(|(rid, _)| rid.as_str())
+                .collect();
+            let share: Vec<&str> = fair
+                .iter()
+                .filter(|(_, c)| c.is_watch(watch.id))
+                .map(|(rid, _)| rid.as_str())
+                .collect();
+            let misfit = fair
+                .iter()
+                .any(|(rid, c)| c.is_watch(watch.id) != held.contains(&rid.as_str()));
+            if !misfit {
+                continue;
+            }
+            if held.is_empty() || share.is_empty() || level.is_some_and(|p| p != watch.priority) {
+                return Vec::new();
+            }
+            level = Some(watch.priority);
+            gain += merit(watch, &share) - merit(watch, &held);
+            moved.extend(held.iter().chain(&share));
+        }
+        let blocked = moved.iter().any(|rid| {
+            inner.receivers.get(*rid).is_none_or(|r| {
+                r.hold_id.is_some()
+                    || r.cover.is_some()
+                    || r.last_reoptimized
+                        .is_some_and(|t| now.duration_since(t) < REOPTIMIZE_COOLDOWN)
+            })
+        });
+        if moved.is_empty() || blocked || gain < REOPTIMIZE_GAIN_DB {
+            return Vec::new();
+        }
+        let before = Self::assignment_fingerprint(inner);
+        let out = self.rebalance_in(inner);
+        let after = Self::assignment_fingerprint(inner);
+        for ((rid, was), (_, now_alloc)) in before.iter().zip(&after) {
+            if was != now_alloc
+                && let Some(r) = inner.receivers.get_mut(rid)
+            {
+                r.last_reoptimized = Some(now);
             }
         }
         out
@@ -4519,6 +4603,7 @@ impl FleetState {
         if has_idle_rx {
             out.extend(self.rebalance());
         }
+        out.extend(self.reoptimize_merit(&mut self.write(), now));
         out.extend(self.plan_free_sweeps(&mut self.write(), now));
         out
     }
@@ -9724,5 +9809,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Folds `db` into `receiver_id`'s merit for `[start_mhz, end_mhz]` until it is settled.
+    fn measure(fleet: &FleetState, receiver_id: &str, start_mhz: f64, end_mhz: f64, db: f32) {
+        for _ in 0..20 {
+            fleet.observe_merit_cell(crate::merit::MeritObservation {
+                receiver_id,
+                site_tag: "phx",
+                start_hz: (start_mhz * 1e6) as u64,
+                end_hz: (end_mhz * 1e6) as u64,
+                obs_db: db,
+                obs_uncertainty_db: 1.0,
+                source: "noise_floor",
+                now: Utc::now(),
+            });
+        }
+    }
+
+    /// Two equal-priority watches each on one of two busy receivers, so nothing is idle. Returns
+    /// the fleet, the 2m and 70cm watch ids, and the receivers 2m and 70cm hold.
+    fn two_watches_on_two_receivers() -> (FleetState, Uuid, Uuid, String, String) {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![
+                caps("rx-a", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-b", &[], 24_000_000, 1_766_000_000, 0),
+            ],
+        );
+        let two = any_band(watch(
+            vec![nfm("2m", 146.52)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        let seventy = any_band(watch(
+            vec![nfm("70cm", 446.0)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        let (two_id, seventy_id) = (two.id, seventy.id);
+        activate(&fleet, two);
+        activate(&fleet, seventy);
+        let on_two = receivers_of(&fleet, two_id).remove(0);
+        let on_seventy = receivers_of(&fleet, seventy_id).remove(0);
+        assert_ne!(on_two, on_seventy);
+        (fleet, two_id, seventy_id, on_two, on_seventy)
+    }
+
+    #[test]
+    fn a_periodic_pass_swaps_equal_priority_watches_for_three_db_of_merit() {
+        let (fleet, two_id, seventy_id, stub, whip) = two_watches_on_two_receivers();
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 5.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        assert_eq!(receivers_of(&fleet, two_id), std::slice::from_ref(&stub));
+
+        let t0 = Instant::now();
+        let out = fleet.hop_tick(t0);
+        assert_eq!(applied(&out).len(), 2, "{:?}", payloads(&out));
+        assert_eq!(receivers_of(&fleet, two_id), std::slice::from_ref(&whip));
+        assert_eq!(
+            receivers_of(&fleet, seventy_id),
+            std::slice::from_ref(&stub)
+        );
+        assert_acquired(&fleet, two_id);
+        assert_acquired(&fleet, seventy_id);
+
+        // The 2m antenna on the whip receiver breaks: swapping back would gain about 7 dB, but
+        // neither receiver moves again within ten minutes.
+        measure(&fleet, &whip, 144.0, 148.0, -5.0);
+        assert!(applied(&fleet.hop_tick(t0 + Duration::from_secs(9 * 60))).is_empty());
+        assert_eq!(receivers_of(&fleet, two_id), std::slice::from_ref(&whip));
+        let out = fleet.hop_tick(t0 + Duration::from_secs(10 * 60 + 1));
+        assert_eq!(applied(&out).len(), 2, "{:?}", payloads(&out));
+        assert_eq!(receivers_of(&fleet, two_id), [stub]);
+        assert_eq!(receivers_of(&fleet, seventy_id), [whip]);
+    }
+
+    #[test]
+    fn a_periodic_pass_keeps_assignments_for_less_than_three_db_of_merit() {
+        let (fleet, two_id, _, stub, whip) = two_watches_on_two_receivers();
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 3.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        assert!(applied(&fleet.hop_tick(Instant::now())).is_empty());
+        assert_eq!(receivers_of(&fleet, two_id), [stub]);
+    }
+
+    #[test]
+    fn a_periodic_pass_never_moves_a_watch_off_a_hold() {
+        let (fleet, two_id, _, stub, whip) = two_watches_on_two_receivers();
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 5.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        fleet.handle_hold_change("node-a", &hold_on(&stub, two_id, 146_520_000));
+        assert!(applied(&fleet.hop_tick(Instant::now())).is_empty());
+        assert_eq!(receivers_of(&fleet, two_id), [stub]);
     }
 }
