@@ -383,7 +383,7 @@ impl EnvelopeStream {
             bytes = rest;
         }
         self.mags
-            .extend(bytes.chunks_exact(2).map(|iq| mag(iq[0], iq[1])));
+            .extend(bytes.as_chunks::<2>().0.iter().map(|iq| mag(iq[0], iq[1])));
         if bytes.len() % 2 == 1 {
             self.pending_byte = bytes.last().copied();
         }

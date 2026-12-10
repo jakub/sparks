@@ -206,7 +206,9 @@ pub fn estimate_ppm_from_pilot(
     let rate = f64::from(crate::WFM_MPX_RATE_HZ);
     let step = -std::f64::consts::TAU * PILOT_HZ / rate;
     let blocks: Vec<(f64, f64)> = mpx
-        .chunks_exact(PILOT_BLOCK)
+        .as_chunks::<PILOT_BLOCK>()
+        .0
+        .iter()
         .enumerate()
         .map(|(b, chunk)| {
             chunk

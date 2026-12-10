@@ -2993,7 +2993,9 @@ echo '{"model":"Untimed-Sensor","id":7,"freq":433.920}'"#,
 
     fn cs16_samples(bytes: &[u8]) -> Vec<(f64, f64)> {
         bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| {
                 (
                     f64::from(i16::from_le_bytes([c[0], c[1]])),

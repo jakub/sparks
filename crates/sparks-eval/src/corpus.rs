@@ -848,7 +848,7 @@ fn run_modulation_50_eval() -> Result<Outcome> {
             .noise_floor_dbfs(-55.0)
             .next_cu8(n_samples);
         // Inject a strong DC bias artifact (+8 LSB on I, -6 LSB on Q).
-        for pair in cu8.chunks_exact_mut(2) {
+        for pair in cu8.as_chunks_mut::<2>().0 {
             pair[0] = pair[0].saturating_add(8);
             pair[1] = pair[1].saturating_sub(6);
         }

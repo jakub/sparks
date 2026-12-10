@@ -92,7 +92,9 @@ fn cu8_level(byte: u8) -> f32 {
 }
 
 pub fn cu8_to_complex(cu8: &[u8]) -> Vec<Complex32> {
-    cu8.chunks_exact(2)
+    cu8.as_chunks::<2>()
+        .0
+        .iter()
         .map(|iq| Complex32::new(cu8_level(iq[0]), cu8_level(iq[1])))
         .collect()
 }

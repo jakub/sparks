@@ -1101,7 +1101,7 @@ mod tests {
             let offset = NOAA_CARRIER_HZ as f64 - lo;
             let audible = offset.abs() < fs / 2.0;
             let amplitude = 10f64.powf(-20.0 / 20.0);
-            for pair in buf.chunks_exact_mut(2) {
+            for pair in buf.as_chunks_mut::<2>().0 {
                 let (mut re, mut im) = (self.noise(), self.noise());
                 if audible {
                     let ph = TAU * offset * (self.sample as f64 / fs);

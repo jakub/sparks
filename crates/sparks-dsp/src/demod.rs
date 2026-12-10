@@ -573,8 +573,10 @@ pub fn decode_wav_pcm_mono(bytes: &[u8]) -> anyhow::Result<(u32, Vec<f32>)> {
                 };
                 ensure!(size <= avail, "WAV data chunk overruns the file");
                 let samples = bytes[body..body + (size & !1)]
-                    .chunks_exact(2)
-                    .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32_768.0)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| f32::from(i16::from_le_bytes(*s)) / 32_768.0)
                     .collect();
                 return Ok((rate, samples));
             }
@@ -1567,7 +1569,9 @@ fn active_feature_window(cu8: &[u8]) -> &[u8] {
         .chain(std::iter::once((cu8.len() - width) & !1))
     {
         let energy = cu8[start..start + width]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .step_by(64)
             .map(|iq| {
                 let i = 2 * i32::from(iq[0]) - 255;

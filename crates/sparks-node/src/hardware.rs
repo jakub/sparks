@@ -276,7 +276,7 @@ impl SettleMeter {
         if !self.probing {
             return;
         }
-        for iq in cu8.chunks_exact(2) {
+        for iq in cu8.as_chunks::<2>().0 {
             let (i, q) = (f64::from(iq[0]) - 127.5, f64::from(iq[1]) - 127.5);
             self.acc += i * i + q * q;
             self.acc_samples += 1;
@@ -2596,7 +2596,12 @@ impl Watchdog {
     /// Whether `block` carries new samples: not empty, not one I/Q pair repeated, and not a
     /// repeat of the previous block.
     fn is_fresh(&mut self, block: &[u8]) -> bool {
-        let varied = block.len() >= 4 && block.chunks_exact(2).any(|p| p != &block[..2]);
+        let varied = block.len() >= 4
+            && block
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|p| p.as_slice() != &block[..2]);
         let repeat = block == self.previous_block.as_slice();
         self.previous_block.clear();
         self.previous_block.extend_from_slice(block);
@@ -3615,8 +3620,8 @@ mod tests {
                     }
                     Fault::Frozen => {
                         std::thread::sleep(Duration::from_millis(5));
-                        for pair in buf[..n].chunks_exact_mut(2) {
-                            pair.copy_from_slice(&[127, 128]);
+                        for pair in buf[..n].as_chunks_mut::<2>().0 {
+                            *pair = [127, 128];
                         }
                         return Ok(n);
                     }
@@ -5227,7 +5232,7 @@ mod tests {
             let fs = f64::from(self.rate_hz) * k;
             let lo = f64::from(self.freq_hz) * k;
             let n = (buf.len() / 2).min(self.rate_hz as usize / 50);
-            for pair in buf[..n * 2].chunks_exact_mut(2) {
+            for pair in buf[..n * 2].as_chunks_mut::<2>().0 {
                 let t = self.samples as f64 / fs;
                 self.samples += 1;
                 let (mut re, mut im) = (0.0, 0.0);

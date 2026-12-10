@@ -221,8 +221,8 @@ pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32) -> Result<Vec<u8>, AsrError> {
     {
         let mut w =
             hound::WavWriter::new(&mut cursor, spec).map_err(|e| AsrError::Audio(e.to_string()))?;
-        for chunk in pcm.chunks_exact(2) {
-            w.write_sample(i16::from_le_bytes([chunk[0], chunk[1]]))
+        for chunk in pcm.as_chunks::<2>().0 {
+            w.write_sample(i16::from_le_bytes(*chunk))
                 .map_err(|e| AsrError::Audio(e.to_string()))?;
         }
         w.finalize().map_err(|e| AsrError::Audio(e.to_string()))?;
