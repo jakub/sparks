@@ -10536,3 +10536,342 @@ async fn a_judgment_made_while_a_hit_awaits_its_link_reaches_the_emission() {
     assert!(is_judged(&rows[0]), "{rows:?}");
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_restores_each_source_class_up_to_its_own_cap() {
+    use sparks_core::emissions::EmissionStore;
+    use sparks_core::storage::SourceClass;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let base = Utc::now() - chrono::Duration::hours(2);
+    sqlx::query(
+        "INSERT INTO emissions (id, source, site_tag, receiver_id, freq_hz, bw_hz, band, hit_count, \
+         first_seen_at, last_seen_at) \
+         SELECT gen_random_uuid(), 'physical', 'PHX', 'rx-a', 100000000 + i * 100000, 12000, 'vhf', 1, \
+                $1 + i * interval '1 second', $1 + i * interval '1 second' \
+           FROM generate_series(0, 2047) AS i",
+    )
+    .bind(base)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO emissions (id, source, site_tag, receiver_id, freq_hz, bw_hz, band, hit_count, \
+         first_seen_at, last_seen_at) \
+         VALUES (gen_random_uuid(), 'replay', 'PHX', 'rx-a', 400000000, 12000, 'uhf', 1, $1, $1)",
+    )
+    .bind(base + chrono::Duration::milliseconds(500))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (oldest,): (Uuid,) = sqlx::query_as("SELECT id FROM emissions WHERE freq_hz = 100000000")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    let rows = env.storage.load_emissions(2048).await.unwrap();
+    let physical = rows
+        .iter()
+        .filter(|e| e.source == SourceClass::Physical)
+        .count();
+    assert_eq!(physical, 2048);
+    let mut store = EmissionStore::default();
+    store.restore(rows);
+    let mut hit = ledger_hit(100_000_000, "rx-a", Utc::now());
+    hit.is_burst = false;
+    assert_eq!(
+        store.record(hit),
+        oldest,
+        "the oldest physical emission was not restored"
+    );
+    env.close().await;
+}
+
+async fn send_rf(
+    ingest: &sparks_core::ingest::Ingestor,
+    seq: u64,
+    items: Vec<pb::TelemetryItem>,
+) -> pb::TelemetryAck {
+    ingest
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-fix3".into(),
+            batch_seq: seq,
+            items,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redelivering_a_judged_hit_keeps_the_newest_judgment() {
+    use sparks_core::emissions::IDENTITY_SOURCE_JUDGMENT;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (a_obs, a) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0, true);
+    let (b_obs, b) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + 1_000, true);
+    let ack = send_rf(&ingest, 1, vec![a.clone(), b]).await;
+    assert_eq!(ack.committed_event_ids.len(), 2, "{ack:?}");
+    for (obs, name) in [(a_obs, "Alpha"), (b_obs, "Beta")] {
+        let judged = tool(
+            &env.state,
+            "record_judgment",
+            json!({"observation_ids": [obs], "new_emitter": {"name": name, "kind": "rfi"},
+                   "confidence": 0.9, "rationale": "operator review"}),
+        )
+        .await;
+        assert_eq!(judged["judgments"].as_array().unwrap().len(), 1, "{judged}");
+    }
+
+    let redelivered = send_rf(&ingest, 2, vec![a]).await;
+    assert_eq!(redelivered.committed_event_ids.len(), 1, "{redelivered:?}");
+    let live = env.state.fleet.emissions(1).remove(0);
+    assert_eq!(
+        (live.identity_label.as_str(), live.identity_source.as_str()),
+        ("Beta", IDENTITY_SOURCE_JUDGMENT)
+    );
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].identity_label, "Beta");
+    env.close().await;
+}
+async fn comb_directory(pool: &PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 145847000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn assert_one_family(rows: &[sparks_core::emissions::EmissionRecord]) {
+    let family: Vec<_> = rows.iter().filter(|e| e.band == "2m").collect();
+    assert_eq!(family.len(), 3, "{family:?}");
+    assert!(
+        family.iter().all(|e| e.cluster_id == family[0].cluster_id
+            && e.is_family_member()
+            && e.status == sparks_core::emissions::EmissionStatus::Unknown
+            && e.identity_label.is_empty()),
+        "{family:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_hit_on_the_forming_tooth_never_acknowledges_the_family_early() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    comb_directory(&env.pool).await;
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let teeth = [146_768_000u64, 145_847_000, 146_307_500];
+    let tooth = |ts: i64, k: usize| rf_hit_item(teeth[k], "2m", 25_000, -38.0, ts, true).1;
+    let ack = send_rf(
+        &ingest,
+        1,
+        vec![
+            tooth(t0, 0),
+            tooth(t0 + 3, 1),
+            tooth(t0 + 6, 2),
+            tooth(t0 + 210, 1),
+            tooth(t0 + 213, 2),
+        ],
+    )
+    .await;
+    assert_eq!(ack.committed_event_ids.len(), 5, "{ack:?}");
+
+    let forming = tooth(t0 + 216, 0);
+    rename_table(&env.pool, "emissions", "emissions_hidden").await;
+    let failed = send_rf(&ingest, 2, vec![forming.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(&env.pool, "emissions_hidden", "emissions").await;
+
+    let others: Vec<pb::TelemetryItem> = (0..70u64)
+        .map(|k| {
+            rf_hit_item(
+                430_000_000 + k * 100_000,
+                "70cm",
+                12_500,
+                -45.0,
+                t0 + 500,
+                true,
+            )
+            .1
+        })
+        .collect();
+    let ack = send_rf(&ingest, 3, others).await;
+    assert_eq!(ack.committed_event_ids.len(), 70, "{ack:?}");
+    let later = send_rf(&ingest, 4, vec![tooth(t0 + 5_000, 0)]).await;
+    assert_eq!(later.committed_event_ids.len(), 1, "{later:?}");
+
+    let retried = send_rf(&ingest, 5, vec![forming]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    assert_one_family(&env.storage.load_emissions(100).await.unwrap());
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sibling_write_failure_leaves_the_forming_hit_unacknowledged() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    comb_directory(&env.pool).await;
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (low, mid, high) = (145_847_000u64, 146_307_500, 146_768_000);
+    let tooth = |ts: i64, f: u64| rf_hit_item(f, "2m", 25_000, -38.0, ts, true).1;
+    let ack = send_rf(
+        &ingest,
+        1,
+        vec![
+            tooth(t0, low),
+            tooth(t0 + 3, mid),
+            tooth(t0 + 6, high),
+            tooth(t0 + 210, low),
+            tooth(t0 + 213, mid),
+        ],
+    )
+    .await;
+    assert_eq!(ack.committed_event_ids.len(), 5, "{ack:?}");
+
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION fail_mid() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.freq_hz = {mid} THEN RAISE EXCEPTION 'lock timeout'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER fail_mid BEFORE UPDATE ON emissions FOR EACH ROW EXECUTE FUNCTION fail_mid();"
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let forming = tooth(t0 + 216, high);
+    let failed = send_rf(&ingest, 2, vec![forming.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    let failed = send_rf(&ingest, 3, vec![tooth(t0 + 5_000, low)]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    sqlx::raw_sql("DROP TRIGGER fail_mid ON emissions")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let retried = send_rf(&ingest, 4, vec![forming]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    assert_one_family(&env.storage.load_emissions(100).await.unwrap());
+    env.close().await;
+}
+async fn link_count(pool: &PgPool, emission_id: Uuid) -> i64 {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM emission_observations WHERE emission_id = $1")
+            .bind(emission_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    n
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_counts_once_after_its_save_outage_outlasts_the_observation_list() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 600_000;
+    let hit = |k: i64| rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + k * 1_000, true);
+    let (_, first) = hit(0);
+    let backlog: Vec<pb::TelemetryItem> = (1..=129).map(|k| hit(k).1).collect();
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    let failed = send_rf(&ingest, 1, vec![first.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    for (n, chunk) in backlog.chunks(32).enumerate() {
+        let failed = send_rf(&ingest, 2 + n as u64, chunk.to_vec()).await;
+        assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    }
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+    let saved = send_rf(&ingest, 10, vec![hit(200).1]).await;
+    assert_eq!(saved.committed_event_ids.len(), 1, "{saved:?}");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        link_count(&env.pool, rows[0].id).await,
+        rows[0].hit_count as i64,
+        "the saved aggregate counts observations it never linked"
+    );
+
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted
+        .fleet
+        .restore_emissions(env.storage.load_emissions(10).await.unwrap());
+    let restarted = sparks_core::ingest::Ingestor::new(restarted);
+    let retried = send_rf(&restarted, 11, vec![first]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    for (n, chunk) in backlog.chunks(32).enumerate() {
+        let retried = send_rf(&restarted, 12 + n as u64, chunk.to_vec()).await;
+        assert_eq!(
+            retried.committed_event_ids.len(),
+            chunk.len(),
+            "{retried:?}"
+        );
+    }
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].hit_count, 131, "131 observations");
+    assert_eq!(link_count(&env.pool, rows[0].id).await, 131);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_without_a_restart_counts_once_after_a_long_save_outage() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 600_000;
+    let hit = |k: i64| rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + k * 1_000, true);
+    let items: Vec<pb::TelemetryItem> = (0..130).map(|k| hit(k).1).collect();
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    for (n, chunk) in items.chunks(32).enumerate() {
+        let failed = send_rf(&ingest, 1 + n as u64, chunk.to_vec()).await;
+        assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    }
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+    for (n, chunk) in items.chunks(32).enumerate() {
+        let retried = send_rf(&ingest, 10 + n as u64, chunk.to_vec()).await;
+        assert_eq!(
+            retried.committed_event_ids.len(),
+            chunk.len(),
+            "{retried:?}"
+        );
+    }
+    let live = env.state.fleet.emissions(1).remove(0);
+    assert_eq!(live.hit_count, 130, "the ledger counted a retry twice");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows[0].hit_count, 130);
+    assert_eq!(link_count(&env.pool, rows[0].id).await, 130);
+    env.close().await;
+}

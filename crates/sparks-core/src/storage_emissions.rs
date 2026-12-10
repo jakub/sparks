@@ -145,22 +145,68 @@ async fn upsert_emission(
     Ok(())
 }
 
+/// Writes `e` and its links inside a transaction holding its advisory locks.
+async fn write_emission(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    e: &EmissionRecord,
+    observation: Option<(Uuid, DateTime<Utc>)>,
+) -> Result<()> {
+    let absorbed_into: Option<(Uuid,)> =
+        sqlx::query_as("SELECT into_id FROM emission_absorptions WHERE absorbed_id = $1")
+            .bind(e.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let link_to = match absorbed_into {
+        Some((into,)) => into,
+        None => {
+            upsert_emission(tx, e).await?;
+            e.id
+        }
+    };
+    let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) = e.links().chain(observation).unzip();
+    sqlx::query(
+        "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
+         SELECT $1, o, t FROM unnest($2::uuid[], $3::timestamptz[]) AS l(o, t) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(link_to)
+    .bind(&ids)
+    .bind(&ts)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl Storage {
-    /// Upserts one emission, links `observation` and every observation `e` counts and still
-    /// lists, and folds any emissions it absorbed into it: their observation links move over,
-    /// their rows are deleted and each leaves a tombstone. The row changes only when `e` is newer
-    /// than it by revision, so concurrent saves never roll it back. Linking what the snapshot
-    /// counts means a hit a later save already counted is never counted again when it is
-    /// retried. A snapshot of an emission another one already absorbed only adds its links to
-    /// the absorbing emission.
+    /// Upserts one emission, links `observation`, every observation `e` lists and every one it
+    /// counts that no committed save has linked, and folds any emissions it absorbed into it:
+    /// their observation links move over, their rows are deleted and each leaves a tombstone.
+    /// The row changes only when `e` is newer than it by revision, so concurrent saves never roll
+    /// it back. Linking everything the snapshot counts means a hit a later save already counted
+    /// is never counted again when it is retried. A snapshot of an emission another one already
+    /// absorbed only adds its links to the absorbing emission. After the commit the ledger's
+    /// record learns which of its observations are linked.
     pub async fn save_emission(
         &self,
         e: &EmissionRecord,
         observation: Option<(Uuid, DateTime<Utc>)>,
     ) -> Result<()> {
+        self.save_family(e, &[], observation).await
+    }
+
+    /// [`Self::save_emission`] for `e` and the other teeth of its interference family, in one
+    /// transaction: a link that marks a hit done never commits without the family it formed.
+    pub async fn save_family(
+        &self,
+        e: &EmissionRecord,
+        siblings: &[EmissionRecord],
+        observation: Option<(Uuid, DateTime<Utc>)>,
+    ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
-        let mut locked: Vec<Uuid> = std::iter::once(e.id)
-            .chain(e.absorbed_ids.iter().copied())
+        let mut locked: Vec<Uuid> = siblings
+            .iter()
+            .chain(std::iter::once(e))
+            .flat_map(|r| std::iter::once(r.id).chain(r.absorbed_ids.iter().copied()))
             .collect();
         locked.sort_unstable();
         locked.dedup();
@@ -172,31 +218,14 @@ impl Storage {
             .execute(&mut *tx)
             .await?;
         }
-        let absorbed_into: Option<(Uuid,)> =
-            sqlx::query_as("SELECT into_id FROM emission_absorptions WHERE absorbed_id = $1")
-                .bind(e.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let link_to = match absorbed_into {
-            Some((into,)) => into,
-            None => {
-                upsert_emission(&mut tx, e).await?;
-                e.id
-            }
-        };
-        let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) =
-            e.observations().chain(observation).unzip();
-        sqlx::query(
-            "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
-             SELECT $1, o, t FROM unnest($2::uuid[], $3::timestamptz[]) AS l(o, t) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(link_to)
-        .bind(&ids)
-        .bind(&ts)
-        .execute(&mut *tx)
-        .await?;
+        for sibling in siblings {
+            write_emission(&mut tx, sibling, None).await?;
+        }
+        write_emission(&mut tx, e, observation).await?;
         tx.commit().await?;
+        for record in siblings.iter().chain(std::iter::once(e)) {
+            record.mark_saved();
+        }
         Ok(())
     }
 
@@ -226,6 +255,26 @@ impl Storage {
         Ok(())
     }
 
+    /// For each emission `observation_id` is linked to, the label of the newest judgment on any
+    /// observation linked to that emission.
+    pub async fn newest_judgments_sharing_emission(
+        &self,
+        observation_id: Uuid,
+    ) -> Result<Vec<(Uuid, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT DISTINCT ON (l.emission_id) l.emission_id, m.name \
+             FROM emission_observations own \
+             JOIN emission_observations l ON l.emission_id = own.emission_id \
+             JOIN identity_judgments j ON j.observation_id = l.observation_id \
+             JOIN emitters m ON m.id = j.emitter_id \
+             WHERE own.observation_id = $1 \
+             ORDER BY l.emission_id, j.created_at DESC, j.id DESC",
+        )
+        .bind(observation_id)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
     /// Whether `observation_id` is linked to an emission, which ingest writes last.
     pub async fn emission_link_exists(&self, observation_id: Uuid) -> Result<bool> {
         let (exists,): (bool,) = sqlx::query_as(
@@ -237,16 +286,21 @@ impl Storage {
         Ok(exists)
     }
 
-    /// The `limit` most recently seen emissions with their latest observation links, ready for
-    /// [`crate::emissions::EmissionStore::restore`].
+    /// The `limit` most recently seen emissions of each source class with their latest
+    /// observation links, ready for [`crate::emissions::EmissionStore::restore`]. A newer replay
+    /// row never takes a physical one's place.
     pub async fn load_emissions(&self, limit: i64) -> Result<Vec<EmissionRecord>> {
         let rows: Vec<EmissionRow> = sqlx::query_as(
-            "SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
-             symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
-             peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at, revision, burst_times_ms, hint_votes, family_spacing_hz \
-             FROM emissions ORDER BY last_seen_at DESC LIMIT $1",
+            "SELECT e.* FROM unnest($1::text[]) AS c(source) CROSS JOIN LATERAL \
+             (SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
+             confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, \
+             burst_interval_s, snr_db, peak_power_dbfs, status, identity_label, identity_source, \
+             cluster_id, hit_count, first_seen_at, last_seen_at, revision, burst_times_ms, \
+             hint_votes, family_spacing_hz FROM emissions WHERE source = c.source \
+             ORDER BY last_seen_at DESC LIMIT $2) e \
+             ORDER BY e.last_seen_at DESC",
         )
+        .bind(SourceClass::ALL.map(SourceClass::as_str).to_vec())
         .bind(limit)
         .fetch_all(self.pool())
         .await?;
@@ -305,6 +359,8 @@ impl Storage {
                     sigmf_meta: None,
                     observation_ids,
                     observation_ts,
+                    unsaved: Vec::new(),
+                    saved: Default::default(),
                     hit_count: r.hit_count.max(0) as u64,
                     first_seen_at: r.first_seen_at,
                     last_seen_at: r.last_seen_at,

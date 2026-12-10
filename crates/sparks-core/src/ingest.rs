@@ -8,6 +8,7 @@ use sparks_proto::{UntrustedRfContent, pb};
 use uuid::Uuid;
 
 use crate::asr::{AsrStatus, ClipAudio, clip_audio};
+use crate::emissions::EmissionRecord;
 use crate::orbit::{AdsbEvent, EmergencySquawk, OrbitAnomaly, TriggerEvent};
 use crate::scheduler::{FleetState, band_for_freq, dispatch, named_band};
 use crate::state::{AppState, AsrJob, TriggerContext};
@@ -25,9 +26,9 @@ const ADSB_FREQ_HZ: i64 = 1_090_000_000;
 const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
-/// The ledger lists most recently changed emissions first, so the one just recorded and every
-/// tooth of a family it just formed or retried (at most 33) are near the top even when other
-/// ingest tasks record in between.
+/// The ledger lists most recently changed emissions first, and any change to a family tooth
+/// bumps every tooth, so the emission just recorded or judged and its family (at most 33 teeth)
+/// are near the top even when other ingest tasks record in between.
 const RECENT_EMISSION_LOOKUP: usize = 64;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;
@@ -50,23 +51,49 @@ pub async fn judge_linked_emissions(
         .emissions_for_observations(observation_ids)
         .await?;
     for &emission_id in &emission_ids {
-        let snapshot = state
-            .fleet
-            .judge_emission(emission_id, label)
-            .then(|| {
-                state
-                    .fleet
-                    .emissions(RECENT_EMISSION_LOOKUP)
-                    .into_iter()
-                    .find(|e| e.id == emission_id)
-            })
-            .flatten();
-        match snapshot {
-            Some(e) => state.storage.save_emission(&e, None).await?,
-            None => state.storage.judge_emission_row(emission_id, label).await?,
-        }
+        judge_emission(state, emission_id, label).await?;
     }
     Ok(emission_ids)
+}
+
+async fn judge_emission(
+    state: &AppState,
+    emission_id: Uuid,
+    label: &str,
+) -> Result<(), StorageError> {
+    if !state.fleet.judge_emission(emission_id, label) {
+        return state.storage.judge_emission_row(emission_id, label).await;
+    }
+    let recent = state.fleet.emissions(RECENT_EMISSION_LOOKUP);
+    match recent.iter().find(|e| e.id == emission_id) {
+        Some(e) => save_with_family(state, &recent, e, None).await,
+        None => state.storage.judge_emission_row(emission_id, label).await,
+    }
+}
+
+/// Saves `record` with every other tooth of its interference family that `recent` holds, in one
+/// transaction.
+async fn save_with_family(
+    state: &AppState,
+    recent: &[EmissionRecord],
+    record: &EmissionRecord,
+    observation: Option<(Uuid, DateTime<Utc>)>,
+) -> Result<(), StorageError> {
+    let siblings: Vec<EmissionRecord> = if record.is_family_member() {
+        recent
+            .iter()
+            .filter(|e| {
+                e.id != record.id && e.is_family_member() && e.cluster_id == record.cluster_id
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    state
+        .storage
+        .save_family(record, &siblings, observation)
+        .await
 }
 
 fn is_corpus_replay_receiver(receiver_id: Option<&str>) -> bool {
@@ -1360,17 +1387,26 @@ impl Ingestor {
 
     /// A judgment can be recorded while its observation still waits for the emission link that
     /// `record_judgment` looks for. Reading judgments after the link commits means either this
-    /// read or the tool's link lookup sees the other's write.
+    /// read or the tool's link lookup sees the other's write. A later judgment made through
+    /// another observation of the same emission wins over this one's.
     async fn apply_recorded_judgment(&self, observation_id: Uuid) -> Result<(), IngestError> {
         let judgments = self.state.storage.judgments_for(&[observation_id]).await?;
-        if let Some(latest) = judgments.get(&observation_id).and_then(|j| j.first()) {
-            judge_linked_emissions(&self.state, &[observation_id], &latest.emitter_name).await?;
+        if !judgments.contains_key(&observation_id) {
+            return Ok(());
+        }
+        let newest = self
+            .state
+            .storage
+            .newest_judgments_sharing_emission(observation_id)
+            .await?;
+        for (emission_id, label) in newest {
+            judge_emission(&self.state, emission_id, &label).await?;
         }
         Ok(())
     }
 
-    /// Saves the emission an observation landed in, then the link that marks the observation
-    /// done. A family member's siblings are saved first: forming a family changes every tooth.
+    /// Saves the emission an observation landed in with the link that marks the observation
+    /// done. A family member is saved with its siblings: forming a family changes every tooth.
     /// On failure the hit stays unacknowledged: the retry finds no link and records the
     /// observation again, which the ledger counts only once.
     async fn persist_emission(
@@ -1385,17 +1421,7 @@ impl Ingestor {
                 "emission {emission_id} left the ledger before it was saved"
             ))
         })?;
-        if record.is_family_member() {
-            for sibling in recent.iter().filter(|e| {
-                e.id != record.id && e.is_family_member() && e.cluster_id == record.cluster_id
-            }) {
-                self.state.storage.save_emission(sibling, None).await?;
-            }
-        }
-        self.state
-            .storage
-            .save_emission(record, Some((observation_id, ts)))
-            .await?;
+        save_with_family(&self.state, &recent, record, Some((observation_id, ts))).await?;
         Ok(())
     }
 
