@@ -227,19 +227,105 @@ impl Storage {
     }
 }
 
-/// Loads persisted merit into `fleet`. Returns the number of restored merit cells.
+impl Storage {
+    /// Replaces the persisted `power_drift` findings with `findings`.
+    pub async fn save_drift_findings(&self, findings: &[HealthFinding]) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MERIT_SAVE_LOCK)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM receiver_health_findings WHERE kind = $1")
+            .bind(POWER_DRIFT_KIND)
+            .execute(&mut *tx)
+            .await?;
+        for f in findings.iter().filter(|f| f.kind == POWER_DRIFT_KIND) {
+            sqlx::query(
+                "INSERT INTO receiver_health_findings \
+                 (receiver_id, kind, site_tag, severity, freq_hz, delta_db, summary, detected_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(&f.receiver_id)
+            .bind(&f.kind)
+            .bind(&f.site_tag)
+            .bind(&f.severity)
+            .bind(f.freq_hz.map(to_i64))
+            .bind(f.delta_db)
+            .bind(&f.summary)
+            .bind(f.detected_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn load_drift_findings(&self) -> Result<Vec<HealthFinding>> {
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<i64>,
+            f32,
+            String,
+            DateTime<Utc>,
+        )> = sqlx::query_as(
+            "SELECT receiver_id, kind, site_tag, severity, freq_hz, delta_db, summary, detected_at \
+                 FROM receiver_health_findings WHERE kind = $1",
+        )
+        .bind(POWER_DRIFT_KIND)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    receiver_id,
+                    kind,
+                    site_tag,
+                    severity,
+                    freq_hz,
+                    delta_db,
+                    summary,
+                    detected_at,
+                )| {
+                    HealthFinding {
+                        receiver_id,
+                        site_tag,
+                        kind,
+                        severity,
+                        freq_hz: freq_hz.map(to_u64),
+                        delta_db,
+                        summary,
+                        detected_at,
+                    }
+                },
+            )
+            .collect())
+    }
+}
+
+const POWER_DRIFT_KIND: &str = "power_drift";
+
+/// Loads persisted merit and power-drift findings into `fleet`. Returns the number of restored
+/// merit cells.
 pub async fn restore_fleet_merit(storage: &Storage, fleet: &FleetState) -> Result<usize> {
     let snap = storage.load_merit().await?;
     let cells = snap.estimates.len();
     fleet.restore_merit(snap);
+    fleet.restore_drift_findings(storage.load_drift_findings().await?);
     Ok(cells)
 }
 
-/// Saves the fleet's merit state and learned power offsets.
+/// Saves the fleet's merit state, learned power offsets and power-drift findings.
 pub async fn persist_fleet_merit(storage: &Storage, fleet: &FleetState) -> Result<()> {
     storage.save_merit(&fleet.merit_snapshot()).await?;
     storage
         .save_power_offsets(&fleet.power_calibrations())
+        .await?;
+    storage
+        .save_drift_findings(&fleet.power_drift_findings())
         .await
 }
 
@@ -316,6 +402,34 @@ mod tests {
             });
         }
         fleet
+    }
+
+    #[tokio::test]
+    async fn power_drift_findings_survive_a_core_restart() {
+        let Some(storage) = fresh_storage().await else {
+            return;
+        };
+        let fleet = FleetState::new(sparks_proto::BandPolicy::default_rx_only());
+        let finding = HealthFinding {
+            receiver_id: "rx-1".into(),
+            site_tag: "PHX".into(),
+            kind: POWER_DRIFT_KIND.into(),
+            severity: "warning".into(),
+            freq_hz: Some(162_550_000),
+            delta_db: -11.9,
+            summary: "relative power fell".into(),
+            detected_at: Utc::now().trunc_subsecs(6),
+        };
+        fleet.restore_drift_findings(vec![finding.clone()]);
+        persist_fleet_merit(&storage, &fleet).await.unwrap();
+
+        let restarted = FleetState::new(sparks_proto::BandPolicy::default_rx_only());
+        restore_fleet_merit(&storage, &restarted).await.unwrap();
+        let restored = restarted.power_drift_findings();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].receiver_id, finding.receiver_id);
+        assert_eq!(restored[0].delta_db, finding.delta_db);
+        assert_eq!(restored[0].detected_at, finding.detected_at);
     }
 
     #[tokio::test]

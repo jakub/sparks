@@ -4035,6 +4035,14 @@ impl FleetState {
         self.write().emissions.restore(records);
     }
 
+    pub fn restore_drift_findings(&self, findings: Vec<crate::merit::HealthFinding>) {
+        self.write().emissions.restore_drift_findings(findings);
+    }
+
+    pub fn power_drift_findings(&self) -> Vec<crate::merit::HealthFinding> {
+        self.read().emissions.drift_findings()
+    }
+
     pub fn restore_power_offsets(&self, cals: Vec<crate::emissions::PowerCalibration>) {
         self.write().emissions.restore_calibrations(cals);
     }

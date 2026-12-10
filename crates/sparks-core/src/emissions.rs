@@ -1029,6 +1029,13 @@ impl EmissionStore {
         out
     }
 
+    pub fn restore_drift_findings(&mut self, findings: Vec<HealthFinding>) {
+        for f in findings {
+            self.drift_findings
+                .insert((f.receiver_id.clone(), f.kind.clone()), f);
+        }
+    }
+
     pub fn drift_findings(&self) -> Vec<HealthFinding> {
         self.drift_findings.values().cloned().collect()
     }
