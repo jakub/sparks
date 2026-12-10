@@ -257,6 +257,16 @@ pub const REGION2_ALLOCATIONS: &[BandAllocation] = &[
         service: "Amateur",
     },
     BandAllocation {
+        name: "gmrs",
+        tag: "gmrs",
+        start_hz: 462_500_000,
+        end_hz: 467_800_000,
+        default_mode: pb::DemodMode::Nfm,
+        channel_bw_hz: 25_000,
+        raster_hz: 25_000,
+        service: "GMRS/FRS",
+    },
+    BandAllocation {
         name: "ism:915",
         tag: "ism915",
         start_hz: 902_000_000,

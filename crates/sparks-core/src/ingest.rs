@@ -235,12 +235,13 @@ pub(crate) fn band_or_infer(band: &str, freq_hz: u64) -> String {
     let inferred = (freq_hz > 0).then(|| band_for_freq(freq_hz)).flatten();
     match opt_str(band) {
         Some(given) => match named_band(&given) {
-            Some(given_nb) => match inferred {
-                Some(nb) if !(given_nb.start_hz..=given_nb.end_hz).contains(&freq_hz) => {
-                    nb.tag.to_string()
+            Some(given_nb) => {
+                if freq_hz > 0 && !(given_nb.start_hz..=given_nb.end_hz).contains(&freq_hz) {
+                    inferred.map(|nb| nb.tag.to_string()).unwrap_or_default()
+                } else {
+                    given_nb.tag.to_string()
                 }
-                _ => given_nb.tag.to_string(),
-            },
+            }
             None => given,
         },
         None => inferred.map(|b| b.tag.to_string()).unwrap_or_default(),
@@ -1308,6 +1309,8 @@ impl Ingestor {
                     burst_duration_ms: (h.duration_ms > 0).then_some(h.duration_ms as f32),
                     snr_db: h.snr_db,
                     peak_power_dbfs: h.peak_power_dbfs,
+                    gain_db: None,
+                    receiver_settled: true,
                     identity_label: dir_prior,
                     identity_source: Some("ham_directory".into()),
                     ts: obs.ts,
@@ -1569,6 +1572,8 @@ mod tests {
         assert_eq!(band_or_infer("70cm", 433_920_000), "70cm");
         assert_eq!(band_or_infer("", 433_920_000), "ism433");
         assert_eq!(band_or_infer("", 146_940_000), "2m");
+        assert_eq!(band_or_infer("noaa", 462_625_000), "gmrs");
+        assert_eq!(band_or_infer("noaa", 461_537_000), "");
     }
 
     #[test]

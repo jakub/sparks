@@ -2106,7 +2106,16 @@ fn window_band(spec_band: Option<&str>, window: &WindowAlloc, targets: &[Target]
                 canonical(given)
             }
         }
-        (Some(given), None) => canonical(given),
+        (Some(given), None) => {
+            if let Some(given_nb) = named_band(given)
+                && sample_freq > 0
+                && !(given_nb.start_hz..=given_nb.end_hz).contains(&sample_freq)
+            {
+                String::new()
+            } else {
+                canonical(given)
+            }
+        }
         (None, Some(nb)) => nb.tag.to_string(),
         (None, None) => String::new(),
     }
@@ -3693,8 +3702,20 @@ impl FleetState {
     }
 
     /// Records an RF observation into the fleet emissions ledger and unknown-emitter clusters.
-    pub fn record_emission(&self, input: crate::emissions::EmissionInput) -> Uuid {
-        self.write().emissions.record(input)
+    pub fn record_emission(&self, mut input: crate::emissions::EmissionInput) -> Uuid {
+        let mut inner = self.write();
+        if let Some(rx) = inner.receivers.get(&input.receiver_id) {
+            let settled = rx.status.as_ref().is_some_and(|s| s.settled);
+            input.receiver_settled = settled;
+            if input.gain_db.is_none() {
+                input.gain_db = rx
+                    .status
+                    .as_ref()
+                    .map(|s| s.gain_db)
+                    .filter(|g| g.is_finite() && *g > 0.0);
+            }
+        }
+        inner.emissions.record(input)
     }
 
     /// Applies an authoritative `record_judgment` identity label to an emission.

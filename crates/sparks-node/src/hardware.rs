@@ -970,7 +970,7 @@ impl Dongle {
                             continue;
                         }
                         let hit_band = band_for_freq(hit.freq_hz)
-                            .unwrap_or(state.band.as_str())
+                            .unwrap_or_default()
                             .to_string();
                         out.push(Emission::Telemetry(Box::new(
                             pb::telemetry_item::Item::RfHit(pb::RfHitEvent {

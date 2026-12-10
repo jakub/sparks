@@ -1930,8 +1930,8 @@ fn health_resource(state: &AppState) -> Value {
                         "band": band,
                         "start_hz": c.start_hz,
                         "end_hz": c.end_hz,
-                        "merit_db": (c.value_db * 10.0).round() / 10.0,
-                        "uncertainty_db": (c.uncertainty_db * 10.0).round() / 10.0,
+                        "merit_db": ((f64::from(c.value_db)) * 10.0).round() / 10.0,
+                        "uncertainty_db": ((f64::from(c.uncertainty_db)) * 10.0).round() / 10.0,
                         "sample_count": c.sample_count,
                     })
                 })

@@ -75,6 +75,10 @@ pub struct EmissionInput {
     pub burst_duration_ms: Option<f32>,
     pub snr_db: f32,
     pub peak_power_dbfs: f32,
+    /// Active receiver tuner gain (dB) when known, used to normalize cross-receiver power comparisons.
+    pub gain_db: Option<f32>,
+    /// Whether the receiver was settled (not mid-retune or mid-survey) when this hit was recorded.
+    pub receiver_settled: bool,
     /// Optional decoded identity (from decoder, ham directory, or FCC ULS prior).
     pub identity_label: Option<String>,
     pub identity_source: Option<String>,
@@ -115,7 +119,8 @@ struct RecentSighting {
     site_tag: String,
     receiver_id: String,
     freq_hz: u64,
-    peak_power_dbfs: f32,
+    rel_power_db: f32,
+    gain_normalized: bool,
     ts_ms: i64,
 }
 
@@ -229,16 +234,23 @@ impl EmissionStore {
     /// calibration when multiple receivers at one site hear the same emitter.
     pub fn record(&mut self, input: EmissionInput) -> Uuid {
         let ts_ms = input.ts.timestamp_millis();
-        if input.peak_power_dbfs.is_finite()
+        if input.receiver_settled
+            && input.peak_power_dbfs.is_finite()
             && input.peak_power_dbfs > -140.0
             && input.peak_power_dbfs < 0.0
             && !input.receiver_id.is_empty()
         {
+            let gain = input.gain_db.filter(|g| g.is_finite() && *g > 0.0);
+            let rel_power_db = match gain {
+                Some(g) => input.peak_power_dbfs - g,
+                None => input.peak_power_dbfs,
+            };
             self.observe_shared_power(
                 &input.site_tag,
                 &input.receiver_id,
                 input.freq_hz,
-                input.peak_power_dbfs,
+                rel_power_db,
+                gain.is_some(),
                 input.ts,
             );
         }
@@ -414,7 +426,8 @@ impl EmissionStore {
         site_tag: &str,
         receiver_id: &str,
         freq_hz: u64,
-        peak_power_dbfs: f32,
+        rel_power_db: f32,
+        gain_normalized: bool,
         now: DateTime<Utc>,
     ) {
         let now_ms = now.timestamp_millis();
@@ -428,6 +441,7 @@ impl EmissionStore {
         for peer in &self.recent_power {
             if peer.site_tag != site_tag
                 || peer.receiver_id == receiver_id
+                || peer.gain_normalized != gain_normalized
                 || peer.freq_hz.abs_diff(freq_hz) > EMISSION_MERGE_HZ
             {
                 continue;
@@ -435,16 +449,16 @@ impl EmissionStore {
             let (rx_a, p_a, rx_b, p_b) = if receiver_id < peer.receiver_id.as_str() {
                 (
                     receiver_id.to_string(),
-                    peak_power_dbfs,
+                    rel_power_db,
                     peer.receiver_id.clone(),
-                    peer.peak_power_dbfs,
+                    peer.rel_power_db,
                 )
             } else {
                 (
                     peer.receiver_id.clone(),
-                    peer.peak_power_dbfs,
+                    peer.rel_power_db,
                     receiver_id.to_string(),
-                    peak_power_dbfs,
+                    rel_power_db,
                 )
             };
             let obs_offset = p_a - p_b;
@@ -479,6 +493,9 @@ impl EmissionStore {
                             detected_at: now,
                         },
                     );
+                } else if drift.abs() < POWER_DRIFT_THRESHOLD_DB * 0.5 {
+                    self.drift_findings
+                        .remove(&(receiver_id.to_string(), "power_drift".into()));
                 }
             }
             let n = entry.sample_count as f32;
@@ -490,7 +507,8 @@ impl EmissionStore {
             site_tag: site_tag.to_string(),
             receiver_id: receiver_id.to_string(),
             freq_hz,
-            peak_power_dbfs,
+            rel_power_db,
+            gain_normalized,
             ts_ms: now_ms,
         });
         while self.recent_power.len() > 256 {
@@ -583,6 +601,8 @@ mod tests {
             burst_duration_ms: Some(120.0),
             snr_db: 16.5,
             peak_power_dbfs: pwr,
+            gain_db: None,
+            receiver_settled: true,
             identity_label: None,
             identity_source: None,
             ts,
@@ -658,5 +678,43 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, "power_drift");
         assert!(findings[0].delta_db.abs() >= POWER_DRIFT_THRESHOLD_DB);
+    }
+
+    #[test]
+    fn power_drift_is_invariant_to_gain_changes_and_skips_unsettled() {
+        let base = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
+        let mut store = EmissionStore::default();
+        for i in 0..4 {
+            let ts = base + chrono::Duration::seconds(i * 10);
+            let mut a = hit(162_550_000, "rx-a", -30.0, ts);
+            a.gain_db = Some(38.6);
+            let mut b = hit(162_550_000, "rx-b", -45.0, ts + chrono::Duration::milliseconds(200));
+            b.gain_db = Some(25.4);
+            store.record(a);
+            store.record(b);
+        }
+        assert!(store.drift_findings().is_empty());
+
+        // Auto-gain steps rx-a down by 13.2 dB (38.6 -> 25.4), so raw dBFS drops -30 -> -43.2,
+        // while input-referred power stays -68.6 -> zero false power_drift!
+        let ts_gain = base + chrono::Duration::seconds(60);
+        let mut b2 = hit(162_550_000, "rx-b", -45.0, ts_gain);
+        b2.gain_db = Some(25.4);
+        let mut a2 = hit(162_550_000, "rx-a", -43.2, ts_gain + chrono::Duration::milliseconds(200));
+        a2.gain_db = Some(25.4);
+        store.record(b2);
+        store.record(a2);
+        assert!(store.drift_findings().is_empty());
+
+        // Unsettled frame with wild power does not raise false drift either.
+        let ts_unset = base + chrono::Duration::seconds(70);
+        let mut b3 = hit(162_550_000, "rx-b", -45.0, ts_unset);
+        b3.gain_db = Some(25.4);
+        let mut a3 = hit(162_550_000, "rx-a", -70.0, ts_unset + chrono::Duration::milliseconds(200));
+        a3.gain_db = Some(25.4);
+        a3.receiver_settled = false;
+        store.record(b3);
+        store.record(a3);
+        assert!(store.drift_findings().is_empty());
     }
 }
