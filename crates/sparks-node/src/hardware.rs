@@ -369,6 +369,9 @@ struct TapSupervisor {
     hold: Option<pb::HoldStateChange>,
     hold_timed_out: bool,
     periodic: Vec<PeriodicTap>,
+    /// When each periodic tap last cut a clip, by tap id, kept across epochs so a hop cell's
+    /// revisit knows its clip is not yet due.
+    clip_times: std::collections::HashMap<String, i64>,
     voice: Option<VoiceTaps>,
     adsb: Option<AdsbPipeline>,
     ism: Option<Rtl433Pipe>,
@@ -1377,7 +1380,8 @@ impl Dongle {
 
     /// Ends the dwell on the current sweep cell: the cell's own PSD from the IQ it gathered, then
     /// the retune to the next cell. The receiver stays on its cell while a squelch hold is open,
-    /// until the cell has a PSD, and when the retune fails; only a cell it leaves counts.
+    /// while a periodic clip it is due is not yet cut, until the cell has a PSD, and when the
+    /// retune fails; only a cell it leaves counts.
     fn step(&self, plane: &Mutex<ControlPlane>) -> Vec<Emission> {
         let mut out = Vec::new();
         let now_at = Instant::now();
@@ -1430,7 +1434,7 @@ impl Dongle {
                 summary
             });
             out.extend(self.run_taps(&state, now, psd.as_ref()));
-            if lock(&self.taps).hold.is_some() {
+            if lock(&self.taps).hold.is_some() || self.periodic_clip_pending(now) {
                 lock(&self.sweep).deadline = Some(now_at + HOLD_RECHECK);
                 return out;
             }
@@ -1504,6 +1508,14 @@ impl Dongle {
         out
     }
 
+    /// Whether a periodic clip on the current window is due and not yet cut.
+    fn periodic_clip_pending(&self, now: i64) -> bool {
+        lock(&self.taps)
+            .periodic
+            .iter()
+            .any(|t| t.last_clip_ms.is_none_or(|c| now - c >= PERIODIC_EVERY_MS))
+    }
+
     /// Whether a PSD has already been taken from epoch `epoch_id`.
     fn has_psd(&self, epoch_id: u64) -> bool {
         lock(&self.psd_cursor).is_some_and(|(epoch, _)| epoch == epoch_id)
@@ -1538,7 +1550,13 @@ impl Dongle {
         if taps.key != Some(key) {
             self.finish_taps(&mut taps, now, &mut out);
             let cursor = taps.key.filter(|k| k.1 == key.1).and(taps.cursor_seq);
+            let mut clip_times = std::mem::take(&mut taps.clip_times);
+            clip_times.retain(|_, at| now - *at < PERIODIC_EVERY_MS);
             *taps = self.plan(state, now);
+            for tap in &mut taps.periodic {
+                tap.last_clip_ms = clip_times.get(&tap.spec.tap_id).copied();
+            }
+            taps.clip_times = clip_times;
             taps.key = Some(key);
             taps.state = Some(state.clone());
             taps.cursor_seq = cursor;
@@ -1606,6 +1624,7 @@ impl Dongle {
                 .map(|p| Emission::Telemetry(Box::new(pb::telemetry_item::Item::DecodedPacket(p)))),
         );
 
+        let mut cut = Vec::new();
         for tap in &mut taps.periodic {
             let due = now - tap.armed_at_ms >= PERIODIC_FIRST_DELAY_MS
                 && tap
@@ -1615,6 +1634,7 @@ impl Dongle {
                 continue;
             }
             tap.last_clip_ms = Some(now);
+            cut.push(tap.spec.tap_id.clone());
             let window = match lock(&self.ring).rewind(now - PERIODIC_CLIP_MS, now, center) {
                 Ok(window) if !window.samples_cu8.is_empty() => window,
                 _ => continue,
@@ -1636,6 +1656,9 @@ impl Dongle {
                 )),
                 Err(error) => warn!("periodic clip failed: {error:#}"),
             }
+        }
+        for tap_id in cut {
+            taps.clip_times.insert(tap_id, now);
         }
         out
     }
@@ -5498,6 +5521,56 @@ mod tests {
         let hits = hits_near(&out, tone_hz);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].duration_ms.abs_diff(800) <= 80, "{hits:?}");
+    }
+
+    /// A fast hop cell holding only a NOAA channel stays on its window until its periodic clip
+    /// is cut, then moves on; the clip's time carries to the cell's next visit, which leaves at
+    /// once until the next clip is due.
+    #[test]
+    fn a_fast_hop_cell_stays_for_its_noaa_clip_once_a_minute() {
+        let centers = [162_450_000u64, 146_000_000];
+        let mut cells = cells(&centers, 140);
+        cells[0].band = "noaa".into();
+        cells[0].taps[0] = pb::TapSpec {
+            tap_id: "noaa-162550".into(),
+            watch_id: "w".into(),
+            freq_hz: NOAA_CHANNEL_HZ,
+            bw_hz: 25_000,
+            mode: pb::DemodMode::Nfm as i32,
+            ..Default::default()
+        };
+        let rig = step_rig(cells, &noise(RIG_RATE as usize / 5), &[]);
+        let clips = |out: &[Emission]| {
+            out.iter()
+                .filter(|e| {
+                    matches!(e, Emission::Telemetry(item)
+                        if matches!(item.as_ref(), pb::telemetry_item::Item::VoiceClip(_)))
+                })
+                .count()
+        };
+
+        let first = rig.step_due();
+        let on_noaa = rig.rx();
+        assert!(lock(&rig.retunes).is_empty(), "left before its NOAA clip");
+        assert_eq!(clips(&first), 0);
+        for tap in &mut lock(&rig.dongle.taps).periodic {
+            tap.armed_at_ms -= PERIODIC_FIRST_DELAY_MS;
+        }
+        let cut = rig.step_due();
+        assert_eq!(clips(&cut), 1);
+        assert_eq!(lock(&rig.retunes).len(), 1, "left once the clip was cut");
+
+        let mut next_cell = rig.rx();
+        next_cell.tune_epoch_id += 1;
+        rig.dongle.run_taps(&next_cell, now_unix_ms(), None);
+        let mut revisit = on_noaa;
+        revisit.tune_epoch_id += 2;
+        rig.dongle.run_taps(&revisit, now_unix_ms(), None);
+        assert_eq!(lock(&rig.dongle.taps).periodic.len(), 1);
+        assert!(
+            !rig.dongle.periodic_clip_pending(now_unix_ms()),
+            "the next visit's clip is a minute away"
+        );
     }
 
     #[test]
