@@ -1082,8 +1082,8 @@ impl Dongle {
         }
     }
 
-    /// The IQ gathered in the current epoch since the last PSD window, so consecutive windows abut,
-    /// capped at [`PSD_WINDOW_MS`]. `None` until it holds a full window. For a sweep cell, pass
+    /// The next [`PSD_WINDOW_MS`] of IQ in the current epoch after the last PSD window, so
+    /// consecutive windows abut; `None` until a full window has arrived. For a sweep cell, pass
     /// its dwell: the window is the cell's latest dwell of IQ, and needs only the least a PSD
     /// takes. Returns the epoch's gain with it.
     fn take_psd_window(
@@ -1101,11 +1101,11 @@ impl Dongle {
         let window_ms = cell_dwell_ms.map_or(PSD_WINDOW_MS, |d| i64::from(d).min(PSD_WINDOW_MS));
         let window_samples = u64::from(header.sample_rate_hz) * window_ms as u64 / 1000;
         let mut cursor = lock(&self.psd_cursor);
-        let from = cursor
+        let mut from = cursor
             .filter(|(epoch, _)| *epoch == header.epoch_id)
-            .map_or(header.start_seq, |(_, seq)| seq)
-            .max(header.end_seq.saturating_sub(window_samples));
+            .map_or(header.start_seq, |(_, seq)| seq);
         let needed = if cell_dwell_ms.is_some() {
+            from = from.max(header.end_seq.saturating_sub(window_samples));
             MIN_CELL_PSD_SAMPLES as u64
         } else {
             window_samples
@@ -1113,9 +1113,16 @@ impl Dongle {
         if header.end_seq.saturating_sub(from) < needed {
             return None;
         }
-        let window = ring
+        let mut window = ring
             .drain_from(header.epoch_id, Some(from), header.center_freq_hz)
             .ok()?;
+        let drained = window.samples_cu8.len() as u64 / 2;
+        if drained > window_samples {
+            window.samples_cu8.truncate(window_samples as usize * 2);
+            window.next_seq -= drained - window_samples;
+            window.end_unix_ms = window.start_unix_ms
+                + window_samples as f64 * 1000.0 / f64::from(header.sample_rate_hz);
+        }
         *cursor = Some((header.epoch_id, window.next_seq));
         Some((window, header.gain_db))
     }
@@ -3457,6 +3464,16 @@ mod tests {
         }
     }
 
+    impl Dongle {
+        fn rx_center(&self, plane: &Mutex<ControlPlane>) -> u64 {
+            lock(plane)
+                .receiver(&self.receiver_id)
+                .unwrap()
+                .tuning
+                .center_freq_hz
+        }
+    }
+
     #[test]
     fn hardware_no_op_retune_keeps_settled() {
         let rx = crate::control::tests::state();
@@ -4648,6 +4665,85 @@ mod tests {
         let start = hits[0].ts_unix_ms - t0;
         assert!((start - 4_900).abs() <= 60, "starts at {start} ms");
         assert!(hits[0].duration_ms.abs_diff(200) <= 60, "{hits:?}");
+    }
+
+    /// A settled live receiver on one epoch that started `secs_ago`, its ring fed by the caller.
+    fn live_tick_rig(secs_ago: i64) -> (Dongle, Mutex<ControlPlane>, i64) {
+        let mut rx = crate::control::tests::state();
+        rx.tuning.sample_rate_hz = RIG_RATE;
+        let d = test_dongle(&rx);
+        *lock(&d.ring) = TuneEpochRing::new(BandPolicy::default_rx_only(), 40_000_000);
+        let t0 = now_unix_ms() - secs_ago * 1_000;
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: RIG_RATE,
+                    gain_db: rx.tuning.gain_db,
+                },
+                t0,
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        *lock(&d.last_autogain_ms) = now_unix_ms();
+        (
+            d,
+            Mutex::new(ControlPlane::new("node", "test", vec![rx])),
+            t0,
+        )
+    }
+
+    fn quiet_iq(seed: u64, secs: f64) -> Vec<u8> {
+        VirtualIq::new(RIG_RATE, seed)
+            .noise_floor_dbfs(-50.0)
+            .next_cu8((f64::from(RIG_RATE) * secs) as usize)
+    }
+
+    fn keyed_iq(seed: u64, secs: f64) -> Vec<u8> {
+        VirtualIq::new(RIG_RATE, seed)
+            .noise_floor_dbfs(-50.0)
+            .tone(244_500.0, -28.0)
+            .next_cu8((f64::from(RIG_RATE) * secs) as usize)
+    }
+
+    fn tone_hits(out: &[Emission], center: u64) -> Vec<pb::RfHitEvent> {
+        out.iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::RfHit(h)
+                        if h.freq_hz.abs_diff(center + 244_500) <= 2_000 =>
+                    {
+                        Some(h.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_late_tick_keeps_the_iq_between_live_psd_windows() {
+        let (d, plane, t0) = live_tick_rig(11);
+        let center = d.rx_center(&plane);
+        lock(&d.ring).push_samples(&quiet_iq(1, 5.0), t0).unwrap();
+        let mut out = d.tick(&plane);
+        let mut gap = quiet_iq(2, 0.3);
+        gap.extend(keyed_iq(3, 0.2));
+        gap.extend(quiet_iq(4, 4.4));
+        lock(&d.ring).push_samples(&gap, t0 + 5_000).unwrap();
+        out.extend(d.tick(&plane));
+        lock(&d.ring)
+            .push_samples(&quiet_iq(5, 1.0), t0 + 9_900)
+            .unwrap();
+        out.extend(d.tick(&plane));
+
+        let hits = tone_hits(&out, center);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let start = hits[0].ts_unix_ms - t0;
+        assert!((start - 5_300).abs() <= 60, "starts at {start} ms");
     }
 
     #[test]
