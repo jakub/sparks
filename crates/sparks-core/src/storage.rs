@@ -2143,7 +2143,7 @@ impl Storage {
              last_heard_snr_db = COALESCE($2, c.last_heard_snr_db) \
              FROM directory_profiles p WHERE p.name = c.profile_name \
              AND abs(c.freq_hz - $1) <= greatest(c.bw_hz / 2, 2500) \
-             AND ($3::text IS NULL OR p.site_tag IS NULL OR lower(p.site_tag) = lower($3))",
+             AND (p.site_tag IS NULL OR lower(p.site_tag) = lower($3))",
         )
         .bind(freq_hz)
         .bind(snr_db)

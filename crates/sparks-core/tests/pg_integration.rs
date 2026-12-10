@@ -10913,3 +10913,63 @@ async fn concurrent_first_inserts_into_a_missing_partition_all_land() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&blob_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reception_with_no_site_never_verifies_a_named_sites_channel() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-verify-site-{db}"));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.expect("migrations apply");
+    sqlx::query(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES \
+         ('ham:phx', 'PHX', '', 't'), ('ham:den', 'DEN', '', 't'), ('ham:any', NULL, '', 't')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, updated_by) VALUES \
+         ('ham:phx', 146940000, 25000, 'nfm', 't'), ('ham:den', 146940000, 25000, 'nfm', 't'), \
+         ('ham:any', 146940000, 25000, 'nfm', 't')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let verified = |profile: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let (at,): (Option<chrono::DateTime<Utc>>,) = sqlx::query_as(
+                "SELECT verified_at FROM directory_channels WHERE profile_name = $1",
+            )
+            .bind(profile)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            at.is_some()
+        }
+    };
+    assert_eq!(
+        storage
+            .directory_mark_verified(146_940_000, Some(20.0), None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(verified("ham:any").await);
+    assert!(!verified("ham:phx").await, "no site never verifies PHX");
+    assert!(!verified("ham:den").await, "no site never verifies DEN");
+    storage
+        .directory_mark_verified(146_940_000, Some(20.0), Some("PHX"))
+        .await
+        .unwrap();
+    assert!(verified("ham:phx").await);
+    assert!(!verified("ham:den").await, "PHX never verifies DEN");
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
