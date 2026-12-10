@@ -284,6 +284,21 @@ impl Storage {
         .await?)
     }
 
+    /// The label of the newest judgment on any observation linked to `emission_id`.
+    pub async fn newest_judgment_for_emission(&self, emission_id: Uuid) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT m.name FROM emission_observations l \
+             JOIN identity_judgments j ON j.observation_id = l.observation_id \
+             JOIN emitters m ON m.id = j.emitter_id \
+             WHERE l.emission_id = $1 \
+             ORDER BY j.created_at DESC, j.id DESC LIMIT 1",
+        )
+        .bind(emission_id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.map(|(name,)| name))
+    }
+
     /// Whether `observation_id` is linked to an emission, which ingest writes last.
     pub async fn emission_link_exists(&self, observation_id: Uuid) -> Result<bool> {
         let (exists,): (bool,) = sqlx::query_as(

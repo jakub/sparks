@@ -39,6 +39,9 @@ pub const ASR_BACKFILL_MAX_AGE: Duration = Duration::hours(24);
 const ASR_MAX_TOTAL_ATTEMPTS: i64 = 9;
 const ASR_BACKFILL_BATCH: i64 = 500;
 
+/// Times [`settle_judgment`] rereads the newest judgment after saving one.
+const JUDGMENT_SETTLE_ROUNDS: usize = 3;
+
 /// Identifies every emission linked to `observation_ids` by an operator or agent judgment, in
 /// the ledger and in Postgres. Returns the emissions it found.
 pub async fn judge_linked_emissions(
@@ -51,9 +54,32 @@ pub async fn judge_linked_emissions(
         .emissions_for_observations(observation_ids)
         .await?;
     for &emission_id in &emission_ids {
-        judge_emission(state, emission_id, label).await?;
+        settle_judgment(state, emission_id, label).await?;
     }
     Ok(emission_ids)
+}
+
+/// Applies `label` to the emission, then the newest judgment recorded on any of its observations
+/// until the two agree. A caller can hold a label a newer judgment replaced after it was read;
+/// whichever caller saves last rereads after its save, so the newest judgment is what stays.
+async fn settle_judgment(
+    state: &AppState,
+    emission_id: Uuid,
+    label: &str,
+) -> Result<(), StorageError> {
+    let mut label = label.to_string();
+    for _ in 0..JUDGMENT_SETTLE_ROUNDS {
+        judge_emission(state, emission_id, &label).await?;
+        match state
+            .storage
+            .newest_judgment_for_emission(emission_id)
+            .await?
+        {
+            Some(newest) if newest != label => label = newest,
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 async fn judge_emission(
@@ -1550,7 +1576,7 @@ impl Ingestor {
             .newest_judgments_sharing_emission(observation_id)
             .await?;
         for (emission_id, label) in newest {
-            judge_emission(&self.state, emission_id, &label).await?;
+            settle_judgment(&self.state, emission_id, &label).await?;
         }
         Ok(())
     }

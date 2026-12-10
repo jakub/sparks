@@ -612,3 +612,37 @@ async fn a_judgment_recorded_before_a_packet_s_link_outranks_its_decoder() {
     db.drop_db().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judgment_applied_late_never_replaces_a_newer_one() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let _commands = connect(&state.fleet, &["rx-1"], 147_000_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 10_000;
+
+    let a = rf_hit("rx-1", 147_300_000, t0, "CW/Carrier");
+    let b = rf_hit("rx-1", 147_300_000, t0 + 1_000, "CW/Carrier");
+    ingest.process_item(a.clone()).await.unwrap();
+    ingest.process_item(b.clone()).await.unwrap();
+    judge(&state, &[event_id(&a)], "Alpha").await;
+    judge(&state, &[event_id(&b)], "Beta").await;
+    // A redelivery of A that read Alpha before Beta committed applies it now.
+    sparks_core::ingest::judge_linked_emissions(&state, &[event_id(&a)], "Alpha")
+        .await
+        .unwrap();
+
+    let live = emission_at(&state, 147_300_000);
+    assert_eq!(live.identity_label, "Beta");
+    assert_eq!(stored(&db.storage, live.id).await.identity_label, "Beta");
+
+    db.drop_db().await;
+}
+
+async fn snippet_status(state: &AppState, emission_id: Uuid) -> String {
+    let view = sparks_core::snippets::snippet_view(state, emission_id)
+        .await
+        .unwrap()
+        .expect("a snippet was asked for");
+    view["status"].as_str().unwrap().to_string()
+}
+
