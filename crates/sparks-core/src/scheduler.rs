@@ -2380,8 +2380,57 @@ pub struct Outbound {
     pub command: pb::ControlCommand,
 }
 
+/// The receiver an allocation command targets, its expected generation, and whether it applies.
+fn allocation_target(cmd: &mut pb::ControlCommand) -> Option<(&str, &mut u64, bool)> {
+    match cmd.payload.as_mut()? {
+        pb::control_command::Payload::ApplyAllocation(a) => {
+            let rid = a.allocation.as_ref()?.receiver_id.as_str();
+            Some((rid, &mut a.expected_generation, true))
+        }
+        pb::control_command::Payload::ReleaseAllocation(r) => {
+            Some((r.receiver_id.as_str(), &mut r.expected_generation, false))
+        }
+        _ => None,
+    }
+}
+
+/// Core builds a batch's commands against each receiver's last reported generation, but the
+/// node advances that generation on every allocation command it accepts. So a later apply to the
+/// same receiver replaces any earlier allocation command in the batch, and the rest expect the
+/// generation their predecessors leave behind.
+fn sequence_allocations(mut outbound: Vec<Outbound>) -> Vec<Outbound> {
+    let mut last_apply: HashMap<(String, String), usize> = HashMap::new();
+    for (i, o) in outbound.iter_mut().enumerate() {
+        if let Some((rid, _, true)) = allocation_target(&mut o.command) {
+            last_apply.insert((o.node_id.clone(), rid.to_string()), i);
+        }
+    }
+    let mut next: HashMap<(String, String), u64> = HashMap::new();
+    let mut kept = Vec::with_capacity(outbound.len());
+    for (i, mut o) in outbound.drain(..).enumerate() {
+        if let Some((rid, expected, applies)) = allocation_target(&mut o.command) {
+            let key = (o.node_id.clone(), rid.to_string());
+            if last_apply.get(&key).is_some_and(|&last| last > i) {
+                continue;
+            }
+            let generation = next.get(&key).map_or(*expected, |&g| g.max(*expected));
+            *expected = generation;
+            next.insert(key, generation + 1);
+            if applies
+                && let Some(pb::control_command::Payload::ApplyAllocation(a)) =
+                    o.command.payload.as_mut()
+                && let Some(spec) = a.allocation.as_mut()
+            {
+                spec.receiver_generation = generation;
+            }
+        }
+        kept.push(o);
+    }
+    kept
+}
+
 pub async fn dispatch(outbound: Vec<Outbound>) {
-    for o in outbound {
+    for o in sequence_allocations(outbound) {
         match o.tx.try_send(o.command) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -9949,5 +9998,191 @@ mod tests {
         fleet.handle_hold_change("node-a", &hold_on(&stub, two_id, 146_520_000));
         assert!(applied(&fleet.hop_tick(Instant::now())).is_empty());
         assert_eq!(receivers_of(&fleet, two_id), [stub]);
+    }
+
+    /// The node's control plane as far as generations go (control.rs `check_generation`): an
+    /// allocation command must name the receiver's current generation and the active allocation
+    /// it releases, and every command the node accepts advances the generation. Each receiver a
+    /// command reached reports its status back to Core.
+    struct SimNode {
+        node_id: String,
+        commands: mpsc::Receiver<pb::ControlCommand>,
+        generation: HashMap<String, u64>,
+        active: HashMap<String, String>,
+        rejected: Vec<String>,
+    }
+
+    impl SimNode {
+        fn connect(fleet: &FleetState, receivers: Vec<pb::ReceiverCapabilities>) -> (Self, Uuid) {
+            let (tx, commands) = mpsc::channel(256);
+            let snap = snapshot(receivers);
+            let generation = snap
+                .statuses
+                .iter()
+                .map(|s| (s.receiver_id.clone(), s.receiver_generation))
+                .collect();
+            let (conn_id, _) = fleet.connect_node(&snap, tx);
+            let node = SimNode {
+                node_id: snap.node_id,
+                commands,
+                generation,
+                active: HashMap::new(),
+                rejected: Vec::new(),
+            };
+            (node, conn_id)
+        }
+
+        async fn run(&mut self, fleet: &FleetState, mut out: Vec<Outbound>) {
+            use pb::control_command::Payload;
+            for _ in 0..8 {
+                if out.is_empty() {
+                    return;
+                }
+                dispatch(std::mem::take(&mut out)).await;
+                let mut touched: Vec<String> = Vec::new();
+                while let Ok(cmd) = self.commands.try_recv() {
+                    let (rid, expected, releases, next) = match cmd.payload {
+                        Some(Payload::ApplyAllocation(a)) => {
+                            let spec = a.allocation.unwrap();
+                            (
+                                spec.receiver_id,
+                                a.expected_generation,
+                                None,
+                                spec.allocation_id,
+                            )
+                        }
+                        Some(Payload::ReleaseAllocation(r)) => (
+                            r.receiver_id,
+                            r.expected_generation,
+                            Some(r.allocation_id),
+                            String::new(),
+                        ),
+                        _ => continue,
+                    };
+                    touched.push(rid.clone());
+                    let generation = self.generation.entry(rid.clone()).or_default();
+                    let active = self.active.entry(rid.clone()).or_default();
+                    if expected != *generation || releases.is_some_and(|r| r != *active) {
+                        self.rejected
+                            .push(format!("{rid}: expected {expected}, at {generation}"));
+                        continue;
+                    }
+                    *generation += 1;
+                    *active = next;
+                }
+                touched.sort();
+                touched.dedup();
+                for rid in touched {
+                    out.extend(fleet.apply_status(
+                        &self.node_id,
+                        pb::ReceiverStatus {
+                            receiver_generation: self.generation[&rid],
+                            active_allocation_id: self.active[&rid].clone(),
+                            receiver_id: rid,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+
+        /// Every receiver runs exactly the allocation Core believes it runs.
+        fn assert_in_step(&self, fleet: &FleetState) {
+            assert_eq!(self.rejected, Vec::<String>::new());
+            for (rid, active) in &self.active {
+                assert_eq!(
+                    Some(active.as_str()).filter(|a| !a.is_empty()),
+                    allocation_of(fleet, rid).as_deref(),
+                    "{rid}"
+                );
+            }
+        }
+    }
+
+    fn two_metre_and_seventy() -> (Watch, Watch) {
+        let two = any_band(watch(
+            vec![nfm("2m", 146.52)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        let seventy = any_band(watch(
+            vec![nfm("70cm", 446.0)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        (two, seventy)
+    }
+
+    #[tokio::test]
+    async fn a_merit_swap_reaches_the_node_as_commands_it_accepts() {
+        let fleet = zero_cooldown_fleet();
+        let (mut node, _) = SimNode::connect(
+            &fleet,
+            vec![
+                caps("rx-a", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-b", &[], 24_000_000, 1_766_000_000, 0),
+            ],
+        );
+        let (two, seventy) = two_metre_and_seventy();
+        let (two_id, seventy_id) = (two.id, seventy.id);
+        let out = activate(&fleet, two).1;
+        node.run(&fleet, out).await;
+        let out = activate(&fleet, seventy).1;
+        node.run(&fleet, out).await;
+        node.assert_in_step(&fleet);
+        let stub = receivers_of(&fleet, two_id).remove(0);
+        let whip = receivers_of(&fleet, seventy_id).remove(0);
+
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 5.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        let out = fleet.hop_tick(Instant::now());
+        node.run(&fleet, out).await;
+        assert_eq!(receivers_of(&fleet, two_id), [whip]);
+        assert_eq!(receivers_of(&fleet, seventy_id), [stub]);
+        node.assert_in_step(&fleet);
+    }
+
+    #[test]
+    fn a_release_after_an_apply_in_one_batch_expects_the_generation_the_apply_leaves() {
+        let (tx, _rx) = mpsc::channel(4);
+        let command = |payload| Outbound {
+            node_id: "node-a".into(),
+            tx: tx.clone(),
+            command: pb::ControlCommand {
+                command_id: command_id(),
+                payload: Some(payload),
+            },
+        };
+        let apply = pb::control_command::Payload::ApplyAllocation(pb::ApplyAllocation {
+            allocation: Some(pb::AllocationSpec {
+                allocation_id: "a1".into(),
+                receiver_id: "rx-a".into(),
+                receiver_generation: 3,
+                ..Default::default()
+            }),
+            expected_generation: 3,
+        });
+        let release = pb::control_command::Payload::ReleaseAllocation(pb::ReleaseAllocation {
+            receiver_id: "rx-a".into(),
+            allocation_id: "a1".into(),
+            expected_generation: 3,
+        });
+        let out = sequence_allocations(vec![command(apply), command(release)]);
+        let expected: Vec<u64> = payloads(&out)
+            .into_iter()
+            .map(|p| match p {
+                pb::control_command::Payload::ApplyAllocation(a) => {
+                    assert_eq!(a.allocation.as_ref().unwrap().receiver_generation, 3);
+                    a.expected_generation
+                }
+                pb::control_command::Payload::ReleaseAllocation(r) => r.expected_generation,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(expected, [3, 4]);
     }
 }
