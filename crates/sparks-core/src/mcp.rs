@@ -4948,11 +4948,37 @@ async fn record_judgment(state: &AppState, args: &Value) -> ToolResult {
     for sid in state.storage.sightings_for_observations(&judged).await? {
         state.notify_sighting_judged(sid);
     }
+    // The judged emission moves to the top of the ledger's change order.
+    const JUDGED_EMISSION_LOOKUP: usize = 64;
+    let emission_ids = state.storage.emissions_for_observations(&judged).await?;
+    for &emission_id in &emission_ids {
+        let snapshot = state
+            .fleet
+            .judge_emission(emission_id, &emitter.name)
+            .then(|| {
+                state
+                    .fleet
+                    .emissions(JUDGED_EMISSION_LOOKUP)
+                    .into_iter()
+                    .find(|e| e.id == emission_id)
+            })
+            .flatten();
+        match snapshot {
+            Some(e) => state.storage.save_emission(&e, None).await?,
+            None => {
+                state
+                    .storage
+                    .judge_emission_row(emission_id, &emitter.name)
+                    .await?
+            }
+        }
+    }
     let summary = format!("{} judgments -> emitter {}", judgments.len(), emitter.id);
     Ok(ToolOutput::json(json!({
         "emitter": emitter,
         "judgments": judgments,
         "sighting_ids": sighting_ids,
+        "emission_ids": emission_ids,
     }))
     .summary(summary))
 }

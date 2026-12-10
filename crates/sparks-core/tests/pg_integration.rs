@@ -9925,3 +9925,88 @@ async fn a_family_formed_at_ingest_is_persisted_for_every_tooth() {
     assert_eq!(clusters[0].emission_ids.len(), 3);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mcp_judgment_identifies_the_emission_and_outlives_later_priors() {
+    use sparks_core::emissions::{EmissionStatus, EmissionStore, IDENTITY_SOURCE_JUDGMENT};
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let send = |seq: u64, item: pb::TelemetryItem| {
+        let ingest = ingest.clone();
+        async move {
+            let ack = ingest
+                .process_batch(pb::TelemetryBatch {
+                    node_id: "node-judged".into(),
+                    batch_seq: seq,
+                    items: vec![item],
+                })
+                .await;
+            assert_eq!(ack.committed_event_ids.len(), 1, "{ack:?}");
+        }
+    };
+    let (obs, first) = rf_hit_item(146_768_000, "2m", 25_000, -38.0, t0, true);
+    send(1, first).await;
+    assert_eq!(
+        env.state.fleet.emissions(1)[0].identity_label,
+        "W7ARA Metrolink"
+    );
+
+    let judged = tool(
+        &env.state,
+        "record_judgment",
+        json!({"observation_ids": [obs], "new_emitter": {"name": "Pi 5 SMPS comb", "kind": "rfi"},
+               "confidence": 0.9, "rationale": "the line moves with the Pi supply, not the repeater"}),
+    )
+    .await;
+    assert_eq!(judged["judgments"].as_array().unwrap().len(), 1);
+
+    let is_judged = |e: &sparks_core::emissions::EmissionRecord| {
+        e.status == EmissionStatus::Identified
+            && e.identity_label == "Pi 5 SMPS comb"
+            && e.identity_source == IDENTITY_SOURCE_JUDGMENT
+    };
+    assert!(is_judged(&env.state.fleet.emissions(1)[0]));
+    send(
+        2,
+        rf_hit_item(146_768_000, "2m", 25_000, -38.0, t0 + 1_000, true).1,
+    )
+    .await;
+    let live = env.state.fleet.emissions(1).remove(0);
+    assert_eq!(live.hit_count, 2);
+    assert!(is_judged(&live), "{live:?}");
+
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert!(rows.iter().all(is_judged), "{rows:?}");
+    let mut restarted = EmissionStore::default();
+    restarted.restore(rows);
+    assert!(restarted.unknown_clusters(10).is_empty());
+
+    // A core that has not loaded the emission still writes the judgment to its row.
+    let cold = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    tool(
+        &cold,
+        "record_judgment",
+        json!({"observation_ids": [obs], "new_emitter": {"name": "Pi 5 SMPS comb, tooth 7", "kind": "rfi"},
+               "confidence": 0.95, "rationale": "the tooth index follows the 460 kHz comb spacing"}),
+    )
+    .await;
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows[0].identity_label, "Pi 5 SMPS comb, tooth 7");
+    assert_eq!(rows[0].identity_source, IDENTITY_SOURCE_JUDGMENT);
+    env.close().await;
+}

@@ -7,7 +7,7 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::emissions::{EmissionRecord, EmissionStatus};
+use crate::emissions::{EmissionRecord, EmissionStatus, IDENTITY_SOURCE_JUDGMENT};
 use crate::storage::{Result, SourceClass, Storage, StorageError};
 
 const RESTORED_OBSERVATION_IDS: usize = 128;
@@ -152,6 +152,32 @@ impl Storage {
             .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Emissions linked to any of `observation_ids`.
+    pub async fn emissions_for_observations(&self, observation_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT DISTINCT emission_id FROM emission_observations WHERE observation_id = ANY($1)",
+        )
+        .bind(observation_ids)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Identifies a stored emission by an operator or agent judgment, for an emission the
+    /// in-memory ledger no longer holds.
+    pub async fn judge_emission_row(&self, emission_id: Uuid, label: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE emissions SET status = 'identified', identity_label = $2, \
+             identity_source = $3 WHERE id = $1",
+        )
+        .bind(emission_id)
+        .bind(label)
+        .bind(IDENTITY_SOURCE_JUDGMENT)
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 
