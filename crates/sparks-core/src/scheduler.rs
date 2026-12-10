@@ -438,6 +438,8 @@ pub struct Watch {
 pub struct BusyInfo {
     pub watch_id: Uuid,
     pub priority: Priority,
+    /// Highest priority of any watch on the receiver, including watches sharing its window.
+    pub top_priority: Priority,
 }
 
 #[derive(Debug, Clone)]
@@ -995,7 +997,9 @@ fn fair_share(
             .iter()
             .filter(|v| {
                 !reserved.contains_key(&v.caps.receiver_id)
-                    && v.busy.as_ref().is_none_or(|b| b.priority == level)
+                    && v.busy
+                        .as_ref()
+                        .is_none_or(|b| b.priority == level && b.top_priority == level)
             })
             .collect();
         let rows = group.len() as f64 + 1.0;
@@ -1282,7 +1286,7 @@ impl<'a> Planner<'a> {
         self.receivers[ri]
             .busy
             .as_ref()
-            .is_some_and(|b| b.watch_id != self.req.watch_id && b.priority < self.req.priority)
+            .is_some_and(|b| b.watch_id != self.req.watch_id && b.top_priority < self.req.priority)
     }
 
     fn subset(&self, allow: impl Fn(usize) -> bool) -> (Vec<Candidate>, u128) {
@@ -1400,7 +1404,7 @@ impl<'a> Planner<'a> {
             rank.sort_by_key(|&ri| {
                 (
                     !self.is_free(ri),
-                    self.receivers[ri].busy.as_ref().map(|b| b.priority),
+                    self.receivers[ri].busy.as_ref().map(|b| b.top_priority),
                     self.rx_merit_key(ri, &req_freqs, &req_bands),
                     ri,
                 )
@@ -2052,6 +2056,15 @@ struct ReceiverEntry {
 }
 
 impl ReceiverEntry {
+    /// Highest priority among the primary assignment and the watches sharing its window.
+    fn top_priority(&self) -> Option<Priority> {
+        self.assignment
+            .iter()
+            .chain(&self.shared_assignments)
+            .map(|a| a.priority)
+            .max()
+    }
+
     fn generation(&self) -> u64 {
         self.status.as_ref().map_or(0, |s| s.receiver_generation)
     }
@@ -3132,15 +3145,12 @@ impl FleetState {
                 busy: r
                     .cover
                     .as_ref()
-                    .map(|c| BusyInfo {
-                        watch_id: c.watch_id,
-                        priority: c.priority,
-                    })
-                    .or_else(|| {
-                        r.assignment.as_ref().map(|a| BusyInfo {
-                            watch_id: a.watch_id,
-                            priority: a.priority,
-                        })
+                    .map(|c| (c.watch_id, c.priority))
+                    .or_else(|| r.assignment.as_ref().map(|a| (a.watch_id, a.priority)))
+                    .map(|(watch_id, priority)| BusyInfo {
+                        watch_id,
+                        priority,
+                        top_priority: r.top_priority().map_or(priority, |top| top.max(priority)),
                     }),
                 active_window: if r.cover.is_none() && r.hold_id.is_none() {
                     r.assignment
@@ -3314,19 +3324,17 @@ impl FleetState {
             .keys()
             .filter(|rid| {
                 !shared_rids.contains(*rid)
-                    && inner
-                        .receivers
-                        .get(*rid)
-                        .and_then(|r| r.assignment.as_ref())
-                        .is_some_and(|a| {
-                            let reclaim =
-                                a.priority == priority && fair.get(*rid) == Some(&watch_id);
+                    && inner.receivers.get(*rid).is_some_and(|r| {
+                        r.assignment.as_ref().is_some_and(|a| {
+                            let top = r.top_priority().unwrap_or(a.priority);
+                            let reclaim = top == priority && fair.get(*rid) == Some(&watch_id);
                             a.watch_id != watch_id
-                                && !((a.priority < priority || reclaim)
+                                && !((top < priority || reclaim)
                                     && may_preempt
                                         .get(*rid)
                                         .is_some_and(|v| v.contains(&a.watch_id)))
                         })
+                    })
             })
             .cloned()
             .collect();
@@ -4603,7 +4611,11 @@ mod tests {
             caps: c,
             connected: true,
             generation: 1,
-            busy: busy.map(|(watch_id, priority)| BusyInfo { watch_id, priority }),
+            busy: busy.map(|(watch_id, priority)| BusyInfo {
+                watch_id,
+                priority,
+                top_priority: priority,
+            }),
             active_window: None,
         }
     }
@@ -7231,5 +7243,58 @@ mod tests {
         assert_eq!(plan.status, PlanStatus::Contention, "{:?}", plan.windows);
         assert_eq!(receivers_of(&fleet, incumbent_id), ["rx-only"]);
         assert_eq!(continuous_pct(&fleet, incumbent_id), 100.0);
+    }
+
+    #[test]
+    fn a_lower_priority_watch_never_reclaims_a_receiver_shared_with_a_higher_one() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        let rx = surveyed(
+            "rx-wide",
+            vec![cell(144.0, 148.0, 0.0), cell(420.0, 450.0, 6.0)],
+        );
+        let mut low = surveyed("rx-low", vec![cell(144.0, 148.0, -2.0)]);
+        low.freq_max_hz = 146_600_000;
+        fleet.connect_node(&snapshot(vec![rx, low]), tx);
+
+        let primary = watch(
+            vec![nfm("2m-a", 146.52)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let primary_id = primary.id;
+        let (plan, _) = activate(&fleet, primary);
+        assert_eq!(plan.status, PlanStatus::Ok);
+        assert_eq!(receivers_of(&fleet, primary_id), ["rx-wide"]);
+        let urgent = watch(
+            vec![nfm("2m-b", 146.94)],
+            "*",
+            Priority::P4,
+            ContentionPolicy::Fail,
+        );
+        let urgent_id = urgent.id;
+        let (plan, _) = activate(&fleet, urgent);
+        assert!(plan.windows[0].shared_with_watch_id.is_some(), "{plan:?}");
+        assert_eq!(continuous_pct(&fleet, urgent_id), 100.0);
+
+        let newcomer = watch(
+            vec![nfm("70cm", 445.0)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let (plan, _) = activate(&fleet, newcomer);
+        assert_eq!(plan.status, PlanStatus::Contention, "{:?}", plan.windows);
+        assert_eq!(continuous_pct(&fleet, urgent_id), 100.0);
+        assert_ne!(
+            fleet.watch(urgent_id).unwrap().plan.status,
+            PlanStatus::Contention
+        );
+        assert_eq!(
+            fleet.rebalance().len(),
+            0,
+            "a settled fleet resends nothing"
+        );
     }
 }
