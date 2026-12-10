@@ -1,8 +1,8 @@
-# SPARKS
+# Sparks
 
-**SPARKS** (*ship's wireless operator*) is an agent-first, containerized Software Defined Radio (SDR) and passive RF situational-awareness platform.
+**Sparks** (*ship's wireless operator*) is an agent-first, containerized Software Defined Radio (SDR) and passive RF situational-awareness platform.
 
-Traditional SDR clients are hardware-first cockpits: pick a USB stick, set a center frequency, tweak gain and squelch, park one VFO, and wire up one exclusive decoder. SPARKS flips the model — operators and AI agents declare **intent** over **MCP** (Streamable HTTP) and allowlisted webhooks (*"monitor local airband"*, *"alert me if an aircraft orbits overhead"*, *"capture and triage that burst"*), while SPARKS handles receiver self-calibration, multi-node antenna-merit routing, interval-cover packing, deterministic DSP, voice transcription, anomaly detection, and a full-take PostgreSQL 17 archive.
+Traditional SDR clients are hardware-first cockpits: pick a USB stick, set a center frequency, tweak gain and squelch, park one VFO, and wire up one exclusive decoder. Sparks flips the model — operators and AI agents declare **intent** over **MCP** (Streamable HTTP) and allowlisted webhooks (*"monitor local airband"*, *"alert me if an aircraft orbits overhead"*, *"capture and triage that burst"*), while Sparks handles receiver self-calibration, multi-node antenna-merit routing, interval-cover packing, deterministic DSP, voice transcription, anomaly detection, and a full-take PostgreSQL 17 archive.
 
 ## Core Invariants
 
@@ -52,7 +52,7 @@ cargo run --release -p sparks-eval -- --suite asr \
 
 ## Live RTL-SDR Hardware, Hybrid Multi-Node & Remote Raspberry Pi Mode
 
-SPARKS runs against real RTL-SDR dongles (including RTL-SDR Blog V4 R828D with built-in HF upconverter) inside non-privileged OCI containers using USB character-device cgroups (`c 189:* rwm`), supports hybrid pools combining physical hardware with virtual stubs (`SPARKS_LOCAL_STUBS`), and supports multiple local and remote edge nodes:
+Sparks runs against real RTL-SDR dongles (including RTL-SDR Blog V4 R828D with built-in HF upconverter) inside non-privileged OCI containers using USB character-device cgroups (`c 189:* rwm`), supports hybrid pools combining physical hardware with virtual stubs (`SPARKS_LOCAL_STUBS`), and supports multiple local and remote edge nodes:
 
 ```bash
 # 1. One-time Linux host udev/blacklist setup (same helper works on workstation or Pi)
@@ -147,9 +147,9 @@ Evaluated on 25 real ATC radio recordings (ATCO2 validation split) + 5 live RTL-
 
 ## Third-Party Decoders, Licensing & Legal Compliance
 
-- **SPARKS source code:** Licensed under the [MIT License](LICENSE). Vendored browser libraries in `web/vendor/` (`maplibre-gl`, `pmtiles`) are BSD-3-Clause (see [`web/vendor/VERSIONS.txt`](web/vendor/VERSIONS.txt)).
+- **Sparks source code:** Licensed under the [MIT License](LICENSE). Vendored browser libraries in `web/vendor/` (`maplibre-gl`, `pmtiles`) are BSD-3-Clause (see [`web/vendor/VERSIONS.txt`](web/vendor/VERSIONS.txt)).
 - **Containerized native dependencies:** [`docker/Dockerfile.node`](docker/Dockerfile.node) builds and installs third-party radio tools under their respective open-source licenses — including GPLv2/GPLv3 software (`rtl-sdr-blog` / `librtlsdr`, `rtl_433`, `direwolf`, `wsprd`, `dsd-fme`) as well as MIT/ISC projects (`redsea`, `ft8_lib`, `mbelib`). Note that `sparks-node` dynamically links `librtlsdr` (GPLv2), and upstream `mbelib` carries vocoder patent notices; if you redistribute compiled binaries or prebuilt container images, you are responsible for complying with those upstream licenses and patent considerations.
-- **Radio reception laws:** SPARKS is strictly receive-only and blocks US ECPA cellular (`824–849 MHz`, `869–894 MHz`) and paging (`929–932 MHz`) allocations by default in [`BandPolicy`](crates/sparks-proto/src/lib.rs). Radio reception, decoding, and recording regulations vary by country and jurisdiction — operators are solely responsible for ensuring compliance with applicable local laws.
+- **Radio reception laws:** Sparks is strictly receive-only and blocks US ECPA cellular (`824–849 MHz`, `869–894 MHz`) and paging (`929–932 MHz`) allocations by default in [`BandPolicy`](crates/sparks-proto/src/lib.rs). Radio reception, decoding, and recording regulations vary by country and jurisdiction — operators are solely responsible for ensuring compliance with applicable local laws.
 
 ## Documentation
 

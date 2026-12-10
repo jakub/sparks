@@ -30,7 +30,7 @@ enum Suite {
 #[command(
     name = "sparks-eval",
     version,
-    about = "SPARKS benchmark and verification runner"
+    about = "Sparks benchmark and verification runner"
 )]
 struct Args {
     /// Defaults to `all` when --core-url is given, otherwise `offline`.

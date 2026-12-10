@@ -20,7 +20,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "sparks-core",
-    about = "SPARKS core: fleet scheduler, full-take archive, MCP server"
+    about = "Sparks core: fleet scheduler, full-take archive, MCP server"
 )]
 struct Args {
     #[arg(long, env = "SPARKS_HTTP_ADDR", default_value = "0.0.0.0:8080")]

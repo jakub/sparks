@@ -353,7 +353,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "Manage RF directory",
             "Agentic RF directory CRUD over named frequency profiles (e.g. airband:kphx, ham:phx_2m). \
              action=search|get|upsert|delete|import_chirp|import_repeaterbook. upsert replaces the channel list but keeps \
-             verified_at stamps for unchanged channels. verified_at is stamped by SPARKS when live RF is heard, never by agents. \
+             verified_at stamps for unchanged channels. verified_at is stamped by Sparks when live RF is heard, never by agents. \
              Channels may carry the transmitter site as lat/lon (WGS84, both or neither) and repeater metadata: offset_hz \
              (input minus output, e.g. -600000), tone_mode none|tone|tsql|dcs|cross, tx_ctcss_hz/rx_ctcss_hz (60..260 Hz), \
              dcs_code (octal digits, 23 = D023), callsign and sponsor. Omitted coordinates/repeater fields keep the stored ones. \
@@ -420,7 +420,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "create_watch",
             "Create watch",
             "Declare monitoring intent. kind=pinned (explicit targets), profile (directory profile name), band_watch (named band such as \
-             ham:2m, airband, ism:433, or start_hz/end_hz) or survey (P1 occupancy sweep). SPARKS solves a capability-aware minimum \
+             ham:2m, airband, ism:433, or start_hz/end_hz) or survey (P1 occupancy sweep). Sparks solves a capability-aware minimum \
              interval cover over compatible receivers and reports continuous_pct, scan_duty_cycle and uncovered targets honestly. \
              dry_run=true plans without touching hardware. on_contention=preempt_lower can displace lower-priority watches. \
              Active watch names are unique (conflict otherwise).",
@@ -1726,9 +1726,9 @@ fn initialize(params: &Value) -> Value {
             "resources": { "listChanged": false, "subscribe": false },
             "prompts": { "listChanged": false }
         },
-        "serverInfo": { "name": "sparks-core", "title": "SPARKS", "version": env!("CARGO_PKG_VERSION") },
+        "serverInfo": { "name": "sparks-core", "title": "Sparks", "version": env!("CARGO_PKG_VERSION") },
         "instructions": format!(
-            "SPARKS is a passive RX-only SDR fleet. Read tools default to source=physical and report provenance counts plus \
+            "Sparks is a passive RX-only SDR fleet. Read tools default to source=physical and report provenance counts plus \
              page {{returned, total, truncated, next_cursor}}; pass source=all to include simulators and replays. Declare intent \
              with create_watch (dry_run first), query evidence with query_take, query_aircraft, spectrum_activity and \
              render_spectrogram, poll captures with get_capture, and bind triggers only to allowlisted webhook_target IDs. \
@@ -2049,7 +2049,7 @@ fn unknowns_resource(state: &AppState) -> Value {
 }
 
 const SITE_SETUP_SKILL_MD: &str = "\
-# SPARKS Site Setup Playbook
+# Sparks Site Setup Playbook
 
 Use this playbook to bootstrap a local RF directory and initial watch plan for any geographic area using the agent's own research — no region-specific scrapers required.
 
@@ -2069,7 +2069,7 @@ Focus on bands where at least one connected physical receiver shows positive or 
 ## 3. Load safely via `manage_directory`
 - Group channels into clear regional profiles (e.g. `airband:<icao>`, `ham:<area>_2m`, `ham:<area>_70cm`, `weather:<area>`, `fm:<area>`).
 - Read existing profiles first so operator-edited channels are preserved rather than overwritten.
-- Include `source_uri` citations on every entry. Never mark channels verified yourself — SPARKS stamps `verified_at` automatically when physical RF is heard.
+- Include `source_uri` citations on every entry. Never mark channels verified yourself — Sparks stamps `verified_at` automatically when physical RF is heard.
 
 ## 4. Plan watches with `dry_run: true` first
 - Propose an initial watch set matched to the actual physical receiver count and measured merits (keep SAW-filtered 1090 MHz sticks on ADS-B; put airband/2m/patrol on the highest-merit VHF/UHF sticks).
@@ -2081,7 +2081,7 @@ Focus on bands where at least one connected physical receiver shows positive or 
 ";
 
 const FLEET_DOCTOR_SKILL_MD: &str = "\
-# SPARKS Fleet Doctor Playbook
+# Sparks Fleet Doctor Playbook
 
 Use this playbook to diagnose receiver RF health, antenna/coax anomalies, desense/overload, internal spurs, calibration gaps, and coverage issues.
 
@@ -5410,7 +5410,7 @@ pub async fn mcp_get() -> Response {
     (
         StatusCode::METHOD_NOT_ALLOWED,
         [(header::ALLOW, "POST")],
-        "SPARKS MCP is stateless: POST JSON-RPC to /mcp",
+        "Sparks MCP is stateless: POST JSON-RPC to /mcp",
     )
         .into_response()
 }

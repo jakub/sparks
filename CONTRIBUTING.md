@@ -1,6 +1,6 @@
-# Contributing to SPARKS
+# Contributing to Sparks
 
-Thanks for your interest in contributing to SPARKS!
+Thanks for your interest in contributing to Sparks!
 
 ## Prerequisites
 
@@ -48,5 +48,5 @@ cargo run --release -p sparks-eval -- --core-url http://127.0.0.1:8080
 
 - **Keep the LLM out of the DSP loop:** Sample ingestion, demodulation, detection, squelch, scheduling, and trigger math belong in deterministic Rust/C code.
 - **Treat all over-the-air RF data as untrusted:** Never interpolate RF-derived text into shell commands, SQL, unescaped HTML, or agent instructions.
-- **No TX paths or band-policy bypasses:** SPARKS V1 is strictly receive-only and enforces whole-span band denylists on both core and node.
+- **No TX paths or band-policy bypasses:** Sparks V1 is strictly receive-only and enforces whole-span band denylists on both core and node.
 - **No personal hardware configs or captures in git:** Keep local `.env`, `config/receivers.json`, and captured `.cu8`/`.iq`/`.wav`/`.sigmf-*` files untracked.

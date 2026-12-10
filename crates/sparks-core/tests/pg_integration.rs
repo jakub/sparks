@@ -972,7 +972,7 @@ async fn full_pipeline_against_postgres() {
         .text()
         .await
         .unwrap();
-    assert!(index.contains("SPARKS core"));
+    assert!(index.contains("Sparks core"));
 
     let paused = tool(
         &state,

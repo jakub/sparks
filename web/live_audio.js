@@ -48,7 +48,7 @@ const CLOSE_REASONS = {
   node_rejected: 'the receiver node rejected the live audio request',
   uplink_closed: 'the node audio uplink closed',
   max_lifetime: 'the 2-hour session limit was reached',
-  core_shutdown: 'SPARKS Core is shutting down',
+  core_shutdown: 'Sparks Core is shutting down',
   stream_ended: 'the node ended the audio stream',
   closed: 'the session was closed by the server',
 };

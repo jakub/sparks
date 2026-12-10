@@ -2400,10 +2400,10 @@ pub fn safe_join(root: &Path, rel: &str) -> Option<PathBuf> {
 
 const FALLBACK_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SPARKS core</title>
+<title>Sparks core</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;max-width:46rem;margin:3rem auto;padding:0 1rem;color:#ddd;background:#111}
 code{background:#222;padding:.1rem .3rem;border-radius:3px}a{color:#7cf}</style></head>
-<body><h1>SPARKS core</h1><p>The dashboard bundle was not found in the configured <code>--web-dir</code>.
+<body><h1>Sparks core</h1><p>The dashboard bundle was not found in the configured <code>--web-dir</code>.
 The API is live:</p><ul>
 <li><a href="/healthz">/healthz</a></li><li><a href="/api/v1/fleet">/api/v1/fleet</a></li>
 <li><a href="/api/v1/take">/api/v1/take</a></li><li><a href="/api/v1/heatmap">/api/v1/heatmap</a></li>

@@ -1,4 +1,4 @@
-# Standalone remote Raspberry Pi (arm64/amd64) SPARKS edge node.
+# Standalone remote Raspberry Pi (arm64/amd64) Sparks edge node.
 # Connects outbound over LAN or Tailscale to sparks-core:50051 (no inbound ports needed on the Pi).
 #
 # Quick start on the Raspberry Pi:

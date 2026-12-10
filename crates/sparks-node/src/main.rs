@@ -35,7 +35,7 @@ use crate::virtual_node::VirtualNode;
 const DEFAULT_GAIN_DB: f32 = 29.7;
 
 #[derive(Parser)]
-#[command(name = "sparks-node", version, about = "SPARKS edge node")]
+#[command(name = "sparks-node", version, about = "Sparks edge node")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

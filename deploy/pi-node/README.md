@@ -1,6 +1,6 @@
 # Remote Raspberry Pi Roof Node Deployment
 
-SPARKS supports any number of local and remote `sparks-node` instances dialing one `sparks-core` over gRPC (`50051`). Because edge nodes initiate the outbound gRPC stream, a Raspberry Pi mounted near a roof antenna needs **zero inbound ports** and works over LAN or Tailscale.
+Sparks supports any number of local and remote `sparks-node` instances dialing one `sparks-core` over gRPC (`50051`). Because edge nodes initiate the outbound gRPC stream, a Raspberry Pi mounted near a roof antenna needs **zero inbound ports** and works over LAN or Tailscale.
 
 ## 1. Enable Remote Node Access on Your Core Host
 

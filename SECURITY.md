@@ -2,7 +2,7 @@
 
 ## Threat Model
 
-SPARKS processes **unauthenticated, over-the-air radio signals** (voice transcripts, ADS-B callsigns, FM RDS RadioText, APRS comments, ISM sensor packets) and exposes them to operators and AI agents over HTTP and MCP.
+Sparks processes **unauthenticated, over-the-air radio signals** (voice transcripts, ADS-B callsigns, FM RDS RadioText, APRS comments, ISM sensor packets) and exposes them to operators and AI agents over HTTP and MCP.
 
 Core security boundaries:
 

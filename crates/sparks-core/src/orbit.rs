@@ -614,7 +614,7 @@ pub struct WebhookTarget {
 #[derive(Debug, Error, PartialEq)]
 pub enum WebhookError {
     #[error(
-        "security: webhook_target '{0}' looks like a raw URL. SPARKS never accepts agent-supplied callback URLs; \
+        "security: webhook_target '{0}' looks like a raw URL. Sparks never accepts agent-supplied callback URLs; \
          use one of the server-allowlisted target IDs: {1:?}"
     )]
     RawUrl(String, Vec<String>),
