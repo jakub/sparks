@@ -1,0 +1,211 @@
+{{- include "sparks.validate" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "sparks.fullname" . }}
+  labels:
+    {{- include "sparks.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "sparks.fullname" . }}
+  replicas: 1
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "sparks.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sparks.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "sparks.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: sparks-core
+          image: {{ include "sparks.coreImage" . | quote }}
+          imagePullPolicy: {{ .Values.core.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.config.logLevel | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.existingSecretKey | default "uri" | quote }}
+            {{- if .Values.database.passwordSecretKey }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.passwordSecretKey | quote }}
+            {{- end }}
+            - name: SPARKS_HTTP_ADDR
+              value: "0.0.0.0:8080"
+            - name: SPARKS_GRPC_ADDR
+              value: "0.0.0.0:50051"
+            - name: SPARKS_BLOB_DIR
+              value: "/data/blobs"
+            - name: SPARKS_MAP_DIR
+              value: "/data/maps"
+            - name: SPARKS_WEB_DIR
+              value: "/app/web"
+            - name: SPARKS_PUBLIC_URL
+              value: {{ include "sparks.publicUrl" . | quote }}
+            - name: SPARKS_BOOTSTRAP_PROFILE
+              value: {{ .Values.config.bootstrapProfile | quote }}
+            - name: SPARKS_HOP_DWELL_SECS
+              value: {{ .Values.config.hopDwellSecs | quote }}
+            - name: SPARKS_RETAIN_SPECTRUM_DAYS
+              value: {{ .Values.config.retainSpectrumDays | quote }}
+            - name: SPARKS_RETAIN_OBSERVATION_DAYS
+              value: {{ .Values.config.retainObservationDays | quote }}
+            - name: SPARKS_RETAIN_ADSB_DAYS
+              value: {{ .Values.config.retainAdsbDays | quote }}
+            - name: SPARKS_ASR_WORKERS
+              value: {{ .Values.config.asrWorkers | quote }}
+            {{- if .Values.asr.enabled }}
+            - name: SPARKS_ASR_URL
+              value: {{ printf "http://%s-asr:%d" (include "sparks.fullname" .) (int .Values.asr.service.port) | quote }}
+            {{- else if .Values.asr.externalUrl }}
+            - name: SPARKS_ASR_URL
+              value: {{ .Values.asr.externalUrl | quote }}
+            {{- end }}
+            {{- if .Values.config.airportExclusions }}
+            - name: SPARKS_AIRPORT_EXCLUSIONS
+              value: {{ .Values.config.airportExclusions | quote }}
+            {{- end }}
+            - name: SPARKS_ALLOW_UNAUTHENTICATED_MCP
+              value: {{ ternary "true" "false" .Values.auth.allowUnauthenticatedMcp | quote }}
+            {{- if and .Values.auth.existingSecret .Values.auth.mcpTokenKey }}
+            - name: SPARKS_MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | quote }}
+                  key: {{ .Values.auth.mcpTokenKey | quote }}
+                  optional: {{ .Values.auth.allowUnauthenticatedMcp }}
+            {{- end }}
+            {{- if and .Values.auth.existingSecret .Values.auth.nodeTokenKey }}
+            - name: SPARKS_NODE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | quote }}
+                  key: {{ .Values.auth.nodeTokenKey | quote }}
+                  optional: true
+            {{- end }}
+            {{- if and .Values.webhooks.existingSecret .Values.webhooks.targetsKey }}
+            - name: SPARKS_WEBHOOK_TARGETS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.webhooks.existingSecret | quote }}
+                  key: {{ .Values.webhooks.targetsKey | quote }}
+            {{- end }}
+            {{- if and .Values.webhooks.existingSecret .Values.webhooks.secretKey }}
+            - name: SPARKS_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.webhooks.existingSecret | quote }}
+                  key: {{ .Values.webhooks.secretKey | quote }}
+            {{- end }}
+            {{- with .Values.core.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.core.resources | nindent 12 }}
+          volumeMounts:
+            - name: blobs
+              mountPath: /data/blobs
+            - name: maps
+              mountPath: /data/maps
+              {{- if .Values.maps.enabled }}
+              readOnly: {{ .Values.maps.readOnly }}
+              {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- if .Values.persistence.existingClaim }}
+        - name: blobs
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | quote }}
+        {{- end }}
+        - name: maps
+          {{- if .Values.maps.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-maps" (include "sparks.fullname" .)) .Values.maps.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if not .Values.persistence.existingClaim }}
+  volumeClaimTemplates:
+    - metadata:
+        name: blobs
+        labels:
+          {{- include "sparks.labels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}
+  {{- end }}

@@ -1,0 +1,288 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing SemVer tag to release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  resolve-source:
+    name: Resolve release source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+      image_tag: ${{ steps.source.outputs.image_tag }}
+      owner: ${{ steps.owner.outputs.owner }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Resolve exact release tag
+        id: source
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: python3 scripts/release/resolve-source.py "$EVENT_NAME" "$EVENT_REF" "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Normalize GHCR owner
+        id: owner
+        run: printf 'owner=%s\n' "${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+
+  prepare-chart:
+    name: Prepare and validate Helm chart
+    needs: resolve-source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.resolve-source.outputs.tag }}
+      SOURCE_SHA: ${{ needs.resolve-source.outputs.sha }}
+      IMAGE_TAG: ${{ needs.resolve-source.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.resolve-source.outputs.sha }}
+          persist-credentials: false
+
+      - name: Check out release tooling at workflow revision
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tooling
+          persist-credentials: false
+
+      - name: Install Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Package and lint chart before any registry write
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p chart-artifact
+          bash .release-tooling/scripts/release/package-chart.sh \
+            "$RELEASE_TAG" "$IMAGE_TAG" chart/sparks chart-artifact
+          helm lint chart-artifact/sparks-*.tgz --strict \
+            --set database.existingSecret=sparks-db-app \
+            --set auth.existingSecret=sparks-auth
+          helm template release-proof chart-artifact/sparks-*.tgz \
+            --set database.existingSecret=sparks-db-app \
+            --set auth.existingSecret=sparks-auth \
+            --set httpRoute.enabled=true \
+            --set httpRoute.parentRef.name=gateway \
+            --set httpRoute.hostnames[0]=sparks.example.com >/dev/null
+          (cd chart-artifact && sha256sum ./*.tgz > SHA256SUMS)
+
+      - name: Upload validated chart artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-chart
+          path: chart-artifact/
+          if-no-files-found: error
+
+  build-images:
+    name: Build ${{ matrix.image }} (${{ matrix.suffix }})
+    needs: [resolve-source, prepare-chart]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - image: sparks-core
+            dockerfile: docker/Dockerfile.core
+            platform: linux/amd64
+            suffix: amd64
+            runner: ubuntu-24.04
+          - image: sparks-core
+            dockerfile: docker/Dockerfile.core
+            platform: linux/arm64
+            suffix: arm64
+            runner: ubuntu-24.04-arm
+          - image: sparks-asr
+            dockerfile: docker/Dockerfile.asr
+            platform: linux/amd64
+            suffix: amd64
+            runner: ubuntu-24.04
+          - image: sparks-asr
+            dockerfile: docker/Dockerfile.asr
+            platform: linux/arm64
+            suffix: arm64
+            runner: ubuntu-24.04-arm
+          - image: sparks-node
+            dockerfile: docker/Dockerfile.node
+            platform: linux/amd64
+            suffix: amd64
+            runner: ubuntu-24.04
+          - image: sparks-node
+            dockerfile: docker/Dockerfile.node
+            platform: linux/arm64
+            suffix: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.resolve-source.outputs.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push platform digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.resolve-source.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.resolve-source.outputs.version }}
+          outputs: type=image,name=ghcr.io/${{ needs.resolve-source.outputs.owner }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.suffix }}
+
+      - name: Record digest
+        run: |
+          mkdir -p digests
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.image }}-${{ matrix.suffix }}.digest"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.suffix }}
+          path: digests/${{ matrix.image }}-${{ matrix.suffix }}.digest
+          if-no-files-found: error
+
+  merge-manifests:
+    name: Publish multi-arch ${{ matrix.image }}
+    needs: [resolve-source, build-images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [sparks-core, sparks-asr, sparks-node]
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          path: digests
+          merge-multiple: true
+
+      - name: Create and push OCI image index
+        env:
+          OWNER: ${{ needs.resolve-source.outputs.owner }}
+          IMAGE: ${{ matrix.image }}
+          IMAGE_TAG: ${{ needs.resolve-source.outputs.image_tag }}
+          VERSION: ${{ needs.resolve-source.outputs.version }}
+          SOURCE_SHA: ${{ needs.resolve-source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          amd64=$(tr -d '[:space:]' < "digests/${IMAGE}-amd64.digest")
+          arm64=$(tr -d '[:space:]' < "digests/${IMAGE}-arm64.digest")
+          repo="ghcr.io/${OWNER}/${IMAGE}"
+          tags=(-t "${repo}:${IMAGE_TAG}")
+          if [[ "$IMAGE_TAG" != *-* ]]; then
+            tags+=(-t "${repo}:latest")
+          fi
+          docker buildx imagetools create \
+            "${tags[@]}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.revision=${SOURCE_SHA}" \
+            --annotation "index:org.opencontainers.image.version=${VERSION}" \
+            "${repo}@${amd64}" \
+            "${repo}@${arm64}"
+          docker buildx imagetools inspect "${repo}:${IMAGE_TAG}"
+
+  publish-helm:
+    name: Publish validated Helm chart
+    needs: [resolve-source, prepare-chart, merge-manifests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download validated chart artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-chart
+          path: chart-artifact
+
+      - name: Verify chart SHA-256
+        run: (cd chart-artifact && sha256sum -c SHA256SUMS)
+
+      - name: Install Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Login to GHCR for Helm
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Push chart to GHCR OCI registry
+        env:
+          OWNER: ${{ needs.resolve-source.outputs.owner }}
+        run: helm push chart-artifact/sparks-*.tgz "oci://ghcr.io/${OWNER}/charts"
+
+  anonymous-pull:
+    needs: [resolve-source, merge-manifests, publish-helm]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/anonymous-pull.yml
+    with:
+      tag: ${{ needs.resolve-source.outputs.tag }}
+
+  github-release:
+    name: Create GitHub Release
+    needs: [resolve-source, prepare-chart, merge-manifests, publish-helm, anonymous-pull]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ needs.resolve-source.outputs.tag }}
+    steps:
+      - name: Download validated chart artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-chart
+          path: chart-artifact
+
+      - name: Verify chart SHA-256
+        run: (cd chart-artifact && sha256sum -c SHA256SUMS)
+
+      - name: Create release
+        uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.resolve-source.outputs.image_tag, '-') }}
+          files: |
+            chart-artifact/sparks-*.tgz
+            chart-artifact/SHA256SUMS

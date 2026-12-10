@@ -32,6 +32,7 @@ pub struct ReplayOptions {
     pub manifest: PathBuf,
     pub core_url: String,
     pub node_token: Option<String>,
+    pub ca_cert: Option<PathBuf>,
     pub node_id: String,
     pub site_tag: String,
     pub receiver_id: Option<String>,
@@ -646,9 +647,11 @@ pub async fn run(options: ReplayOptions) -> anyhow::Result<()> {
         lon: options.lon,
         trial_programs: TrialPrograms::from_env(),
     };
-    let mut client = NodeControlClient::connect(options.core_url.clone())
+    let channel = crate::link::build_endpoint(&options.core_url, options.ca_cert.as_deref())?
+        .connect()
         .await
         .with_context(|| format!("connect {}", options.core_url))?;
+    let mut client = NodeControlClient::new(channel);
     let mut next_seq = 1u64;
     let (mut total_committed, mut total_rejected, mut skipped_files) = (0, 0, 0usize);
     for entry in manifest.captures {

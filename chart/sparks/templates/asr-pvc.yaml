@@ -1,0 +1,17 @@
+{{- if and .Values.asr.enabled .Values.asr.persistence.enabled (not .Values.asr.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sparks.fullname" . }}-asr-models
+  labels:
+    {{- include "sparks.asrLabels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.asr.persistence.accessModes | nindent 4 }}
+  {{- if .Values.asr.persistence.storageClass }}
+  storageClassName: {{ .Values.asr.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.asr.persistence.size | quote }}
+{{- end }}

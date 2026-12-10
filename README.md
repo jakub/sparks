@@ -67,7 +67,7 @@ RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
 ```
 
 - **Optional Receiver Priors & Overrides:** Copy [`config/receivers.example.json`](config/receivers.example.json) (keyed by EEPROM serial, USB path, or `default`) if you want to pin antenna descriptions, SAW filter exclusions, or fixed gain/merit priors. Receivers self-survey on attach even without custom config; `bias_t_enabled` is never enabled automatically and stays strictly opt-in.
-- **Remote Raspberry Pi Roof Node:** See [`deploy/pi-node/README.md`](deploy/pi-node/README.md) for the standalone `arm64`/`amd64` compose file, roof antenna template, `setup-pi.sh`, and `SPARKS_NODE_TOKEN` bearer authentication over Tailscale or trusted LAN.
+- **Remote Raspberry Pi Roof Node:** See [`deploy/pi-node/README.md`](deploy/pi-node/README.md) for the standalone `arm64`/`amd64` compose file, roof antenna template, `setup-pi.sh`, and `SPARKS_NODE_TOKEN` bearer authentication over Tailscale, trusted LAN, or TLS-terminated gRPC (`https://` + optional `SPARKS_CA_CERT`).
 - **Offline Replay of Captured `.cu8` Corpora:** Mount a local directory containing a replay manifest and run `replay-corpus`:
   ```bash
   docker compose -f docker-compose.yml -f docker-compose.hw.yml run --rm \
@@ -75,6 +75,23 @@ RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
     replay-corpus --manifest /corpus/manifest.json --core-url http://sparks-core:50051
   ```
 - **Bare-Metal Rust Builds:** Building `sparks-node` outside Docker requires Rust `1.88+`, `protobuf-compiler`, `librtlsdr-dev`, `libusb-1.0-0-dev`, and `pkg-config`. Note that `crates/sparks-node/src/rtlsdr.rs` reads `libusb_device_handle` directly from `struct rtlsdr_dev` for timeout-bounded bulk reads, matching osmocom `librtlsdr` and the pinned `rtl-sdr-blog` commit in `docker/Dockerfile.node`.
+
+## Kubernetes & Published Packages
+
+Tagged SemVer releases (`vX.Y.Z`) publish multi-arch (`linux/amd64`, `linux/arm64`) OCI images and a validated Helm chart to GHCR:
+
+- **Images:** `ghcr.io/jakub/sparks-core`, `ghcr.io/jakub/sparks-asr`, `ghcr.io/jakub/sparks-node`
+- **Helm Chart:** `oci://ghcr.io/jakub/charts/sparks` (see [`chart/sparks/README.md`](chart/sparks/README.md))
+
+```bash
+helm upgrade --install sparks oci://ghcr.io/jakub/charts/sparks \
+  --version 0.1.0 \
+  --namespace sparks --create-namespace \
+  --set database.existingSecret=sparks-db-app \
+  --set auth.existingSecret=sparks-auth
+```
+
+Physical RTL-SDR edge nodes stay outside the cluster and dial outbound into `grpcService` (`50051`) or a TLS-terminated `GRPCRoute`.
 
 ## Optional Offline Datasets
 
@@ -122,12 +139,13 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability rep
 | `docker/` | Multi-arch (`amd64`/`arm64`) non-privileged `Dockerfile.core`, `Dockerfile.node` (shipping `rtl-sdr-blog`, `redsea`, `rtl_433`, `direwolf`, `dsd-fme`/`mbelib`, `ft8_lib`, `wsprd`), and `Dockerfile.asr` (`whisper.cpp` CPU or Vulkan via `--build-arg WHISPER_BACKEND=vulkan` + Silero VAD v5.1.2 with SHA-256 verification) |
 | `web/` | Zero-build-step SPA: Sightings timeline & histogram, offline MapLibre/PMTiles map (`web/vendor/`), Spectrum waterfalls & frequency ruler, Stations/Directory/RFI/FCC explorer, Listen Live audio monitor, and Missions & Fleet routing map |
 | `scripts/` | Offline provisioning helpers for regional Protomaps PMTiles basemaps (`fetch-map-extract.sh`) and FCC ULS amateur licenses (`fetch-fcc-uls.sh`) |
+| `chart/sparks/` | Helm chart deploying single-writer `sparks-core` + optional `sparks-asr` onto Kubernetes with external PostgreSQL 17, Gateway API (`HTTPRoute`/`GRPCRoute`) and `Ingress` support |
 | `deploy/pi-node/` | Ready-to-deploy remote Raspberry Pi edge node kit (`docker-compose.pi.yml`, `receivers.pi.json`, `setup-pi.sh`, deployment guide) |
 
 ## Verified Tests & Benchmarks
 
 - **Workspace Test Suite:**
-  - `cargo test --workspace`: **795 unit tests passing** across all 5 crates (`sparks-core`: 333, `sparks-node`: 263 + 1 optional `ft8_lib` test, `sparks-dsp`: 144, `sparks-eval`: 50, `sparks-proto`: 5) plus **61 PostgreSQL 17 integration tests** (`pg_integration`: 46, `capability_pg`: 15) when `SPARKS_TEST_DATABASE_URL` is set.
+  - `cargo test --workspace`: **797 unit tests passing** across all 5 crates (`sparks-core`: 334, `sparks-node`: 264 + 1 optional `ft8_lib` test, `sparks-dsp`: 144, `sparks-eval`: 50, `sparks-proto`: 5) plus **61 PostgreSQL 17 integration tests** (`pg_integration`: 46, `capability_pg`: 15) when `SPARKS_TEST_DATABASE_URL` is set.
   - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check`: clean.
 - **DSP & Hardware Highlights** (measured on RTL-SDR Blog V4 R828D and the containerized Docker Compose stack):
   - **Overlap-save FFT channelizer:** `0.996–0.9997` baseband correlation vs. `NcoFirChannelizer` oracle across off-bin channels at `2.4 MS/s`, `95.9 dB` adjacent-channel rejection, `5.7e-7 rad` worst phase error, `49×` real-time for 8 simultaneous channels on 1 core.
@@ -153,6 +171,7 @@ Evaluated on 25 real ATC radio recordings (ATCO2 validation split) + 5 live RTL-
 
 ## Documentation
 
+- [Kubernetes Helm Chart Guide](chart/sparks/README.md)
 - [Remote Raspberry Pi Node Deployment Guide](deploy/pi-node/README.md)
 - [Milestone 5 Design Notes — Self-Surveying Receivers & Honest Detection](docs/milestone-5.md)
 - [Milestone 6 Design Notes — Closed-Loop Calibration & Emissions](docs/milestone-6.md)

@@ -5,13 +5,21 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-and-test:
+  rust:
     name: Format, Clippy & Workspace Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17-alpine
@@ -28,7 +36,9 @@ jobs:
           --health-retries=10
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - name: Install native build dependencies
         run: |
@@ -39,11 +49,12 @@ jobs:
             libusb-1.0-0-dev \
             pkg-config
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -55,3 +66,36 @@ jobs:
         env:
           SPARKS_TEST_DATABASE_URL: postgres://sparks:sparks-ci-password@127.0.0.1:5432/postgres
         run: cargo test --workspace
+
+  chart:
+    name: Helm Chart & Release Tooling
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Run release script & chart packaging tests
+        run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
+
+      - name: Lint and render chart variants
+        run: |
+          set -euo pipefail
+          helm lint chart/sparks --strict \
+            --set core.image.tag=0.1.0 \
+            --set asr.image.tag=0.1.0 \
+            --set database.existingSecret=sparks-db-app \
+            --set auth.existingSecret=sparks-auth
+          helm template sparks chart/sparks \
+            --set core.image.tag=0.1.0 \
+            --set database.existingSecret=sparks-db-app \
+            --set auth.allowUnauthenticatedMcp=true \
+            --set asr.enabled=false \
+            --set ingress.enabled=true \
+            --set ingress.hosts[0].host=sparks.example.com \
+            --set ingress.hosts[0].paths[0].path=/ \
+            --set ingress.hosts[0].paths[0].pathType=Prefix >/dev/null

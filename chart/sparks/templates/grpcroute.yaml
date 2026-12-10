@@ -1,0 +1,35 @@
+{{- if .Values.grpcRoute.enabled }}
+{{- if not .Values.grpcService.enabled }}
+{{- fail "grpcRoute.enabled=true requires grpcService.enabled=true" -}}
+{{- end }}
+{{- if not .Values.grpcRoute.parentRef.name }}
+{{- fail "grpcRoute.parentRef.name is required when grpcRoute.enabled=true" -}}
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: {{ include "sparks.fullname" . }}-grpc
+  labels:
+    {{- include "sparks.labels" . | nindent 4 }}
+  {{- with .Values.grpcRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    - name: {{ .Values.grpcRoute.parentRef.name }}
+      {{- if .Values.grpcRoute.parentRef.namespace }}
+      namespace: {{ .Values.grpcRoute.parentRef.namespace }}
+      {{- end }}
+      sectionName: {{ .Values.grpcRoute.parentRef.sectionName | default "websecure" }}
+  {{- with .Values.grpcRoute.hostnames }}
+  hostnames:
+    {{- range . }}
+    - {{ . | quote }}
+    {{- end }}
+  {{- end }}
+  rules:
+    - backendRefs:
+        - name: {{ include "sparks.fullname" . }}-grpc
+          port: {{ .Values.grpcService.port }}
+{{- end }}

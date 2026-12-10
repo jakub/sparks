@@ -1,0 +1,22 @@
+{{- if .Values.grpcService.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sparks.fullname" . }}-grpc
+  labels:
+    {{- include "sparks.labels" . | nindent 4 }}
+  {{- with .Values.grpcService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.grpcService.type }}
+  ports:
+    - name: grpc
+      appProtocol: kubernetes.io/h2c
+      port: {{ .Values.grpcService.port }}
+      targetPort: grpc
+      protocol: TCP
+  selector:
+    {{- include "sparks.selectorLabels" . | nindent 4 }}
+{{- end }}

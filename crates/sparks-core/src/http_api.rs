@@ -246,7 +246,7 @@ pub fn host_allowed(host_header: &str, public_url: &str) -> bool {
     if lower == "localhost"
         || lower == "host.docker.internal"
         || (!lower.contains('.') && !lower.contains(':'))
-        || [".local", ".ts.net", ".lan", ".home.arpa"]
+        || [".local", ".ts.net", ".lan", ".home.arpa", ".svc"]
             .iter()
             .any(|sfx| lower.ends_with(sfx) && lower.len() > sfx.len())
     {
@@ -281,6 +281,8 @@ async fn reject_untrusted_host(
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(healthz))
+        .route("/livez", get(livez))
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/bandplan", get(bandplan))
         .route("/api/v1/health/findings", get(health_findings))
@@ -428,6 +430,14 @@ async fn local_webhook_sink() -> Json<Value> {
     Json(json!({ "status": "received" }))
 }
 
+async fn livez() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") })),
+    )
+        .into_response()
+}
+
 async fn healthz(State(state): State<AppState>) -> Response {
     let db = state.storage.ping().await;
     let status = if db {
@@ -437,7 +447,11 @@ async fn healthz(State(state): State<AppState>) -> Response {
     };
     (
         status,
-        Json(json!({ "status": if db { "ok" } else { "degraded" }, "database": db })),
+        Json(json!({
+            "status": if db { "ok" } else { "degraded" },
+            "database": db,
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
     )
         .into_response()
 }
@@ -3189,6 +3203,8 @@ mod tests {
             "192.168.1.50:8080",
             "100.64.0.10:8080",
             "sparks-core:8080",
+            "sparks-core.sparks.svc:8080",
+            "sparks-core.sparks.svc.cluster.local:8080",
             "myhost.local:8080",
             "node.example-tailnet.ts.net:8080",
             "host.docker.internal:8080",
@@ -3928,5 +3944,17 @@ mod tests {
             .find(|d| d.trim().starts_with("connect-src"))
             .unwrap();
         assert_eq!(connect.trim(), "connect-src 'self'");
+    }
+
+    #[tokio::test]
+    async fn livez_returns_ok_with_version_even_without_database() {
+        let state = test_state(None);
+        let resp = livez().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        let _ = state;
     }
 }

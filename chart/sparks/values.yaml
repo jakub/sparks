@@ -1,0 +1,221 @@
+# Sparks Helm chart values
+#
+# sparks-core is a single-writer singleton (replicas fixed at 1):
+# it owns live edge-node gRPC streams, scheduler leases, in-memory tracking state,
+# partition maintenance, and the local /data/blobs evidence volume.
+# Physical RTL-SDR edge nodes (`sparks-node`) run outside the cluster (workstation,
+# Raspberry Pi) and dial outbound into `grpcService` over gRPC (port 50051).
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# -- sparks-core container image
+core:
+  image:
+    repository: ghcr.io/jakub/sparks-core
+    # Required for source checkouts. Release packaging stamps the matching release tag.
+    tag: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  extraEnv: []
+  #  - name: RUST_LOG
+  #    value: "info,sparks_core=debug"
+
+# -- sparks-core runtime configuration (non-secret)
+config:
+  logLevel: "info"
+  # External URL used for Host/Origin validation and dashboard links.
+  # Leave empty to auto-derive https://<first hostname> from httpRoute or ingress,
+  # falling back to http://127.0.0.1:8080 if neither is enabled.
+  publicUrl: ""
+  # Optional startup seed profile: "none" (default) or "phoenix" (demo).
+  bootstrapProfile: "none"
+  hopDwellSecs: 25
+  retainSpectrumDays: 30
+  retainObservationDays: 365
+  retainAdsbDays: 14
+  asrWorkers: 2
+  # Optional JSON array of airport traffic-pattern exclusion polygons.
+  airportExclusions: ""
+
+# -- PostgreSQL 17 connection (external, e.g. CloudNativePG)
+# Sparks runs migrations and range-partition maintenance automatically on startup.
+database:
+  # Name of an existing Secret holding the PostgreSQL connection URI. REQUIRED.
+  # For CloudNativePG, point this at the `<cluster>-app` Secret (key `uri`).
+  existingSecret: ""
+  # Key within existingSecret holding DATABASE_URL (CNPG default: "uri").
+  existingSecretKey: "uri"
+  # Optional key holding PGPASSWORD if DATABASE_URL omits the password.
+  passwordSecretKey: ""
+
+# -- Authentication Secrets (MCP bearer token and remote edge-node gRPC token)
+# Sparks fails closed on non-loopback HTTP binds unless SPARKS_MCP_TOKEN is set
+# or allowUnauthenticatedMcp is explicitly true (for a private tailnet/cluster).
+auth:
+  # Existing Secret holding bearer tokens (never rendered into a ConfigMap).
+  existingSecret: ""
+  # Key inside existingSecret for SPARKS_MCP_TOKEN (optional: set to "" to omit).
+  mcpTokenKey: "SPARKS_MCP_TOKEN"
+  # Key inside existingSecret for SPARKS_NODE_TOKEN (optional: set to "" to omit).
+  nodeTokenKey: "SPARKS_NODE_TOKEN"
+  # Explicitly opt in to serving /mcp without a bearer token (trusted tailnet only).
+  allowUnauthenticatedMcp: false
+
+# -- Outbound allowlisted webhooks (optional)
+webhooks:
+  # Existing Secret holding SPARKS_WEBHOOK_TARGETS JSON and/or SPARKS_WEBHOOK_SECRET.
+  existingSecret: ""
+  targetsKey: ""
+  secretKey: ""
+
+# -- Evidence blob storage (/data/blobs)
+persistence:
+  enabled: true
+  # Set existingClaim to bind a pre-existing PVC (e.g. migrated blobs volume).
+  existingClaim: ""
+  storageClass: ""
+  size: 20Gi
+  accessModes:
+    - ReadWriteOnce
+
+# -- Offline PMTiles basemap & glyphs (/data/maps, optional)
+maps:
+  enabled: false
+  existingClaim: ""
+  storageClass: ""
+  size: 2Gi
+  accessModes:
+    - ReadWriteOnce
+  readOnly: true
+
+# -- HTTP Service (Web UI, REST API, SSE, Live Audio WebSocket, MCP, probes)
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# -- Dedicated gRPC Service for remote sparks-node connections (port 50051)
+# Expose via Tailscale Operator annotations, MetalLB LoadBalancer, or GRPCRoute.
+grpcService:
+  enabled: true
+  type: ClusterIP
+  port: 50051
+  annotations: {}
+  # Example (Tailscale Kubernetes Operator):
+  #   tailscale.com/expose: "true"
+  #   tailscale.com/hostname: "sparks-grpc"
+
+# -- Gateway API HTTPRoute for HTTP/SSE/WebSocket/MCP (disabled by default)
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRef:
+    name: ""
+    namespace: ""
+    sectionName: websecure
+  hostnames: []
+
+# -- Gateway API GRPCRoute for TLS-terminated remote edge nodes (disabled by default)
+# Requires sparks-node --core-url=https://<hostname> (and --ca-cert if using a private CA).
+grpcRoute:
+  enabled: false
+  annotations: {}
+  parentRef:
+    name: ""
+    namespace: ""
+    sectionName: websecure
+  hostnames: []
+
+# -- Kubernetes Ingress for HTTP/SSE/WebSocket/MCP (disabled by default)
+# Add controller annotations to disable response buffering and allow long SSE/WS streams.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # Example (ingress-nginx):
+  #   nginx.ingress.kubernetes.io/proxy-buffering: "off"
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  #   nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  hosts: []
+  #  - host: sparks.example.com
+  #    paths:
+  #      - path: /
+  #        pathType: Prefix
+  tls: []
+
+# -- Optional in-cluster whisper.cpp + Silero VAD ASR service
+asr:
+  enabled: true
+  # If asr.enabled=false, optionally point sparks-core at an external ASR URL.
+  externalUrl: ""
+  image:
+    repository: ghcr.io/jakub/sparks-asr
+    # Required when asr.enabled=true on source checkouts. Release packaging stamps the tag.
+    tag: ""
+    pullPolicy: IfNotPresent
+  service:
+    port: 8081
+  config:
+    model: "ggml-small.en-q5_1.bin"
+    modelUrl: ""
+    modelSha256: ""
+    vadEnabled: true
+    vadModel: ""
+    vadModelUrl: ""
+    vadModelSha256: ""
+    vadThreshold: "0.45"
+    threads: 4
+  persistence:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 2Gi
+    accessModes:
+      - ReadWriteOnce
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- Pod scheduling & security for sparks-core
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+terminationGracePeriodSeconds: 30
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL

@@ -72,15 +72,22 @@ COPY crates ./crates
 
 RUN --mount=type=cache,id=sparks-cargo-reg,target=/usr/local/cargo/registry \
     --mount=type=cache,id=sparks-node-target-${TARGETARCH},target=/src/target \
-    RUSTFLAGS="-L /usr/local/lib" cargo build --release -p sparks-node \
+    RUSTFLAGS="-L /usr/local/lib" cargo build --release --locked -p sparks-node \
     && cp /src/target/release/sparks-node /usr/local/bin/sparks-node
 
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.title="sparks-node" \
+      org.opencontainers.image.description="Sparks edge node: multi-dongle RTL-SDR DSP and decoder daemon" \
+      org.opencontainers.image.url="https://github.com/jakub/sparks" \
+      org.opencontainers.image.source="https://github.com/jakub/sparks" \
+      org.opencontainers.image.licenses="MIT AND GPL-2.0-or-later AND GPL-3.0-or-later"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libusb-1.0-0 rtl-433 libliquid1 libsndfile1 \
       direwolf libncursesw6 libpulse0 libcodec2-1.0 libgfortran5 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -m sparks \
+    && groupadd -r -g 10001 sparks \
+    && useradd -r -u 10001 -g 10001 -m sparks \
     && mkdir -p /app /etc/sparks \
     && printf 'AGWPORT 0\nKISSPORT 0\nADEVICE stdin null\nACHANNELS 1\nARATE 48000\nMODEM 1200\n' > /etc/sparks/direwolf.conf \
     && chmod 0644 /etc/sparks/direwolf.conf \

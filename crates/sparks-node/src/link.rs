@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Channel;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tracing::{debug, info, warn};
 
 use crate::capture::{build_bundle, chunk_artifact};
@@ -42,6 +43,7 @@ const LIVE_ACK_WAIT: Duration = Duration::from_secs(2);
 pub struct LinkConfig {
     pub core_url: String,
     pub node_token: Option<String>,
+    pub ca_cert: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for LinkConfig {
@@ -52,8 +54,39 @@ impl std::fmt::Debug for LinkConfig {
                 "node_token",
                 &self.node_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("ca_cert", &self.ca_cert)
             .finish()
     }
+}
+
+/// Builds a gRPC endpoint for `sparks-core`, enabling TLS with system/WebPKI roots (plus an
+/// optional custom CA PEM) whenever `core_url` uses `https://` or `ca_cert` is provided.
+pub fn build_endpoint(core_url: &str, ca_cert: Option<&Path>) -> anyhow::Result<Endpoint> {
+    let mut endpoint = Endpoint::from_shared(core_url.to_string())
+        .with_context(|| format!("invalid core_url {core_url}"))?
+        .connect_timeout(SESSION_OPEN_TIMEOUT)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .keep_alive_timeout(Duration::from_secs(10))
+        .keep_alive_while_idle(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)));
+
+    let wants_tls = core_url
+        .trim_start()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"));
+    if wants_tls || ca_cert.is_some() {
+        let mut tls = ClientTlsConfig::new().with_enabled_roots();
+        if let Some(path) = ca_cert {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("reading CA certificate {}", path.display()))?;
+            tls = tls.ca_certificate(Certificate::from_pem(pem));
+        }
+        endpoint = endpoint
+            .tls_config(tls)
+            .with_context(|| format!("configuring TLS for {core_url}"))?;
+    }
+
+    Ok(endpoint)
 }
 
 pub fn attach_auth<T>(body: T, token: Option<&str>) -> anyhow::Result<tonic::Request<T>> {
@@ -162,13 +195,7 @@ async fn session<D: Driver>(
     backoff: &mut Backoff,
     captures: &mut Captures,
 ) -> anyhow::Result<()> {
-    let channel = tonic::transport::Endpoint::from_shared(config.core_url.clone())
-        .with_context(|| format!("invalid core_url {}", config.core_url))?
-        .connect_timeout(SESSION_OPEN_TIMEOUT)
-        .http2_keep_alive_interval(Duration::from_secs(20))
-        .keep_alive_timeout(Duration::from_secs(10))
-        .keep_alive_while_idle(true)
-        .tcp_keepalive(Some(Duration::from_secs(30)))
+    let channel = build_endpoint(&config.core_url, config.ca_cert.as_deref())?
         .connect()
         .await
         .with_context(|| format!("connect {}", config.core_url))?;
@@ -892,6 +919,7 @@ mod session_tests {
         let config = LinkConfig {
             core_url: format!("http://{addr}"),
             node_token: None,
+            ca_cert: None,
         };
         tokio::spawn(run(node, uplink, config));
 
@@ -1069,6 +1097,7 @@ mod session_tests {
             LinkConfig {
                 core_url: format!("http://{addr}"),
                 node_token: None,
+                ca_cert: None,
             },
         ));
         let snapshot =
@@ -1181,6 +1210,7 @@ mod session_tests {
             LinkConfig {
                 core_url: format!("http://{addr}"),
                 node_token: Some("live-secret".into()),
+                ca_cert: None,
             },
         ));
         next(&mut events, |e| {
@@ -1438,5 +1468,26 @@ mod session_tests {
                 .expect_err("permission denied must fail immediately");
         assert!(format!("{err:#}").contains("no grant"), "{err:#}");
         assert_eq!(flaky.attempts.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn build_endpoint_supports_http_https_and_custom_ca() {
+        assert!(build_endpoint("http://127.0.0.1:50051", None).is_ok());
+        assert!(build_endpoint("https://sparks-grpc.example.com:443", None).is_ok());
+        let missing = Path::new("/nonexistent/sparks-test-ca.pem");
+        assert!(build_endpoint("https://sparks-grpc.example.com", Some(missing)).is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sparks-ca-test-{}.pem",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::write(
+            &tmp,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let res = build_endpoint("https://sparks-grpc.example.com", Some(&tmp));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_ok(), "custom CA PEM should parse cleanly: {res:?}");
     }
 }

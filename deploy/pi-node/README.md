@@ -13,7 +13,7 @@ RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
   docker compose -f docker-compose.yml -f docker-compose.hw.yml up -d
 ```
 
-> **Note:** Always set `SPARKS_NODE_TOKEN` whenever binding `50051` off `127.0.0.1`. Because gRPC uses plaintext HTTP/2 on the wire, run remote nodes over Tailscale / WireGuard or a trusted LAN.
+> **Note:** Always set `SPARKS_NODE_TOKEN` whenever binding `50051` off `127.0.0.1`. Direct Core connections use plaintext HTTP/2 on the wire (run over Tailscale / WireGuard or a trusted LAN). When connecting through a TLS-terminating Kubernetes Gateway (`GRPCRoute`), set `SPARKS_CORE_URL="https://<grpc-host>"` (and optionally `SPARKS_CA_CERT=/path/to/ca.pem` for a private CA).
 
 ## 2. One-Time Raspberry Pi USB Setup
 

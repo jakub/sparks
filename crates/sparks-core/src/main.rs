@@ -20,6 +20,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "sparks-core",
+    version,
     about = "Sparks core: fleet scheduler, full-take archive, MCP server"
 )]
 struct Args {

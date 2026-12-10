@@ -1,0 +1,117 @@
+{{- if .Values.asr.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sparks.fullname" . }}-asr
+  labels:
+    {{- include "sparks.asrLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: {{ if .Values.asr.persistence.enabled }}Recreate{{ else }}RollingUpdate{{ end }}
+  selector:
+    matchLabels:
+      {{- include "sparks.asrSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sparks.asrLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "sparks.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: sparks-asr
+          image: {{ include "sparks.asrImage" . | quote }}
+          imagePullPolicy: {{ .Values.asr.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8081
+              protocol: TCP
+          env:
+            - name: SPARKS_ASR_MODEL
+              value: {{ .Values.asr.config.model | quote }}
+            {{- if .Values.asr.config.modelUrl }}
+            - name: SPARKS_ASR_MODEL_URL
+              value: {{ .Values.asr.config.modelUrl | quote }}
+            {{- end }}
+            {{- if .Values.asr.config.modelSha256 }}
+            - name: SPARKS_ASR_MODEL_SHA256
+              value: {{ .Values.asr.config.modelSha256 | quote }}
+            {{- end }}
+            - name: SPARKS_VAD_ENABLED
+              value: {{ ternary "true" "false" .Values.asr.config.vadEnabled | quote }}
+            {{- if .Values.asr.config.vadModel }}
+            - name: SPARKS_VAD_MODEL
+              value: {{ .Values.asr.config.vadModel | quote }}
+            {{- end }}
+            {{- if .Values.asr.config.vadModelUrl }}
+            - name: SPARKS_VAD_MODEL_URL
+              value: {{ .Values.asr.config.vadModelUrl | quote }}
+            {{- end }}
+            {{- if .Values.asr.config.vadModelSha256 }}
+            - name: SPARKS_VAD_MODEL_SHA256
+              value: {{ .Values.asr.config.vadModelSha256 | quote }}
+            {{- end }}
+            - name: SPARKS_VAD_THRESHOLD
+              value: {{ .Values.asr.config.vadThreshold | quote }}
+            - name: SPARKS_ASR_THREADS
+              value: {{ .Values.asr.config.threads | quote }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.asr.resources | nindent 12 }}
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: models
+          {{- if .Values.asr.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-asr-models" (include "sparks.fullname" .)) .Values.asr.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.asr.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.asr.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.asr.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

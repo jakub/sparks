@@ -1,0 +1,17 @@
+{{- if and .Values.maps.enabled (not .Values.maps.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sparks.fullname" . }}-maps
+  labels:
+    {{- include "sparks.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.maps.accessModes | nindent 4 }}
+  {{- if .Values.maps.storageClass }}
+  storageClassName: {{ .Values.maps.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.maps.size | quote }}
+{{- end }}

@@ -30,6 +30,12 @@ RUN EXTRA_FLAGS="" \
 
 FROM debian:bookworm-slim
 
+LABEL org.opencontainers.image.title="sparks-asr" \
+      org.opencontainers.image.description="Sparks ASR: containerized whisper.cpp + Silero VAD transcription service" \
+      org.opencontainers.image.url="https://github.com/jakub/sparks" \
+      org.opencontainers.image.source="https://github.com/jakub/sparks" \
+      org.opencontainers.image.licenses="MIT"
+
 ARG WHISPER_BACKEND=cpu
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -38,7 +44,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers; \
        fi \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -m sparks \
+    && groupadd -r -g 10001 sparks \
+    && useradd -r -u 10001 -g 10001 -m sparks \
     && mkdir -p /app /models \
     && chown -R sparks:sparks /app /models
 

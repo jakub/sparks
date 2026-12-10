@@ -1,0 +1,20 @@
+Sparks core ({{ .Chart.AppVersion }}) has been deployed.
+
+HTTP Service (Web UI, REST API, SSE, Live Audio WS, MCP):
+  {{ include "sparks.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+  SPARKS_PUBLIC_URL: {{ include "sparks.publicUrl" . }}
+
+{{- if .Values.grpcService.enabled }}
+
+gRPC Service (for remote sparks-node edge daemons):
+  {{ include "sparks.fullname" . }}-grpc.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.grpcService.port }}
+{{- end }}
+
+{{- if .Values.asr.enabled }}
+
+ASR Service (internal whisper.cpp + Silero VAD):
+  http://{{ include "sparks.fullname" . }}-asr.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.asr.service.port }}
+{{- end }}
+
+Verify pod readiness:
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "sparks.fullname" . }}

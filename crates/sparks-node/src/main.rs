@@ -71,6 +71,9 @@ enum Command {
         /// Optional bearer token for authenticating against remote sparks-core gRPC.
         #[arg(long, env = "SPARKS_NODE_TOKEN", hide_env_values = true)]
         node_token: Option<String>,
+        /// Optional PEM CA certificate to trust when dialing sparks-core over https://.
+        #[arg(long, env = "SPARKS_CA_CERT")]
+        ca_cert: Option<PathBuf>,
         #[arg(long, default_value_t = DEFAULT_GAIN_DB)]
         gain_db: f32,
         /// Restrict the hardware pool to the dongle with this EEPROM serial.
@@ -101,6 +104,9 @@ enum Command {
         /// Optional bearer token for authenticating against remote sparks-core gRPC.
         #[arg(long, env = "SPARKS_NODE_TOKEN", hide_env_values = true)]
         node_token: Option<String>,
+        /// Optional PEM CA certificate to trust when dialing sparks-core over https://.
+        #[arg(long, env = "SPARKS_CA_CERT")]
+        ca_cert: Option<PathBuf>,
         #[arg(long, default_value = "PHX", env = "SPARKS_SITE_TAG")]
         site_tag: String,
         #[arg(long, default_value = "node-phx-replay")]
@@ -181,6 +187,7 @@ fn main() -> anyhow::Result<()> {
             site_tag,
             core_url,
             node_token,
+            ca_cert,
             gain_db,
             serial,
             virtual_stubs,
@@ -195,6 +202,7 @@ fn main() -> anyhow::Result<()> {
             let config = LinkConfig {
                 core_url,
                 node_token,
+                ca_cert,
             };
             match mode {
                 Mode::Virtual => {
@@ -221,6 +229,7 @@ fn main() -> anyhow::Result<()> {
             manifest,
             core_url,
             node_token,
+            ca_cert,
             site_tag,
             node_id,
             receiver_id,
@@ -233,6 +242,7 @@ fn main() -> anyhow::Result<()> {
                 manifest,
                 core_url,
                 node_token,
+                ca_cert,
                 node_id,
                 site_tag,
                 receiver_id,
