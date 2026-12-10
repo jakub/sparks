@@ -497,6 +497,20 @@ pub fn effective_sample_rate(caps: &pb::ReceiverCapabilities, requested_hz: u32)
     fallback
 }
 
+/// Mirrors core's routing gate: `supported_bands` is a routing prior, so only a dedicated
+/// receiver (a declared SAW filter, or an ADS-B-only band list) refuses in-range work.
+fn dedicated_refuses(caps: &pb::ReceiverCapabilities, center_freq_hz: u64) -> bool {
+    if crate::survey::saw_filter_blocks_freq(&caps.filters, center_freq_hz) {
+        return true;
+    }
+    let adsb_only = !caps.supported_bands.is_empty()
+        && caps
+            .supported_bands
+            .iter()
+            .all(|b| normalize_band(b) == "adsb");
+    adsb_only && !(1_089_000_000..=1_091_000_000).contains(&center_freq_hz)
+}
+
 pub fn validate_allocation(
     policy: &BandPolicy,
     caps: &pb::ReceiverCapabilities,
@@ -526,10 +540,10 @@ pub fn validate_allocation(
         ));
     }
     resolve_caps_tuning(caps, spec.center_freq_hz).map_err(|e| format!("{e:#}"))?;
-    if !spec.band.is_empty() && !supports_band(&caps.supported_bands, &spec.band) {
+    if dedicated_refuses(caps, spec.center_freq_hz) {
         return Err(format!(
-            "receiver '{}' does not support band '{}'",
-            caps.receiver_id, spec.band
+            "receiver '{}' is dedicated to its filter passband; {} Hz is outside it",
+            caps.receiver_id, spec.center_freq_hz
         ));
     }
     let needs_adsb =
@@ -1099,11 +1113,17 @@ pub mod tests {
         );
 
         let mut a = spec(119_500_000);
-        a.band = "adsb".into();
+        a.band = "gmrs".into();
         assert!(
-            validate_allocation(&policy, &caps(), &a)
+            validate_allocation(&policy, &caps(), &a).is_ok(),
+            "supported_bands is a routing prior, not a node-side gate"
+        );
+        let mut saw = caps();
+        saw.filters = vec!["saw_1090".into()];
+        assert!(
+            validate_allocation(&policy, &saw, &spec(119_500_000))
                 .unwrap_err()
-                .contains("band")
+                .contains("dedicated")
         );
 
         let a = spec(100_000);
