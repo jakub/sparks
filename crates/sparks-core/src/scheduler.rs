@@ -920,6 +920,187 @@ fn min_cover(cands: &[Candidate], universe: u128, distinct: bool) -> Option<Cove
     })
 }
 
+fn span_ok(policy: &BandPolicy, g: &Geometry, left: i64) -> bool {
+    let center = left + g.width / 2;
+    center > 0 && policy.check_span(center as u64, g.sample_rate_hz()).is_ok()
+}
+
+/// True when `view` can tune at least one of `spec`'s targets.
+fn serves(view: &ReceiverView, spec: &WatchSpec, policy: &BandPolicy) -> bool {
+    if !view.connected
+        || !routing_allows_band(&view.caps, spec.band.as_deref())
+        || spec
+            .site_tag
+            .as_deref()
+            .is_some_and(|s| !view.caps.site_tag.eq_ignore_ascii_case(s))
+    {
+        return false;
+    }
+    let Some(g) = Geometry::from_caps(&view.caps) else {
+        return false;
+    };
+    spec.targets.iter().any(|t| {
+        routing_allows_freq(&view.caps, t.freq_hz)
+            && g.candidate_lefts(t)
+                .into_iter()
+                .any(|left| g.covers(left, t) && span_ok(policy, &g, left))
+    })
+}
+
+fn spec_bands(spec: &WatchSpec) -> Vec<&str> {
+    if let Some(b) = spec.band.as_deref().filter(|s| !s.trim().is_empty()) {
+        return vec![b];
+    }
+    let mut bands: Vec<&str> = Vec::new();
+    for t in &spec.targets {
+        if let Some(nb) = band_for_freq(t.freq_hz)
+            && !bands.contains(&nb.tag)
+        {
+            bands.push(nb.tag);
+        }
+    }
+    bands
+}
+
+/// Weight that makes matching one more watch outrank any merit difference.
+const FAIR_SHARE_MATCH_WEIGHT: f64 = 1_000.0;
+/// Keeps a virtual receiver behind any physical one that can serve the watch.
+const FAIR_SHARE_VIRTUAL_PENALTY_DB: f64 = 100.0;
+/// Bias toward a receiver the watch already holds, so equal merit never moves work.
+const FAIR_SHARE_HOLD_BONUS_DB: f64 = 0.5;
+
+/// Each watch's fair-share receiver: per priority level, highest first, a one-to-one match of
+/// active watches to receivers that maximizes matched watches, then measured merit for each
+/// watch's frequencies. A receiver held by a watch of another priority is never matched. Every
+/// watch at a level gets its match before any watch there may take a second receiver.
+fn fair_share(
+    views: &[ReceiverView],
+    watches: &[&Watch],
+    policy: &BandPolicy,
+) -> HashMap<String, Uuid> {
+    let mut reserved: HashMap<String, Uuid> = HashMap::new();
+    let mut levels: Vec<Priority> = watches.iter().map(|w| w.priority).collect();
+    levels.sort_unstable_by(|a, b| b.cmp(a));
+    levels.dedup();
+    for level in levels {
+        let mut group: Vec<&Watch> = watches
+            .iter()
+            .copied()
+            .filter(|w| w.priority == level)
+            .collect();
+        group.sort_by_key(|w| (w.created_at, w.id));
+        let pool: Vec<&ReceiverView> = views
+            .iter()
+            .filter(|v| {
+                !reserved.contains_key(&v.caps.receiver_id)
+                    && v.busy.as_ref().is_none_or(|b| b.priority == level)
+            })
+            .collect();
+        let weights: Vec<Vec<Option<f64>>> = group
+            .iter()
+            .map(|w| {
+                let freqs: Vec<u64> = w.spec.targets.iter().map(|t| t.freq_hz).collect();
+                let bands = spec_bands(&w.spec);
+                pool.iter()
+                    .map(|v| {
+                        serves(v, &w.spec, policy).then(|| {
+                            let merit = f64::from(antenna_merit_for_freqs(&v.caps, &freqs, &bands));
+                            let held = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
+                            FAIR_SHARE_MATCH_WEIGHT + merit.clamp(-50.0, 50.0)
+                                - if v.caps.is_virtual {
+                                    FAIR_SHARE_VIRTUAL_PENALTY_DB
+                                } else {
+                                    0.0
+                                }
+                                + if held { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 }
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        for (wi, col) in max_weight_assignment(&weights).into_iter().enumerate() {
+            if let Some(ri) = col {
+                reserved.insert(pool[ri].caps.receiver_id.clone(), group[wi].id);
+            }
+        }
+    }
+    reserved
+}
+
+/// Maximum-weight one-to-one assignment of rows to columns (Hungarian method). `None` marks a
+/// forbidden pair; a row may stay unassigned.
+fn max_weight_assignment(weights: &[Vec<Option<f64>>]) -> Vec<Option<usize>> {
+    let rows = weights.len();
+    let cols = weights.first().map_or(0, Vec::len);
+    let n = rows.max(cols);
+    if rows == 0 || cols == 0 {
+        return vec![None; rows];
+    }
+    let cost = |i: usize, j: usize| -> f64 {
+        weights
+            .get(i)
+            .and_then(|r| r.get(j))
+            .copied()
+            .flatten()
+            .map_or(0.0, |w| -w)
+    };
+    let (mut u, mut v) = (vec![0.0f64; n + 1], vec![0.0f64; n + 1]);
+    let (mut p, mut way) = (vec![0usize; n + 1], vec![0usize; n + 1]);
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=n {
+                if !used[j] {
+                    let cur = cost(i0 - 1, j - 1) - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+    let mut out = vec![None; rows];
+    for j in 1..=n {
+        let i = p[j];
+        if i >= 1 && i <= rows && j <= cols && weights[i - 1][j - 1].is_some() {
+            out[i - 1] = Some(j - 1);
+        }
+    }
+    out
+}
+
 struct Planner<'a> {
     req: &'a PlanRequest<'a>,
     receivers: &'a [ReceiverView],
@@ -927,6 +1108,8 @@ struct Planner<'a> {
     geoms: Vec<Option<Geometry>>,
     candidates: Vec<Candidate>,
     policy: &'a BandPolicy,
+    /// Fair-share owner of each receiver, by index into `receivers`.
+    reserved: Vec<Option<Uuid>>,
 }
 
 impl<'a> Planner<'a> {
@@ -934,6 +1117,7 @@ impl<'a> Planner<'a> {
         req: &'a PlanRequest<'a>,
         receivers: &'a [ReceiverView],
         policy: &'a BandPolicy,
+        reserved: Vec<Option<Uuid>>,
     ) -> Self {
         let mut order: Vec<usize> = (0..req.targets.len().min(MAX_TARGETS)).collect();
         order.sort_by_key(|&i| (req.targets[i].lo(), req.targets[i].hi()));
@@ -959,6 +1143,7 @@ impl<'a> Planner<'a> {
             geoms,
             candidates: Vec::new(),
             policy,
+            reserved,
         };
         planner.build_candidates();
         planner
@@ -981,12 +1166,7 @@ impl<'a> Planner<'a> {
     }
 
     fn span_allowed(&self, g: &Geometry, left: i64) -> bool {
-        let center = left + g.width / 2;
-        center > 0
-            && self
-                .policy
-                .check_span(center as u64, g.sample_rate_hz())
-                .is_ok()
+        span_ok(self.policy, g, left)
     }
 
     fn req_bands(&self) -> Vec<&str> {
@@ -1076,11 +1256,16 @@ impl<'a> Planner<'a> {
         self.candidates = out;
     }
 
+    /// A receiver this watch may take without contention: its own fair-share receiver (even from
+    /// an equal-priority holder), or an idle one no other watch has a fair share in.
     fn is_free(&self, ri: usize) -> bool {
-        self.receivers[ri]
-            .busy
-            .as_ref()
-            .is_none_or(|b| b.watch_id == self.req.watch_id)
+        match self.reserved.get(ri).copied().flatten() {
+            Some(owner) => owner == self.req.watch_id,
+            None => self.receivers[ri]
+                .busy
+                .as_ref()
+                .is_none_or(|b| b.watch_id == self.req.watch_id),
+        }
     }
 
     fn is_preemptible(&self, ri: usize) -> bool {
@@ -1758,7 +1943,7 @@ pub fn plan_coverage(
     receivers: &[ReceiverView],
     policy: &BandPolicy,
 ) -> CoveragePlan {
-    Planner::new(req, receivers, policy).plan()
+    Planner::new(req, receivers, policy, Vec::new()).plan()
 }
 
 pub type CommandTx = mpsc::Sender<pb::ControlCommand>;
@@ -2985,6 +3170,7 @@ impl FleetState {
         band_policy: &BandPolicy,
     ) -> CoveragePlan {
         let views = Self::views(inner);
+        let reserved = Self::fair_share_with(inner, &views, Some(watch), band_policy);
         let req = PlanRequest {
             watch_id: watch.id,
             priority: watch.priority,
@@ -2993,7 +3179,28 @@ impl FleetState {
             targets: &watch.spec.targets,
             on_contention: policy,
         };
-        plan_coverage(&req, &views, band_policy)
+        let reserved = views
+            .iter()
+            .map(|v| reserved.get(&v.caps.receiver_id).copied())
+            .collect();
+        Planner::new(&req, &views, band_policy, reserved).plan()
+    }
+
+    /// Fair-share receivers of the active watches, with `extra` planned as if active.
+    fn fair_share_with(
+        inner: &FleetInner,
+        views: &[ReceiverView],
+        extra: Option<&Watch>,
+        band_policy: &BandPolicy,
+    ) -> HashMap<String, Uuid> {
+        let mut watches: Vec<&Watch> = inner
+            .watches
+            .values()
+            .map(|w| &w.watch)
+            .filter(|w| w.status == WatchStatus::Active && extra.is_none_or(|x| x.id != w.id))
+            .collect();
+        watches.extend(extra);
+        fair_share(views, &watches, band_policy)
     }
 
     fn release_watch_receivers(
@@ -3090,7 +3297,9 @@ impl FleetState {
                 });
         }
         // Never displace another watch unless the plan declared a preemption of a strictly
-        // lower-priority holder or a valid same-window multi-watch share.
+        // lower-priority holder, a reclaim of this watch's fair-share receiver from an
+        // equal-priority holder, or a valid same-window multi-watch share.
+        let fair = Self::fair_share_with(inner, &Self::views(inner), None, &self.policy);
         let blocked: Vec<String> = grouped
             .keys()
             .filter(|rid| {
@@ -3100,8 +3309,10 @@ impl FleetState {
                         .get(*rid)
                         .and_then(|r| r.assignment.as_ref())
                         .is_some_and(|a| {
+                            let reclaim =
+                                a.priority == priority && fair.get(*rid) == Some(&watch_id);
                             a.watch_id != watch_id
-                                && !(a.priority < priority
+                                && !((a.priority < priority || reclaim)
                                     && may_preempt
                                         .get(*rid)
                                         .is_some_and(|v| v.contains(&a.watch_id)))
@@ -3338,9 +3549,37 @@ impl FleetState {
         }
     }
 
+    /// Re-plans active watches until no plan changes. Reclaiming a fair-share receiver displaces
+    /// its holder, which re-plans in a later pass.
     pub fn rebalance(&self) -> Vec<Outbound> {
         let mut out = Vec::new();
         let mut inner = self.write();
+        let passes = inner.watches.len() + 1;
+        for _ in 0..passes {
+            if !self.rebalance_pass(&mut inner, &mut out) {
+                break;
+            }
+        }
+        out
+    }
+
+    fn assignment_fingerprint(inner: &FleetInner) -> Vec<(String, Option<String>)> {
+        let mut v: Vec<(String, Option<String>)> = inner
+            .receivers
+            .iter()
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    r.assignment.as_ref().map(|a| a.allocation_id.clone()),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn rebalance_pass(&self, inner: &mut FleetInner, out: &mut Vec<Outbound>) -> bool {
+        let before = Self::assignment_fingerprint(inner);
         let mut ids: Vec<(Priority, DateTime<Utc>, Uuid)> = inner
             .watches
             .values()
@@ -3371,7 +3610,18 @@ impl FleetState {
                 .windows
                 .iter()
                 .any(|w| !live.contains(&w.receiver_id));
-            if current.status == PlanStatus::Ok && !lost {
+            let fair = Self::fair_share_with(inner, &Self::views(inner), None, &self.policy);
+            let held: HashSet<&str> = inner
+                .receivers
+                .iter()
+                .filter(|(_, r)| r.assignment.as_ref().is_some_and(|a| a.watch_id == id))
+                .map(|(rid, _)| rid.as_str())
+                .collect();
+            // Misfit: the watch lacks its fair-share receiver or holds another watch's.
+            let misfit = fair
+                .iter()
+                .any(|(rid, &owner)| (owner == id) != held.contains(rid.as_str()));
+            if current.status == PlanStatus::Ok && !lost && !misfit {
                 // Only migrate an already-satisfied watch onto a newly connected free receiver
                 // when no involved receiver is mid-HOLD, cooldown allows it, and the new receiver
                 // provides strictly higher antenna merit (never downgrading hardware -> virtual)
@@ -3389,7 +3639,7 @@ impl FleetState {
                     continue;
                 }
                 let candidate =
-                    Self::plan_with(&inner, &watch, ContentionPolicy::Fail, &self.policy);
+                    Self::plan_with(inner, &watch, ContentionPolicy::Fail, &self.policy);
                 let cand_holding = candidate.windows.iter().any(|w| {
                     inner
                         .receivers
@@ -3405,13 +3655,13 @@ impl FleetState {
                         .all(|w| w.preempts_watch_id.is_none())
                 {
                     let (cur_merit, cur_virt) =
-                        Self::plan_merit_and_virtual(&inner, &watch, &current);
+                        Self::plan_merit_and_virtual(inner, &watch, &current);
                     let (cand_merit, cand_virt) =
-                        Self::plan_merit_and_virtual(&inner, &watch, &candidate);
+                        Self::plan_merit_and_virtual(inner, &watch, &candidate);
                     let merit_upgrade = cand_merit > cur_merit + 0.5 && !(!cur_virt && cand_virt);
                     let hw_upgrade = cur_virt && !cand_virt && cand_merit >= cur_merit - 0.5;
                     if merit_upgrade || hw_upgrade {
-                        out.extend(self.install_plan(&mut inner, id, &candidate));
+                        out.extend(self.install_plan(inner, id, &candidate));
                         if let Some(ws) = inner.watches.get_mut(&id) {
                             ws.plan = candidate;
                         }
@@ -3423,14 +3673,14 @@ impl FleetState {
                 ContentionPolicy::PreemptLower => ContentionPolicy::PreemptLower,
                 _ => ContentionPolicy::Hop,
             };
-            let candidate = Self::plan_with(&inner, &watch, policy, &self.policy);
+            let candidate = Self::plan_with(inner, &watch, policy, &self.policy);
             if matches!(
                 candidate.status,
                 PlanStatus::Contention | PlanStatus::Unsatisfiable
             ) {
                 if lost || current.windows.is_empty() {
                     let keep: HashSet<String> = HashSet::new();
-                    out.extend(self.release_watch_receivers(&mut inner, id, &keep));
+                    out.extend(self.release_watch_receivers(inner, id, &keep));
                     if let Some(ws) = inner.watches.get_mut(&id) {
                         ws.plan = candidate;
                     }
@@ -3438,17 +3688,18 @@ impl FleetState {
                 continue;
             }
             let better = lost
+                || misfit
                 || candidate.report.continuous_pct > current.report.continuous_pct + 1e-9
                 || candidate.report.scan_duty_cycle > current.report.scan_duty_cycle + 1e-9
                 || current.windows.is_empty();
             if better {
-                out.extend(self.install_plan(&mut inner, id, &candidate));
+                out.extend(self.install_plan(inner, id, &candidate));
                 if let Some(ws) = inner.watches.get_mut(&id) {
                     ws.plan = candidate;
                 }
             }
         }
-        out
+        Self::assignment_fingerprint(inner) != before
     }
 
     pub fn hop_tick(&self, now: Instant) -> Vec<Outbound> {
@@ -6653,6 +6904,175 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["2m"]
         );
+    }
+
+    fn cell(start_mhz: f64, end_mhz: f64, value_db: f32) -> pb::FreqRangeValue {
+        pb::FreqRangeValue {
+            start_hz: (start_mhz * 1e6) as u64,
+            end_hz: (end_mhz * 1e6) as u64,
+            value_db,
+            uncertainty_db: 2.0,
+            sample_count: 3,
+        }
+    }
+
+    fn live_phx_fleet() -> FleetState {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(256);
+        let mut fa = caps("phx-pi-fa-01", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        fa.filters = vec!["saw_1090".into()];
+        let mut vhf = caps("phx-pi-vhf-01", &["2m"], 24_000_000, 1_766_000_000, 0);
+        vhf.survey_revision = 1;
+        vhf.freq_merit_table = vec![
+            cell(118.0, 137.0, 4.0),
+            cell(144.0, 148.0, 5.0),
+            cell(420.0, 450.0, -3.0),
+            cell(462.5, 467.75, -3.0),
+        ];
+        let mut v4 = caps("phx-v4-01", &["airband"], 24_000_000, 1_766_000_000, 0);
+        v4.survey_revision = 1;
+        v4.freq_merit_table = vec![
+            cell(118.0, 137.0, 4.0),
+            cell(144.0, 148.0, 2.0),
+            cell(420.0, 450.0, 0.0),
+            cell(462.5, 467.75, 0.0),
+        ];
+        let mut uhf = caps(
+            "phx-pi-uhf-01",
+            &["70cm", "ism915", "ism433"],
+            24_000_000,
+            1_766_000_000,
+            0,
+        );
+        uhf.survey_revision = 1;
+        uhf.freq_merit_table = vec![
+            cell(118.0, 137.0, -2.0),
+            cell(144.0, 148.0, 0.0),
+            cell(420.0, 450.0, 4.5),
+            cell(462.5, 467.75, 4.0),
+        ];
+        fleet.connect_node(&snapshot(vec![fa, vhf, v4, uhf]), tx);
+        fleet
+    }
+
+    fn live_phx_watches() -> Vec<Watch> {
+        let named = |targets: Vec<Target>, band: Option<&str>| {
+            let mut w = watch(targets, "*", Priority::P3, ContentionPolicy::Hop);
+            w.spec.band = band.map(String::from);
+            w
+        };
+        let gmrs = [
+            462.550, 462.575, 462.600, 462.625, 462.650, 462.675, 462.700, 462.725,
+        ];
+        let ham70 = [440.0, 441.5, 442.9, 444.1, 445.6, 447.3, 449.2];
+        vec![
+            named(vec![chan("1090ES", 1090.0)], Some("adsb")),
+            named(
+                vec![
+                    chan("ATIS", 118.0),
+                    chan("TWR", 118.7),
+                    chan("GND", 119.2),
+                    chan("APP", 124.1),
+                    chan("DEP", 125.0),
+                ],
+                Some("airband"),
+            ),
+            named(
+                vec![nfm("2m-a", 146.52), nfm("2m-b", 146.94), nfm("2m-c", 147.3)],
+                Some("2m"),
+            ),
+            named(
+                gmrs.iter()
+                    .chain(ham70.iter())
+                    .enumerate()
+                    .map(|(i, &mhz)| nfm(&format!("uhf-{i}"), mhz))
+                    .collect(),
+                None,
+            ),
+        ]
+    }
+
+    fn receivers_of(fleet: &FleetState, watch_id: Uuid) -> Vec<String> {
+        let mut ids: Vec<String> = fleet
+            .snapshot()
+            .1
+            .into_iter()
+            .filter(|r| {
+                r.assignment
+                    .as_ref()
+                    .is_some_and(|a| a.watch_id == watch_id)
+            })
+            .map(|r| r.receiver_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn held_by(fleet: &FleetState, ids: &[Uuid]) -> Vec<Vec<String>> {
+        ids.iter().map(|&id| receivers_of(fleet, id)).collect()
+    }
+
+    fn merit_best_phx() -> Vec<Vec<String>> {
+        [
+            "phx-pi-fa-01",
+            "phx-v4-01",
+            "phx-pi-vhf-01",
+            "phx-pi-uhf-01",
+        ]
+        .iter()
+        .map(|r| vec![r.to_string()])
+        .collect()
+    }
+
+    #[test]
+    fn every_equal_priority_watch_gets_a_receiver_before_any_gets_a_second() {
+        let fleet = live_phx_fleet();
+        let watches = live_phx_watches();
+        let ids: Vec<Uuid> = watches.iter().map(|w| w.id).collect();
+        for w in watches {
+            let plan = fleet.plan_watch(&w);
+            fleet.activate_watch(w, plan);
+        }
+        assert_eq!(
+            held_by(&fleet, &ids),
+            merit_best_phx(),
+            "adsb, airband, 2m, 70cm/gmrs"
+        );
+        let uhf = fleet.watch(ids[3]).unwrap().plan;
+        assert!(uhf.report.uncovered_targets.is_empty(), "{:?}", uhf.report);
+        assert_ne!(uhf.status, PlanStatus::Contention);
+        assert_eq!(
+            fleet.rebalance().len(),
+            0,
+            "a settled fleet resends nothing"
+        );
+
+        // A spare general-purpose receiver adds continuity to a watch that already has one.
+        let (tx, _rx) = mpsc::channel(64);
+        let mut spare_snap = snapshot(vec![caps(
+            "phx-spare-01",
+            &[],
+            24_000_000,
+            1_766_000_000,
+            0,
+        )]);
+        spare_snap.node_id = "node-spare".into();
+        fleet.connect_node(&spare_snap, tx);
+        let held = held_by(&fleet, &ids);
+        assert_eq!(held.iter().map(Vec::len).sum::<usize>(), 5, "{held:?}");
+        assert!(held.iter().all(|h| !h.is_empty()), "{held:?}");
+    }
+
+    #[test]
+    fn a_restarted_core_spreads_equal_priority_watches_by_merit() {
+        let fleet = live_phx_fleet();
+        let watches = live_phx_watches();
+        let ids: Vec<Uuid> = watches.iter().map(|w| w.id).collect();
+        for w in watches {
+            fleet.restore_watch(w);
+        }
+        fleet.rebalance();
+        assert_eq!(held_by(&fleet, &ids), merit_best_phx());
     }
 
     #[test]
