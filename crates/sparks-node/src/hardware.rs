@@ -82,6 +82,8 @@ const POOL_TICK: Duration = Duration::from_secs(1);
 const HOTPLUG_POLL_EVERY: Duration = Duration::from_secs(15);
 const READER_STOP_WAIT: Duration = Duration::from_secs(2);
 
+const STUCK_RETUNE_AFTER: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct HardwareOptions {
     pub node_id: String,
@@ -565,6 +567,11 @@ struct Dongle {
     psd_cursor: Mutex<Option<(u64, u64)>>,
     bursts: Mutex<BurstJoiner>,
     last_autogain_ms: Mutex<i64>,
+    /// Serializes retunes: control and auto-gain both retune the reader, and each must check
+    /// the plane's tuning and send its retune without another retune landing in between.
+    retune: Mutex<()>,
+    /// When the reader settled on IQ that does not match the plane's tuning; see `tick`.
+    stuck_since: Mutex<Option<Instant>>,
     /// `rtl_433` tried on each OOK or FSK burst the PSD finds, wherever it is.
     trial: TrialDecoder,
 }
@@ -1097,6 +1104,8 @@ impl Dongle {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
+            retune: Mutex::new(()),
+            stuck_since: Mutex::new(None),
             trial: TrialDecoder::spawn(TrialPrograms::from_env()),
         }))
     }
@@ -1277,6 +1286,32 @@ impl Dongle {
         (summary, quality, out)
     }
 
+    /// A reader that settled on IQ the plane does not hold (a retune lost to a race) leaves the
+    /// receiver unsettled forever, and an unsettled receiver never steps. After
+    /// [`STUCK_RETUNE_AFTER`] of that, retune to the plane's tuning.
+    fn unstick(&self, state: &ReceiverState) {
+        let reader_settled =
+            self.live.settled.load(Ordering::Acquire) && !self.live.failed.load(Ordering::Acquire);
+        let mut since = lock(&self.stuck_since);
+        if !reader_settled {
+            *since = None;
+            return;
+        }
+        let started = *since.get_or_insert_with(Instant::now);
+        if started.elapsed() < STUCK_RETUNE_AFTER {
+            return;
+        }
+        *since = None;
+        drop(since);
+        warn!(
+            receiver_id = %self.receiver_id,
+            center_mhz = format_args!("{:.3}", state.tuning.center_freq_hz as f64 / 1e6),
+            gain_db = state.tuning.gain_db,
+            "reader settled off the plane's tuning; retuning to it"
+        );
+        let _ = self.realize(&state.tuning);
+    }
+
     /// Online passive auto-gain: backs off at once on ADC overload, or steps up gently on
     /// persistent >24 dB excess headroom (60 s cooldown).
     fn auto_gain(
@@ -1313,7 +1348,9 @@ impl Dongle {
             gain_db: new_gain,
             ..state.tuning
         };
-        if self.realize(&next_tuning).is_err() {
+        let _retune = lock(&self.retune);
+        let current = lock(plane).receiver(&self.receiver_id).map(|rx| rx.tuning);
+        if current != Some(state.tuning) || self.realize_locked(&next_tuning).is_err() {
             return;
         }
         *lock(&self.last_autogain_ms) = now;
@@ -1327,7 +1364,9 @@ impl Dongle {
             "online auto-gain adjusted"
         );
         let mut plane_guard = lock(plane);
-        if let Some(rx) = plane_guard.receiver_mut(&self.receiver_id) {
+        if let Some(rx) = plane_guard.receiver_mut(&self.receiver_id)
+            && rx.tuning == state.tuning
+        {
             rx.tuning.gain_db = new_gain;
             rx.settled = false;
             out.push(Emission::Status(rx.status()));
@@ -1373,6 +1412,7 @@ impl Dongle {
         }
         if !state.settled {
             Self::release_hold(&mut lock(&self.taps), now_unix_ms(), &mut out);
+            self.unstick(&state);
             return out;
         }
         let now = now_unix_ms();
@@ -2173,6 +2213,11 @@ impl Dongle {
     }
 
     fn realize(&self, tuning: &Tuning) -> anyhow::Result<()> {
+        let _retune = lock(&self.retune);
+        self.realize_locked(tuning)
+    }
+
+    fn realize_locked(&self, tuning: &Tuning) -> anyhow::Result<()> {
         if self.live.failed.load(Ordering::Acquire) {
             bail!("IQ stream is down");
         }
@@ -2216,6 +2261,7 @@ impl Dongle {
     }
 
     fn realize_default(&self, tuning: &Tuning) -> anyhow::Result<()> {
+        let _retune = lock(&self.retune);
         self.live.set_settled(false);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         lock(&self.commands)
@@ -4107,6 +4153,8 @@ mod tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
+            retune: Mutex::new(()),
+            stuck_since: Mutex::new(None),
             trial: TrialDecoder::spawn(TrialPrograms {
                 rtl433: "/nonexistent/sparks-test-rtl_433".into(),
                 dsd_fme: "/nonexistent/sparks-test-dsd-fme".into(),
@@ -5728,6 +5776,94 @@ mod tests {
         assert!(hits[0].duration_ms.abs_diff(200) <= 60, "{hits:?}");
     }
 
+    /// Replaces the rig dongle's reader with one that records every retune and acks it.
+    fn record_retunes(d: &mut Dongle) -> Arc<Mutex<Vec<Tuning>>> {
+        let (tx, commands) = channel();
+        d.commands = Mutex::new(tx);
+        let retunes = Arc::new(Mutex::new(Vec::new()));
+        let log = retunes.clone();
+        std::thread::spawn(move || {
+            while let Ok(command) = commands.recv() {
+                if let ReaderCommand::Retune { tuning, ack, .. } = command {
+                    lock(&log).push(tuning);
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        });
+        retunes
+    }
+
+    #[test]
+    fn a_reader_settled_off_the_plane_tuning_is_retuned_to_it() {
+        let (mut d, plane, t0) = live_tick_rig(2);
+        let retunes = record_retunes(&mut d);
+        lock(&d.ring).push_samples(&quiet_iq(1, 1.0), t0).unwrap();
+        let wanted = {
+            let mut guard = lock(&plane);
+            let rx = guard.receiver_mut(&d.receiver_id).unwrap();
+            rx.tuning.center_freq_hz += 1_000_000;
+            rx.tuning
+        };
+        d.tick(&plane);
+        assert!(!lock(&plane).receiver(&d.receiver_id).unwrap().settled);
+        assert!(
+            lock(&retunes).is_empty(),
+            "no retune before the grace period"
+        );
+        *lock(&d.stuck_since) = Some(Instant::now() - STUCK_RETUNE_AFTER - Duration::from_secs(1));
+        d.tick(&plane);
+        assert_eq!(*lock(&retunes), vec![wanted]);
+    }
+
+    #[test]
+    fn auto_gain_never_retunes_from_a_tuning_the_plane_has_left() {
+        let (mut d, plane, _) = live_tick_rig(2);
+        let retunes = record_retunes(&mut d);
+        let stale = lock(&plane).receiver(&d.receiver_id).cloned().unwrap();
+        let moved = {
+            let mut guard = lock(&plane);
+            let rx = guard.receiver_mut(&d.receiver_id).unwrap();
+            rx.tuning.center_freq_hz += 16_000_000;
+            rx.tuning.gain_db = 25.4;
+            rx.tuning
+        };
+        let summary = sparks_dsp::compute_psd_tile(
+            &quiet_iq(2, 0.5),
+            RIG_RATE,
+            stale.tuning.center_freq_hz,
+            stale.tuning.gain_db,
+        );
+        let clipping = sparks_dsp::EpochQualityStats {
+            sample_count: 1_000_000,
+            adc_rail_count: 100_000,
+            headroom_p999_db: 0.0,
+        };
+        *lock(&d.last_autogain_ms) = 0;
+        let mut out = Vec::new();
+        d.auto_gain(
+            &plane,
+            &stale,
+            (&summary, clipping),
+            now_unix_ms(),
+            &mut out,
+        );
+        assert!(lock(&retunes).is_empty(), "{:?}", lock(&retunes));
+        assert_eq!(lock(&plane).receiver(&d.receiver_id).unwrap().tuning, moved);
+
+        let current = lock(&plane).receiver(&d.receiver_id).cloned().unwrap();
+        d.auto_gain(
+            &plane,
+            &current,
+            (&summary, clipping),
+            now_unix_ms(),
+            &mut out,
+        );
+        let applied = lock(&retunes).clone();
+        assert_eq!(applied.len(), 1, "a current tuning still auto-gains");
+        assert_eq!(applied[0].center_freq_hz, moved.center_freq_hz);
+        assert!(applied[0].gain_db < moved.gain_db);
+    }
+
     /// A settled live receiver on one epoch that started `secs_ago`, its ring fed by the caller.
     fn live_tick_rig(secs_ago: i64) -> (Dongle, Mutex<ControlPlane>, i64) {
         let mut rx = crate::control::tests::state();
@@ -6025,6 +6161,8 @@ pub(crate) mod trial_tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(now_unix_ms()),
+            retune: Mutex::new(()),
+            stuck_since: Mutex::new(None),
             trial,
         };
         let t0 = now_unix_ms() - (iq.len() / 2) as i64 * 1_000 / i64::from(RATE);
