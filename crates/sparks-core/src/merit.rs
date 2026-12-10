@@ -234,7 +234,7 @@ impl MeritStore {
         }
         self.survey_revisions
             .insert(receiver_id.to_string(), revision);
-        if !cells.is_empty() {
+        if cells.iter().any(|c| c.sample_count > 0) {
             self.clear_floor_outlier(receiver_id);
         }
         for cell in cells {
@@ -826,6 +826,24 @@ mod tests {
         // The stale replay did not rewind the revision, so the current one stays folded.
         assert!(!replayed.fold_survey("phx-pi-vhf-01", "PHX", 42, &survey_cells(), now));
         assert_eq!(vhf_samples(&replayed), vhf_samples(&in_order));
+    }
+
+    #[test]
+    fn a_survey_of_only_filter_priors_keeps_a_measured_floor_outlier() {
+        let now = Utc::now();
+        let mut store = MeritStore::default();
+        store.observe_noise_floor("phx-pi-uat-01", "PHX", 978_000_000, -58.0, now);
+        store.observe_noise_floor("phx-v4-01", "PHX", 978_000_000, -72.0, now);
+        let raised = store.findings();
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].receiver_id, "phx-pi-uat-01");
+
+        assert!(store.fold_survey("phx-pi-uat-01", "PHX", 5, &survey_cells()[2..], now));
+        assert_eq!(store.findings(), raised);
+
+        // A survey with real measurements is fresh evidence and clears it.
+        assert!(store.fold_survey("phx-pi-uat-01", "PHX", 6, &survey_cells(), now));
+        assert!(store.findings().is_empty());
     }
 
     #[test]
