@@ -1027,16 +1027,24 @@ impl Dongle {
         )
     }
 
-    /// Copies the reader's state into the plane; returns whether a status must go out now. A survey
-    /// sweep settles on every cell, so only its USB-fault edges go out at once.
+    /// Copies the reader's state into the plane; returns whether a status must go out now. The
+    /// receiver is settled only on IQ of the tuning the plane holds. A survey sweep settles on
+    /// every cell, so only its USB-fault edges go out at once.
     fn sync_live(&self, state: &mut ReceiverState) -> bool {
         let failed = self.live.failed.load(Ordering::Acquire);
-        let settled = !failed && self.live.settled.load(Ordering::Acquire);
+        let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
+        let on_tuning = lock(&self.ring)
+            .epochs()
+            .find(|h| h.epoch_id == new_epoch)
+            .is_some_and(|h| {
+                h.center_freq_hz == state.tuning.center_freq_hz
+                    && h.sample_rate_hz == state.tuning.sample_rate_hz
+            });
+        let settled = !failed && on_tuning && self.live.settled.load(Ordering::Acquire);
         let failed_edge = state.hardware_failed != failed;
         let settled_edge = state.settled != settled;
         state.hardware_failed = failed;
         state.settled = settled;
-        let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
         let epoch_changed = state.tune_epoch_id != new_epoch;
         state.tune_epoch_id = new_epoch;
         state.dropped_samples = self.live.dropped_samples.load(Ordering::Acquire);
@@ -3441,7 +3449,11 @@ mod tests {
         rx.settled = true;
         rx.tune_epoch_id = epoch.epoch_id;
         let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
-        assert!(d.tick(&plane).is_empty());
+        assert!(
+            d.tick(&plane)
+                .iter()
+                .all(|e| matches!(e, Emission::Status(s) if !s.settled))
+        );
         assert!(
             lock(&d.taps).key.is_none(),
             "no taps planned on a stale-rate epoch"
@@ -4128,6 +4140,18 @@ mod tests {
     fn settle_edge_reports_status_without_a_tick() {
         let rx = crate::control::tests::state();
         let d = test_dongle(&rx);
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rx.tuning.sample_rate_hz,
+                    gain_db: rx.tuning.gain_db,
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
         d.live.settle_ms.store(17, Ordering::Release);
         d.live.set_settled(true);
         let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
@@ -4799,6 +4823,29 @@ mod tests {
             "{released:?}"
         );
         assert!(released[0].duration_ms > 5_000, "{released:?}");
+    }
+
+    #[test]
+    fn a_settle_edge_from_the_old_tuning_does_not_settle_the_new_one() {
+        let (d, plane, _) = live_tick_rig(1);
+        let old = d.rx_center(&plane);
+        {
+            let mut guard = lock(&plane);
+            let rx = guard.receiver_mut(&d.receiver_id).unwrap();
+            rx.tuning.center_freq_hz = 162_400_000;
+            rx.settled = false;
+        }
+        let out = d.on_edge(&plane);
+        let rx = lock(&plane).receiver(&d.receiver_id).cloned().unwrap();
+        assert!(
+            !rx.settled,
+            "settled on {old} Hz IQ while tuned to 162.4 MHz"
+        );
+        assert!(
+            out.iter()
+                .all(|e| !matches!(e, Emission::Status(s) if s.settled)),
+            "a settled status went out for the wrong epoch"
+        );
     }
 
     #[test]
