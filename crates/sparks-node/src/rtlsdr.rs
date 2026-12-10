@@ -177,8 +177,9 @@ pub enum DeviceId<'a> {
 }
 
 /// Where one dongle is found again after a USB drop or a replug. Factory sticks share the serial
-/// `00000001` and some have none, so the USB port path is the identity; a serial no other attached
-/// stick shared also follows the dongle to another port.
+/// `00000001` and some have none, so the USB port path is the identity; a programmed serial no
+/// other attached stick shared also follows the dongle to another port. A factory serial never
+/// does: another stick with it can take the port's place between two enumerations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalId {
     pub usb_path: String,
@@ -190,7 +191,7 @@ pub struct PhysicalId {
 
 impl PhysicalId {
     pub fn of(device: &DeviceDescriptor, attached: &[DeviceDescriptor]) -> Self {
-        let serial_unique = !device.serial.is_empty()
+        let serial_unique = !is_factory_serial(&device.serial)
             && attached
                 .iter()
                 .filter(|d| d.serial == device.serial)
@@ -233,6 +234,12 @@ impl PhysicalId {
         }
         None
     }
+}
+
+/// A blank serial or the RTL2832U EEPROM default (`00000001`, some clones `00000000`): one that
+/// any number of sticks share.
+fn is_factory_serial(serial: &str) -> bool {
+    serial.bytes().all(|b| b.is_ascii_digit()) && matches!(serial.trim_start_matches('0'), "" | "1")
 }
 
 fn c_buf_to_string(buf: &[c_char; 256]) -> String {
@@ -618,6 +625,28 @@ mod tests {
         assert!(roof.serial_unique);
         let moved = [stick(0, "00000001", "1-1.3"), stick(1, "PHXROOF01", "2-4")];
         assert_eq!(roof.find(&moved).map(|d| d.index), Some(1));
+    }
+
+    /// One factory-serial stick in port 1-1, then another stick with the same serial in port
+    /// 1-2 after the first left, never both in one enumeration. The newcomer is not the first
+    /// stick, whatever its board.
+    #[test]
+    fn a_factory_serial_never_follows_a_stick_to_another_port() {
+        for serial in ["00000001", "00000000"] {
+            let first = [stick(0, serial, "1-1")];
+            let id = PhysicalId::of(&first[0], &first);
+            assert!(!id.serial_unique, "{serial}");
+            let generic = [stick(0, serial, "1-2")];
+            assert_eq!(id.find(&generic), None, "{serial}");
+            let v4 = [DeviceDescriptor {
+                manufacturer: "RTLSDRBlog".into(),
+                product: "Blog V4".into(),
+                board_variant: BoardVariant::RtlSdrBlogV4,
+                ..stick(0, serial, "1-2")
+            }];
+            assert_eq!(id.find(&v4), None, "{serial}");
+            assert_eq!(id.find(&first).map(|d| d.index), Some(0), "{serial}");
+        }
     }
 
     #[test]

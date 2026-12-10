@@ -3199,9 +3199,10 @@ mod tests {
         );
     }
 
-    /// A stick that was alone with the factory serial at startup stops following that serial to
-    /// another port once a second stick with the same serial joins: with both unplugged and only
-    /// the newcomer back, the first stick's reopen must not take the newcomer's interface.
+    /// A stick alone with the factory serial at startup never follows that serial to another
+    /// port. Unplugged, and replaced by a Blog V4 with the same serial in another port before any
+    /// poll saw both, the first stick's reopen must not take the newcomer, and the newcomer joins
+    /// as its own receiver.
     #[tokio::test]
     async fn a_reopen_never_takes_a_hot_plugged_neighbour_sharing_its_factory_serial() {
         let first = descriptor(0, "00000001", BoardVariant::Generic);
@@ -3211,27 +3212,24 @@ mod tests {
         let mut existing = test_dongle(&rx);
         existing.identity = shared_identity(PhysicalId::of(&first, std::slice::from_ref(&first)));
         let reopen = existing.identity.clone();
-        assert!(lock(&reopen).serial_unique);
         let mut opts = options(0);
         opts.no_hardware = true;
         let node = HardwareNode::assemble(&opts, vec![rx], vec![Arc::new(existing)]);
         let uplink = Uplink::new();
 
-        let second = descriptor(1, "00000001", BoardVariant::Generic);
-        assert_eq!(
-            node.attach_hotplug_devices(vec![first, second.clone()], &uplink),
-            1
-        );
-        let only_second = [DeviceDescriptor {
+        let only_second = vec![DeviceDescriptor {
             index: 0,
-            ..second.clone()
+            ..descriptor(1, "00000001", BoardVariant::RtlSdrBlogV4)
         }];
         assert_eq!(lock(&reopen).find(&only_second), None);
+        assert_eq!(node.attach_hotplug_devices(only_second.clone(), &uplink), 1);
         let added = lock(&node.dongles)[1].clone();
+        assert_ne!(added.receiver_id, "phx-rtl-00000001");
         assert_eq!(
             lock(&added.identity).find(&only_second),
             Some(&only_second[0])
         );
+        assert_eq!(lock(&reopen).find(&only_second), None);
     }
 
     /// A second stick with the factory serial, plugged into another port of a running node, joins
