@@ -1495,10 +1495,11 @@ impl DecoderContract {
                 }
             }
             None => {
-                if sample_rate_hz < self.sample_rate_hz
-                    || (self.input == DecoderInputFormat::BasebandCs16
-                        && rtl433_rate_hz(sample_rate_hz).is_none())
-                {
+                let served = match self.input {
+                    DecoderInputFormat::BasebandCs16 => rtl433_rate_hz(sample_rate_hz).is_some(),
+                    _ => sample_rate_hz >= self.sample_rate_hz,
+                };
+                if !served {
                     return Vec::new();
                 }
             }
@@ -3816,6 +3817,26 @@ cat > /dev/null"#,
             .is_none()
         );
         assert!(DirewolfAprsPipe::spawn("/bin/cat", 999_999, 0.0, ctx("2m", 0)).is_none());
+    }
+
+    /// `rtl_433` streams from any rate its front end serves, including a 240 kS/s receiver below
+    /// the contract's preferred 250 kS/s, whether the ISM range or a raw-IQ tap asks for it.
+    #[test]
+    fn rtl433_streams_on_a_240_ks_receiver() {
+        assert_eq!(rtl433_rate_hz(240_000), Some(240_000));
+        let ism = RTL433_CONTRACT.targets(433_920_000, 240_000, &[]);
+        assert_eq!(ism.len(), 1, "{ism:?}");
+        let raw = tap("raw", 433_950_000, pb::DemodMode::RawIq);
+        let tapped = RTL433_CONTRACT.targets(433_920_000, 240_000, std::slice::from_ref(&raw));
+        assert!(
+            tapped.iter().any(|t| t.freq_hz == raw.freq_hz),
+            "{tapped:?}"
+        );
+        assert!(
+            RTL433_CONTRACT
+                .targets(433_920_000, 230_000, &[])
+                .is_empty()
+        );
     }
 
     #[test]
