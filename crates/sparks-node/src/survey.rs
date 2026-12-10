@@ -621,7 +621,7 @@ pub(crate) fn run_live_rtl_survey<S: SdrIo>(
         None => warn!(
             receiver_id = %caps.receiver_id,
             readings = ?estimates.iter().map(|e| (e.nominal_freq_hz, e.ppm)).collect::<Vec<_>>(),
-            "clock references disagree without a majority; keeping the configured correction"
+            "clock references name no agreed clock error; keeping the configured correction"
         ),
     }
     report.revision = survey_revision_now();

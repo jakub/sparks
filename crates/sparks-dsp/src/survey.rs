@@ -169,6 +169,12 @@ pub const MIN_NOAA_SNR_DB: f32 = 20.0;
 /// Two references agree when their estimates lie this close. Broadcast and NOAA transmitters
 /// themselves sit a ppm or two off, so a tighter window splits honest references.
 pub const REFERENCE_AGREEMENT_PPM: f64 = 3.0;
+/// The largest clock error one reference may name on its own: a carrier estimate locked onto FM
+/// deviation reads 30 ppm or more off.
+pub const LONE_REFERENCE_MAX_PPM: f64 = 10.0;
+/// Equally large clusters whose medians lie this close agree; one whose median is not nearer the
+/// median of all estimates by this much does not win.
+const CLUSTER_TIE_PPM: f64 = 0.5;
 const PILOT_HZ: f64 = 19_000.0;
 /// Least 19 kHz pilot SNR in the multiplex for a station to serve as a clock reference.
 const MIN_PILOT_SNR_DB: f32 = 20.0;
@@ -328,17 +334,27 @@ pub fn noaa_ppm_estimates(
 /// not perfect references: a NOAA transmitter or a stereo generator can sit a few ppm off, and a
 /// carrier estimate can lock onto FM deviation tens of ppm away. A cluster is a set of estimates
 /// spanning at most [`REFERENCE_AGREEMENT_PPM`]. With two or more references, the largest cluster
-/// must hold at least two estimates and be the only cluster of that size; its median is the
-/// result. A lone reference is taken as it is.
+/// must hold at least two estimates; among equally large clusters the one whose median lies
+/// nearest the median of all estimates wins, and without a clear winner there is no result. The
+/// winner's median is the result. A lone reference is taken only within
+/// [`LONE_REFERENCE_MAX_PPM`].
 pub fn combine_ppm_estimates(estimates: &[PpmEstimate]) -> Option<PpmEstimate> {
     let mut usable: Vec<&PpmEstimate> = estimates
         .iter()
         .filter(|e| e.ppm.is_finite() && e.uncertainty_ppm.is_finite())
         .collect();
     usable.sort_by(|a, b| a.ppm.total_cmp(&b.ppm));
-    if usable.len() == 1 {
-        return Some(*usable[0]);
+    if let [lone] = usable[..] {
+        return (lone.ppm.abs() <= LONE_REFERENCE_MAX_PPM).then_some(*lone);
     }
+    let median = |sorted: &[&PpmEstimate]| {
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            sorted[mid].ppm
+        } else {
+            (sorted[mid - 1].ppm + sorted[mid].ppm) / 2.0
+        }
+    };
     let clusters: Vec<&[&PpmEstimate]> = (0..usable.len())
         .map(|lo| {
             let hi = usable[lo..]
@@ -352,18 +368,21 @@ pub fn combine_ppm_estimates(estimates: &[PpmEstimate]) -> Option<PpmEstimate> {
     if largest < 2 {
         return None;
     }
-    let mut biggest = clusters.iter().filter(|c| c.len() == largest);
-    let cluster = *biggest.next()?;
-    let disjoint_rival = biggest.any(|c| c[0].ppm > cluster[largest - 1].ppm);
-    if disjoint_rival {
+    let overall = median(&usable);
+    let mut candidates: Vec<(&[&PpmEstimate], f64)> = clusters
+        .into_iter()
+        .filter(|c| c.len() == largest)
+        .map(|c| (c, median(c)))
+        .collect();
+    candidates.sort_by(|a, b| (a.1 - overall).abs().total_cmp(&(b.1 - overall).abs()));
+    let (cluster, ppm) = candidates[0];
+    let contested = candidates[1..].iter().any(|&(_, rival)| {
+        (rival - ppm).abs() >= CLUSTER_TIE_PPM
+            && (rival - overall).abs() - (ppm - overall).abs() < CLUSTER_TIE_PPM
+    });
+    if contested {
         return None;
     }
-    let mid = cluster.len() / 2;
-    let ppm = if cluster.len() % 2 == 1 {
-        cluster[mid].ppm
-    } else {
-        (cluster[mid - 1].ppm + cluster[mid].ppm) / 2.0
-    };
     let spread = cluster[largest - 1].ppm - cluster[0].ppm;
     let best = cluster
         .iter()
@@ -703,6 +722,41 @@ mod tests {
         );
         let spread = [-0.9, 0.0, 0.9, 5.0, 9.0].map(|ppm| estimate(ppm, 0.05));
         assert_eq!(combine_ppm_estimates(&spread).unwrap().ppm, 0.0);
+    }
+
+    #[test]
+    fn a_lone_reference_names_the_clock_only_within_ten_ppm() {
+        assert_eq!(
+            combine_ppm_estimates(&[estimate(9.5, 0.05)]).map(|e| e.ppm),
+            Some(9.5)
+        );
+        assert_eq!(
+            combine_ppm_estimates(&[estimate(-9.5, 0.05)]).map(|e| e.ppm),
+            Some(-9.5)
+        );
+        for deviation_lock in [35.21, -34.22, 10.5] {
+            assert!(
+                combine_ppm_estimates(&[estimate(deviation_lock, 0.05)]).is_none(),
+                "a lone {deviation_lock:+} ppm reading is no clock error"
+            );
+        }
+    }
+
+    #[test]
+    fn equally_large_clusters_yield_to_the_one_nearest_the_median_of_all() {
+        for readings in [[-2.0, 0.0, 2.0], [-3.0, 0.0, 3.0], [-2.0, 0.0, 2.1]] {
+            assert!(
+                combine_ppm_estimates(&readings.map(|p| estimate(p, 0.05))).is_none(),
+                "{readings:?}: the tied clusters straddle the median of all"
+            );
+        }
+        // Clusters [-2, 0] and [0, 2] tie at two readings; the median of all five is 2.0, so
+        // [0, 2] is nearer and its median, 1.0, names the clock.
+        let readings = [-2.0, 0.0, 2.0, 12.0, 20.0].map(|p| estimate(p, 0.05));
+        assert_eq!(combine_ppm_estimates(&readings).map(|e| e.ppm), Some(1.0));
+        // Clusters [-2, 1, 1] and [1, 1, 4] tie at three readings and share their median.
+        let readings = [-2.0, 1.0, 1.0, 4.0].map(|p| estimate(p, 0.05));
+        assert_eq!(combine_ppm_estimates(&readings).map(|e| e.ppm), Some(1.0));
     }
 
     #[test]
