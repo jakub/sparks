@@ -2110,9 +2110,28 @@ struct ReceiverEntry {
     shared_assignments: Vec<Assignment>,
     cover: Option<CoverAssignment>,
     hold_id: Option<String>,
+    /// The free-time sweep an otherwise idle receiver runs.
+    free_sweep: Option<FreeSweep>,
+    /// `(allocation_id, sweep cells completed)` already recorded as visits.
+    visited: (String, u64),
+    /// Last full node-local sweep cycle `(wall ms, cells)` and the per-cell overhead it implies.
+    last_cycle: Option<(u32, u32)>,
+    cell_overhead_ms: Option<f64>,
     last_change: Option<Instant>,
     last_reconcile: Option<Instant>,
     last_error: Option<String>,
+}
+
+/// A free-time sweep Core sent to an idle receiver.
+#[derive(Debug, Clone)]
+struct FreeSweep {
+    allocation_id: String,
+    /// `(center_freq_hz, sample_rate_hz)` of each cell, in the node's stepping order.
+    cells: Vec<(u64, u32)>,
+    dwell_ms_total: u64,
+    planned_secs: f64,
+    /// The node completed a full cycle, so the next plan can use what it measured.
+    cycle_done: bool,
 }
 
 impl ReceiverEntry {
@@ -2131,6 +2150,25 @@ impl ReceiverEntry {
 
     fn is_available(&self) -> bool {
         self.connected && !self.hardware_failed
+    }
+
+    /// The allocation Core expects the node to run: the assignment's, else the free sweep's.
+    fn expected_allocation_id(&self) -> &str {
+        self.assignment
+            .as_ref()
+            .map(|a| a.allocation_id.as_str())
+            .or(self.free_sweep.as_ref().map(|f| f.allocation_id.as_str()))
+            .unwrap_or("")
+    }
+
+    /// Idle: no watch, cover or hold, and able to sweep on its own clock.
+    fn can_free_sweep(&self) -> bool {
+        self.is_available()
+            && self.caps.steps_locally
+            && self.assignment.is_none()
+            && self.cover.is_none()
+            && self.hold_id.is_none()
+            && dedicated_passbands(&self.caps).is_empty()
     }
 }
 
@@ -2513,6 +2551,7 @@ impl FleetState {
             if r.node_id == snapshot.node_id && !present.contains(r.caps.receiver_id.as_str()) {
                 r.connected = false;
                 r.cover = None;
+                r.free_sweep = None;
                 gone.insert(r.caps.receiver_id.clone());
                 if let Some(a) = r.assignment.take() {
                     dropped_watches.insert(a.watch_id);
@@ -2569,6 +2608,10 @@ impl FleetState {
                     shared_assignments: Vec::new(),
                     cover: None,
                     hold_id: None,
+                    free_sweep: None,
+                    visited: (String::new(), 0),
+                    last_cycle: None,
+                    cell_overhead_ms: None,
                     last_change: None,
                     last_reconcile: None,
                     last_error: None,
@@ -2605,15 +2648,12 @@ impl FleetState {
             {
                 r.hardware_failed = status.hardware_failed;
                 r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
-                let matches_expected = match &r.assignment {
-                    Some(a) => a.allocation_id == status.active_allocation_id,
-                    None => status.active_allocation_id.is_empty(),
-                };
-                if matches_expected {
+                if r.expected_allocation_id() == status.active_allocation_id {
                     r.last_error = None;
                 }
                 if r.hardware_failed {
                     r.cover = None;
+                    r.free_sweep = None;
                     if let Some(a) = r.assignment.take() {
                         faulted_watches.insert(a.watch_id);
                     }
@@ -2623,6 +2663,7 @@ impl FleetState {
                     faulted_ids.insert(status.receiver_id.clone());
                 }
                 r.status = Some(status.clone());
+                Self::observe_sweep_progress(r, &mut inner.activity);
             }
         }
         if !faulted_ids.is_empty() {
@@ -2720,6 +2761,7 @@ impl FleetState {
                 if r.node_id == node_id {
                     r.connected = false;
                     r.cover = None;
+                    r.free_sweep = None;
                     if let Some(a) = r.assignment.take() {
                         dropped_watches.insert(a.watch_id);
                     }
@@ -2804,6 +2846,74 @@ impl FleetState {
         })
     }
 
+    fn tap_spec(watch_id: Uuid, i: usize, t: &Target) -> pb::TapSpec {
+        pb::TapSpec {
+            tap_id: format!("{watch_id}:{i}"),
+            watch_id: watch_id.to_string(),
+            freq_hz: t.freq_hz,
+            bw_hz: t.bw_hz,
+            mode: t.mode.to_pb() as i32,
+            label: t.label.clone(),
+            dynamic_energy: t.dynamic_energy,
+            subband_start_hz: if t.dynamic_energy {
+                t.lo().max(0) as u64
+            } else {
+                0
+            },
+            subband_end_hz: if t.dynamic_energy {
+                t.hi().max(0) as u64
+            } else {
+                0
+            },
+            squelch_snr_db: 7.0,
+            pre_roll_ms: 500,
+            hang_time_ms: 1_200,
+        }
+    }
+
+    /// Taps of `watch_id`'s targets in `window`, plus those of any co-habiting shared watch whose
+    /// window is this exact span.
+    fn window_taps(
+        inner: &FleetInner,
+        r: &ReceiverEntry,
+        watch_id: Uuid,
+        window: &WindowAlloc,
+    ) -> Vec<pb::TapSpec> {
+        let mut taps: Vec<pb::TapSpec> = inner
+            .watches
+            .get(&watch_id)
+            .map(|ws| {
+                window
+                    .targets
+                    .iter()
+                    .filter_map(|&i| ws.watch.spec.targets.get(i).map(|t| (i, t)))
+                    .map(|(i, t)| Self::tap_spec(watch_id, i, t))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for shared in &r.shared_assignments {
+            let Some(sws) = inner.watches.get(&shared.watch_id) else {
+                continue;
+            };
+            let Some(sw) = shared.windows.first() else {
+                continue;
+            };
+            if sw.center_freq_hz != window.center_freq_hz
+                || sw.sample_rate_hz != window.sample_rate_hz
+            {
+                continue;
+            }
+            taps.extend(sw.targets.iter().filter_map(|&i| {
+                sws.watch
+                    .spec
+                    .targets
+                    .get(i)
+                    .map(|t| Self::tap_spec(shared.watch_id, i, t))
+            }));
+        }
+        taps
+    }
+
     fn build_allocation(
         &self,
         inner: &FleetInner,
@@ -2824,81 +2934,19 @@ impl FleetState {
             window,
             &ws.watch.spec.targets,
         );
-        let mut taps: Vec<pb::TapSpec> = window
-            .targets
-            .iter()
-            .filter_map(|&i| ws.watch.spec.targets.get(i).map(|t| (i, t)))
-            .map(|(i, t)| pb::TapSpec {
-                tap_id: format!("{watch_id}:{i}"),
-                watch_id: watch_id.to_string(),
-                freq_hz: t.freq_hz,
-                bw_hz: t.bw_hz,
-                mode: t.mode.to_pb() as i32,
-                label: t.label.clone(),
-                dynamic_energy: t.dynamic_energy,
-                subband_start_hz: if t.dynamic_energy {
-                    t.lo().max(0) as u64
-                } else {
-                    0
-                },
-                subband_end_hz: if t.dynamic_energy {
-                    t.hi().max(0) as u64
-                } else {
-                    0
-                },
-                squelch_snr_db: 7.0,
-                pre_roll_ms: 500,
-                hang_time_ms: 1_200,
-            })
-            .collect();
-        // Merge taps from any co-habiting shared watches whose targets sit inside this exact span.
-        for shared in &r.shared_assignments {
-            let Some(sws) = inner.watches.get(&shared.watch_id) else {
-                continue;
-            };
-            let Some(sw) = shared.windows.first() else {
-                continue;
-            };
-            if sw.center_freq_hz != window.center_freq_hz
-                || sw.sample_rate_hz != window.sample_rate_hz
-            {
-                continue;
-            }
-            for &i in &sw.targets {
-                let Some(t) = sws.watch.spec.targets.get(i) else {
-                    continue;
-                };
-                taps.push(pb::TapSpec {
-                    tap_id: format!("{}:{i}", shared.watch_id),
-                    watch_id: shared.watch_id.to_string(),
-                    freq_hz: t.freq_hz,
-                    bw_hz: t.bw_hz,
-                    mode: t.mode.to_pb() as i32,
-                    label: t.label.clone(),
-                    dynamic_energy: t.dynamic_energy,
-                    subband_start_hz: if t.dynamic_energy {
-                        t.lo().max(0) as u64
-                    } else {
-                        0
-                    },
-                    subband_end_hz: if t.dynamic_energy {
-                        t.hi().max(0) as u64
-                    } else {
-                        0
-                    },
-                    squelch_snr_db: 7.0,
-                    pre_roll_ms: 500,
-                    hang_time_ms: 1_200,
-                });
-            }
-        }
-        // Attach a node-local sweep schedule for wide multi-window sweeps (>8 windows) so the
-        // node hops locally without per-hop Core RPC round-trips.
+        let taps = Self::window_taps(inner, r, watch_id, window);
+        // A receiver that steps locally gets every window as a sweep cell with its own taps:
+        // survey cells for wide sweeps, full hop dwells otherwise. Core never hops it.
         let sweep_cells = r
             .assignment
             .as_ref()
-            .filter(|a| a.watch_id == watch_id && a.windows.len() > 8)
+            .filter(|a| a.watch_id == watch_id && a.windows.len() > 1 && r.caps.steps_locally)
             .map(|a| {
+                let dwell_ms = if a.windows.len() > 8 {
+                    crate::activity::FAST_SWEEP_DWELL_MS
+                } else {
+                    u32::try_from(self.timing.hop_dwell.as_millis()).unwrap_or(u32::MAX)
+                };
                 a.windows
                     .iter()
                     .map(|w| {
@@ -2912,8 +2960,15 @@ impl FleetState {
                                 w.center_freq_hz,
                                 &cell_band,
                             ),
-                            dwell_ms: crate::activity::FAST_SWEEP_DWELL_MS,
+                            dwell_ms,
                             band: cell_band,
+                            taps: Self::window_taps(inner, r, watch_id, w),
+                            birdie_masks: masks_in_span(
+                                &inner.birdie_masks,
+                                receiver_id,
+                                w.center_freq_hz,
+                                w.sample_rate_hz,
+                            ),
                         }
                     })
                     .collect()
@@ -3028,9 +3083,21 @@ impl FleetState {
             .as_ref()
             .map(|s| s.active_allocation_id.clone())
             .unwrap_or_default();
-        let out = match &r.assignment {
-            Some(a) if a.allocation_id != active => self.current_apply(inner, receiver_id),
-            None if !active.is_empty() => self.release_command(inner, receiver_id, &active),
+        let out = match (&r.assignment, &r.free_sweep) {
+            (Some(a), _) if a.allocation_id != active => self.current_apply(inner, receiver_id),
+            (None, Some(f)) if f.allocation_id == active => None,
+            (None, _) if !active.is_empty() => {
+                if let Some(r) = inner.receivers.get_mut(receiver_id) {
+                    r.free_sweep = None;
+                }
+                self.release_command(inner, receiver_id, &active)
+            }
+            (None, Some(_)) => {
+                if let Some(r) = inner.receivers.get_mut(receiver_id) {
+                    r.free_sweep = None;
+                }
+                None
+            }
             _ => None,
         };
         if out.is_some()
@@ -3060,8 +3127,9 @@ impl FleetState {
     ) -> Vec<Outbound> {
         let mut out = Vec::new();
         let needs_rebalance = {
-            let mut inner = self.write();
-            if !Self::conn_is_current(&inner, node_id, conn_id) {
+            let mut guard = self.write();
+            let inner = &mut *guard;
+            if !Self::conn_is_current(inner, node_id, conn_id) {
                 return Vec::new();
             }
             if let Some(node) = inner.nodes.get_mut(node_id) {
@@ -3084,17 +3152,14 @@ impl FleetState {
             let failed = status.hardware_failed;
             r.hardware_failed = failed;
             r.hold_id = (!status.hold_id.is_empty()).then(|| status.hold_id.clone());
-            let matches_expected = match &r.assignment {
-                Some(a) => a.allocation_id == status.active_allocation_id,
-                None => status.active_allocation_id.is_empty(),
-            };
-            if matches_expected {
+            if r.expected_allocation_id() == status.active_allocation_id {
                 r.last_error = None;
             }
             let mut orphaned_hold = None;
             let mut dropped_watch = None;
             if failed {
                 r.cover = None;
+                r.free_sweep = None;
                 if let Some(a) = r.assignment.take() {
                     dropped_watch = Some(a.watch_id);
                 }
@@ -3103,6 +3168,7 @@ impl FleetState {
                 }
             }
             r.status = Some(status);
+            Self::observe_sweep_progress(r, &mut inner.activity);
             if failed {
                 for floats in inner.covers.values_mut() {
                     floats.retain(|f| f != &id);
@@ -3115,7 +3181,7 @@ impl FleetState {
                 ws.plan.status = PlanStatus::Degraded;
             }
             if let Some(hold) = orphaned_hold {
-                out.extend(self.revoke_cover(&mut inner, &hold));
+                out.extend(self.revoke_cover(inner, &hold));
             }
             if prev_failed != failed {
                 tracing::warn!(
@@ -3126,7 +3192,7 @@ impl FleetState {
                 );
                 true
             } else {
-                out.extend(self.reconcile_receiver(&mut inner, &id, false));
+                out.extend(self.reconcile_receiver(inner, &id, false));
                 false
             }
         };
@@ -3472,6 +3538,7 @@ impl FleetState {
                 preempted.insert(prev.watch_id);
                 r.shared_assignments.clear();
             }
+            r.free_sweep = None;
             r.assignment = Some(Assignment {
                 watch_id,
                 priority,
@@ -3789,6 +3856,136 @@ impl FleetState {
         Self::assignment_fingerprint(inner) != before
     }
 
+    /// Records the sweep cells the node reports completed since the last status as visits, and
+    /// learns the per-cell overhead from a free sweep's completed cycle.
+    fn observe_sweep_progress(r: &mut ReceiverEntry, activity: &mut crate::activity::ActivityMap) {
+        let Some(status) = r.status.as_ref() else {
+            return;
+        };
+        if status.sweep_cycle_cells > 0 {
+            r.last_cycle = Some((status.sweep_cycle_ms, status.sweep_cycle_cells));
+        }
+        let active = status.active_allocation_id.as_str();
+        if active.is_empty() || active != r.expected_allocation_id() {
+            return;
+        }
+        let (cells, start): (Vec<(u64, u32)>, usize) = match (&r.assignment, &r.free_sweep) {
+            (Some(a), _) => (
+                a.windows
+                    .iter()
+                    .map(|w| (w.center_freq_hz, w.sample_rate_hz))
+                    .collect(),
+                a.current,
+            ),
+            (None, Some(f)) => (f.cells.clone(), 0),
+            (None, None) => return,
+        };
+        if cells.len() < 2 || !r.caps.steps_locally {
+            return;
+        }
+        if r.visited.0 != active {
+            r.visited = (active.to_string(), 0);
+        }
+        let completed = status.sweep_cells_completed;
+        let from = r
+            .visited
+            .1
+            .max(completed.saturating_sub(cells.len() as u64));
+        let now = Utc::now();
+        for k in from..completed {
+            let (center, rate) = cells[(start + k as usize) % cells.len()];
+            activity.record_visit(center, r.caps.usable_bw_hz.max(1).min(rate), now);
+        }
+        r.visited.1 = r.visited.1.max(completed);
+        if let Some(f) = r.free_sweep.as_mut()
+            && completed >= f.cells.len() as u64
+            && !f.cycle_done
+        {
+            f.cycle_done = true;
+            if status.sweep_cycle_cells as usize == f.cells.len() {
+                let beyond_dwell = f64::from(status.sweep_cycle_ms) - f.dwell_ms_total as f64;
+                r.cell_overhead_ms = Some((beyond_dwell / f.cells.len() as f64).max(0.0));
+            }
+        }
+    }
+
+    /// Puts every idle receiver that steps locally on a free-time sweep of its legal range, and
+    /// re-plans a sweep once the node has completed a cycle of it.
+    fn plan_free_sweeps(&self, inner: &mut FleetInner, now: Instant) -> Vec<Outbound> {
+        let due: Vec<String> = inner
+            .receivers
+            .iter()
+            .filter(|(_, r)| {
+                r.can_free_sweep()
+                    && r.status.is_some()
+                    && r.free_sweep.as_ref().is_none_or(|f| f.cycle_done)
+                    && r.last_reconcile
+                        .is_none_or(|t| now.duration_since(t) >= RECONCILE_BACKOFF)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for id in due {
+            let Some(r) = inner.receivers.get(&id) else {
+                continue;
+            };
+            let plan = inner.activity.plan_free_sweep(
+                &r.caps,
+                &self.policy,
+                Utc::now(),
+                crate::activity::FREE_SWEEP_CYCLE_SECS,
+                r.cell_overhead_ms
+                    .unwrap_or(crate::activity::DEFAULT_RETUNE_OVERHEAD_MS),
+            );
+            let mut cells = plan.cells;
+            if cells.len() < 2 {
+                continue;
+            }
+            for cell in &mut cells {
+                cell.birdie_masks = masks_in_span(
+                    &inner.birdie_masks,
+                    &id,
+                    cell.center_freq_hz,
+                    cell.sample_rate_hz,
+                );
+            }
+            let first = cells[0].clone();
+            let allocation_id = command_id();
+            let alloc = pb::AllocationSpec {
+                allocation_id: allocation_id.clone(),
+                receiver_id: id.clone(),
+                receiver_generation: r.generation(),
+                center_freq_hz: first.center_freq_hz,
+                sample_rate_hz: first.sample_rate_hz,
+                fixed_gain_db: first.fixed_gain_db,
+                priority: Priority::P3.to_pb() as i32,
+                offline_deadline_unix_ms: offline_deadline_ms(Priority::P3, false),
+                band: first.band.clone(),
+                birdie_masks: first.birdie_masks.clone(),
+                sweep_cells: cells.clone(),
+                ..Default::default()
+            };
+            let Some(outbound) = self.apply_command(inner, &id, alloc) else {
+                continue;
+            };
+            if let Some(r) = inner.receivers.get_mut(&id) {
+                r.free_sweep = Some(FreeSweep {
+                    allocation_id,
+                    cells: cells
+                        .iter()
+                        .map(|c| (c.center_freq_hz, c.sample_rate_hz))
+                        .collect(),
+                    dwell_ms_total: cells.iter().map(|c| u64::from(c.dwell_ms)).sum(),
+                    planned_secs: plan.estimated_cycle_secs,
+                    cycle_done: false,
+                });
+                r.last_reconcile = Some(now);
+            }
+            out.push(outbound);
+        }
+        out
+    }
+
     pub fn hop_tick(&self, now: Instant) -> Vec<Outbound> {
         let mut out = Vec::new();
         let has_idle_rx = {
@@ -3800,6 +3997,7 @@ impl FleetState {
                     r.is_available()
                         && r.cover.is_none()
                         && r.hold_id.is_none()
+                        && !r.caps.steps_locally
                         && r.assignment.as_ref().is_some_and(|a| {
                             a.windows.len() > 1
                                 && now.duration_since(a.dwell_started) >= self.timing.hop_dwell
@@ -3837,6 +4035,7 @@ impl FleetState {
         if has_idle_rx {
             out.extend(self.rebalance());
         }
+        out.extend(self.plan_free_sweeps(&mut self.write(), now));
         out
     }
 
@@ -3989,6 +4188,7 @@ impl FleetState {
                 continue;
             };
             if let Some(f) = inner.receivers.get_mut(&fid) {
+                f.free_sweep = None;
                 f.cover = Some(CoverAssignment {
                     hold_id: hc.hold_id.clone(),
                     source_receiver_id: hc.receiver_id.clone(),
@@ -4205,22 +4405,26 @@ impl FleetState {
 
     /// Summarizes the frequency × hour activity map for operators and agents.
     pub fn activity_summary(&self, limit: usize) -> crate::activity::ActivitySummary {
-        self.read().activity.summary(limit)
-    }
-
-    /// Plans a value-weighted node-local sweep for a free receiver covering its full legal range.
-    pub fn plan_free_sweep(
-        &self,
-        receiver_id: &str,
-        max_cycle_secs: f64,
-    ) -> Option<crate::activity::FreeSweepPlan> {
         let inner = self.read();
-        let r = inner.receivers.get(receiver_id)?;
-        Some(
-            inner
-                .activity
-                .plan_free_sweep(&r.caps, &self.policy, Utc::now(), max_cycle_secs),
-        )
+        let mut summary = inner.activity.summary(limit);
+        summary.receivers = inner
+            .receivers
+            .iter()
+            .filter(|(_, r)| r.caps.steps_locally)
+            .map(|(id, r)| crate::activity::ReceiverSearch {
+                receiver_id: id.clone(),
+                settle_ms: r.status.as_ref().map_or(0, |s| s.settle_ms),
+                free_sweep_cells: r.free_sweep.as_ref().map(|f| f.cells.len()),
+                free_sweep_planned_secs: r.free_sweep.as_ref().map(|f| f.planned_secs),
+                last_cycle_ms: r.last_cycle.map(|c| c.0),
+                last_cycle_cells: r.last_cycle.map(|c| c.1),
+                cell_overhead_ms: r.cell_overhead_ms,
+            })
+            .collect();
+        summary
+            .receivers
+            .sort_by(|a, b| a.receiver_id.cmp(&b.receiver_id));
+        summary
     }
 
     /// Cues the highest-merit free receiver to dwell on a detected signal (`freq_hz`, `bw_hz`)
@@ -4281,6 +4485,7 @@ impl FleetState {
         let alloc = {
             let r = inner.receivers.get_mut(&rx_id)?;
             r.hold_id = Some(hold_id.to_string());
+            r.free_sweep = None;
             let alloc_id = command_id();
             pb::AllocationSpec {
                 allocation_id: alloc_id,
@@ -4342,10 +4547,15 @@ impl FleetState {
                     } else {
                         "continuous"
                     },
-                    current_center_freq_hz: a
-                        .windows
-                        .get(a.current)
-                        .map_or(0, |w| w.center_freq_hz),
+                    current_center_freq_hz: r
+                        .status
+                        .as_ref()
+                        .map(|s| s.center_freq_hz)
+                        .filter(|&c| {
+                            r.caps.steps_locally && a.windows.iter().any(|w| w.center_freq_hz == c)
+                        })
+                        .or_else(|| a.windows.get(a.current).map(|w| w.center_freq_hz))
+                        .unwrap_or(0),
                     window_centers_hz: a.windows.iter().map(|w| w.center_freq_hz).collect(),
                     dwell_fraction: 1.0 / a.windows.len().max(1) as f64,
                     allocation_id: a.allocation_id.clone(),
@@ -6803,6 +7013,149 @@ mod tests {
             .expect("remaining shared watch stays active");
         assert_eq!(promoted.taps.len(), 1);
         assert_eq!(promoted.taps[0].watch_id, w2_id.to_string());
+    }
+
+    fn applied(out: &[Outbound]) -> Vec<pb::AllocationSpec> {
+        payloads(out)
+            .into_iter()
+            .filter_map(|p| match p {
+                pb::control_command::Payload::ApplyAllocation(a) => a.allocation.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_receiver_that_steps_locally_gets_every_hop_window_and_no_core_hops() {
+        for steps_locally in [true, false] {
+            let mut rx = caps("rx-hop", &["airband"], 24_000_000, 1_766_000_000, 0);
+            rx.steps_locally = steps_locally;
+            let (fleet, _commands) = connected_fleet(vec![rx]);
+            let w = watch(
+                vec![chan("A", 119.0), chan("B", 123.0), chan("C", 127.0)],
+                "airband",
+                Priority::P2,
+                ContentionPolicy::Hop,
+            );
+            let plan = fleet.plan_watch(&w);
+            let windows = plan.windows.len();
+            assert!(windows > 1, "{plan:?}");
+            let sent = applied(&fleet.activate_watch(w, plan));
+            assert_eq!(sent.len(), 1);
+            let later = applied(&fleet.hop_tick(Instant::now() + HOP_DWELL * 2));
+            if steps_locally {
+                let cells = &sent[0].sweep_cells;
+                assert_eq!(cells.len(), windows);
+                for cell in cells {
+                    assert_eq!(u128::from(cell.dwell_ms), HOP_DWELL.as_millis());
+                    assert!(!cell.taps.is_empty());
+                    assert!(cell.taps.iter().all(|t| {
+                        t.freq_hz.abs_diff(cell.center_freq_hz) < u64::from(cell.sample_rate_hz) / 2
+                    }));
+                }
+                assert!(later.is_empty(), "core hopped a node-stepped allocation");
+            } else {
+                assert!(sent[0].sweep_cells.is_empty());
+                assert_eq!(later.len(), 1, "core hops a receiver that cannot");
+                assert_ne!(later[0].center_freq_hz, sent[0].center_freq_hz);
+            }
+        }
+    }
+
+    #[test]
+    fn idle_receivers_sweep_their_range_and_core_records_each_visited_cell() {
+        let mut rx = caps("rx-idle", &[], 24_000_000, 1_766_000_000, 0);
+        rx.steps_locally = true;
+        rx.supported_sample_rates_hz = vec![960_000, 2_400_000];
+        let mut sim = caps("rx-sim", &[], 24_000_000, 1_766_000_000, 0);
+        sim.is_virtual = true;
+        let (fleet, _commands) = connected_fleet(vec![rx, sim]);
+        let t0 = Instant::now();
+        let sent = applied(&fleet.hop_tick(t0));
+        assert_eq!(sent.len(), 1, "only the receiver that steps locally sweeps");
+        let sweep = &sent[0];
+        assert_eq!(sweep.receiver_id, "rx-idle");
+        assert!(sweep.taps.is_empty());
+        let n = sweep.sweep_cells.len();
+        assert!(n >= 800, "{n} cells");
+        assert!(applied(&fleet.hop_tick(t0 + Duration::from_secs(1))).is_empty());
+
+        let status = |completed: u64, cycle_ms: u32| pb::ReceiverStatus {
+            receiver_id: "rx-idle".into(),
+            receiver_generation: 2,
+            active_allocation_id: sweep.allocation_id.clone(),
+            center_freq_hz: sweep.center_freq_hz,
+            sample_rate_hz: sweep.sample_rate_hz,
+            settled: true,
+            settle_ms: 14,
+            sweep_cells_completed: completed,
+            sweep_cycle_ms: cycle_ms,
+            sweep_cycle_cells: if cycle_ms > 0 { n as u32 } else { 0 },
+            ..Default::default()
+        };
+        assert!(fleet.apply_status("node-a", status(300, 0)).is_empty());
+        let summary = fleet.activity_summary(10);
+        let first_300: HashSet<u64> = sweep.sweep_cells[..300]
+            .iter()
+            .map(|c| c.center_freq_hz)
+            .collect();
+        assert_eq!(summary.visited_cells, first_300.len());
+        assert!(summary.last_visited_at.is_some());
+        let search = &summary.receivers[0];
+        assert_eq!((search.settle_ms, search.free_sweep_cells), (14, Some(n)));
+        assert!(fleet.apply_status("node-a", status(300, 0)).is_empty());
+        assert_eq!(
+            fleet.activity_summary(10).cell_visits,
+            300,
+            "a repeat is no visit"
+        );
+
+        let planned_dwell_ms: u64 = sweep
+            .sweep_cells
+            .iter()
+            .map(|c| u64::from(c.dwell_ms))
+            .sum();
+        let overran_ms = (crate::activity::FREE_SWEEP_CYCLE_SECS * 1_300.0) as u32;
+        assert!(u64::from(overran_ms) > planned_dwell_ms);
+        fleet.apply_status("node-a", status(n as u64, overran_ms));
+        assert_eq!(fleet.activity_summary(10).visited_cells, n);
+        let replanned = applied(&fleet.hop_tick(t0 + RECONCILE_BACKOFF));
+        assert_eq!(replanned.len(), 1, "a completed cycle is re-planned");
+        assert_ne!(replanned[0].allocation_id, sweep.allocation_id);
+        let search = fleet.activity_summary(10).receivers[0].clone();
+        assert_eq!(search.last_cycle_ms, Some(overran_ms));
+        let next_dwell_ms: u64 = replanned[0]
+            .sweep_cells
+            .iter()
+            .map(|c| u64::from(c.dwell_ms))
+            .sum();
+        assert!(
+            next_dwell_ms < planned_dwell_ms,
+            "an overrun shortens dwell"
+        );
+        assert!(search.free_sweep_planned_secs.unwrap() < f64::from(overran_ms) / 1_000.0);
+
+        let w = watch(
+            vec![chan("TWR", 119.0)],
+            "airband",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let plan = fleet.plan_watch(&w);
+        assert_eq!(
+            plan.windows[0].receiver_id, "rx-idle",
+            "a sweeping receiver is free"
+        );
+        let claimed = applied(&fleet.activate_watch(w, plan));
+        assert!(
+            claimed
+                .iter()
+                .any(|a| a.receiver_id == "rx-idle" && a.sweep_cells.is_empty())
+        );
+        assert_eq!(
+            fleet.activity_summary(10).receivers[0].free_sweep_cells,
+            None
+        );
     }
 
     #[test]

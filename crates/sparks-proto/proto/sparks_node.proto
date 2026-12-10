@@ -90,6 +90,8 @@ message ReceiverCapabilities {
   uint64 survey_revision = 28;
   // Survey cells that overloaded at every gain step; value_db is the gain the node fell back to.
   repeated FreqRangeValue survey_overload_cells = 29;
+  // The node steps AllocationSpec.sweep_cells on its own dwell clock; Core does not hop it.
+  bool steps_locally = 30;
 }
 
 message TapSpec {
@@ -118,6 +120,9 @@ message SweepCellSpec {
   float fixed_gain_db = 3;
   uint32 dwell_ms = 4;
   string band = 5;
+  // Taps and birdie masks inside this cell's span, applied while the node dwells on it.
+  repeated TapSpec taps = 6;
+  repeated BirdieMask birdie_masks = 7;
 }
 
 message AllocationSpec {
@@ -159,6 +164,13 @@ message ReceiverStatus {
   uint64 epoch_adc_rail_count = 17;
   float epoch_headroom_p999_db = 18;
   uint64 quality_epoch_id = 19;
+  // Retune settle time this tuner measured and now discards after each retune.
+  uint32 settle_ms = 20;
+  // Wall time and cell count of the last full node-local sweep cycle; 0 before the first one.
+  uint32 sweep_cycle_ms = 21;
+  uint32 sweep_cycle_cells = 22;
+  // Sweep cells completed, each with its own PSD, under active_allocation_id.
+  uint64 sweep_cells_completed = 23;
 }
 
 message ReceiverSnapshot {

@@ -10,12 +10,16 @@ use sparks_proto::{BandPlan, BandPolicy, ItuRegion, pb};
 /// Bucket granularity for the frequency × hour-of-day activity map (100 kHz).
 pub const ACTIVITY_BUCKET_HZ: u64 = 100_000;
 
-/// Typical RTL-SDR hardware retune + PLL settle overhead (ms) used for sweep-cycle budgeting.
-pub const DEFAULT_RETUNE_OVERHEAD_MS: u32 = 55;
+/// Per-cell retune, settle and PSD overhead (ms) assumed until the receiver reports a measured
+/// sweep cycle.
+pub const DEFAULT_RETUNE_OVERHEAD_MS: f64 = 55.0;
 
-/// Default fast-survey dwell per 2 MHz cell (ms). At ~195 ms total per cell, 871 cells across
-/// 24..1766 MHz complete a full sweep in ~170 s (< 3 minutes).
+/// Longest fast-survey dwell per cell (ms).
 pub const FAST_SWEEP_DWELL_MS: u32 = 140;
+const MIN_SWEEP_DWELL_MS: f64 = 80.0;
+
+/// Wall-time budget for one free-time sweep of a receiver's whole legal range.
+pub const FREE_SWEEP_CYCLE_SECS: f64 = 170.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityBucket {
@@ -51,7 +55,31 @@ pub struct ActivitySummary {
     pub total_buckets: usize,
     pub active_channels: usize,
     pub total_detections: u64,
+    /// Distinct sweep cell centers visited, and visits recorded, since core started.
+    pub visited_cells: usize,
+    pub cell_visits: u64,
+    /// 100 kHz buckets with at least one visit, and the latest visit.
+    pub visited_buckets: usize,
+    pub last_visited_at: Option<DateTime<Utc>>,
     pub top_buckets: Vec<ActivityBucket>,
+    /// How each receiver that steps locally is searching.
+    pub receivers: Vec<ReceiverSearch>,
+}
+
+/// One receiver's search clock, as its node measured it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReceiverSearch {
+    pub receiver_id: String,
+    /// Retune settle time the tuner measured and discards.
+    pub settle_ms: u32,
+    /// Cells in the free-time sweep Core has the receiver on, if it is idle.
+    pub free_sweep_cells: Option<usize>,
+    pub free_sweep_planned_secs: Option<f64>,
+    /// Wall time and cell count of the receiver's last full node-local sweep cycle.
+    pub last_cycle_ms: Option<u32>,
+    pub last_cycle_cells: Option<u32>,
+    /// Measured per-cell overhead (cycle wall time beyond dwell) the next free sweep plans with.
+    pub cell_overhead_ms: Option<f64>,
 }
 
 /// Analytic probability of intercept for a signal of mean burst duration `mean_burst_ms`
@@ -103,6 +131,8 @@ pub struct ActivityMap {
     buckets: HashMap<(u64, u8), ActivityBucket>,
     /// Distinct 12.5 kHz channel centers observed across the last 24h (for discovery coverage).
     observed_channels: HashMap<u64, DateTime<Utc>>,
+    visited_cells: HashMap<u64, DateTime<Utc>>,
+    cell_visits: u64,
 }
 
 impl ActivityMap {
@@ -155,6 +185,8 @@ impl ActivityMap {
 
     /// Marks every bucket covered by `[center_freq_hz - usable_bw_hz/2, +usable_bw_hz/2]` as visited.
     pub fn record_visit(&mut self, center_freq_hz: u64, usable_bw_hz: u32, ts: DateTime<Utc>) {
+        self.visited_cells.insert(center_freq_hz, ts);
+        self.cell_visits += 1;
         let half = u64::from(usable_bw_hz) / 2;
         let start = Self::bucket_hz(center_freq_hz.saturating_sub(half));
         let end = Self::bucket_hz(center_freq_hz.saturating_add(half));
@@ -243,6 +275,9 @@ impl ActivityMap {
     }
 
     pub fn summary(&self, limit: usize) -> ActivitySummary {
+        let visited = || self.buckets.values().filter(|b| b.visit_count > 0);
+        let visited_buckets = visited().count();
+        let last_visited_at = visited().filter_map(|b| b.last_visited_at).max();
         let mut all: Vec<ActivityBucket> = self
             .buckets
             .values()
@@ -261,19 +296,26 @@ impl ActivityMap {
             total_buckets,
             active_channels: self.observed_channels.len(),
             total_detections,
+            visited_cells: self.visited_cells.len(),
+            cell_visits: self.cell_visits,
+            visited_buckets,
+            last_visited_at,
             top_buckets: all,
+            receivers: Vec::new(),
         }
     }
 
     /// Plans a value-weighted node-local sweep for a free receiver covering its full legal range,
-    /// fitting inside `max_cycle_secs` (e.g. `< 180 s` for a full RTL-SDR 24–1766 MHz sweep)
-    /// while giving higher dwell to active cells and reporting per-cell probability of intercept.
+    /// fitting inside `max_cycle_secs` given `cell_overhead_ms` of retune, settle and PSD time per
+    /// cell, while giving higher dwell to active cells and reporting per-cell probability of
+    /// intercept.
     pub fn plan_free_sweep(
         &self,
         caps: &pb::ReceiverCapabilities,
         policy: &BandPolicy,
         now: DateTime<Utc>,
         max_cycle_secs: f64,
+        cell_overhead_ms: f64,
     ) -> FreeSweepPlan {
         let step = u64::from(caps.usable_bw_hz.max(200_000));
         let sample_rate_hz = caps
@@ -329,9 +371,10 @@ impl ActivityMap {
 
         // Compute dwell budget so the whole cycle fits inside `max_cycle_secs`.
         let n = raw.len() as f64;
-        let overhead_ms = f64::from(DEFAULT_RETUNE_OVERHEAD_MS) * n;
-        let avail_dwell_ms = (max_cycle_secs * 1000.0 - overhead_ms).max(n * 80.0);
-        let base_dwell_ms = (avail_dwell_ms / n).clamp(80.0, f64::from(FAST_SWEEP_DWELL_MS));
+        let overhead_ms = cell_overhead_ms * n;
+        let avail_dwell_ms = (max_cycle_secs * 1000.0 - overhead_ms).max(n * MIN_SWEEP_DWELL_MS);
+        let base_dwell_ms =
+            (avail_dwell_ms / n).clamp(MIN_SWEEP_DWELL_MS, f64::from(FAST_SWEEP_DWELL_MS));
         let sum_values: f64 = raw.iter().map(|c| c.value).sum::<f64>().max(1.0);
         let extra_pool_ms = (avail_dwell_ms - base_dwell_ms * n).max(0.0);
 
@@ -345,7 +388,7 @@ impl ActivityMap {
                 0.0
             };
             let dwell_ms = (base_dwell_ms + bonus).round() as u32;
-            total_cycle_ms += f64::from(dwell_ms) + f64::from(DEFAULT_RETUNE_OVERHEAD_MS);
+            total_cycle_ms += f64::from(dwell_ms) + cell_overhead_ms;
             dwell_vec.push(dwell_ms);
             cells.push(pb::SweepCellSpec {
                 center_freq_hz: c.center_hz,
@@ -353,6 +396,7 @@ impl ActivityMap {
                 fixed_gain_db: c.gain_db,
                 dwell_ms,
                 band: c.band.clone(),
+                ..Default::default()
             });
         }
 
@@ -398,18 +442,41 @@ mod tests {
     }
 
     #[test]
-    fn full_rtlsdr_24_to_1766_mhz_sweep_finishes_under_three_minutes() {
+    fn free_sweep_tiles_the_whole_legal_range_and_shortens_dwell_for_measured_overhead() {
         let map = ActivityMap::default();
         let caps = rtl_caps();
         let policy = BandPolicy::default_rx_only();
-        let plan = map.plan_free_sweep(&caps, &policy, Utc::now(), 175.0);
-        assert!(plan.cells.len() >= 800, "got {} cells", plan.cells.len());
+        let plan = |overhead_ms| {
+            map.plan_free_sweep(
+                &caps,
+                &policy,
+                Utc::now(),
+                FREE_SWEEP_CYCLE_SECS,
+                overhead_ms,
+            )
+        };
+        let prior = plan(DEFAULT_RETUNE_OVERHEAD_MS);
+        let half = u64::from(caps.usable_bw_hz) / 2;
+        let rate = u64::from(prior.cells[0].sample_rate_hz);
+        for f in (caps.freq_min_hz..=caps.freq_max_hz).step_by(250_000) {
+            let covered = prior
+                .cells
+                .iter()
+                .any(|c| c.center_freq_hz.abs_diff(f) <= half);
+            let near_blocked = policy
+                .blocked_bands
+                .iter()
+                .any(|b| f + rate >= b.start_hz && f <= b.end_hz + rate);
+            assert!(covered || near_blocked, "{f} Hz is never visited");
+        }
+
+        let slow = plan(120.0);
+        assert_eq!(slow.cells.len(), prior.cells.len());
+        let dwell = |p: &FreeSweepPlan| p.cells.iter().map(|c| c.dwell_ms).sum::<u32>();
         assert!(
-            plan.estimated_cycle_secs < 180.0,
-            "24..1766 MHz sweep took {:.1}s, expected < 180s",
-            plan.estimated_cycle_secs
+            dwell(&slow) < dwell(&prior),
+            "a slower measured cell leaves less time to dwell"
         );
-        assert!(plan.mean_poi > 0.0);
     }
 
     #[test]
@@ -422,7 +489,13 @@ mod tests {
         let mut caps = rtl_caps();
         caps.freq_min_hz = 144_000_000;
         caps.freq_max_hz = 148_000_000;
-        let plan = map.plan_free_sweep(&caps, &BandPolicy::default_rx_only(), now, 5.0);
+        let plan = map.plan_free_sweep(
+            &caps,
+            &BandPolicy::default_rx_only(),
+            now,
+            5.0,
+            DEFAULT_RETUNE_OVERHEAD_MS,
+        );
         assert_eq!(plan.cells.len(), 2);
         let active = plan
             .cell_pois
