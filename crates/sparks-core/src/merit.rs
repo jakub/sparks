@@ -156,12 +156,20 @@ impl AdsbBearingPattern {
 /// Minimum noise-floor excess (dB) above same-site peers to raise a `floor_outlier` health finding.
 pub const FLOOR_OUTLIER_THRESHOLD_DB: f32 = 8.0;
 
+/// Maximum age (seconds) of a peer's noise-floor reading when comparing same-site receivers.
+const FLOOR_PEER_MAX_AGE_SECS: i64 = 600;
+
+/// Active health findings expire automatically if not re-confirmed within this window.
+const FINDING_TTL_SECS: i64 = 900;
+
+type SiteFloorMap = HashMap<(String, u64), HashMap<String, (f32, DateTime<Utc>)>>;
+
 #[derive(Debug, Default)]
 pub struct MeritStore {
     /// `receiver_id -> Vec<MeritEstimate>`
     cells: HashMap<String, Vec<MeritEstimate>>,
-    /// Latest measured floor per `(site_tag, band_or_cell_key, receiver_id)`
-    site_floors: HashMap<(String, u64), HashMap<String, f32>>,
+    /// Latest measured `(floor_dbfs, observed_at)` per `(site_tag, 10 MHz bucket, receiver_id)`
+    site_floors: SiteFloorMap,
     /// ADS-B range by 30-degree bearing sector per receiver.
     adsb_patterns: HashMap<String, AdsbBearingPattern>,
     /// Active health findings keyed by `(receiver_id, kind)`.
@@ -224,6 +232,16 @@ impl MeritStore {
         }
     }
 
+    /// Clears stale `floor_outlier` findings for `receiver_id` (e.g., after a fresh startup
+    /// commissioning survey or reconnect with updated gain).
+    pub fn clear_floor_outlier(&mut self, receiver_id: &str) {
+        self.findings
+            .remove(&(receiver_id.to_string(), "floor_outlier".to_string()));
+        for peers in self.site_floors.values_mut() {
+            peers.remove(receiver_id);
+        }
+    }
+
     /// Records a measured noise floor on a receiver and checks for site-level floor outliers
     /// (e.g., a 13.5 dB desense/RFI outlier like `phx-pi-vhf-01`).
     pub fn observe_noise_floor(
@@ -239,18 +257,31 @@ impl MeritStore {
         }
         // Bucket by 10 MHz band neighborhood so same-site peers in the same band compare cleanly.
         let bucket = center_freq_hz / 10_000_000;
-        let peers = self
-            .site_floors
-            .entry((site_tag.to_ascii_lowercase(), bucket))
-            .or_default();
-        peers.insert(receiver_id.to_string(), floor_dbfs);
+        let site_key = site_tag.to_ascii_lowercase();
+        // If this receiver moved to a different band bucket, retire its old-band floor sample
+        // and clear any stale floor_outlier finding from the previous band.
+        for ((s, b), peers) in self.site_floors.iter_mut() {
+            if *s == site_key && *b != bucket {
+                peers.remove(receiver_id);
+            }
+        }
+        let own_key = (receiver_id.to_string(), "floor_outlier".to_string());
+        if let Some(prev) = self.findings.get(&own_key)
+            && prev.freq_hz.is_some_and(|f| f / 10_000_000 != bucket)
+        {
+            self.findings.remove(&own_key);
+        }
+
+        let peers = self.site_floors.entry((site_key, bucket)).or_default();
+        peers.insert(receiver_id.to_string(), (floor_dbfs, now));
+        peers.retain(|_, (_, ts)| (now - *ts).num_seconds() <= FLOOR_PEER_MAX_AGE_SECS);
 
         if peers.len() >= 2 {
-            let mut vals: Vec<f32> = peers.values().copied().collect();
+            let mut vals: Vec<f32> = peers.values().map(|(fl, _)| *fl).collect();
             vals.sort_by(f32::total_cmp);
-            // Reference is the quietest / lower-median peer at the same site.
+            // Reference is the quietest peer currently measuring the same band at the same site.
             let ref_floor = vals[0];
-            for (rx_id, &fl) in peers.iter() {
+            for (rx_id, &(fl, _)) in peers.iter() {
                 let excess = fl - ref_floor;
                 let key = (rx_id.clone(), "floor_outlier".to_string());
                 if excess >= FLOOR_OUTLIER_THRESHOLD_DB {
@@ -341,7 +372,13 @@ impl MeritStore {
     }
 
     pub fn findings(&self) -> Vec<HealthFinding> {
-        let mut out: Vec<HealthFinding> = self.findings.values().cloned().collect();
+        let now = Utc::now();
+        let mut out: Vec<HealthFinding> = self
+            .findings
+            .values()
+            .filter(|f| (now - f.detected_at).num_seconds() <= FINDING_TTL_SECS)
+            .cloned()
+            .collect();
         out.sort_by(|a, b| a.receiver_id.cmp(&b.receiver_id).then(a.kind.cmp(&b.kind)));
         out
     }
@@ -428,6 +465,10 @@ mod tests {
         assert_eq!(findings[0].receiver_id, "phx-pi-vhf-01");
         assert_eq!(findings[0].kind, "floor_outlier");
         assert!((findings[0].delta_db - 13.5).abs() < 0.01);
+
+        // Moving to a new band or re-surveying clears the stale old-band finding.
+        store.observe_noise_floor("phx-pi-vhf-01", "PHX", 446_000_000, -62.0, now);
+        assert!(store.findings().is_empty());
     }
 
     #[test]

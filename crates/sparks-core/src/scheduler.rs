@@ -2217,6 +2217,9 @@ impl FleetState {
                 entry.last_reconcile = None;
             }
             // Fold any node-measured startup survey merit cells into Core's Bayesian MeritStore.
+            if !caps.freq_merit_table.is_empty() {
+                inner.merit.clear_floor_outlier(&caps.receiver_id);
+            }
             let now = Utc::now();
             for cell in &caps.freq_merit_table {
                 inner.merit.observe_merit(crate::merit::MeritObservation {

@@ -188,6 +188,41 @@ pub struct EmissionStore {
     drift_findings: HashMap<(String, String), HealthFinding>,
 }
 
+/// Known dedicated single-protocol RF anchors that identify bursts automatically even when
+/// no directory entry exists (keeping `/api/v1/emissions/unknowns` focused on real unknowns).
+pub fn protocol_identity_prior(freq_hz: u64, region: ItuRegion) -> Option<&'static str> {
+    if (1_089_000_000..=1_091_000_000).contains(&freq_hz) {
+        return Some("ADS-B 1090ES");
+    }
+    if (977_500_000..=978_500_000).contains(&freq_hz) {
+        return Some("UAT 978 MHz");
+    }
+    let aprs_hz = match region {
+        ItuRegion::Region1 => sparks_proto::APRS_REGION1_FREQ_HZ,
+        ItuRegion::Region2 => sparks_proto::APRS_REGION2_FREQ_HZ,
+        ItuRegion::Region3 => sparks_proto::APRS_REGION3_FREQ_HZ,
+    };
+    if freq_hz.abs_diff(aprs_hz) <= 10_000 {
+        return Some("APRS Packet");
+    }
+    const NOAA_CHANNELS_HZ: [u64; 7] = [
+        162_400_000,
+        162_425_000,
+        162_450_000,
+        162_475_000,
+        162_500_000,
+        162_525_000,
+        162_550_000,
+    ];
+    if NOAA_CHANNELS_HZ
+        .iter()
+        .any(|&c| freq_hz.abs_diff(c) <= 5_000)
+    {
+        return Some("NOAA Weather Radio");
+    }
+    None
+}
+
 impl EmissionStore {
     /// Records an incoming RF observation into the emissions ledger, computing recurring burst
     /// intervals, clustering unknowns with SigMF metadata, and updating cross-receiver power
@@ -208,7 +243,8 @@ impl EmissionStore {
             );
         }
 
-        let plan = BandPlan::for_region(ItuRegion::from_env());
+        let region = ItuRegion::from_env();
+        let plan = BandPlan::for_region(region);
         let band = if !input.band.is_empty() {
             input.band.clone()
         } else {
@@ -216,6 +252,19 @@ impl EmissionStore {
                 .map(|b| b.tag.to_string())
                 .unwrap_or_default()
         };
+        let resolved_identity: Option<(String, String)> = input
+            .identity_label
+            .filter(|s| !s.trim().is_empty())
+            .map(|label| {
+                (
+                    label,
+                    input.identity_source.unwrap_or_else(|| "prior".into()),
+                )
+            })
+            .or_else(|| {
+                protocol_identity_prior(input.freq_hz, region)
+                    .map(|label| (label.to_string(), "protocol_prior".to_string()))
+            });
 
         // Check if this hit merges into an existing emission at the same site within ±5 kHz.
         if let Some(existing) = self.emissions.iter_mut().find(|e| {
@@ -264,10 +313,10 @@ impl EmissionStore {
                 existing.hit_times_ms.pop_front();
             }
             existing.burst_interval_s = median_interval_s(&existing.hit_times_ms);
-            if let Some(label) = input.identity_label.filter(|s| !s.trim().is_empty()) {
+            if let Some((label, source)) = resolved_identity {
                 existing.status = EmissionStatus::Identified;
                 existing.identity_label = label;
-                existing.identity_source = input.identity_source.unwrap_or_else(|| "prior".into());
+                existing.identity_source = source;
             } else if existing.status == EmissionStatus::Unknown {
                 if existing.cluster_id.is_none() {
                     existing.cluster_id = Some(sparks_proto::new_uuid_v7());
@@ -287,14 +336,8 @@ impl EmissionStore {
 
         let id = sparks_proto::new_uuid_v7();
         let (status, identity_label, identity_source, cluster_id, sigmf_meta) =
-            if let Some(label) = input.identity_label.filter(|s| !s.trim().is_empty()) {
-                (
-                    EmissionStatus::Identified,
-                    label,
-                    input.identity_source.unwrap_or_else(|| "prior".into()),
-                    None,
-                    None,
-                )
+            if let Some((label, source)) = resolved_identity {
+                (EmissionStatus::Identified, label, source, None, None)
             } else {
                 let cid = sparks_proto::new_uuid_v7();
                 let meta = build_sigmf_meta(
@@ -568,6 +611,18 @@ mod tests {
         assert!(store.apply_judgment(clusters[0].emission_ids[0], "Telemetry beacon"));
         assert!(store.unknown_clusters(10).is_empty());
         assert_eq!(store.list(10)[0].identity_source, "judgment");
+
+        // 1090 MHz ADS-B bursts are identified automatically via protocol_prior (never flood unknowns).
+        store.record(hit(1_090_027_500, "phx-pi-fa-01", -35.0, base));
+        assert!(store.unknown_clusters(10).is_empty());
+        let adsb = store
+            .list(10)
+            .into_iter()
+            .find(|e| e.freq_hz == 1_090_027_500)
+            .unwrap();
+        assert_eq!(adsb.status, EmissionStatus::Identified);
+        assert_eq!(adsb.identity_label, "ADS-B 1090ES");
+        assert_eq!(adsb.identity_source, "protocol_prior");
     }
 
     #[test]
