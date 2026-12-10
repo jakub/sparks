@@ -3277,13 +3277,14 @@ impl FleetState {
 
     /// Replaces the fleet's birdie masks (`receiver_id -> masks`) and re-dispatches the current
     /// allocation, under a fresh allocation id, to every assigned receiver whose in-span mask
-    /// set changed. A receiver that steps locally holds every window's masks at once.
+    /// set changed. A receiver that steps locally holds every window's masks at once. A receiver
+    /// on a hold or cover gets the new allocation id now and the allocation when it ends.
     pub fn set_birdie_masks(&self, masks: HashMap<String, Vec<pb::BirdieMask>>) -> Vec<Outbound> {
         let mut inner = self.write();
         let now = Instant::now();
         let masks_of = |inner: &FleetInner, id: &str| -> Option<Vec<Vec<pb::BirdieMask>>> {
             let r = inner.receivers.get(id)?;
-            if !r.is_available() || r.cover.is_some() || r.hold_id.is_some() {
+            if !r.is_available() {
                 return None;
             }
             let a = r.assignment.as_ref()?;
@@ -3312,16 +3313,17 @@ impl FleetState {
             if masks_of(&inner, &id).is_none_or(|new| new == old) {
                 continue;
             }
-            if let Some(a) = inner
-                .receivers
-                .get_mut(&id)
-                .and_then(|r| r.assignment.as_mut())
-            {
+            let Some(r) = inner.receivers.get_mut(&id) else {
+                continue;
+            };
+            if let Some(a) = r.assignment.as_mut() {
                 a.allocation_id = command_id();
             }
-            if let Some(r) = inner.receivers.get_mut(&id) {
-                r.last_reconcile = Some(now);
+            if r.cover.is_some() || r.hold_id.is_some() {
+                r.last_reconcile = None;
+                continue;
             }
+            r.last_reconcile = Some(now);
             out.extend(self.current_apply(&mut inner, &id));
         }
         out
@@ -4466,7 +4468,9 @@ impl FleetState {
             {
                 r.hold_id = None;
             }
-            self.revoke_cover(&mut inner, &hc.hold_id)
+            let mut out = self.revoke_cover(&mut inner, &hc.hold_id);
+            out.extend(self.reconcile_receiver(&mut inner, &hc.receiver_id, false));
+            out
         }
     }
 
@@ -8975,5 +8979,66 @@ mod tests {
         assert_eq!(receivers_of(&fleet, id), ["rx-spare", "rx-vhf"]);
         assert_acquired(&fleet, id);
         assert_eq!(continuous_pct(&fleet, id), 100.0);
+    }
+
+    #[test]
+    fn a_mask_edited_during_a_hold_reaches_the_node_when_the_hold_ends() {
+        let mut rx = caps("rx-hop", &["airband"], 24_000_000, 1_766_000_000, 0);
+        rx.steps_locally = true;
+        let (fleet, _commands) = connected_fleet(vec![rx]);
+        let w = watch(
+            vec![chan("A", 119.0), chan("B", 127.0)],
+            "airband",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let id = w.id;
+        let plan = fleet.plan_watch(&w);
+        let sent = applied(&fleet.activate_watch(w, plan));
+        let first = sent[0].center_freq_hz;
+        let later = sent[0]
+            .sweep_cells
+            .iter()
+            .find(|c| c.center_freq_hz != first)
+            .unwrap()
+            .center_freq_hz;
+        let hold = pb::HoldStateChange {
+            receiver_generation: 1,
+            ..hold_on("rx-hop", id, first)
+        };
+        fleet.handle_hold_change("node-a", &hold);
+        let mask = pb::BirdieMask {
+            freq_hz: later + 50_000,
+            half_bw_hz: 10_000,
+        };
+        let held = fleet.set_birdie_masks(HashMap::from([("rx-hop".to_string(), vec![mask])]));
+        assert!(applied(&held).is_empty(), "a held receiver is not retuned");
+
+        let mut out = fleet.handle_hold_change(
+            "node-a",
+            &pb::HoldStateChange {
+                active: false,
+                ..hold
+            },
+        );
+        out.extend(fleet.apply_status(
+            "node-a",
+            pb::ReceiverStatus {
+                receiver_id: "rx-hop".into(),
+                receiver_generation: 1,
+                active_allocation_id: sent[0].allocation_id.clone(),
+                center_freq_hz: first,
+                sample_rate_hz: sent[0].sample_rate_hz,
+                ..Default::default()
+            },
+        ));
+        let resent = applied(&out);
+        assert_eq!(resent.len(), 1, "{:?}", payloads(&out));
+        let cell = resent[0]
+            .sweep_cells
+            .iter()
+            .find(|c| c.center_freq_hz == later)
+            .unwrap();
+        assert_eq!(cell.birdie_masks, vec![mask]);
     }
 }
