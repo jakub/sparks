@@ -353,6 +353,7 @@ impl ActivityMap {
                 fixed_gain_db: c.gain_db,
                 dwell_ms,
                 band: c.band.clone(),
+                ..Default::default()
             });
         }
 

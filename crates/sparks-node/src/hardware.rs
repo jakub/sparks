@@ -3424,6 +3424,7 @@ mod tests {
                     fixed_gain_db: 29.7,
                     dwell_ms: 150,
                     band: "airband".into(),
+                    ..Default::default()
                 },
                 pb::SweepCellSpec {
                     center_freq_hz: 120_000_000,
@@ -3431,6 +3432,7 @@ mod tests {
                     fixed_gain_db: 29.7,
                     dwell_ms: 150,
                     band: "airband".into(),
+                    ..Default::default()
                 },
                 pb::SweepCellSpec {
                     center_freq_hz: 122_000_000,
@@ -3438,6 +3440,7 @@ mod tests {
                     fixed_gain_db: 29.7,
                     dwell_ms: 150,
                     band: "airband".into(),
+                    ..Default::default()
                 },
             ],
             ..Default::default()

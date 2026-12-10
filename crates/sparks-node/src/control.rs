@@ -138,6 +138,12 @@ pub struct ReceiverState {
     pub epoch_headroom_p999_db: f32,
     pub quality_epoch_id: u64,
     pub dropped_samples: u64,
+    pub settle_ms: u32,
+    /// Wall time and cell count of the last full node-local sweep cycle.
+    pub sweep_cycle_ms: u32,
+    pub sweep_cycle_cells: u32,
+    /// Sweep cells completed under the current allocation; reset whenever the allocation changes.
+    pub sweep_cells_completed: u64,
 }
 
 impl ReceiverState {
@@ -167,6 +173,10 @@ impl ReceiverState {
             epoch_headroom_p999_db: 0.0,
             quality_epoch_id: 0,
             dropped_samples: 0,
+            settle_ms: 0,
+            sweep_cycle_ms: 0,
+            sweep_cycle_cells: 0,
+            sweep_cells_completed: 0,
         }
     }
 
@@ -218,6 +228,10 @@ impl ReceiverState {
             epoch_adc_rail_count: self.epoch_adc_rail_count,
             epoch_headroom_p999_db: self.epoch_headroom_p999_db,
             quality_epoch_id: self.quality_epoch_id,
+            settle_ms: self.settle_ms,
+            sweep_cycle_ms: self.sweep_cycle_ms,
+            sweep_cycle_cells: self.sweep_cycle_cells,
+            sweep_cells_completed: self.sweep_cells_completed,
         }
     }
 
@@ -228,6 +242,7 @@ impl ReceiverState {
         self.offline_lease_ms = 0;
         self.generation += 1;
         self.settled = false;
+        self.sweep_cells_completed = 0;
     }
 
     fn hold_change(&self, hold_id: &str, active: bool) -> pb::HoldStateChange {
@@ -315,6 +330,7 @@ impl ReceiverProfile {
             freq_merit_table: Vec::new(),
             survey_revision: 0,
             survey_overload_cells: Vec::new(),
+            steps_locally: false,
         }
     }
 }
@@ -764,6 +780,7 @@ impl ControlPlane {
             .saturating_sub(now_unix_ms())
             .max(0);
         rx.allocation = Some(spec.clone());
+        rx.sweep_cells_completed = 0;
         rx.hold_id = spec.hold_id.clone();
         rx.generation += 1;
         if !rx.hold_id.is_empty() {

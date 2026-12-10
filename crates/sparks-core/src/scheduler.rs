@@ -2826,6 +2826,7 @@ impl FleetState {
                             ),
                             dwell_ms: crate::activity::FAST_SWEEP_DWELL_MS,
                             band: cell_band,
+                            ..Default::default()
                         }
                     })
                     .collect()
