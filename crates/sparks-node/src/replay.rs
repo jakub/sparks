@@ -280,7 +280,13 @@ pub fn replay_capture(
             birdies: &[],
         };
         let tile_end_ms = wall(start_k) + (tile_iq.len() / 2) as i64 * 1_000 / i64::from(rate);
-        let mut hits = rf_hit_events(&summary, tile_iq, &source);
+        let mut hits: Vec<pb::RfHitEvent> = rf_hit_events(&summary, tile_iq, &source)
+            .into_iter()
+            .map(|hit| pb::RfHitEvent {
+                replay: true,
+                ..hit
+            })
+            .collect();
         for prev in open.drain(..) {
             match hits.iter().position(|h| continues_burst(&prev, h)) {
                 Some(pos) => {
@@ -844,11 +850,16 @@ mod tests {
             cu8.extend(quiet.next_cu8(rate as usize * 3 / 10));
         }
         let e = entry(center, "noaa.cu8");
-        let items = replay_capture(&e, &cu8, &ctx());
+        let archive = ReplayContext {
+            receiver_id: "phx-archive-01".into(),
+            ..ctx()
+        };
+        let items = replay_capture(&e, &cu8, &archive);
         let hits = rf_hits(&items);
         assert!(hits.iter().all(|h| !h.modulation_hint.is_empty()
-            && h.receiver_id == "phx-corpus-01"
-            && h.site_tag == "PHX"));
+            && h.receiver_id == "phx-archive-01"
+            && h.site_tag == "PHX"
+            && h.replay));
 
         let mut bursts: Vec<i64> = hits
             .iter()

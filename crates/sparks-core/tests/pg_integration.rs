@@ -10010,3 +10010,55 @@ async fn an_mcp_judgment_identifies_the_emission_and_outlives_later_priors() {
     assert_eq!(rows[0].identity_source, IDENTITY_SOURCE_JUDGMENT);
     env.close().await;
 }
+
+fn replayed(receiver_id: &str, item: pb::TelemetryItem) -> pb::TelemetryItem {
+    let Some(pb::telemetry_item::Item::RfHit(mut h)) = rf_hit_from(receiver_id, item).item else {
+        unreachable!()
+    };
+    h.replay = true;
+    pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::RfHit(h)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marked_replay_hit_never_joins_a_physical_emission_whatever_its_receiver_id() {
+    use sparks_core::storage::SourceClass;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (_, physical) = rf_hit_item(162_400_000, "noaa", 12_000, -45.0, t0, false);
+    let (replay_obs, replay) = rf_hit_item(162_400_000, "noaa", 12_000, -40.0, t0 + 1_000, false);
+    let ack = env
+        .ingest()
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-replay".into(),
+            batch_seq: 1,
+            items: vec![physical, replayed("phx-archive-01", replay)],
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 2, "{ack:?}");
+
+    let rows = env.storage.load_emissions(100).await.unwrap();
+    let physical: Vec<_> = rows
+        .iter()
+        .filter(|e| e.source == SourceClass::Physical)
+        .collect();
+    assert_eq!(physical.len(), 1, "{rows:?}");
+    assert_eq!(physical[0].hit_count, 1);
+    assert!(!physical[0].observation_ids.contains(&replay_obs));
+    let replay_rows: Vec<_> = rows
+        .iter()
+        .filter(|e| e.source == SourceClass::Replay)
+        .collect();
+    assert_eq!(replay_rows.len(), 1, "{rows:?}");
+    assert_eq!(replay_rows[0].observation_ids, vec![replay_obs]);
+    let (source,): (String,) = sqlx::query_as("SELECT source FROM observations WHERE id = $1")
+        .bind(replay_obs)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(source, "replay");
+    env.close().await;
+}

@@ -1260,7 +1260,11 @@ impl Ingestor {
         let id = event_uuid(&h.event_id)?;
         let mut obs = NewObservation::new(id, validate_event_ts(h.ts_unix_ms)?, "rf_hit");
         obs.receiver_id = opt_str(&h.receiver_id);
-        let source = self.source_of(obs.receiver_id.as_deref());
+        let source = if h.replay {
+            SourceClass::Replay
+        } else {
+            self.source_of(obs.receiver_id.as_deref())
+        };
         obs.source = source.as_str().into();
         obs.site_tag = opt_str(&h.site_tag);
         obs.watch_id = opt_uuid(&h.watch_id);

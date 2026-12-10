@@ -1719,6 +1719,7 @@ pub(crate) fn rf_hit_events(
             modulation_hint: hint.as_str().to_owned(),
             confidence,
             is_burst: hit.is_burst,
+            replay: false,
         })
         .collect()
 }
