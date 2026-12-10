@@ -602,6 +602,17 @@ impl Rtl433Pipe {
 pub const TRIAL_PAD_MS: i64 = 150;
 /// The longest stretch of one burst a trial decode reads.
 pub const TRIAL_MAX_MS: i64 = 4_000;
+/// The span a trial decode of `hit` reads: its latest [`TRIAL_MAX_MS`], with [`TRIAL_PAD_MS`] on
+/// either side. A steady hit can last longer than the ring holds, so its start may be gone while
+/// its end is not.
+pub fn trial_window(hit: &pb::RfHitEvent) -> (i64, i64) {
+    let end = hit.ts_unix_ms + i64::from(hit.duration_ms);
+    (
+        (end - TRIAL_MAX_MS).max(hit.ts_unix_ms) - TRIAL_PAD_MS,
+        end + TRIAL_PAD_MS,
+    )
+}
+
 /// How far past its burst's edge `rtl_433`'s frequency estimate of the burst may land.
 const TRIAL_FREQ_SLACK_HZ: u64 = 5_000;
 const TRIAL_QUEUE_JOBS: usize = 8;

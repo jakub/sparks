@@ -12,8 +12,8 @@ use tracing::{info, warn};
 use crate::control::{band_for_freq, normalize_band};
 use crate::decoders::{
     ADSB_CONTRACT, AdsbPipeline, DecoderContext, DsdTrialCooldown, REDSEA_BIN_ENV, REDSEA_CONTRACT,
-    RTL433_BIN_ENV, RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TRIAL_MAX_MS, TRIAL_PAD_MS, TrialJob,
-    TrialPrograms, decoder_program, rtl433_half_channel_hz, trial_decoders,
+    RTL433_BIN_ENV, RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TrialJob, TrialPrograms, decoder_program,
+    rtl433_half_channel_hz, trial_decoders, trial_window,
 };
 use crate::hardware::{RfHitSource, rf_hit_events};
 use crate::tap::{VoiceTaps, channel_wav};
@@ -489,10 +489,8 @@ fn trial_packets(
         let pb::telemetry_item::Item::RfHit(hit) = item else {
             continue;
         };
-        let (from, to) = (
-            byte_at(hit.ts_unix_ms - TRIAL_PAD_MS),
-            byte_at(hit.ts_unix_ms + i64::from(hit.duration_ms).min(TRIAL_MAX_MS) + TRIAL_PAD_MS),
-        );
+        let (t0, t1) = trial_window(hit);
+        let (from, to) = (byte_at(t0), byte_at(t1));
         if from >= to {
             continue;
         }

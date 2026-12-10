@@ -24,9 +24,9 @@ use crate::control::{
 use crate::decoders::{
     ADSB_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
     DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
-    RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TRIAL_MAX_MS, TRIAL_PAD_MS, TrialDecoder, TrialJob,
-    TrialPrograms, aprs_contract_for_region, decoder_program, rtl433_half_channel_hz,
-    trial_decoders,
+    RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TrialDecoder, TrialJob, TrialPrograms,
+    aprs_contract_for_region, decoder_program, rtl433_half_channel_hz, trial_decoders,
+    trial_window,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -2043,8 +2043,7 @@ impl Dongle {
             if decoders.is_empty() {
                 continue;
             }
-            let t0 = hit.ts_unix_ms - TRIAL_PAD_MS;
-            let t1 = hit.ts_unix_ms + i64::from(hit.duration_ms).min(TRIAL_MAX_MS) + TRIAL_PAD_MS;
+            let (t0, t1) = trial_window(hit);
             let Ok(window) = lock(&self.ring).rewind_covering(t0, t1, hit.freq_hz) else {
                 continue;
             };
@@ -6337,7 +6336,7 @@ echo '{"model":"Generic-Remote","id":23100,"cmd":129,"freq":345.01}'
             .trim()
             .parse()
             .unwrap();
-        let rewound_ms = i64::from(hit.duration_ms) + 2 * TRIAL_PAD_MS;
+        let rewound_ms = i64::from(hit.duration_ms) + 2 * crate::decoders::TRIAL_PAD_MS;
         let expected = rewound_ms * 250 * 4;
         assert!(
             (bytes - expected).abs() <= expected / 10,
@@ -6346,12 +6345,10 @@ echo '{"model":"Generic-Remote","id":23100,"cmd":129,"freq":345.01}'
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A steady 12 kHz FSK signal at 446 MHz is a digital-voice candidate and nothing else: the
-    /// cascade runs `dsd-fme` on it once, without an explicit digital-voice tap.
-    #[test]
-    fn a_digital_voice_hit_gets_a_dsd_fme_trial_without_a_tap() {
-        let dir = std::env::temp_dir().join(format!("sparks-dsd-trial-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A `dsd-fme` stand-in in `dir` that logs its arguments and the bytes it read, then one DMR
+    /// call.
+    fn fake_dsd_fme(dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
         let script = dir.join("dsd-fme");
         std::fs::write(
             &script,
@@ -6373,7 +6370,61 @@ echo "2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 00004567; CC: 01; Group;  Slot
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
 
+    /// A steady signal held for 60 s outlives a 30 s ring's oldest sample. Its trial reads the
+    /// latest stretch of the hit, which the ring still holds, rather than its start, which it
+    /// does not.
+    #[test]
+    fn a_sustained_digital_voice_hit_gets_its_trial_from_its_latest_iq() {
+        let dir = std::env::temp_dir().join(format!("sparks-dsd-long-{}", std::process::id()));
+        let script = fake_dsd_fme(&dir);
+        let iq = VirtualIq::new(RATE, 11)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(RATE as usize * 2);
+        let (dongle, plane) = tuned_with(
+            445_900_000,
+            &iq,
+            TrialDecoder::spawn(TrialPrograms {
+                rtl433: "/nonexistent/sparks-test-rtl_433".into(),
+                dsd_fme: script.to_str().unwrap().into(),
+            }),
+        );
+        let hit = pb::RfHitEvent {
+            ts_unix_ms: now_unix_ms() - 61_000,
+            receiver_id: dongle.receiver_id.clone(),
+            freq_hz: 446_000_000,
+            bw_hz: 12_000,
+            duration_ms: 60_000,
+            modulation_hint: sparks_dsp::ModulationHint::Fsk.as_str().into(),
+            is_burst: false,
+            ..Default::default()
+        };
+        let state = lock(&plane).receiver(&dongle.receiver_id).unwrap().clone();
+        dongle.try_decoders_on(&state, std::slice::from_ref(&hit));
+        let mut packets = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while packets.is_empty() && Instant::now() < deadline {
+            packets.extend(dongle.trial.drain());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(packets.len(), 1, "the trial ran: {packets:?}");
+        let bytes: usize = std::fs::read_to_string(dir.join("bytes"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(bytes > 0, "dsd-fme read the hit's latest audio");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A steady 12 kHz FSK signal at 446 MHz is a digital-voice candidate and nothing else: the
+    /// cascade runs `dsd-fme` on it once, without an explicit digital-voice tap.
+    #[test]
+    fn a_digital_voice_hit_gets_a_dsd_fme_trial_without_a_tap() {
+        let dir = std::env::temp_dir().join(format!("sparks-dsd-trial-{}", std::process::id()));
+        let script = fake_dsd_fme(&dir);
         let center = 445_900_000u64;
         let iq = VirtualIq::new(RATE, 11)
             .noise_floor_dbfs(-45.0)
@@ -6425,7 +6476,7 @@ echo "2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 00004567; CC: 01; Group;  Slot
             .trim()
             .parse()
             .unwrap();
-        let rewound_ms = 1_000 + 2 * TRIAL_PAD_MS as usize;
+        let rewound_ms = 1_000 + 2 * crate::decoders::TRIAL_PAD_MS as usize;
         let expected = rewound_ms * 48 * 2;
         assert!(
             bytes.abs_diff(expected) <= expected / 10,
