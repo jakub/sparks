@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use sqlx::FromRow;
+use sqlx::types::Json;
 use uuid::Uuid;
 
 use crate::emissions::{EmissionRecord, EmissionStatus};
@@ -37,6 +38,8 @@ struct EmissionRow {
     first_seen_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
     revision: i64,
+    burst_times_ms: Vec<i64>,
+    hint_votes: Json<Vec<(String, f32, u32)>>,
 }
 
 #[derive(FromRow)]
@@ -76,9 +79,9 @@ impl Storage {
             "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
              confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
              snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at, source, revision) \
+             first_seen_at, last_seen_at, source, revision, burst_times_ms, hint_votes) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20, $21, $22, $23, $24) \
+             $19, $20, $21, $22, $23, $24, $25, $26) \
              ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
              receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
              band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
@@ -90,7 +93,8 @@ impl Storage {
              identity_label = EXCLUDED.identity_label, identity_source = EXCLUDED.identity_source, \
              cluster_id = EXCLUDED.cluster_id, hit_count = EXCLUDED.hit_count, \
              first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at, \
-             revision = EXCLUDED.revision \
+             revision = EXCLUDED.revision, burst_times_ms = EXCLUDED.burst_times_ms, \
+             hint_votes = EXCLUDED.hint_votes \
              WHERE emissions.revision < EXCLUDED.revision",
         )
         .bind(e.id)
@@ -117,6 +121,8 @@ impl Storage {
         .bind(e.last_seen_at)
         .bind(e.source.as_str())
         .bind(i64::try_from(e.revision).unwrap_or(i64::MAX))
+        .bind(e.burst_times_ms.iter().copied().collect::<Vec<i64>>())
+        .bind(Json(&e.hint_votes))
         .execute(&mut *tx)
         .await?;
         if !e.absorbed_ids.is_empty() {
@@ -156,7 +162,7 @@ impl Storage {
             "SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
              symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
              peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at, revision \
+             first_seen_at, last_seen_at, revision, burst_times_ms, hint_votes \
              FROM emissions ORDER BY last_seen_at DESC LIMIT $1",
         )
         .bind(limit)
@@ -236,8 +242,8 @@ impl Storage {
                     last_seen_at: r.last_seen_at,
                     revision: r.revision.max(0) as u64,
                     absorbed_ids: Vec::new(),
-                    burst_times_ms: VecDeque::new(),
-                    hint_votes: Vec::new(),
+                    burst_times_ms: VecDeque::from(r.burst_times_ms),
+                    hint_votes: r.hint_votes.0,
                 })
             })
             .collect()

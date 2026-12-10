@@ -9715,3 +9715,40 @@ async fn an_older_emission_snapshot_never_overwrites_a_newer_one() {
     assert_eq!(rows[0].hit_count, 3);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_the_evidence_behind_burst_interval_and_modulation() {
+    use sparks_core::emissions::EmissionStore;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now() - chrono::Duration::minutes(5);
+    let at = |ms: i64| t0 + chrono::Duration::milliseconds(ms);
+    let mut uninterrupted = EmissionStore::default();
+    for k in 0..10 {
+        uninterrupted.record(ledger_hit(162_719_900, "rx-a", at(k * 1_000)));
+    }
+    let saved = uninterrupted.list(1).remove(0);
+    assert_eq!(saved.modulation_hint, "FM");
+    env.storage.save_emission(&saved, None).await.unwrap();
+    let mut restarted = EmissionStore::default();
+    restarted.restore(env.storage.load_emissions(10).await.unwrap());
+
+    let later = |ms: i64, hint: &str| {
+        let mut h = ledger_hit(162_719_900, "rx-a", at(ms));
+        h.modulation_hint = hint.into();
+        h.confidence = 0.95;
+        h
+    };
+    for store in [&mut uninterrupted, &mut restarted] {
+        store.record(later(20_000, "OOK/ASK"));
+        store.record(later(20_120, "OOK/ASK"));
+    }
+    let (live, restored) = (uninterrupted.list(1).remove(0), restarted.list(1).remove(0));
+    assert_eq!(live.modulation_hint, "FM");
+    assert_eq!(restored.modulation_hint, live.modulation_hint);
+    assert_eq!(restored.confidence, live.confidence);
+    assert_eq!(live.burst_interval_s, Some(1.0));
+    assert_eq!(restored.burst_interval_s, live.burst_interval_s);
+    env.close().await;
+}
