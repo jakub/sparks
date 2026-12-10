@@ -193,6 +193,35 @@ pub struct MeritStore {
     survey_revisions: HashMap<String, u64>,
     /// Last fold time per `(receiver_id, start_hz, end_hz, source)` for per-frame sources.
     stream_folds: HashMap<StreamFoldKey, DateTime<Utc>>,
+    /// Latest decoded position per aircraft, per receiver that has no configured site.
+    adsb_positions: HashMap<String, HashMap<String, (f64, f64)>>,
+}
+
+/// Distinct aircraft a receiver must have positioned before its site is inferred from them.
+pub const SITE_MIN_AIRCRAFT: usize = 8;
+/// Aircraft kept per receiver for site inference.
+const SITE_MAX_AIRCRAFT: usize = 512;
+
+/// A receiver's site from the aircraft it decoded: the median latitude and longitude of the
+/// latest position of each aircraft, which sits inside the receiver's coverage and moves little
+/// as aircraft come and go.
+fn median_site(positions: &HashMap<String, (f64, f64)>) -> Option<(f64, f64)> {
+    if positions.len() < SITE_MIN_AIRCRAFT {
+        return None;
+    }
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        }
+    };
+    Some((
+        median(positions.values().map(|p| p.0).collect()),
+        median(positions.values().map(|p| p.1).collect()),
+    ))
 }
 
 /// Persistable state of a [`MeritStore`]: estimates, live findings and folded survey revisions.
@@ -510,6 +539,35 @@ impl MeritStore {
             source: STREAM_SOURCES[0],
             now,
         });
+    }
+
+    /// Records an aircraft position decoded by a receiver with no configured site and returns the
+    /// site inferred so far, once [`SITE_MIN_AIRCRAFT`] distinct aircraft have been positioned.
+    pub fn observe_adsb_position(
+        &mut self,
+        receiver_id: &str,
+        icao_hex: &str,
+        lat: f64,
+        lon: f64,
+    ) -> Option<(f64, f64)> {
+        let positions = self
+            .adsb_positions
+            .entry(receiver_id.to_string())
+            .or_default();
+        let valid = lat.is_finite()
+            && lon.is_finite()
+            && lat.abs() <= 90.0
+            && lon.abs() <= 180.0
+            && (lat != 0.0 || lon != 0.0);
+        if valid && (positions.len() < SITE_MAX_AIRCRAFT || positions.contains_key(icao_hex)) {
+            positions.insert(icao_hex.to_string(), (lat, lon));
+        }
+        median_site(positions)
+    }
+
+    /// The site inferred from a receiver's ADS-B positions, if it has heard enough aircraft.
+    pub fn inferred_site(&self, receiver_id: &str) -> Option<(f64, f64)> {
+        median_site(self.adsb_positions.get(receiver_id)?)
     }
 
     /// Records an HF weak-signal (FT8/FT4/WSPR) decode as proof of HF reception on `freq_hz`.

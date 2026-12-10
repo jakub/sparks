@@ -34,15 +34,98 @@ unsafe extern "C" {
     fn rtlsdr_set_tuner_bandwidth(dev: *mut RtlSdrDev, bw: u32) -> c_int;
     fn rtlsdr_set_agc_mode(dev: *mut RtlSdrDev, on: c_int) -> c_int;
     fn rtlsdr_set_direct_sampling(dev: *mut RtlSdrDev, on: c_int) -> c_int;
-    fn rtlsdr_read_sync(
-        dev: *mut RtlSdrDev,
-        buf: *mut c_void,
-        len: c_int,
-        n_read: *mut c_int,
+}
+
+#[repr(C)]
+struct LibusbDeviceDescriptor {
+    b_length: u8,
+    b_descriptor_type: u8,
+    bcd_usb: u16,
+    b_device_class: u8,
+    b_device_sub_class: u8,
+    b_device_protocol: u8,
+    b_max_packet_size0: u8,
+    id_vendor: u16,
+    id_product: u16,
+    bcd_device: u16,
+    i_manufacturer: u8,
+    i_product: u8,
+    i_serial_number: u8,
+    b_num_configurations: u8,
+}
+
+#[link(name = "usb-1.0")]
+unsafe extern "C" {
+    fn libusb_init(ctx: *mut *mut c_void) -> c_int;
+    fn libusb_exit(ctx: *mut c_void);
+    fn libusb_get_device_list(ctx: *mut c_void, list: *mut *mut *mut c_void) -> isize;
+    fn libusb_free_device_list(list: *mut *mut c_void, unref_devices: c_int);
+    fn libusb_get_device_descriptor(dev: *mut c_void, desc: *mut LibusbDeviceDescriptor) -> c_int;
+    fn libusb_get_bus_number(dev: *mut c_void) -> u8;
+    fn libusb_get_port_numbers(dev: *mut c_void, ports: *mut u8, len: c_int) -> c_int;
+    fn libusb_bulk_transfer(
+        handle: *mut c_void,
+        endpoint: u8,
+        data: *mut u8,
+        length: c_int,
+        transferred: *mut c_int,
+        timeout_ms: u32,
     ) -> c_int;
 }
 
+const LIBUSB_ERROR_TIMEOUT: c_int = -7;
+const RTL_BULK_ENDPOINT: u8 = 0x81;
+
+/// librtlsdr's `known_devices` table: its device index counts only these, in libusb list order.
+const KNOWN_RTL_IDS: [(u16, u16); 42] = [
+    (0x0bda, 0x2832),
+    (0x0bda, 0x2838),
+    (0x0413, 0x6680),
+    (0x0413, 0x6f0f),
+    (0x0458, 0x707f),
+    (0x0ccd, 0x00a9),
+    (0x0ccd, 0x00b3),
+    (0x0ccd, 0x00b4),
+    (0x0ccd, 0x00b5),
+    (0x0ccd, 0x00b7),
+    (0x0ccd, 0x00b8),
+    (0x0ccd, 0x00b9),
+    (0x0ccd, 0x00c0),
+    (0x0ccd, 0x00c6),
+    (0x0ccd, 0x00d3),
+    (0x0ccd, 0x00d7),
+    (0x0ccd, 0x00e0),
+    (0x1554, 0x5020),
+    (0x15f4, 0x0131),
+    (0x15f4, 0x0133),
+    (0x185b, 0x0620),
+    (0x185b, 0x0650),
+    (0x185b, 0x0680),
+    (0x1b80, 0xd393),
+    (0x1b80, 0xd394),
+    (0x1b80, 0xd395),
+    (0x1b80, 0xd397),
+    (0x1b80, 0xd398),
+    (0x1b80, 0xd39d),
+    (0x1b80, 0xd3a4),
+    (0x1b80, 0xd3a8),
+    (0x1b80, 0xd3af),
+    (0x1b80, 0xd3b0),
+    (0x1d19, 0x1101),
+    (0x1d19, 0x1102),
+    (0x1d19, 0x1103),
+    (0x1d19, 0x1104),
+    (0x1f4d, 0xa803),
+    (0x1f4d, 0xb803),
+    (0x1f4d, 0xc803),
+    (0x1f4d, 0xd286),
+    (0x1f4d, 0xd803),
+];
+
 pub const READ_BLOCK_BYTES: usize = 65_536;
+/// Longest one bulk read may block. librtlsdr's own `rtlsdr_read_sync` never times out, so a
+/// wedged dongle would hang its reader thread with no way to notice.
+pub const READ_TIMEOUT_MS: u32 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardVariant {
@@ -75,12 +158,14 @@ impl TunerType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceDescriptor {
     pub index: u32,
     pub manufacturer: String,
     pub product: String,
     pub serial: String,
+    /// `{bus}-{port}.{port}…` as in sysfs; empty when libusb could not say.
+    pub usb_path: String,
     pub board_variant: BoardVariant,
 }
 
@@ -88,6 +173,57 @@ pub struct DeviceDescriptor {
 pub enum DeviceId<'a> {
     Index(u32),
     Serial(&'a str),
+    Physical(&'a PhysicalId),
+}
+
+/// Where one dongle is found again after a USB drop or a replug. Factory sticks share the serial
+/// `00000001` and some have none, so the USB port path is the identity; a serial no other attached
+/// stick shared also follows the dongle to another port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalId {
+    pub usb_path: String,
+    pub serial: String,
+    pub serial_unique: bool,
+    /// Last resort when libusb gave no path and the serial is not unique.
+    pub index: u32,
+}
+
+impl PhysicalId {
+    pub fn of(device: &DeviceDescriptor, attached: &[DeviceDescriptor]) -> Self {
+        let serial_unique = !device.serial.is_empty()
+            && attached
+                .iter()
+                .filter(|d| d.serial == device.serial)
+                .count()
+                == 1;
+        Self {
+            usb_path: device.usb_path.clone(),
+            serial: device.serial.clone(),
+            serial_unique,
+            index: device.index,
+        }
+    }
+
+    pub fn find<'a>(&self, devices: &'a [DeviceDescriptor]) -> Option<&'a DeviceDescriptor> {
+        if !self.usb_path.is_empty()
+            && let Some(d) = devices.iter().find(|d| {
+                d.usb_path == self.usb_path && (self.serial.is_empty() || d.serial == self.serial)
+            })
+        {
+            return Some(d);
+        }
+        if self.serial_unique {
+            let mut same = devices.iter().filter(|d| d.serial == self.serial);
+            return match (same.next(), same.next()) {
+                (Some(d), None) => Some(d),
+                _ => None,
+            };
+        }
+        if self.usb_path.is_empty() {
+            return devices.iter().find(|d| d.index == self.index);
+        }
+        None
+    }
 }
 
 fn c_buf_to_string(buf: &[c_char; 256]) -> String {
@@ -97,8 +233,47 @@ fn c_buf_to_string(buf: &[c_char; 256]) -> String {
         .to_string()
 }
 
+/// USB port paths of the RTL dongles in librtlsdr's index order, by the same libusb walk
+/// librtlsdr does.
+fn usb_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+    unsafe {
+        let mut ctx: *mut c_void = ptr::null_mut();
+        if libusb_init(&mut ctx) != 0 {
+            return paths;
+        }
+        let mut list: *mut *mut c_void = ptr::null_mut();
+        let count = libusb_get_device_list(ctx, &mut list);
+        for i in 0..count.max(0) as usize {
+            let dev = *list.add(i);
+            let mut desc = std::mem::zeroed::<LibusbDeviceDescriptor>();
+            if libusb_get_device_descriptor(dev, &mut desc) != 0
+                || !KNOWN_RTL_IDS.contains(&(desc.id_vendor, desc.id_product))
+            {
+                continue;
+            }
+            let mut ports = [0u8; 8];
+            let n = libusb_get_port_numbers(dev, ports.as_mut_ptr(), ports.len() as c_int);
+            let bus = libusb_get_bus_number(dev);
+            paths.push(if n > 0 {
+                let ports: Vec<String> = ports[..n as usize].iter().map(u8::to_string).collect();
+                format!("{bus}-{}", ports.join("."))
+            } else {
+                String::new()
+            });
+        }
+        if !list.is_null() {
+            libusb_free_device_list(list, 1);
+        }
+        libusb_exit(ctx);
+    }
+    paths
+}
+
 pub fn list_devices() -> Vec<DeviceDescriptor> {
     let count = unsafe { rtlsdr_get_device_count() };
+    let paths = usb_paths();
+    let paths_match = paths.len() == count as usize;
     let mut out = Vec::with_capacity(count as usize);
     for index in 0..count {
         let mut mfg = [0 as c_char; 256];
@@ -128,11 +303,17 @@ pub fn list_devices() -> Vec<DeviceDescriptor> {
         } else {
             BoardVariant::Generic
         };
+        let usb_path = if paths_match {
+            paths[index as usize].clone()
+        } else {
+            String::new()
+        };
         out.push(DeviceDescriptor {
             index,
             manufacturer,
             product,
             serial,
+            usb_path,
             board_variant,
         });
     }
@@ -164,6 +345,10 @@ impl RtlSdr {
                 .into_iter()
                 .find(|d| d.serial == serial)
                 .ok_or_else(|| anyhow!("no RTL-SDR with serial '{serial}'"))?,
+            DeviceId::Physical(id) => id
+                .find(&devices)
+                .cloned()
+                .ok_or_else(|| anyhow!("no RTL-SDR at {id:?}"))?,
         };
 
         let mut dev: *mut RtlSdrDev = ptr::null_mut();
@@ -329,20 +514,32 @@ impl RtlSdr {
         Ok(())
     }
 
-    pub fn read_sync(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
+    /// One bulk read of up to `buf.len()` bytes that gives up after `timeout_ms`, returning
+    /// whatever arrived (possibly nothing).
+    pub fn read_timeout(&mut self, buf: &mut [u8], timeout_ms: u32) -> anyhow::Result<usize> {
+        // `rtlsdr_read_sync` is this same bulk transfer with an infinite timeout. Both librtlsdr
+        // (osmocom) and the rtl-sdr-blog fork lay `struct rtlsdr_dev` out as
+        // `{ libusb_context *ctx; libusb_device_handle *devh; ... }`.
+        let devh = unsafe { *self.dev.cast::<*mut c_void>().add(1) };
         let mut n_read: c_int = 0;
         let rc = unsafe {
-            rtlsdr_read_sync(
-                self.dev,
-                buf.as_mut_ptr().cast::<c_void>(),
+            libusb_bulk_transfer(
+                devh,
+                RTL_BULK_ENDPOINT,
+                buf.as_mut_ptr(),
                 buf.len() as c_int,
                 &mut n_read,
+                timeout_ms,
             )
         };
-        if rc != 0 {
-            bail!("rtlsdr_read_sync failed with code {rc}");
+        if rc != 0 && rc != LIBUSB_ERROR_TIMEOUT {
+            bail!("USB bulk read failed with code {rc}");
         }
         Ok(n_read.max(0) as usize)
+    }
+
+    pub fn read_sync(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
+        self.read_timeout(buf, READ_TIMEOUT_MS)
     }
 }
 
@@ -369,5 +566,58 @@ impl Drop for RtlSdr {
             }
             self.dev = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stick(index: u32, serial: &str, usb_path: &str) -> DeviceDescriptor {
+        DeviceDescriptor {
+            index,
+            manufacturer: "Realtek".into(),
+            product: "RTL2838UHIDIR".into(),
+            serial: serial.into(),
+            usb_path: usb_path.into(),
+            board_variant: BoardVariant::Generic,
+        }
+    }
+
+    #[test]
+    fn sticks_sharing_the_factory_serial_are_found_by_port_whatever_their_index() {
+        let attached = [stick(0, "00000001", "1-1.2"), stick(1, "00000001", "1-1.3")];
+        let ids: Vec<PhysicalId> = attached
+            .iter()
+            .map(|d| PhysicalId::of(d, &attached))
+            .collect();
+        assert!(ids.iter().all(|id| !id.serial_unique));
+        let swapped = [stick(0, "00000001", "1-1.3"), stick(1, "00000001", "1-1.2")];
+        assert_eq!(ids[0].find(&swapped).map(|d| d.index), Some(1));
+        assert_eq!(ids[1].find(&swapped).map(|d| d.index), Some(0));
+        let one_left = [stick(0, "00000001", "1-1.3")];
+        assert_eq!(ids[0].find(&one_left), None);
+    }
+
+    #[test]
+    fn a_unique_serial_follows_its_stick_to_another_port() {
+        let attached = [
+            stick(0, "PHXROOF01", "1-1.2"),
+            stick(1, "00000001", "1-1.3"),
+        ];
+        let roof = PhysicalId::of(&attached[0], &attached);
+        assert!(roof.serial_unique);
+        let moved = [stick(0, "00000001", "1-1.3"), stick(1, "PHXROOF01", "2-4")];
+        assert_eq!(roof.find(&moved).map(|d| d.index), Some(1));
+    }
+
+    #[test]
+    fn a_blank_serial_without_a_port_path_falls_back_to_its_index() {
+        let attached = [stick(0, "", "")];
+        let id = PhysicalId::of(&attached[0], &attached);
+        assert_eq!(id.find(&attached).map(|d| d.index), Some(0));
+        let with_path = [stick(0, "", "1-2")];
+        let id = PhysicalId::of(&with_path[0], &with_path);
+        assert_eq!(id.find(&[stick(0, "", "1-3")]), None);
     }
 }

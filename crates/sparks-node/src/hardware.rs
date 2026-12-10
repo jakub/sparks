@@ -29,9 +29,11 @@ use crate::decoders::{
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
-    BoardVariant, DeviceDescriptor, DeviceId, READ_BLOCK_BYTES, RtlSdr, TunerType, list_devices,
+    BoardVariant, DeviceDescriptor, DeviceId, PhysicalId, READ_BLOCK_BYTES, RtlSdr, TunerType,
+    list_devices,
 };
 use crate::stub::{Stub, stub_receivers};
+use crate::survey::SurveyReport;
 use crate::tap::{VoiceTaps, channel_wav, is_voice, ssb_mode};
 use crate::uplink::Uplink;
 use crate::util::{event_id, lock, now_unix_ms};
@@ -66,7 +68,16 @@ const PERIODIC_FIRST_DELAY_MS: i64 = 4_000;
 const PERIODIC_EVERY_MS: i64 = 60_000;
 const PERIODIC_CLIP_MS: i64 = 8_000;
 const SQUELCH_MAX_HOLD_MS: i64 = 15_000;
+/// First reopen attempt after a USB fault; each failed attempt doubles the wait up to
+/// [`REOPEN_EVERY`].
+const REOPEN_FIRST: Duration = Duration::from_secs(1);
 const REOPEN_EVERY: Duration = Duration::from_secs(10);
+/// A stream that delivers no fresh samples for this long is wedged and gets reopened.
+const STALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pause after a read that returned nothing, so a dongle that answers at once with empty reads
+/// does not spin the reader thread.
+const EMPTY_READ_PAUSE: Duration = Duration::from_millis(10);
+const POOL_TICK: Duration = Duration::from_secs(1);
 const HOTPLUG_POLL_EVERY: Duration = Duration::from_secs(15);
 const READER_STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -107,13 +118,19 @@ enum ReaderCommand {
     Shutdown,
 }
 
-trait SdrIo {
+/// The dongle operations the reader thread and the commissioning survey drive.
+pub(crate) trait SdrIo {
     fn nearest_gain(&self, tenths: i32) -> i32;
     fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()>;
     fn set_direct_sampling(&mut self, mode: u32) -> anyhow::Result<()>;
     fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()>;
     fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32>;
+    fn set_freq_correction(&mut self, ppm: i32) -> anyhow::Result<()>;
+    fn set_tuner_bandwidth(&mut self, bw_hz: u32) -> anyhow::Result<()>;
+    fn set_agc_mode(&mut self, enabled: bool) -> anyhow::Result<()>;
+    fn set_bias_tee(&mut self, enabled: bool) -> anyhow::Result<()>;
     fn reset_buffer(&mut self) -> anyhow::Result<()>;
+    /// Returns within [`crate::rtlsdr::READ_TIMEOUT_MS`], with nothing if no samples came.
     fn read_sync(&mut self, buf: &mut [u8]) -> anyhow::Result<usize>;
 }
 
@@ -135,6 +152,22 @@ impl SdrIo for RtlSdr {
         RtlSdr::set_gain_manual(self, gain_tenth_db)
     }
 
+    fn set_freq_correction(&mut self, ppm: i32) -> anyhow::Result<()> {
+        RtlSdr::set_freq_correction(self, ppm)
+    }
+
+    fn set_tuner_bandwidth(&mut self, bw_hz: u32) -> anyhow::Result<()> {
+        RtlSdr::set_tuner_bandwidth(self, bw_hz)
+    }
+
+    fn set_agc_mode(&mut self, enabled: bool) -> anyhow::Result<()> {
+        RtlSdr::set_agc_mode(self, enabled)
+    }
+
+    fn set_bias_tee(&mut self, enabled: bool) -> anyhow::Result<()> {
+        RtlSdr::set_bias_tee(self, enabled)
+    }
+
     fn reset_buffer(&mut self) -> anyhow::Result<()> {
         RtlSdr::reset_buffer(self)
     }
@@ -153,6 +186,8 @@ struct Live {
     settle_ms: AtomicU32,
     /// Woken by the reader whenever `settled` or `failed` changes.
     edge: Notify,
+    /// A survey the reader ran on reopening the dongle, waiting for the pool to publish it.
+    survey: Mutex<Option<SurveyReport>>,
 }
 
 impl Live {
@@ -273,8 +308,8 @@ fn flavor(board: BoardVariant) -> &'static str {
     }
 }
 
-/// `{site}-{flavor}-{serial}`, with `-{usb index}` appended to every dongle whose serial is
-/// shared (unprogrammed sticks all report `00000001`).
+/// `{site}-{flavor}-{serial}`, with `-usb{port path}` appended to every dongle whose serial is
+/// shared (unprogrammed sticks all report `00000001`), or `-{usb index}` when the path is unknown.
 fn receiver_ids(site_tag: &str, devices: &[DeviceDescriptor]) -> Vec<String> {
     let site = site_tag.to_lowercase();
     devices
@@ -283,10 +318,10 @@ fn receiver_ids(site_tag: &str, devices: &[DeviceDescriptor]) -> Vec<String> {
             let serial = if d.serial.is_empty() { "0" } else { &d.serial };
             let base = format!("{site}-{}-{serial}", flavor(d.board_variant));
             let shared = devices.iter().filter(|o| o.serial == d.serial).count() > 1;
-            if shared {
-                format!("{base}-{}", d.index)
-            } else {
-                base
+            match (shared, d.usb_path.is_empty()) {
+                (false, _) => base,
+                (true, false) => format!("{base}-usb{}", d.usb_path),
+                (true, true) => format!("{base}-{}", d.index),
             }
         })
         .collect()
@@ -387,22 +422,6 @@ enum Emission {
         quality: EpochQualityStats,
     },
     Status(pb::ReceiverStatus),
-}
-
-/// Where the reader thread finds its dongle again after a USB drop.
-#[derive(Debug, Clone)]
-enum Reopen {
-    Serial(String),
-    Index(u32),
-}
-
-impl Reopen {
-    fn id(&self) -> DeviceId<'_> {
-        match self {
-            Self::Serial(s) => DeviceId::Serial(s),
-            Self::Index(i) => DeviceId::Index(*i),
-        }
-    }
 }
 
 /// Whether `alloc` is a node-local survey sweep: cells too short for per-step status, taps or
@@ -511,6 +530,7 @@ impl LocalSweepState {
 /// One physical RTL-SDR: its reader thread, IQ ring and tap/decoder supervisor.
 struct Dongle {
     receiver_id: String,
+    identity: PhysicalId,
     site_tag: String,
     lat: f64,
     lon: f64,
@@ -580,8 +600,8 @@ fn initial_center_hz(caps: &pb::ReceiverCapabilities) -> u64 {
     }
 }
 
-fn configure(
-    sdr: &mut RtlSdr,
+fn configure<S: SdrIo>(
+    sdr: &mut S,
     tuning: &mut Tuning,
     settings: &RtlSettings,
     board: BoardVariant,
@@ -614,15 +634,42 @@ fn configure(
     sdr.reset_buffer()
 }
 
-fn open_configured(
-    id: DeviceId<'_>,
-    tuning: &mut Tuning,
-    settings: &RtlSettings,
+fn auto_survey_enabled() -> bool {
+    !matches!(
+        std::env::var("SPARKS_AUTO_SURVEY")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF")
+    )
+}
+
+/// Configures a freshly opened dongle, surveys it, keeps the clock correction it measured in
+/// `settings` so every later configure and reopen applies it, and restores `tuning`. The survey
+/// reads the clock error left after the correction `settings` already holds.
+fn commission<S: SdrIo>(
+    sdr: &mut S,
+    caps: &pb::ReceiverCapabilities,
+    settings: &mut RtlSettings,
     board: BoardVariant,
-) -> anyhow::Result<RtlSdr> {
-    let mut sdr = RtlSdr::open(id)?;
-    configure(&mut sdr, tuning, settings, board)?;
-    Ok(sdr)
+    tuning: &mut Tuning,
+) -> anyhow::Result<Option<SurveyReport>> {
+    configure(sdr, tuning, settings, board)?;
+    if !auto_survey_enabled() {
+        return Ok(None);
+    }
+    let report = crate::survey::run_live_rtl_survey(
+        sdr,
+        caps,
+        settings,
+        board,
+        &BandPolicy::default_rx_only(),
+    );
+    if let Some(ppm) = report.ppm_correction {
+        settings.ppm = ppm;
+    }
+    configure(sdr, tuning, settings, board).context("restore tuning after the survey")?;
+    Ok(Some(report))
 }
 
 fn unique_id(ids: &mut std::collections::HashSet<String>, base: String) -> String {
@@ -678,17 +725,8 @@ impl HardwareNode {
                 .filter(|s| !s.is_empty())
                 .map_or(default_id, str::to_string);
             let receiver_id = unique_id(&mut used_ids, base_id);
-            let shared_serial = devices
-                .iter()
-                .filter(|d| d.serial == descriptor.serial)
-                .count()
-                > 1;
-            let reopen = if descriptor.serial.is_empty() || shared_serial {
-                Reopen::Index(descriptor.index)
-            } else {
-                Reopen::Serial(descriptor.serial.clone())
-            };
-            let settings = overrides.rtl_settings(&receiver_id);
+            let identity = PhysicalId::of(descriptor, &devices);
+            let mut settings = overrides.rtl_settings(&receiver_id);
             let mut info = DeviceInfo {
                 serial: descriptor.serial.clone(),
                 board: descriptor.board_variant,
@@ -710,12 +748,21 @@ impl HardwareNode {
                 sample_rate_hz: effective_sample_rate(&caps, 0),
                 gain_db: options.gain_db,
             };
-            let mut sdr = match open_configured(
-                DeviceId::Index(descriptor.index),
-                &mut initial,
-                &settings,
-                descriptor.board_variant,
-            ) {
+            let survey_caps = caps.clone();
+            let sdr = RtlSdr::open(DeviceId::Index(descriptor.index)).and_then(|mut sdr| {
+                let report = commission(
+                    &mut sdr,
+                    &survey_caps,
+                    &mut settings,
+                    descriptor.board_variant,
+                    &mut initial,
+                )?;
+                if let Some(report) = report {
+                    report.apply_to_caps(&mut caps);
+                }
+                Ok(sdr)
+            });
+            let sdr = match sdr {
                 Ok(sdr) => Some(sdr),
                 Err(error) => {
                     error!(receiver_id, "open failed; will retry: {error:#}");
@@ -723,29 +770,6 @@ impl HardwareNode {
                 }
             };
             info.tuner = sdr.as_ref().map_or(TunerType::Unknown, RtlSdr::tuner_type);
-            let auto_survey = !matches!(
-                std::env::var("SPARKS_AUTO_SURVEY")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim),
-                Some("0" | "false" | "FALSE" | "off" | "OFF")
-            );
-            if auto_survey && let Some(handle) = sdr.as_mut() {
-                let policy = BandPolicy::default_rx_only();
-                let report = crate::survey::run_live_rtl_survey(
-                    handle,
-                    &caps,
-                    &settings,
-                    descriptor.board_variant,
-                    &policy,
-                );
-                report.apply_to_caps(&mut caps);
-                if let Err(err) =
-                    configure(handle, &mut initial, &settings, descriptor.board_variant)
-                {
-                    warn!(receiver_id, "post-survey restore configure failed: {err:#}");
-                }
-            }
             info!(
                 receiver_id,
                 board = ?info.board,
@@ -761,7 +785,7 @@ impl HardwareNode {
             receivers.push(rx_state);
             dongles.push(Dongle::spawn(
                 sdr,
-                (reopen, settings),
+                (identity, settings, survey_caps),
                 info,
                 receiver_id,
                 &options.site_tag,
@@ -839,30 +863,26 @@ impl HardwareNode {
         self.stubs.iter().find(|s| s.receiver_id() == receiver_id)
     }
 
-    /// Re-enumerates USB RTL-SDR devices and attaches any newly plugged dongle without restarting
-    /// the node, immediately publishing an updated `ReceiverSnapshot` to Core.
+    /// Attaches every enumerated dongle no existing receiver claims, without restarting the node.
+    /// Its reader thread opens it, surveys it and calibrates its clock, so it joins failed and
+    /// recovers once fresh samples flow; the survey reaches Core through [`Self::publish_surveys`].
     pub fn attach_hotplug_devices(&self, devices: Vec<DeviceDescriptor>, uplink: &Uplink) -> usize {
-        let mut known_serials: std::collections::HashSet<String> = {
-            let plane = lock(&self.plane);
-            plane
-                .receivers()
-                .iter()
-                .filter(|r| !r.caps.is_virtual && !r.caps.serial.is_empty())
-                .map(|r| r.caps.serial.clone())
-                .collect()
-        };
-        let mut used_ids: std::collections::HashSet<String> = {
-            let plane = lock(&self.plane);
-            plane
-                .receivers()
-                .iter()
-                .map(|r| r.caps.receiver_id.clone())
-                .collect()
-        };
+        let claimed: Vec<PhysicalId> = lock(&self.dongles)
+            .iter()
+            .map(|d| d.identity.clone())
+            .collect();
+        let mut used_ids: std::collections::HashSet<String> = lock(&self.plane)
+            .receivers()
+            .iter()
+            .map(|r| r.caps.receiver_id.clone())
+            .collect();
         let default_ids = receiver_ids(&self.options.site_tag, &devices);
         let mut added = 0usize;
-        for (descriptor, default_id) in devices.into_iter().zip(default_ids) {
-            if !descriptor.serial.is_empty() && known_serials.contains(&descriptor.serial) {
+        for (descriptor, default_id) in devices.iter().zip(default_ids) {
+            if claimed
+                .iter()
+                .any(|id| id.find(&devices) == Some(descriptor))
+            {
                 continue;
             }
             if let Some(wanted) = &self.options.serial
@@ -901,30 +921,19 @@ impl HardwareNode {
             overrides.apply(&mut caps);
             caps.bias_t_enabled = settings.bias_t;
             let center_freq_hz = initial_center_hz(&caps);
-            let mut initial = Tuning {
+            let initial = Tuning {
                 center_freq_hz,
                 sample_rate_hz: effective_sample_rate(&caps, 0),
                 gain_db: self.options.gain_db,
             };
-            let sdr = open_configured(
-                DeviceId::Index(descriptor.index),
-                &mut initial,
-                &settings,
-                descriptor.board_variant,
-            )
-            .ok();
             let (lat, lon) = (caps.lat, caps.lon);
             let default_band = band_for_freq(center_freq_hz).unwrap_or("");
-            let mut rx_state = ReceiverState::new(caps, initial, default_band);
-            rx_state.hardware_failed = sdr.is_none();
-            let reopen = if descriptor.serial.is_empty() {
-                Reopen::Index(descriptor.index)
-            } else {
-                Reopen::Serial(descriptor.serial.clone())
-            };
+            let mut rx_state = ReceiverState::new(caps.clone(), initial, default_band);
+            rx_state.hardware_failed = true;
+            let identity = PhysicalId::of(descriptor, &devices);
             let Ok(dongle) = Dongle::spawn(
-                sdr,
-                (reopen, settings),
+                None,
+                (identity, settings, caps),
                 info,
                 receiver_id.clone(),
                 &self.options.site_tag,
@@ -934,12 +943,14 @@ impl HardwareNode {
                 continue;
             };
             if lock(&self.plane).add_receiver(rx_state) {
-                if !descriptor.serial.is_empty() {
-                    known_serials.insert(descriptor.serial);
-                }
                 lock(&self.dongles).push(dongle.clone());
                 tokio::spawn(dongle.produce(self.plane.clone(), uplink.clone()));
-                info!(receiver_id, "hot-plugged RTL-SDR attached");
+                info!(
+                    receiver_id,
+                    usb_path = descriptor.usb_path,
+                    serial = descriptor.serial,
+                    "hot-plugged RTL-SDR attached; commissioning"
+                );
                 added += 1;
             }
         }
@@ -949,12 +960,45 @@ impl HardwareNode {
         }
         added
     }
+
+    /// Folds every survey a reader ran on (re)opening its dongle into that receiver's
+    /// capabilities and sends Core one snapshot carrying them. Returns how many it published.
+    fn publish_surveys(&self, uplink: &Uplink) -> usize {
+        let reports: Vec<(String, SurveyReport)> = lock(&self.dongles)
+            .iter()
+            .filter_map(|d| {
+                let report = lock(&d.live.survey).take()?;
+                Some((d.receiver_id.clone(), report))
+            })
+            .collect();
+        if reports.is_empty() {
+            return 0;
+        }
+        let mut plane = lock(&self.plane);
+        for (receiver_id, report) in &reports {
+            if let Some(rx) = plane.receiver_mut(receiver_id) {
+                report.apply_to_caps(&mut rx.caps);
+                info!(
+                    receiver_id,
+                    revision = report.revision,
+                    ppm = rx.caps.ppm,
+                    "commissioning survey published"
+                );
+            }
+        }
+        let snapshot = plane.snapshot(uplink.spool_evictions());
+        drop(plane);
+        uplink.send_event(pb::node_event::Payload::Snapshot(snapshot));
+        reports.len()
+    }
 }
 
 impl Dongle {
+    /// Starts the reader thread. With no `sdr` the reader opens and commissions the dongle itself
+    /// at once, as it does after every fault.
     fn spawn(
         sdr: Option<RtlSdr>,
-        (reopen, settings): (Reopen, RtlSettings),
+        (identity, settings, survey_caps): (PhysicalId, RtlSettings, pb::ReceiverCapabilities),
         info: DeviceInfo,
         receiver_id: String,
         site_tag: &str,
@@ -974,10 +1018,14 @@ impl Dongle {
             .spawn({
                 let (ring, live, id) = (ring.clone(), live.clone(), receiver_id.clone());
                 let board = info.board;
+                let reopen = identity.clone();
                 move || {
+                    let opened = sdr.is_some();
                     let mut reader = Reader {
                         sdr,
                         reopen,
+                        survey_caps,
+                        watchdog: Watchdog::new(opened),
                         direct_sampling: direct_sampling_register(
                             initial.center_freq_hz,
                             board,
@@ -994,13 +1042,16 @@ impl Dongle {
                         disconnected_at_ms: None,
                     };
                     reader.begin_settle(initial.sample_rate_hz);
-                    reader.run(&command_rx, Reader::try_reopen);
+                    reader.run(&command_rx, |r| {
+                        r.reopen_with(|id| RtlSdr::open(DeviceId::Physical(id)));
+                    });
                     drop(stopped_tx);
                 }
             })
             .context("spawn IQ reader")?;
         Ok(Arc::new(Self {
             receiver_id,
+            identity,
             site_tag: site_tag.to_string(),
             lat,
             lon,
@@ -2335,11 +2386,55 @@ struct Writes {
     gain: bool,
 }
 
-/// Reader thread state for one dongle. A USB failure drops the handle, marks the dongle failed
-/// and retries the open every [`REOPEN_EVERY`] without touching any other receiver.
+/// Sample-progress watchdog and reopen schedule of one reader thread.
+struct Watchdog {
+    /// When the stream last delivered samples that were neither empty nor frozen.
+    last_progress: Instant,
+    /// The handle was reopened and has not yet delivered fresh samples.
+    recovering: bool,
+    next_reopen: Instant,
+    backoff: Duration,
+    previous_block: Vec<u8>,
+}
+
+impl Watchdog {
+    fn new(opened: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            last_progress: now,
+            recovering: false,
+            next_reopen: if opened { now + REOPEN_FIRST } else { now },
+            backoff: REOPEN_FIRST,
+            previous_block: Vec::new(),
+        }
+    }
+
+    /// Whether `block` carries new samples: not empty, not one I/Q pair repeated, and not a
+    /// repeat of the previous block.
+    fn is_fresh(&mut self, block: &[u8]) -> bool {
+        let varied = block.len() >= 4 && block.chunks_exact(2).any(|p| p != &block[..2]);
+        let repeat = block == self.previous_block.as_slice();
+        self.previous_block.clear();
+        self.previous_block.extend_from_slice(block);
+        varied && !repeat
+    }
+
+    fn schedule_reopen(&mut self) {
+        self.next_reopen = Instant::now() + self.backoff;
+        self.backoff = (self.backoff * 2).min(REOPEN_EVERY);
+    }
+}
+
+/// Reader thread state for one dongle. A USB failure, or a stream with no fresh samples for
+/// [`STALL_TIMEOUT`], drops the handle and marks the dongle failed without touching any other
+/// receiver. The reader then reopens it by its physical identity, backing off from
+/// [`REOPEN_FIRST`] to [`REOPEN_EVERY`], re-surveys it, and reports it healthy again only once
+/// fresh samples arrive.
 struct Reader<S: SdrIo = RtlSdr> {
     sdr: Option<S>,
-    reopen: Reopen,
+    reopen: PhysicalId,
+    survey_caps: pb::ReceiverCapabilities,
+    watchdog: Watchdog,
     settings: RtlSettings,
     board: BoardVariant,
     /// Direct-sampling register last written, tracking [`direct_sampling_register`] of `tuning`.
@@ -2425,6 +2520,8 @@ impl<S: SdrIo> Reader<S> {
         lock(&self.ring).end_epoch();
         self.live.set_settled(false);
         self.live.set_failed(true);
+        self.watchdog.recovering = false;
+        self.watchdog.schedule_reopen();
     }
 
     fn rollback_or_reset(&mut self, prev: Tuning, writes: Writes) {
@@ -2550,34 +2647,53 @@ impl<S: SdrIo> Reader<S> {
     }
 }
 
-impl Reader<RtlSdr> {
-    fn try_reopen(&mut self) {
-        match open_configured(
-            self.reopen.id(),
-            &mut self.tuning,
-            &self.settings,
-            self.board,
-        ) {
-            Ok(sdr) => {
-                info!(receiver_id = self.receiver_id, "RTL-SDR reopened");
-                self.sdr = Some(sdr);
-                self.direct_sampling = direct_sampling_register(
-                    self.tuning.center_freq_hz,
-                    self.board,
-                    &self.settings,
-                );
-                self.begin_settle(self.tuning.sample_rate_hz);
-                self.live.set_failed(false);
-            }
-            Err(error) => debug!(receiver_id = self.receiver_id, "reopen failed: {error:#}"),
-        }
-    }
-}
-
 impl<S: SdrIo> Reader<S> {
+    /// Opens the dongle with `open`, surveys it and restores the reader's tuning. The receiver
+    /// stays failed until the watchdog sees fresh samples from the new handle.
+    fn reopen_with(&mut self, open: impl FnOnce(&PhysicalId) -> anyhow::Result<S>) {
+        let mut sdr = match open(&self.reopen) {
+            Ok(sdr) => sdr,
+            Err(error) => {
+                debug!(receiver_id = self.receiver_id, "reopen failed: {error:#}");
+                return;
+            }
+        };
+        let mut tuning = self.tuning;
+        let report = match commission(
+            &mut sdr,
+            &self.survey_caps,
+            &mut self.settings,
+            self.board,
+            &mut tuning,
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                warn!(
+                    receiver_id = self.receiver_id,
+                    "reopened RTL-SDR did not take its tuning: {error:#}"
+                );
+                return;
+            }
+        };
+        info!(
+            receiver_id = self.receiver_id,
+            ppm = self.settings.ppm,
+            "RTL-SDR reopened; waiting for fresh samples"
+        );
+        if let Some(report) = report {
+            *lock(&self.live.survey) = Some(report);
+        }
+        self.tuning = tuning;
+        self.sdr = Some(sdr);
+        self.direct_sampling =
+            direct_sampling_register(self.tuning.center_freq_hz, self.board, &self.settings);
+        self.begin_settle(self.tuning.sample_rate_hz);
+        self.watchdog.recovering = true;
+        self.watchdog.last_progress = Instant::now();
+    }
+
     fn run(mut self, commands: &Receiver<ReaderCommand>, reopen: impl Fn(&mut Self)) {
         let mut buf = vec![0u8; READ_BLOCK_BYTES];
-        let mut next_reopen = Instant::now() + REOPEN_EVERY;
         loop {
             while let Ok(command) = commands.try_recv() {
                 if !self.handle(command) {
@@ -2585,7 +2701,10 @@ impl<S: SdrIo> Reader<S> {
                 }
             }
             let Some(sdr) = self.sdr.as_mut() else {
-                let wait = next_reopen.saturating_duration_since(Instant::now());
+                let wait = self
+                    .watchdog
+                    .next_reopen
+                    .saturating_duration_since(Instant::now());
                 match commands.recv_timeout(wait) {
                     Ok(command) => {
                         if !self.handle(command) {
@@ -2593,29 +2712,56 @@ impl<S: SdrIo> Reader<S> {
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        next_reopen = Instant::now() + REOPEN_EVERY;
                         reopen(&mut self);
+                        if self.sdr.is_none() {
+                            self.watchdog.schedule_reopen();
+                        }
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
                 continue;
             };
-
-            let n = match sdr.read_sync(&mut buf) {
-                Ok(n) if n > 0 => n,
-                Ok(_) => continue,
+            match sdr.read_sync(&mut buf) {
+                Ok(n) => self.on_read(&buf[..n]),
                 Err(error) => {
                     error!(
                         receiver_id = self.receiver_id,
-                        "IQ stream failed; retrying every {}s: {error}",
-                        REOPEN_EVERY.as_secs()
+                        "IQ stream failed; reopening: {error}"
                     );
                     self.mark_failed();
-                    next_reopen = Instant::now() + REOPEN_EVERY;
-                    continue;
                 }
-            };
-            self.ingest(&buf[..n]);
+            }
+        }
+    }
+
+    /// The sample-progress watchdog: fresh samples confirm a reopened handle and go to the ring;
+    /// empty or frozen reads past [`STALL_TIMEOUT`] fail the dongle.
+    fn on_read(&mut self, block: &[u8]) {
+        if self.watchdog.is_fresh(block) {
+            self.watchdog.last_progress = Instant::now();
+            if self.watchdog.recovering {
+                self.watchdog.recovering = false;
+                self.watchdog.backoff = REOPEN_FIRST;
+                self.live.set_failed(false);
+                info!(
+                    receiver_id = self.receiver_id,
+                    "fresh samples; RTL-SDR recovered"
+                );
+            }
+            self.ingest(block);
+            return;
+        }
+        if block.is_empty() {
+            std::thread::sleep(EMPTY_READ_PAUSE);
+        }
+        let stalled = self.watchdog.last_progress.elapsed();
+        if stalled >= STALL_TIMEOUT {
+            error!(
+                receiver_id = self.receiver_id,
+                stalled_ms = stalled.as_millis() as u64,
+                "no fresh samples; reopening RTL-SDR"
+            );
+            self.mark_failed();
         }
     }
 
@@ -2727,18 +2873,23 @@ impl Driver for HardwareNode {
         }
         if !self.options.no_hardware {
             let node = self.clone();
-            let hotplug_uplink = uplink.clone();
+            let pool_uplink = uplink.clone();
             tokio::spawn(async move {
-                let mut ticker = interval(HOTPLUG_POLL_EVERY);
+                let mut ticker = interval(POOL_TICK);
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                ticker.tick().await;
+                let mut last_poll = Instant::now();
                 loop {
                     ticker.tick().await;
+                    node.publish_surveys(&pool_uplink);
+                    if last_poll.elapsed() < HOTPLUG_POLL_EVERY {
+                        continue;
+                    }
+                    last_poll = Instant::now();
                     let found = tokio::task::spawn_blocking(list_devices)
                         .await
                         .unwrap_or_default();
                     if !found.is_empty() {
-                        node.attach_hotplug_devices(found, &hotplug_uplink);
+                        node.attach_hotplug_devices(found, &pool_uplink);
                     }
                 }
             });
@@ -2774,6 +2925,7 @@ mod tests {
             manufacturer: String::new(),
             product: String::new(),
             serial: serial.into(),
+            usb_path: format!("1-{}", index + 1),
             board_variant: board,
         }
     }
@@ -2849,12 +3001,91 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "phx-rtl-00000001-0",
+                "phx-rtl-00000001-usb1-1",
                 "phx-v4-BLOGV4A",
-                "phx-rtl-00000001-2",
+                "phx-rtl-00000001-usb1-3",
                 "phx-rtl-0"
             ]
         );
+    }
+
+    /// A second stick with the factory serial, plugged into another port of a running node, joins
+    /// as its own receiver; the stick already in the pool is not attached twice, and neither is
+    /// the new one on the next poll. A survey its reader ran reaches the receiver's capabilities
+    /// and Core in one snapshot.
+    #[tokio::test]
+    async fn a_hot_plugged_stick_sharing_the_factory_serial_joins_once_and_publishes_its_survey() {
+        let first = descriptor(0, "00000001", BoardVariant::Generic);
+        let mut rx = crate::control::tests::state();
+        rx.caps.receiver_id = "phx-rtl-00000001".into();
+        rx.caps.serial = "00000001".into();
+        let mut existing = test_dongle(&rx);
+        existing.identity = PhysicalId::of(&first, std::slice::from_ref(&first));
+        let mut opts = options(0);
+        opts.no_hardware = true;
+        let node = HardwareNode::assemble(&opts, vec![rx], vec![Arc::new(existing)]);
+        let uplink = Uplink::new();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+        uplink.attach(event_tx);
+
+        let second = descriptor(1, "00000001", BoardVariant::Generic);
+        let listing = vec![first.clone(), second.clone()];
+        assert_eq!(node.attach_hotplug_devices(listing.clone(), &uplink), 1);
+        let swapped = vec![
+            DeviceDescriptor {
+                index: 0,
+                ..second.clone()
+            },
+            DeviceDescriptor {
+                index: 1,
+                ..first.clone()
+            },
+        ];
+        assert_eq!(node.attach_hotplug_devices(swapped, &uplink), 0);
+        assert_eq!(node.attach_hotplug_devices(listing, &uplink), 0);
+
+        let added = lock(&node.dongles)[1].clone();
+        assert_eq!(added.receiver_id, "phx-rtl-00000001-usb1-2");
+        assert_eq!(added.identity.usb_path, second.usb_path);
+        {
+            let plane = lock(&node.plane);
+            let joined = plane.receiver(&added.receiver_id).unwrap();
+            assert!(joined.hardware_failed, "joins failed until commissioned");
+        }
+        while event_rx.try_recv().is_ok() {}
+
+        *lock(&added.live.survey) = Some(SurveyReport {
+            receiver_id: added.receiver_id.clone(),
+            freq_merit_table: vec![pb::FreqRangeValue {
+                start_hz: 144_000_000,
+                end_hz: 148_000_000,
+                value_db: 4.0,
+                uncertainty_db: 1.0,
+                sample_count: 3,
+            }],
+            ppm_correction: Some(2),
+            revision: 42,
+            ..Default::default()
+        });
+        assert_eq!(node.publish_surveys(&uplink), 1);
+        assert_eq!(node.publish_surveys(&uplink), 0, "published once");
+        let caps = lock(&node.plane)
+            .receiver(&added.receiver_id)
+            .unwrap()
+            .caps
+            .clone();
+        assert_eq!((caps.ppm, caps.survey_revision), (2, 42));
+        let Some(pb::node_event::Payload::Snapshot(snapshot)) =
+            event_rx.try_recv().unwrap().payload
+        else {
+            panic!("a snapshot carries the survey to Core");
+        };
+        let sent = snapshot
+            .receivers
+            .iter()
+            .find(|r| r.receiver_id == added.receiver_id)
+            .unwrap();
+        assert_eq!(sent.survey_revision, 42);
     }
 
     #[test]
@@ -3044,6 +3275,26 @@ mod tests {
         gain_outcomes: std::collections::VecDeque<anyhow::Result<()>>,
         on_gain_set: Option<Box<dyn FnMut() + Send>>,
         stream: Option<MockStream>,
+        ppm: i32,
+        /// After this many reads the dongle wedges in the given way; the shared slot records
+        /// when the first faulty read happened.
+        fault: Option<(usize, Fault, FaultClock)>,
+        reads: usize,
+    }
+
+    type FaultClock = Arc<Mutex<Option<Instant>>>;
+
+    /// How a scripted dongle stops delivering samples.
+    #[derive(Debug, Clone, Copy)]
+    enum Fault {
+        /// Reads succeed with zero bytes.
+        Empty,
+        /// Reads block for the whole USB timeout, then return nothing.
+        Blocked,
+        /// Full-length reads of one repeated I/Q pair.
+        Frozen,
+        /// The same full block over and over.
+        Repeated,
     }
 
     /// Real-time synthetic IQ in 5 ms reads: `transient_ms` of a loud front-end excursion after
@@ -3088,6 +3339,9 @@ mod tests {
                 gain_outcomes: std::collections::VecDeque::new(),
                 on_gain_set: None,
                 stream: None,
+                ppm: 0,
+                fault: None,
+                reads: 0,
             }
         }
     }
@@ -3123,6 +3377,33 @@ mod tests {
                 return Ok(0);
             };
             let n = (stream.rate as usize / 200 * 2).min(buf.len());
+            self.reads += 1;
+            if let Some((after, fault, at)) = &self.fault
+                && self.reads > *after
+            {
+                lock(at).get_or_insert_with(Instant::now);
+                match fault {
+                    Fault::Empty => return Ok(0),
+                    Fault::Blocked => {
+                        std::thread::sleep(Duration::from_millis(u64::from(
+                            crate::rtlsdr::READ_TIMEOUT_MS,
+                        )));
+                        return Ok(0);
+                    }
+                    Fault::Frozen => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        for pair in buf[..n].chunks_exact_mut(2) {
+                            pair.copy_from_slice(&[127, 128]);
+                        }
+                        return Ok(n);
+                    }
+                    Fault::Repeated => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        buf[..n].copy_from_slice(&stream.quiet[..n]);
+                        return Ok(n);
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(5));
             for byte in &mut buf[..n] {
                 let source = if stream.transient_left > 0 {
@@ -3148,6 +3429,23 @@ mod tests {
             Ok(self.gain_tenth_db)
         }
 
+        fn set_freq_correction(&mut self, ppm: i32) -> anyhow::Result<()> {
+            self.ppm = ppm;
+            Ok(())
+        }
+
+        fn set_tuner_bandwidth(&mut self, _bw_hz: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn set_agc_mode(&mut self, _enabled: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn set_bias_tee(&mut self, _enabled: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+
         fn reset_buffer(&mut self) -> anyhow::Result<()> {
             if let Some(res) = self.reset_outcomes.pop_front() {
                 return res;
@@ -3157,12 +3455,18 @@ mod tests {
     }
 
     fn mock_reader(sdr: Option<MockSdr>, initial: Tuning) -> Reader<MockSdr> {
+        reader_of(sdr, initial)
+    }
+
+    fn reader_of<S: SdrIo>(sdr: Option<S>, initial: Tuning) -> Reader<S> {
         let live = Arc::new(Live::default());
         live.failed.store(sdr.is_none(), Ordering::Release);
         live.settled.store(sdr.is_some(), Ordering::Release);
         Reader {
             sdr,
-            reopen: Reopen::Index(0),
+            reopen: PhysicalId::of(&descriptor(0, "00000001", BoardVariant::Generic), &[]),
+            survey_caps: pb::ReceiverCapabilities::default(),
+            watchdog: Watchdog::new(true),
             settings: RtlSettings::default(),
             board: BoardVariant::Generic,
             direct_sampling: 0,
@@ -3516,6 +3820,7 @@ mod tests {
         let (tx, _) = channel();
         Dongle {
             receiver_id: state.caps.receiver_id.clone(),
+            identity: PhysicalId::of(&descriptor(0, "00000001", BoardVariant::Generic), &[]),
             site_tag: "test".into(),
             lat: 0.0,
             lon: 0.0,
@@ -4351,6 +4656,265 @@ mod tests {
                 task.abort();
             }
         }
+    }
+
+    /// A dongle streaming through the production reader and producer, whose reader reopens it
+    /// from `replacements` in order (empty: unplugged). Returns the rig and when each reopen ran.
+    fn watchdog_rig(
+        first: MockSdr,
+        replacements: Vec<MockSdr>,
+    ) -> (LiveRig, Arc<Mutex<Vec<Instant>>>) {
+        let mut rx = crate::control::tests::state();
+        rx.tuning.sample_rate_hz = WATCHDOG_RATE;
+        let (tx, commands) = channel();
+        let mut dongle = test_dongle(&rx);
+        dongle.commands = Mutex::new(tx);
+        let mut reader = mock_reader(Some(first), rx.tuning);
+        reader.ring = dongle.ring.clone();
+        reader.live = dongle.live.clone();
+        reader.begin_settle(WATCHDOG_RATE);
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(std::collections::VecDeque::from(replacements)));
+        let log = opens.clone();
+        std::thread::spawn(move || {
+            reader.run(&commands, |r| {
+                lock(&log).push(Instant::now());
+                r.reopen_with(|_| lock(&script).pop_front().context("unplugged"));
+            });
+        });
+        let dongle = Arc::new(dongle);
+        let plane = Arc::new(Mutex::new(ControlPlane::new("node", "test", vec![rx])));
+        let uplink = Uplink::new();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4_096);
+        uplink.attach(event_tx);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        let tasks = vec![
+            tokio::spawn(async move {
+                while let Some(event) = event_rx.recv().await {
+                    lock(&log).push((Instant::now(), event));
+                }
+            }),
+            tokio::spawn(dongle.clone().produce(plane.clone(), uplink.clone())),
+        ];
+        let rig = LiveRig {
+            dongle,
+            plane,
+            uplink,
+            events,
+            tasks,
+        };
+        (rig, opens)
+    }
+
+    /// The watchdog rigs stream slowly so four of them beside the rest of the suite stay cheap.
+    const WATCHDOG_RATE: u32 = 240_000;
+
+    fn streaming_sdr() -> MockSdr {
+        let mut sdr = MockSdr::new(Tuning {
+            center_freq_hz: 162_475_000,
+            sample_rate_hz: WATCHDOG_RATE,
+            gain_db: 29.7,
+        });
+        sdr.stream = Some(MockStream::new(WATCHDOG_RATE, RIG_TRANSIENT_MS));
+        sdr
+    }
+
+    /// A dongle that wedges after streaming for a while is marked failed within the stall
+    /// timeout, reopened, and reported healthy only once a reopened handle delivers fresh
+    /// samples: the first replacement is just as wedged, the second one streams.
+    async fn a_wedged_dongle_recovers(fault: Fault) {
+        let wedged_at = Arc::new(Mutex::new(None));
+        let mut first = streaming_sdr();
+        first.fault = Some((40, fault, wedged_at.clone()));
+        let mut still_wedged = streaming_sdr();
+        still_wedged.fault = Some((0, fault, Arc::new(Mutex::new(None))));
+        let (rig, opens) = watchdog_rig(first, vec![still_wedged, streaming_sdr()]);
+        rig.run_until(|rx| rx.hardware_failed).await;
+        rig.run_until(|rx| !rx.hardware_failed && rx.settled).await;
+        rig.stop();
+        let wedged_at = lock(&wedged_at).expect("the fault fired");
+        let opens = lock(&opens).clone();
+        let statuses = rig.statuses();
+        let failed_at = statuses
+            .iter()
+            .find(|(_, s)| s.hardware_failed)
+            .map(|(at, _)| *at)
+            .expect("a failed status went out");
+        let recovered_at = statuses
+            .iter()
+            .find(|(at, s)| *at > failed_at && !s.hardware_failed)
+            .map(|(at, _)| *at)
+            .expect("a recovered status went out");
+        assert!(
+            failed_at - wedged_at <= STALL_TIMEOUT + Duration::from_millis(1_500),
+            "{fault:?}: failed {:?} after the fault",
+            failed_at - wedged_at
+        );
+        assert!(
+            recovered_at - wedged_at <= Duration::from_secs(30),
+            "{fault:?}: recovered {:?} after the fault",
+            recovered_at - wedged_at
+        );
+        assert_eq!(opens.len(), 2, "{fault:?}: reopens {opens:?}");
+        assert!(
+            recovered_at > opens[1],
+            "{fault:?}: recovery reported before the working handle was opened"
+        );
+        assert!(
+            !statuses
+                .iter()
+                .any(|(at, s)| *at > failed_at && *at < opens[1] && !s.hardware_failed),
+            "{fault:?}: the still-wedged handle was reported healthy: {statuses:?}"
+        );
+    }
+
+    /// A dongle on the air: NOAA carriers at 162.400 and 162.550 MHz (those inside the sampled
+    /// span), read through one crystal `clock_ppm` fast that drives both the LO and the ADC, less
+    /// whatever correction is applied.
+    struct MockRadio {
+        clock_ppm: f64,
+        ppm: i32,
+        freq_hz: u32,
+        rate_hz: u32,
+        samples: u64,
+        seed: u64,
+    }
+
+    impl MockRadio {
+        fn new(clock_ppm: f64) -> Self {
+            Self {
+                clock_ppm,
+                ppm: 0,
+                freq_hz: 162_475_000,
+                rate_hz: 240_000,
+                samples: 0,
+                seed: 0x9E37_79B9_7F4A_7C15,
+            }
+        }
+    }
+
+    impl SdrIo for MockRadio {
+        fn nearest_gain(&self, tenths: i32) -> i32 {
+            tenths
+        }
+        fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()> {
+            self.rate_hz = rate_hz;
+            Ok(())
+        }
+        fn set_direct_sampling(&mut self, _mode: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
+            self.freq_hz = freq_hz;
+            Ok(())
+        }
+        fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32> {
+            Ok(gain_tenth_db)
+        }
+        fn set_freq_correction(&mut self, ppm: i32) -> anyhow::Result<()> {
+            self.ppm = ppm;
+            Ok(())
+        }
+        fn set_tuner_bandwidth(&mut self, _bw_hz: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_agc_mode(&mut self, _enabled: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_bias_tee(&mut self, _enabled: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn reset_buffer(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn read_sync(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
+            use std::f64::consts::TAU;
+            let k = 1.0 + (self.clock_ppm - f64::from(self.ppm)) * 1e-6;
+            let fs = f64::from(self.rate_hz) * k;
+            let lo = f64::from(self.freq_hz) * k;
+            let n = (buf.len() / 2).min(self.rate_hz as usize / 50);
+            for pair in buf[..n * 2].chunks_exact_mut(2) {
+                let t = self.samples as f64 / fs;
+                self.samples += 1;
+                let (mut re, mut im) = (0.0, 0.0);
+                for rf in [162_400_000.0, 162_550_000.0] {
+                    if (rf - lo).abs() >= fs / 2.0 {
+                        continue;
+                    }
+                    let ph = TAU * (rf - lo) * t;
+                    re += 0.2 * ph.cos();
+                    im += 0.2 * ph.sin();
+                }
+                for v in [&mut re, &mut im] {
+                    self.seed ^= self.seed << 13;
+                    self.seed ^= self.seed >> 7;
+                    self.seed ^= self.seed << 17;
+                    *v += ((self.seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.05;
+                }
+                pair[0] = (re * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8;
+                pair[1] = (im * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8;
+            }
+            Ok(n * 2)
+        }
+    }
+
+    /// The reader's reopen path surveys the dongle, applies the correction that cancels its
+    /// crystal error, keeps it through the restore, and a replug with a fresh handle lands on the
+    /// same correction.
+    #[test]
+    fn a_reopened_dongle_is_calibrated_and_keeps_its_correction() {
+        for clock_ppm in [3.2f64, -2.1] {
+            let tuning = Tuning {
+                center_freq_hz: 162_475_000,
+                sample_rate_hz: 240_000,
+                gain_db: 29.7,
+            };
+            let mut reader = reader_of::<MockRadio>(None, tuning);
+            let mut caps = crate::control::tests::caps();
+            caps.freq_min_hz = 162_000_000;
+            caps.freq_max_hz = 163_000_000;
+            caps.supported_sample_rates_hz = vec![240_000];
+            reader.survey_caps = caps;
+            let expected = clock_ppm.round() as i32;
+            for plug in ["first plug", "replug"] {
+                reader.reopen_with(|_| Ok(MockRadio::new(clock_ppm)));
+                let report = lock(&reader.live.survey)
+                    .take()
+                    .expect("the reopen surveyed the dongle");
+                assert_eq!(
+                    report.ppm_correction,
+                    Some(expected),
+                    "{plug}, crystal {clock_ppm:+} ppm: {:?}",
+                    report.ppm_estimate
+                );
+                let applied = reader.sdr.as_ref().map(|r| r.ppm);
+                assert_eq!(applied, Some(expected), "{plug}: correction reverted");
+                assert_eq!(reader.settings.ppm, expected, "{plug}");
+                assert_eq!(reader.tuning.center_freq_hz, tuning.center_freq_hz);
+                reader.sdr = None;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dongle_returning_zero_byte_reads_recovers_within_30_s() {
+        a_wedged_dongle_recovers(Fault::Empty).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dongle_whose_reads_block_recovers_within_30_s() {
+        a_wedged_dongle_recovers(Fault::Blocked).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dongle_streaming_frozen_samples_recovers_within_30_s() {
+        a_wedged_dongle_recovers(Fault::Frozen).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dongle_repeating_one_block_recovers_within_30_s() {
+        a_wedged_dongle_recovers(Fault::Repeated).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

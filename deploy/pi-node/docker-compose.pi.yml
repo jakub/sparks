@@ -31,8 +31,8 @@ services:
       SPARKS_NODE_ID: "${SPARKS_NODE_ID:-node-phx-roof-pi}"
       SPARKS_SITE_TAG: "${SPARKS_SITE_TAG:-PHX}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
-      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"
-      SPARKS_SITE_LON: "${SPARKS_SITE_LON:--112.0740}"
+      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-}"
+      SPARKS_SITE_LON: "${SPARKS_SITE_LON:-}"
       SPARKS_RECEIVER_CONFIG: /etc/sparks/receivers.json
     volumes:
       - /dev/bus/usb:/dev/bus/usb

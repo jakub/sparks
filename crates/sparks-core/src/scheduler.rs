@@ -2658,6 +2658,13 @@ pub struct FreqRangeView {
     pub sample_count: u32,
 }
 
+/// Whether a receiver's coordinates came from its node's configuration rather than from its own
+/// ADS-B self-location; (0, 0) is no site at all.
+fn site_configured(merit: &crate::merit::MeritStore, caps: &pb::ReceiverCapabilities) -> bool {
+    (caps.lat != 0.0 || caps.lon != 0.0)
+        && merit.inferred_site(&caps.receiver_id) != Some((caps.lat, caps.lon))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReceiverInfo {
     pub receiver_id: String,
@@ -2904,6 +2911,12 @@ impl FleetState {
                 caps.freq_gain_table = entry.caps.freq_gain_table.clone();
             }
             entry.caps = caps.clone();
+            if caps.lat == 0.0
+                && caps.lon == 0.0
+                && let Some((lat, lon)) = inner.merit.inferred_site(&caps.receiver_id)
+            {
+                (entry.caps.lat, entry.caps.lon) = (lat, lon);
+            }
             entry.node_id = snapshot.node_id.clone();
             entry.connected = true;
             if force_reconcile {
@@ -4722,6 +4735,34 @@ impl FleetState {
         {
             r.caps.freq_merit_table = merit_pb;
         }
+    }
+
+    /// Records an aircraft position a receiver decoded. A receiver whose node configured no site
+    /// takes the site its positions imply, and keeps refining it; a configured site never moves.
+    pub fn observe_adsb_position(&self, receiver_id: &str, icao_hex: &str, lat: f64, lon: f64) {
+        let mut inner = self.write();
+        let inner = &mut *inner;
+        let Some(r) = inner.receivers.get_mut(receiver_id) else {
+            return;
+        };
+        if site_configured(&inner.merit, &r.caps) {
+            return;
+        }
+        let Some(site) = inner
+            .merit
+            .observe_adsb_position(receiver_id, icao_hex, lat, lon)
+        else {
+            return;
+        };
+        if (r.caps.lat, r.caps.lon) == (0.0, 0.0) {
+            tracing::info!(
+                receiver_id,
+                lat = site.0,
+                lon = site.1,
+                "receiver site located from ADS-B positions"
+            );
+        }
+        (r.caps.lat, r.caps.lon) = site;
     }
 
     /// Records an HF weak-signal decode (FT8/FT4/WSPR) as HF reception merit proof.
@@ -7313,6 +7354,64 @@ mod tests {
         assert!(fleet.capture(&capture_id).is_none());
         fleet.cancel_capture(&capture_id);
         assert!(!fleet.read().captures.contains_key(&capture_id));
+    }
+
+    /// Aircraft around a receiver near Berlin, far outside any default site: one position per
+    /// aircraft, spread over the receiver's coverage on every bearing.
+    fn aircraft_around(site: (f64, f64), count: usize) -> Vec<(String, f64, f64)> {
+        (0..count)
+            .map(|i| {
+                let bearing = (i as f64 * 137.5).rem_euclid(360.0);
+                let range_km = 20.0 + (i * 53 % 280) as f64;
+                let (lat, lon) = crate::views::destination_point(site.0, site.1, bearing, range_km);
+                (format!("{:06x}", 0x3c_0000 + i), lat, lon)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_receiver_without_a_site_takes_the_one_its_aircraft_imply() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let unlocated = caps("rx-adsb", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        let mut located = caps("rx-home", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        (located.lat, located.lon) = (33.4484, -112.074);
+        let snap = snapshot(vec![unlocated.clone(), located.clone()]);
+        let (conn_id, _) = fleet.connect_node(&snap, tx);
+        let site_of = |id: &str| {
+            let (_, receivers) = fleet.snapshot();
+            let r = receivers.into_iter().find(|r| r.receiver_id == id).unwrap();
+            (r.lat, r.lon)
+        };
+        assert_eq!(site_of("rx-adsb"), (0.0, 0.0));
+        assert_eq!(fleet.receiver_location("rx-adsb"), None);
+
+        let truth = (52.52, 13.40);
+        let heard = aircraft_around(truth, 30);
+        for (icao, lat, lon) in &heard[..crate::merit::SITE_MIN_AIRCRAFT - 1] {
+            fleet.observe_adsb_position("rx-adsb", icao, *lat, *lon);
+        }
+        assert_eq!(fleet.receiver_location("rx-adsb"), None, "too few aircraft");
+        for (icao, lat, lon) in &heard {
+            fleet.observe_adsb_position("rx-adsb", icao, *lat, *lon);
+            fleet.observe_adsb_position("rx-home", icao, *lat, *lon);
+        }
+        let (lat, lon) = site_of("rx-adsb");
+        let miss_km = crate::views::haversine_km(truth.0, truth.1, lat, lon);
+        assert!(miss_km < 50.0, "located {miss_km:.0} km from the receiver");
+        assert_eq!(fleet.receiver_location("rx-adsb"), Some((lat, lon)));
+        assert_eq!(
+            site_of("rx-home"),
+            (33.4484, -112.074),
+            "a configured site never moves"
+        );
+
+        fleet.refresh_node(&snap, conn_id);
+        assert_eq!(
+            site_of("rx-adsb"),
+            (lat, lon),
+            "a node snapshot with no site keeps the located one"
+        );
     }
 
     #[test]
