@@ -1803,6 +1803,22 @@ struct Assignment {
     dwell_started: Instant,
 }
 
+fn same_allocation(
+    a: &Assignment,
+    watch_id: Uuid,
+    priority: Priority,
+    windows: &[WindowAlloc],
+) -> bool {
+    a.watch_id == watch_id
+        && a.priority == priority
+        && a.windows.len() == windows.len()
+        && a.windows.iter().zip(windows).all(|(x, y)| {
+            x.center_freq_hz == y.center_freq_hz
+                && x.sample_rate_hz == y.sample_rate_hz
+                && x.targets == y.targets
+        })
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Lease<'a> {
     watch_id: Uuid,
@@ -3117,6 +3133,12 @@ impl FleetState {
                     .as_ref()
                     .is_some_and(|a| a.watch_id != watch_id)
             {
+                if r.shared_assignments
+                    .iter()
+                    .any(|a| same_allocation(a, watch_id, priority, &windows))
+                {
+                    continue;
+                }
                 r.shared_assignments.retain(|a| a.watch_id != watch_id);
                 r.shared_assignments.push(Assignment {
                     watch_id,
@@ -3136,14 +3158,10 @@ impl FleetState {
                 }
                 continue;
             }
-            let unchanged = r.assignment.as_ref().is_some_and(|a| {
-                a.watch_id == watch_id
-                    && a.priority == priority
-                    && a.windows.len() == windows.len()
-                    && a.windows.iter().zip(&windows).all(|(x, y)| {
-                        x.center_freq_hz == y.center_freq_hz && x.targets == y.targets
-                    })
-            });
+            let unchanged = r
+                .assignment
+                .as_ref()
+                .is_some_and(|a| same_allocation(a, watch_id, priority, &windows));
             if unchanged {
                 continue;
             }
@@ -3340,7 +3358,9 @@ impl FleetState {
                 .receivers
                 .iter()
                 .filter(|(_, r)| {
-                    r.is_available() && r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
+                    r.is_available()
+                        && (r.assignment.as_ref().is_some_and(|a| a.watch_id == id)
+                            || r.shared_assignments.iter().any(|a| a.watch_id == id))
                 })
                 .map(|(rid, _)| rid.clone())
                 .collect();
@@ -6608,5 +6628,48 @@ mod tests {
         );
         assert!(routing_allows_freq(&unlisted, f[0]));
         assert!(routing_allows_band(&unlisted, Some("2m")));
+    }
+
+    #[test]
+    fn rebalance_keeps_shared_watches_without_resending_allocations() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let c = caps("rx-only", &["2m"], 24_000_000, 1_766_000_000, 0);
+        fleet.connect_node(&snapshot(vec![c]), tx);
+
+        let w1 = watch(
+            vec![chan("RPT-A", 146.52)],
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let p1 = fleet.plan_watch(&w1);
+        fleet.activate_watch(w1, p1);
+        let w2 = watch(
+            vec![chan("RPT-B", 146.94)],
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let w2_id = w2.id;
+        let p2 = fleet.plan_watch(&w2);
+        assert!(p2.windows[0].shared_with_watch_id.is_some());
+        fleet.activate_watch(w2, p2);
+        let alloc_before = fleet.snapshot().1[0]
+            .assignment
+            .as_ref()
+            .map(|a| a.allocation_id.clone());
+
+        let resent: usize = (0..100).map(|_| fleet.rebalance().len()).sum();
+        assert_eq!(resent, 0, "unchanged shared allocation was resent");
+        let rx = &fleet.snapshot().1[0];
+        assert_eq!(
+            rx.assignment.as_ref().map(|a| a.allocation_id.clone()),
+            alloc_before
+        );
+        assert_eq!(
+            fleet.watch(w2_id).map(|w| w.plan.status),
+            Some(PlanStatus::Ok)
+        );
     }
 }
