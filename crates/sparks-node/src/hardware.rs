@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -181,6 +181,9 @@ impl SdrIo for RtlSdr {
 struct Live {
     settled: AtomicBool,
     epoch_id: AtomicU64,
+    /// The gain, in tenths of a dB, the reader was last asked for and realized: a requested gain
+    /// the tuner rounds to its nearest step still names the epoch it produced.
+    asked_gain_tenths: AtomicI32,
     dropped_samples: AtomicU64,
     failed: AtomicBool,
     settle_ms: AtomicU32,
@@ -1036,6 +1039,8 @@ impl Dongle {
         )));
         let live = Arc::new(Live::default());
         live.failed.store(sdr.is_none(), Ordering::Release);
+        live.asked_gain_tenths
+            .store(gain_tenth_db(initial.gain_db), Ordering::Release);
         let (commands, command_rx) = channel();
         let (stopped_tx, stopped_rx) = channel::<()>();
         std::thread::Builder::new()
@@ -1116,12 +1121,15 @@ impl Dongle {
     fn sync_live(&self, state: &mut ReceiverState) -> bool {
         let failed = self.live.failed.load(Ordering::Acquire);
         let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
+        let gain = gain_tenth_db(state.tuning.gain_db);
+        let asked_gain = self.live.asked_gain_tenths.load(Ordering::Acquire);
         let on_tuning = lock(&self.ring)
             .epochs()
             .find(|h| h.epoch_id == new_epoch)
             .is_some_and(|h| {
                 h.center_freq_hz == state.tuning.center_freq_hz
                     && h.sample_rate_hz == state.tuning.sample_rate_hz
+                    && (gain_tenth_db(h.gain_db) == gain || asked_gain == gain)
             });
         let settled = !failed && on_tuning && self.live.settled.load(Ordering::Acquire);
         let failed_edge = state.hardware_failed != failed;
@@ -2701,8 +2709,10 @@ impl<S: SdrIo> Reader<S> {
                 tuning: mut next,
                 ack,
             } => {
+                let asked = gain_tenth_db(next.gain_db);
                 if self.sdr.is_none() {
                     self.tuning = next;
+                    self.live.asked_gain_tenths.store(asked, Ordering::Release);
                     self.live.set_settled(false);
                     let _ = ack.send(Ok(()));
                     return true;
@@ -2711,6 +2721,7 @@ impl<S: SdrIo> Reader<S> {
                 match self.apply_tuning_io(prev, &mut next, &mut Writes::default()) {
                     Ok(()) => {
                         self.tuning = next;
+                        self.live.asked_gain_tenths.store(asked, Ordering::Release);
                         self.live.set_settled(self.discard_bytes == 0);
                         let _ = ack.send(Ok(()));
                     }
@@ -2736,6 +2747,7 @@ impl<S: SdrIo> Reader<S> {
             return true;
         }
         let prev = self.tuning;
+        let asked = gain_tenth_db(next.gain_db);
         let mut writes = Writes::default();
         let result = self.apply_tuning_io(prev, &mut next, &mut writes);
         match result {
@@ -2757,6 +2769,7 @@ impl<S: SdrIo> Reader<S> {
                     return true;
                 }
                 self.tuning = next;
+                self.live.asked_gain_tenths.store(asked, Ordering::Release);
                 self.live.set_settled(self.discard_bytes == 0);
                 let _ = ack.send(Ok(()));
             }
@@ -4036,6 +4049,39 @@ mod tests {
             d.capture(&plane, &snippet(2_960, 3_200)).is_err(),
             "the epoch holding the burst's middle does not cover it"
         );
+    }
+
+    /// Control commits a gain-only allocation before the reader realizes it. A settle edge from
+    /// the old gain's epoch in that interval must not report the new allocation settled.
+    #[test]
+    fn a_gain_only_allocation_is_not_settled_on_the_old_gain_epoch() {
+        let mut rx = crate::control::tests::state();
+        rx.tuning.gain_db = 29.7;
+        let d = test_dongle(&rx);
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rx.tuning.sample_rate_hz,
+                    gain_db: 29.7,
+                },
+                now_unix_ms(),
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.asked_gain_tenths.store(300, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        d.sync_live(&mut rx);
+        assert!(rx.settled, "the old gain's own allocation is settled");
+        rx.tuning.gain_db = 30.0;
+        d.sync_live(&mut rx);
+        assert!(rx.settled, "30 dB asked is the 29.7 dB step the tuner took");
+
+        rx.tuning.gain_db = 0.0;
+        rx.settled = false;
+        d.sync_live(&mut rx);
+        assert!(!rx.settled, "settled at 0 dB on IQ taken at 29.7 dB");
     }
 
     fn test_dongle(state: &ReceiverState) -> Dongle {
