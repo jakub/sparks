@@ -6,6 +6,7 @@ const GUTTER = 138;
 const PAD_R = 14;
 const BREAK = 16;
 const MIN_SEG = 74;
+const MIN_CTX = 44;
 const MIN_TOTAL = 760;
 const LANE_H = 36;
 const NAME_ROW = 14;
@@ -77,38 +78,113 @@ const inBand = (b, s) => s.lo >= b.lo - BAND_SLACK_HZ && s.hi <= b.hi + BAND_SLA
 const sameBand = (a, s) =>
   BANDPLAN.some(b => b.kind === 'band' && inBand(b, a) && inBand(b, s) && s.lo - a.hi <= 0.2 * (b.hi - b.lo));
 
-function buildSegments(spans) {
-  const sorted = spans.filter(Boolean).sort((a, b) => a.lo - b.lo);
-  const merged = [];
-  for (const s of sorted) {
-    const cur = merged[merged.length - 1];
-    if (cur && (s.lo - cur.hi <= Math.max(1e6, 0.15 * (Math.max(cur.hi, s.hi) - cur.lo)) || sameBand(cur, s))) {
-      cur.hi = Math.max(cur.hi, s.hi);
-      cur.mission ||= !!s.mission;
-      if (s.name) cur.names.add(s.name);
+const gapOk = (cur, s) => s.lo - cur.hi <= Math.max(1e6, 0.15 * (Math.max(cur.hi, s.hi) - cur.lo));
+const padOf = s => Math.max(50_000, 0.04 * (s.hi - s.lo));
+const MISSION_STRETCH = 0.5;
+const PROFILE_GAP_FACTOR = 12;
+
+function absorb(into, s) {
+  into.lo = Math.min(into.lo, s.lo);
+  into.hi = Math.max(into.hi, s.hi);
+  s.names.forEach(n => into.names.add(n));
+  return into;
+}
+
+function groupRuns(items, canMerge) {
+  const groups = [];
+  let extent = null;
+  for (const it of [...items].sort((a, b) => a.lo - b.lo)) {
+    if (extent && canMerge(extent, it)) {
+      groups[groups.length - 1].push(it);
+      extent.hi = Math.max(extent.hi, it.hi);
     } else {
-      merged.push({ lo: s.lo, hi: s.hi, mission: !!s.mission, names: new Set(s.name ? [s.name] : []) });
+      groups.push([it]);
+      extent = { lo: it.lo, hi: it.hi };
     }
   }
-  return merged.map(s => {
-    const pad = Math.max(50_000, 0.04 * (s.hi - s.lo));
-    return { lo: s.lo - pad, hi: s.hi + pad, mission: s.mission, names: [...s.names] };
+  return groups;
+}
+
+const runOf = (items, mission) => items.reduce((acc, it) => absorb(acc, it), { lo: Infinity, hi: -Infinity, names: new Set(), mission });
+
+function buildSegments(missionSpans, otherSpans) {
+  const norm = s => ({ lo: s.lo, hi: s.hi, names: new Set(s.name ? [s.name] : []) });
+  const cores = groupRuns(missionSpans.map(norm), gapOk).map(g => {
+    const c = runOf(g, true);
+    c.span = c.hi - c.lo;
+    return c;
   });
+  const loose = [];
+  for (const s of otherSpans.filter(Boolean).map(norm)) {
+    const core = cores.find(c => s.hi > c.lo && s.lo < c.hi);
+    if (core) absorb(core, s);
+    else loose.push(s);
+  }
+
+  const out = [];
+  for (const group of groupRuns([...cores, ...loose], (cur, s) => gapOk(cur, s) || sameBand(cur, s))) {
+    const inGroup = group.filter(it => it.mission);
+    if (!inGroup.length) {
+      out.push(runOf(group, false));
+      continue;
+    }
+    const whole = runOf(group, true);
+    const coreExtent = Math.max(...inGroup.map(c => c.hi)) - Math.min(...inGroup.map(c => c.lo));
+    const budget = MISSION_STRETCH * inGroup.reduce((t, c) => t + c.span, 0);
+    if (whole.hi - whole.lo - coreExtent <= budget) {
+      out.push(whole);
+      continue;
+    }
+    let pending = [];
+    for (const it of group) {
+      if (!it.mission) {
+        pending.push(it);
+        continue;
+      }
+      if (pending.length) out.push(runOf(pending, false));
+      pending = [];
+      out.push(runOf([it], true));
+    }
+    if (pending.length) out.push(runOf(pending, false));
+  }
+
+  const sameNames = (a, b) => a.names.size > 0 && [...a.names].sort().join() === [...b.names].sort().join();
+  const merged = [];
+  for (const seg of out.sort((a, b) => a.lo - b.lo)) {
+    const prev = merged[merged.length - 1];
+    const widthOf = x => x.hi - x.lo + 2 * padOf(x);
+    if (prev && !prev.mission && !seg.mission && sameNames(prev, seg) && seg.lo - prev.hi < PROFILE_GAP_FACTOR * (widthOf(prev) + widthOf(seg))) {
+      absorb(prev, seg);
+    } else {
+      merged.push(seg);
+    }
+  }
+
+  const segs = merged.map(m => ({ lo: m.lo - padOf(m), hi: m.hi + padOf(m), mission: m.mission, names: [...m.names], raw: m }));
+  for (let i = 1; i < segs.length; i++) {
+    if (segs[i].lo < segs[i - 1].hi) {
+      const mid = (segs[i - 1].raw.hi + segs[i].raw.lo) / 2;
+      segs[i - 1].hi = mid;
+      segs[i].lo = mid;
+    }
+  }
+  return segs.map(({ raw, ...seg }) => seg);
 }
 
 function allocate(segs, avail) {
-  const weight = segs.map(s => Math.sqrt(s.hi - s.lo));
-  const widths = segs.map(() => MIN_SEG);
+  const weight = segs.map(s => (s.mission ? 3 : 1) * Math.sqrt(s.hi - s.lo));
+  const minOf = s => (s.mission ? MIN_SEG : MIN_CTX);
+  const widths = segs.map(minOf);
   let free = segs.map((_, i) => i);
   let budget = avail;
   while (free.length) {
     const sum = free.reduce((a, i) => a + weight[i], 0);
-    const under = free.filter(i => (budget * weight[i]) / sum < MIN_SEG);
+    const under = free.filter(i => (budget * weight[i]) / sum < minOf(segs[i]));
     if (!under.length) {
       free.forEach(i => { widths[i] = (budget * weight[i]) / sum; });
       break;
     }
-    budget -= under.length * MIN_SEG;
+    budget -= under.reduce((t, i) => t + minOf(segs[i]), 0);
     free = free.filter(i => !under.includes(i));
   }
   return widths;
@@ -289,18 +365,17 @@ function render() {
     .filter(m => m.span);
   const rx = receivers.map(r => ({ r, ...receiverWindows(r), ws: watchOf(r, watches) }));
 
-  const segs = buildSegments([
-    ...missions.map(m => ({ ...m.span, mission: true })),
-    ...stations.map(c => ({ lo: c.lo, hi: c.hi, name: c.profile })),
-    ...rx.flatMap(x => [x.current, ...x.ghosts]),
-  ]);
+  const segs = buildSegments(
+    missions.map(m => m.span),
+    [...stations.map(c => ({ lo: c.lo, hi: c.hi, name: c.profile })), ...rx.flatMap(x => [x.current, ...x.ghosts])]
+  );
   if (!segs.length) {
     host.innerHTML = '<p class="sr-empty">No missions or tuned receivers to place on the spectrum yet.</p>';
     layout = null;
     return;
   }
 
-  const minTotal = GUTTER + PAD_R + segs.length * MIN_SEG + (segs.length - 1) * BREAK;
+  const minTotal = GUTTER + PAD_R + segs.reduce((t, s) => t + (s.mission ? MIN_SEG : MIN_CTX), 0) + (segs.length - 1) * BREAK;
   const W = Math.max(MIN_TOTAL, minTotal, Math.floor(host.clientWidth));
   const widths = allocate(segs, W - GUTTER - PAD_R - (segs.length - 1) * BREAK);
   let x = GUTTER;
@@ -338,7 +413,9 @@ function render() {
     const s = segOf((m.span.lo + m.span.hi) / 2);
     const a = pxIn(s, m.span.lo);
     const b = Math.max(pxIn(s, m.span.hi), a + 3);
-    const label = fit(m.ws.watch.name, s.w - 4, 6.3);
+    const name = m.ws.watch.name;
+    const short = name.includes(':') ? name.slice(name.indexOf(':') + 1) : name;
+    const label = fit(name.length * 6.3 <= s.w - 4 ? name : short, s.w - 4, 6.3);
     const half = (label.length * 6.3) / 2 + 4;
     const cx = Math.min(s.x + s.w - half, Math.max(s.x + half, (a + b) / 2));
     let row = 0;
@@ -415,8 +492,8 @@ function render() {
     for (const s of segs) {
       parts.push(`<path class="sr-cone" d="M${logX(s.lo)},${coneTop}L${logX(s.hi)},${coneTop}L${s.x + s.w},${coneBottom}L${s.x},${coneBottom}Z"/>`);
       const zoom = s.w / (s.hi - s.lo) / (plotW / (dialHi - dialLo));
-      const label = fit(`×${Math.round(zoom)} vs linear dial`, s.w, 6);
-      if (label) parts.push(`<text class="sr-freq" x="${s.x + s.w / 2}" y="${coneBottom - 4}" text-anchor="middle">${label}</text>`);
+      const label = `×${Math.round(zoom)}`;
+      parts.push(`<text class="sr-freq" x="${s.x + s.w / 2}" y="${coneBottom - 4}" text-anchor="middle">${label}</text>`);
     }
 
     const rowsB = [
@@ -603,7 +680,7 @@ function render() {
     const span = s.hi - s.lo;
     const d = span < 500_000 ? 3 : span < 5e6 ? 2 : 1;
     parts.push(`<line class="sr-axis" x1="${s.x}" x2="${s.x + s.w}" y1="${axisY}" y2="${axisY}"/>`);
-    if (s.w >= 96) {
+    if (s.w >= 90) {
       parts.push(`<text class="sr-freq" x="${s.x}" y="${axisY + 13}">${mhz(s.lo, d)}</text>`);
       parts.push(`<text class="sr-freq" x="${s.x + s.w}" y="${axisY + 13}" text-anchor="end">${mhz(s.hi, d)}</text>`);
     } else {
