@@ -1298,7 +1298,51 @@ impl Ingestor {
             self.mark_directory_verified(source, freq_hz as i64, snr, obs.site_tag.as_deref())
                 .await;
         }
+        let decoded = serde_json::from_str::<Value>(&p.payload_json).ok();
+        if let Some(label) =
+            crate::cascade::decoder_identity(&obs.kind, &p.decoder, decoded.as_ref())
+            && freq_hz > 0
+        {
+            self.label_decoded_emission(&obs, source, label).await?;
+        }
         Ok(())
+    }
+
+    /// The cascade's trial-decode stage: a decoded packet joins the emission it was heard on and
+    /// names it, and the label is saved with the emission.
+    async fn label_decoded_emission(
+        &self,
+        obs: &NewObservation,
+        source: SourceClass,
+        label: String,
+    ) -> Result<(), IngestError> {
+        let emission_id = self
+            .state
+            .fleet
+            .record_emission(crate::emissions::EmissionInput {
+                observation_id: obs.id,
+                source,
+                site_tag: obs.site_tag.clone().unwrap_or_default(),
+                receiver_id: obs.receiver_id.clone().unwrap_or_default(),
+                freq_hz: obs.freq_hz.unwrap_or_default() as u64,
+                bw_hz: 0,
+                band: obs.band.clone(),
+                modulation_hint: String::new(),
+                confidence: 0.0,
+                symbol_rate_sps: None,
+                deviation_hz: None,
+                ctcss_hz: None,
+                burst_duration_ms: None,
+                is_burst: false,
+                snr_db: obs.snr_db.filter(|v| *v != 0.0).unwrap_or(f32::NAN),
+                peak_power_dbfs: f32::NAN,
+                gain_db: None,
+                receiver_settled: true,
+                identity_label: Some(label),
+                identity_source: Some(crate::cascade::IDENTITY_SOURCE_DECODER.into()),
+                ts: obs.ts,
+            });
+        self.persist_emission(emission_id, obs.id, obs.ts).await
     }
 
     async fn gap(&self, g: pb::GapEvent) -> Result<(), IngestError> {

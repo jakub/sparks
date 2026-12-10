@@ -434,6 +434,16 @@ fn sigmf_for(e: &EmissionRecord) -> Value {
     )
 }
 
+/// `mean` of `n` samples with `sample` folded in. A decoded packet carries no level, so either
+/// side may be missing.
+fn running_mean(mean: f32, n: f32, sample: f32) -> f32 {
+    match (mean.is_finite(), sample.is_finite()) {
+        (true, true) => (mean * n + sample) / (n + 1.0),
+        (false, true) => sample,
+        _ => mean,
+    }
+}
+
 fn push_capped(times: &mut VecDeque<i64>, ts_ms: i64) {
     times.push_back(ts_ms);
     while times.len() > MAX_BURST_TIMES {
@@ -648,13 +658,8 @@ impl EmissionStore {
         existing.last_seen_at = existing.last_seen_at.max(input.ts);
         existing.first_seen_at = existing.first_seen_at.min(input.ts);
         existing.count_observation(input.observation_id, input.ts);
-        if input.snr_db.is_finite() {
-            existing.snr_db = (existing.snr_db * n + input.snr_db) / (n + 1.0);
-        }
-        if input.peak_power_dbfs.is_finite() {
-            existing.peak_power_dbfs =
-                (existing.peak_power_dbfs * n + input.peak_power_dbfs) / (n + 1.0);
-        }
+        existing.snr_db = running_mean(existing.snr_db, n, input.snr_db);
+        existing.peak_power_dbfs = running_mean(existing.peak_power_dbfs, n, input.peak_power_dbfs);
         if let Some(dur) = input
             .burst_duration_ms
             .filter(|d| d.is_finite() && *d > 0.0)
