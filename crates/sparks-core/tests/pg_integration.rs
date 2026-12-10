@@ -9862,3 +9862,66 @@ async fn an_rf_hit_is_acknowledged_only_once_its_emission_link_is_stored() {
     assert_eq!(rows[0].observation_ids, vec![hits[0].0, hits[1].0]);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_family_formed_at_ingest_is_persisted_for_every_tooth() {
+    use sparks_core::emissions::{EmissionStatus, EmissionStore};
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let teeth = [146_768_000u64, 145_847_000, 146_307_500];
+    for round in 0..2i64 {
+        let items = teeth
+            .iter()
+            .enumerate()
+            .map(|(k, &f)| {
+                rf_hit_item(
+                    f,
+                    "2m",
+                    25_000,
+                    -38.0,
+                    t0 + round * 210 + k as i64 * 3,
+                    true,
+                )
+                .1
+            })
+            .collect();
+        let ack = ingest
+            .process_batch(pb::TelemetryBatch {
+                node_id: "node-comb".into(),
+                batch_seq: round as u64 + 1,
+                items,
+            })
+            .await;
+        assert_eq!(ack.committed_event_ids.len(), 3, "{ack:?}");
+    }
+    let live = env.state.fleet.unknown_emissions(10);
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].emission_ids.len(), 3);
+
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter().all(|e| e.cluster_id == Some(live[0].cluster_id)
+            && e.is_family_member()
+            && e.status == EmissionStatus::Unknown
+            && e.identity_label.is_empty()),
+        "{rows:?}"
+    );
+    let mut fresh = EmissionStore::default();
+    fresh.restore(rows);
+    let clusters = fresh.unknown_clusters(10);
+    assert_eq!(clusters.len(), 1, "{clusters:?}");
+    assert_eq!(clusters[0].emission_ids.len(), 3);
+    env.close().await;
+}

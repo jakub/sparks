@@ -25,9 +25,10 @@ const ADSB_FREQ_HZ: i64 = 1_090_000_000;
 const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
-/// The ledger lists most recently changed emissions first, so the one just recorded is near the
-/// top even when other ingest tasks record in between.
-const RECENT_EMISSION_LOOKUP: usize = 16;
+/// The ledger lists most recently changed emissions first, so the one just recorded and every
+/// tooth of a family it just formed (at most 33) are near the top even when other ingest tasks
+/// record in between.
+const RECENT_EMISSION_LOOKUP: usize = 64;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;
 /// Waits between the 3 attempts an ASR worker makes on transient failures.
@@ -1321,8 +1322,9 @@ impl Ingestor {
         self.persist_emission(emission_id, id, obs.ts).await
     }
 
-    /// Saves the emission an observation landed in, with the link that marks the observation
-    /// done. On failure the hit stays unacknowledged: the retry finds no link and records the
+    /// Saves the emission an observation landed in, then the link that marks the observation
+    /// done. A family member's siblings are saved first: forming a family changes every tooth.
+    /// On failure the hit stays unacknowledged: the retry finds no link and records the
     /// observation again, which the ledger counts only once.
     async fn persist_emission(
         &self,
@@ -1330,20 +1332,22 @@ impl Ingestor {
         observation_id: Uuid,
         ts: DateTime<Utc>,
     ) -> Result<(), IngestError> {
-        let record = self
-            .state
-            .fleet
-            .emissions(RECENT_EMISSION_LOOKUP)
-            .into_iter()
-            .find(|e| e.id == emission_id)
-            .ok_or_else(|| {
-                IngestError::Retry(format!(
-                    "emission {emission_id} left the ledger before it was saved"
-                ))
-            })?;
+        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
+        let record = recent.iter().find(|e| e.id == emission_id).ok_or_else(|| {
+            IngestError::Retry(format!(
+                "emission {emission_id} left the ledger before it was saved"
+            ))
+        })?;
+        if record.is_family_member() {
+            for sibling in recent.iter().filter(|e| {
+                e.id != record.id && e.is_family_member() && e.cluster_id == record.cluster_id
+            }) {
+                self.state.storage.save_emission(sibling, None).await?;
+            }
+        }
         self.state
             .storage
-            .save_emission(&record, Some((observation_id, ts)))
+            .save_emission(record, Some((observation_id, ts)))
             .await?;
         Ok(())
     }
