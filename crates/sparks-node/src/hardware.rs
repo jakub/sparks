@@ -59,6 +59,8 @@ const MIN_CELL_DWELL_MS: u32 = 50;
 const MIN_CELL_PSD_SAMPLES: usize = sparks_dsp::PSD_FFT_LEN * 4;
 const HOLD_RECHECK: Duration = Duration::from_millis(250);
 const RETUNE_RETRY: Duration = Duration::from_secs(1);
+/// How soon a cell still short of IQ for its PSD looks again.
+const IQ_RECHECK: Duration = Duration::from_millis(20);
 const PERIODIC_FIRST_DELAY_MS: i64 = 4_000;
 const PERIODIC_EVERY_MS: i64 = 60_000;
 const PERIODIC_CLIP_MS: i64 = 8_000;
@@ -1281,7 +1283,8 @@ impl Dongle {
     }
 
     /// Ends the dwell on the current sweep cell: the cell's own PSD from the IQ it gathered, then
-    /// the retune to the next cell. A squelch hold keeps the receiver on its cell.
+    /// the retune to the next cell. The receiver stays on its cell while a squelch hold is open,
+    /// until the cell has a PSD, and when the retune fails; only a cell it leaves counts.
     fn step(&self, plane: &Mutex<ControlPlane>) -> Vec<Emission> {
         let mut out = Vec::new();
         let now_at = Instant::now();
@@ -1312,52 +1315,39 @@ impl Dongle {
             return out;
         }
         let now = now_unix_ms();
-        // The cell's IQ is taken before leaving it either way. A hop window's taps need its PSD
-        // first; a survey cell has no taps, so its PSD is built while the next cell settles.
         let dwell_ms = Some(
             alloc.sweep_cells[sweep.cell_index]
                 .dwell_ms
                 .max(MIN_CELL_DWELL_MS),
         );
-        let mut survey_window = None;
-        if is_survey_sweep(alloc) {
-            survey_window = self.take_psd_window(&state, dwell_ms);
-            out.extend(self.run_taps(&state, now, None));
-        } else {
-            let psd = self
-                .take_psd_window(&state, dwell_ms)
-                .map(|window| self.cell_psd(&state, &window, now, &mut out));
-            out.extend(self.run_taps(&state, now, psd.as_ref()));
+        let window = self.take_psd_window(&state, dwell_ms);
+        if window.is_none() && !self.has_psd(state.tune_epoch_id) {
+            lock(&self.sweep).deadline = Some(now_at + IQ_RECHECK);
+            return out;
         }
-        let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
-        let completed = |out: &mut Vec<Emission>| {
-            let mut plane = lock(plane);
-            let Some(rx) = plane.receiver_mut(&self.receiver_id).filter(|rx| {
-                rx.allocation
-                    .as_ref()
-                    .is_some_and(|a| a.allocation_id == alloc.allocation_id)
-            }) else {
-                return;
-            };
-            rx.sweep_cells_completed += 1;
-            if let Some(cycle) = cycle {
-                rx.sweep_cycle_ms = u32::try_from(cycle.as_millis()).unwrap_or(u32::MAX);
-                rx.sweep_cycle_cells = alloc.sweep_cells.len() as u32;
-                out.push(Emission::Status(rx.status()));
+        // A cell with taps needs its PSD before they run; a cell without builds it while the next
+        // cell settles.
+        let mut deferred = None;
+        if alloc.taps.is_empty() {
+            deferred = window;
+        } else {
+            let psd = window.map(|window| self.cell_psd(&state, &window, now, &mut out));
+            out.extend(self.run_taps(&state, now, psd.as_ref()));
+            if lock(&self.taps).hold.is_some() {
+                lock(&self.sweep).deadline = Some(now_at + HOLD_RECHECK);
+                return out;
             }
-        };
+        }
         let (index, tuning, view) = sweep.next_cell(alloc);
         if let Err(error) = self.realize(&tuning) {
             warn!(
                 receiver_id = self.receiver_id,
                 "sweep step failed: {error:#}"
             );
-            sweep.deadline = Some(now_at + RETUNE_RETRY);
-            *lock(&self.sweep) = sweep;
-            if let Some(window) = survey_window {
+            lock(&self.sweep).deadline = Some(now_at + RETUNE_RETRY);
+            if let Some(window) = deferred {
                 self.cell_psd(&state, &window, now, &mut out);
             }
-            completed(&mut out);
             return out;
         }
         let survey = is_survey_sweep(&view);
@@ -1393,14 +1383,32 @@ impl Dongle {
                 "restoring tuning after a sweep step failed: {error:#}"
             );
         }
+        let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
         sweep.cell_index = index;
         sweep.deadline = None;
         *lock(&self.sweep) = sweep;
-        if let Some(window) = survey_window {
+        if let Some(window) = deferred {
             self.cell_psd(&state, &window, now, &mut out);
         }
-        completed(&mut out);
+        let mut plane = lock(plane);
+        if let Some(rx) = plane.receiver_mut(&self.receiver_id).filter(|rx| {
+            rx.allocation
+                .as_ref()
+                .is_some_and(|a| a.allocation_id == alloc.allocation_id)
+        }) {
+            rx.sweep_cells_completed += 1;
+            if let Some(cycle) = cycle {
+                rx.sweep_cycle_ms = u32::try_from(cycle.as_millis()).unwrap_or(u32::MAX);
+                rx.sweep_cycle_cells = alloc.sweep_cells.len() as u32;
+                out.push(Emission::Status(rx.status()));
+            }
+        }
         out
+    }
+
+    /// Whether a PSD has already been taken from epoch `epoch_id`.
+    fn has_psd(&self, epoch_id: u64) -> bool {
+        lock(&self.psd_cursor).is_some_and(|(epoch, _)| epoch == epoch_id)
     }
 
     /// The PSD of a cell the node is leaving, with any burst it held for the cell released.
@@ -1723,7 +1731,7 @@ impl Dongle {
             self.attach_contract_decoders(&mut plan, state, &[]);
             return plan;
         };
-        if is_survey_sweep(allocation) {
+        if is_survey_sweep(allocation) && allocation.taps.is_empty() {
             return TapSupervisor::default();
         }
         let band = normalize_band(&infer_allocation_band(allocation, ""));
@@ -4442,6 +4450,18 @@ mod tests {
         }
     }
 
+    fn psd_tiles_of(out: &[Emission]) -> Vec<u64> {
+        out.iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::PsdTile(t) => Some(t.center_freq_hz),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
     fn survey_cells(centers: &[u64]) -> Vec<pb::SweepCellSpec> {
         let mut cells = cells(centers, 140);
         for cell in &mut cells {
@@ -4454,6 +4474,103 @@ mod tests {
         VirtualIq::new(RIG_RATE, 5)
             .noise_floor_dbfs(-45.0)
             .next_cu8(samples)
+    }
+
+    #[test]
+    fn a_failed_retune_neither_leaves_nor_counts_the_cell() {
+        let centers = [118_000_000, 120_000_000];
+        let rig = step_rig(
+            survey_cells(&centers),
+            &noise(RIG_RATE as usize / 5),
+            &[true, true],
+        );
+
+        let failed: Vec<_> = (0..2).flat_map(|_| rig.step_due()).collect();
+        let rx = rig.rx();
+        assert_eq!(lock(&rig.retunes).len(), 2);
+        assert_eq!(rx.tuning.center_freq_hz, centers[0]);
+        assert_eq!(
+            (rx.sweep_cells_completed, rx.sweep_cycle_cells),
+            (0, 0),
+            "no cell was left, so none was visited"
+        );
+        assert_eq!(lock(&rig.dongle.sweep).cell_index, 0);
+        assert!(
+            !psd_tiles_of(&failed).is_empty(),
+            "the cell's PSD still goes out"
+        );
+
+        rig.step_due();
+        let rx = rig.rx();
+        assert_eq!(rx.tuning.center_freq_hz, centers[1]);
+        assert_eq!(rx.sweep_cells_completed, 1);
+    }
+
+    #[test]
+    fn a_cell_without_enough_iq_for_its_psd_stays_until_it_has_one() {
+        let centers = [118_000_000, 120_000_000];
+        let short = MIN_CELL_PSD_SAMPLES / 4;
+        let rig = step_rig(survey_cells(&centers), &noise(short), &[]);
+
+        let early = rig.dongle.step(&rig.plane);
+        let rx = rig.rx();
+        assert!(psd_tiles_of(&early).is_empty());
+        assert!(lock(&rig.retunes).is_empty(), "left a cell with no PSD");
+        assert_eq!(
+            (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+            (centers[0], 0)
+        );
+        assert!(
+            lock(&rig.dongle.sweep)
+                .deadline
+                .is_some_and(|at| at > Instant::now()),
+            "the cell keeps dwelling"
+        );
+
+        lock(&rig.dongle.ring)
+            .push_samples(&noise(MIN_CELL_PSD_SAMPLES), now_unix_ms())
+            .unwrap();
+        let later = rig.step_due();
+        let rx = rig.rx();
+        assert_eq!(psd_tiles_of(&later), vec![centers[0]]);
+        assert_eq!(
+            (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+            (centers[1], 1)
+        );
+    }
+
+    #[test]
+    fn a_hold_opened_at_the_dwell_deadline_keeps_the_receiver_on_its_window() {
+        // Two full hop windows, and nine fast ones: every window runs its taps either way.
+        for (windows, dwell_ms) in [(2, SURVEY_CELL_MS), (9, 140)] {
+            let centers: Vec<u64> = (0..windows).map(|k| 146_000_000 + k * 2_000_000).collect();
+            let mut cells = cells(&centers, dwell_ms);
+            for cell in &mut cells {
+                cell.band = "2m".into();
+                cell.taps[0].mode = pb::DemodMode::Nfm as i32;
+            }
+            let keyed = VirtualIq::new(RIG_RATE, 7)
+                .tone(100_000.0, -25.0)
+                .next_cu8(RIG_RATE as usize / 2);
+            let rig = step_rig(cells, &keyed, &[]);
+
+            let out = rig.dongle.step(&rig.plane);
+            let holds: Vec<_> = out
+                .iter()
+                .filter_map(|e| match e {
+                    Emission::HoldChange(h) if h.active => Some(h.center_freq_hz),
+                    _ => None,
+                })
+                .collect();
+            let rx = rig.rx();
+            assert_eq!(holds, vec![centers[0]], "{windows} windows");
+            assert!(lock(&rig.retunes).is_empty(), "{windows} windows");
+            assert_eq!(
+                (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+                (centers[0], 0),
+                "{windows} windows"
+            );
+        }
     }
 
     #[test]
