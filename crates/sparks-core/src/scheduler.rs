@@ -1028,7 +1028,9 @@ fn may_share(v: &ReceiverView, w: &Watch) -> bool {
 /// in order, matched watches and matched incumbents (watches that already hold a receiver) at
 /// that level, then the same at each lower level, then measured merit. A lower-priority watch's
 /// coverage therefore outranks a higher one's merit, and a newcomer never leaves an
-/// equal-priority incumbent without a receiver. A watch on hold is matched to its held receiver.
+/// equal-priority incumbent without a receiver. A share receiver whose targets the rest of the
+/// share also reaches only adds continuity, so the share drops it when a lower-priority watch
+/// could use it. A watch on hold is matched to its held receiver.
 /// Below every watch, the idle survey takes one receiver left over, the widest it can sweep,
 /// and merit ties among watches leave that receiver to it. A receiver nobody's fair share
 /// includes is free for continuity.
@@ -1207,6 +1209,34 @@ fn fair_share(
                     views[vi].caps.receiver_id.clone(),
                     Claimant::Watch(w.id, level),
                 );
+            }
+            let mut own: Vec<usize> = (0..views.len())
+                .filter(|&vi| {
+                    reserved
+                        .get(&views[vi].caps.receiver_id)
+                        .is_some_and(|c| c.is_watch(w.id))
+                })
+                .collect();
+            let demand = |vi: usize| {
+                rows.iter()
+                    .filter(|&&lw| watches[lw].priority < level && eligible(lw, vi))
+                    .count()
+            };
+            let mut prunable: Vec<usize> = own
+                .iter()
+                .copied()
+                .filter(|&vi| !views[vi].on_hold && demand(vi) > 0)
+                .collect();
+            prunable.sort_by_key(|&vi| (std::cmp::Reverse(demand(vi)), vi));
+            for vi in prunable {
+                let rest: Vec<usize> = own.iter().copied().filter(|&o| o != vi).collect();
+                let redundant = !rest.is_empty()
+                    && (0..w.spec.targets.len())
+                        .all(|t| !reach[wi][vi][t] || rest.iter().any(|&o| reach[wi][o][t]));
+                if redundant {
+                    reserved.remove(&views[vi].caps.receiver_id);
+                    own = rest;
+                }
             }
         }
     }
@@ -9419,5 +9449,109 @@ mod tests {
         assert!(sent[0].taps.iter().any(|t| t.watch_id == id.to_string()));
         assert_acquired(&fleet, id);
         assert_eq!(continuous_pct(&fleet, id), 100.0);
+    }
+
+    /// Runs `check` on a fleet where `higher` was active before `lower`, then on a restarted
+    /// core that restores both before the receivers connect.
+    fn in_both_orders(
+        receivers: impl Fn() -> Vec<pb::ReceiverCapabilities>,
+        higher: impl Fn() -> Watch,
+        lower: impl Fn() -> Watch,
+        check: impl Fn(&FleetState, Uuid, Uuid),
+    ) {
+        let fleet = zero_cooldown_fleet();
+        connect_as(&fleet, "node-a", receivers());
+        let (hi, lo) = (higher(), lower());
+        let (hi_id, lo_id) = (hi.id, lo.id);
+        activate(&fleet, hi);
+        activate(&fleet, lo);
+        check(&fleet, hi_id, lo_id);
+
+        let restored = zero_cooldown_fleet();
+        let (hi, lo) = (higher(), lower());
+        let (hi_id, lo_id) = (hi.id, lo.id);
+        restored.restore_watch(hi);
+        restored.restore_watch(lo);
+        connect_as(&restored, "node-a", receivers());
+        check(&restored, hi_id, lo_id);
+    }
+
+    fn hops_alone_and_leaves(fleet: &FleetState, hop_id: Uuid, lower_id: Uuid, hop_rx: &str) {
+        assert_eq!(receivers_of(fleet, hop_id), [hop_rx]);
+        assert!(
+            fleet
+                .watch(hop_id)
+                .unwrap()
+                .plan
+                .report
+                .uncovered_targets
+                .is_empty(),
+            "{:?}",
+            fleet.watch(hop_id).unwrap().plan
+        );
+        assert_eq!(receivers_of(fleet, lower_id).len(), 1);
+        assert_eq!(continuous_pct(fleet, lower_id), 100.0);
+        assert_acquired(fleet, hop_id);
+        assert_acquired(fleet, lower_id);
+    }
+
+    #[test]
+    fn a_hop_watch_whose_reach_receiver_covers_everything_frees_its_better_match() {
+        let receivers = || {
+            let mut stock = caps("rx-a-stock", &[], 24_000_000, 1_766_000_000, 0);
+            stock.survey_revision = 1;
+            stock.freq_merit_table = vec![cell(144.0, 148.0, 6.0)];
+            vec![stock, caps("rx-b-v4", &[], 500_000, 1_766_000_000, 0)]
+        };
+        let hop = || {
+            any_band(watch(
+                vec![nfm("2m", 146.52), chan("20m", 14.074)],
+                "*",
+                Priority::P3,
+                ContentionPolicy::Hop,
+            ))
+        };
+        let wx = || {
+            any_band(watch(
+                vec![nfm("wx", 162.55)],
+                "*",
+                Priority::P2,
+                ContentionPolicy::Hop,
+            ))
+        };
+        in_both_orders(receivers, hop, wx, |fleet, hop_id, wx_id| {
+            hops_alone_and_leaves(fleet, hop_id, wx_id, "rx-b-v4");
+            assert_eq!(receivers_of(fleet, wx_id), ["rx-a-stock"]);
+        });
+    }
+
+    #[test]
+    fn a_hop_watch_leaves_its_higher_merit_receiver_to_a_lower_watch_it_alone_serves() {
+        let receivers = || {
+            let mut vhf = caps("rx-vhf", &[], 24_000_000, 300_000_000, 0);
+            vhf.survey_revision = 1;
+            vhf.freq_merit_table = vec![cell(118.0, 148.0, 6.0)];
+            vec![vhf, caps("rx-wide", &[], 24_000_000, 1_766_000_000, 0)]
+        };
+        let hop = || {
+            any_band(watch(
+                vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+                "*",
+                Priority::P3,
+                ContentionPolicy::Hop,
+            ))
+        };
+        let airband = || {
+            any_band(watch(
+                vec![chan("air", 125.0)],
+                "*",
+                Priority::P2,
+                ContentionPolicy::Hop,
+            ))
+        };
+        in_both_orders(receivers, hop, airband, |fleet, hop_id, air_id| {
+            hops_alone_and_leaves(fleet, hop_id, air_id, "rx-wide");
+            assert_eq!(receivers_of(fleet, air_id), ["rx-vhf"]);
+        });
     }
 }
