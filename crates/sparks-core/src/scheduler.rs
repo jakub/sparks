@@ -2716,6 +2716,74 @@ impl FleetState {
         })
     }
 
+    fn tap_spec(watch_id: Uuid, i: usize, t: &Target) -> pb::TapSpec {
+        pb::TapSpec {
+            tap_id: format!("{watch_id}:{i}"),
+            watch_id: watch_id.to_string(),
+            freq_hz: t.freq_hz,
+            bw_hz: t.bw_hz,
+            mode: t.mode.to_pb() as i32,
+            label: t.label.clone(),
+            dynamic_energy: t.dynamic_energy,
+            subband_start_hz: if t.dynamic_energy {
+                t.lo().max(0) as u64
+            } else {
+                0
+            },
+            subband_end_hz: if t.dynamic_energy {
+                t.hi().max(0) as u64
+            } else {
+                0
+            },
+            squelch_snr_db: 7.0,
+            pre_roll_ms: 500,
+            hang_time_ms: 1_200,
+        }
+    }
+
+    /// Taps of `watch_id`'s targets in `window`, plus those of any co-habiting shared watch whose
+    /// window is this exact span.
+    fn window_taps(
+        inner: &FleetInner,
+        r: &ReceiverEntry,
+        watch_id: Uuid,
+        window: &WindowAlloc,
+    ) -> Vec<pb::TapSpec> {
+        let mut taps: Vec<pb::TapSpec> = inner
+            .watches
+            .get(&watch_id)
+            .map(|ws| {
+                window
+                    .targets
+                    .iter()
+                    .filter_map(|&i| ws.watch.spec.targets.get(i).map(|t| (i, t)))
+                    .map(|(i, t)| Self::tap_spec(watch_id, i, t))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for shared in &r.shared_assignments {
+            let Some(sws) = inner.watches.get(&shared.watch_id) else {
+                continue;
+            };
+            let Some(sw) = shared.windows.first() else {
+                continue;
+            };
+            if sw.center_freq_hz != window.center_freq_hz
+                || sw.sample_rate_hz != window.sample_rate_hz
+            {
+                continue;
+            }
+            taps.extend(sw.targets.iter().filter_map(|&i| {
+                sws.watch
+                    .spec
+                    .targets
+                    .get(i)
+                    .map(|t| Self::tap_spec(shared.watch_id, i, t))
+            }));
+        }
+        taps
+    }
+
     fn build_allocation(
         &self,
         inner: &FleetInner,
@@ -2736,81 +2804,19 @@ impl FleetState {
             window,
             &ws.watch.spec.targets,
         );
-        let mut taps: Vec<pb::TapSpec> = window
-            .targets
-            .iter()
-            .filter_map(|&i| ws.watch.spec.targets.get(i).map(|t| (i, t)))
-            .map(|(i, t)| pb::TapSpec {
-                tap_id: format!("{watch_id}:{i}"),
-                watch_id: watch_id.to_string(),
-                freq_hz: t.freq_hz,
-                bw_hz: t.bw_hz,
-                mode: t.mode.to_pb() as i32,
-                label: t.label.clone(),
-                dynamic_energy: t.dynamic_energy,
-                subband_start_hz: if t.dynamic_energy {
-                    t.lo().max(0) as u64
-                } else {
-                    0
-                },
-                subband_end_hz: if t.dynamic_energy {
-                    t.hi().max(0) as u64
-                } else {
-                    0
-                },
-                squelch_snr_db: 7.0,
-                pre_roll_ms: 500,
-                hang_time_ms: 1_200,
-            })
-            .collect();
-        // Merge taps from any co-habiting shared watches whose targets sit inside this exact span.
-        for shared in &r.shared_assignments {
-            let Some(sws) = inner.watches.get(&shared.watch_id) else {
-                continue;
-            };
-            let Some(sw) = shared.windows.first() else {
-                continue;
-            };
-            if sw.center_freq_hz != window.center_freq_hz
-                || sw.sample_rate_hz != window.sample_rate_hz
-            {
-                continue;
-            }
-            for &i in &sw.targets {
-                let Some(t) = sws.watch.spec.targets.get(i) else {
-                    continue;
-                };
-                taps.push(pb::TapSpec {
-                    tap_id: format!("{}:{i}", shared.watch_id),
-                    watch_id: shared.watch_id.to_string(),
-                    freq_hz: t.freq_hz,
-                    bw_hz: t.bw_hz,
-                    mode: t.mode.to_pb() as i32,
-                    label: t.label.clone(),
-                    dynamic_energy: t.dynamic_energy,
-                    subband_start_hz: if t.dynamic_energy {
-                        t.lo().max(0) as u64
-                    } else {
-                        0
-                    },
-                    subband_end_hz: if t.dynamic_energy {
-                        t.hi().max(0) as u64
-                    } else {
-                        0
-                    },
-                    squelch_snr_db: 7.0,
-                    pre_roll_ms: 500,
-                    hang_time_ms: 1_200,
-                });
-            }
-        }
-        // Attach a node-local sweep schedule for wide multi-window sweeps (>8 windows) so the
-        // node hops locally without per-hop Core RPC round-trips.
+        let taps = Self::window_taps(inner, r, watch_id, window);
+        // A receiver that steps locally gets every window as a sweep cell with its own taps:
+        // survey cells for wide sweeps, full hop dwells otherwise. Core never hops it.
         let sweep_cells = r
             .assignment
             .as_ref()
-            .filter(|a| a.watch_id == watch_id && a.windows.len() > 8)
+            .filter(|a| a.watch_id == watch_id && a.windows.len() > 1 && r.caps.steps_locally)
             .map(|a| {
+                let dwell_ms = if a.windows.len() > 8 {
+                    crate::activity::FAST_SWEEP_DWELL_MS
+                } else {
+                    u32::try_from(self.timing.hop_dwell.as_millis()).unwrap_or(u32::MAX)
+                };
                 a.windows
                     .iter()
                     .map(|w| {
@@ -2824,9 +2830,15 @@ impl FleetState {
                                 w.center_freq_hz,
                                 &cell_band,
                             ),
-                            dwell_ms: crate::activity::FAST_SWEEP_DWELL_MS,
+                            dwell_ms,
                             band: cell_band,
-                            ..Default::default()
+                            taps: Self::window_taps(inner, r, watch_id, w),
+                            birdie_masks: masks_in_span(
+                                &inner.birdie_masks,
+                                receiver_id,
+                                w.center_freq_hz,
+                                w.sample_rate_hz,
+                            ),
                         }
                     })
                     .collect()
@@ -3714,6 +3726,7 @@ impl FleetState {
                     r.is_available()
                         && r.cover.is_none()
                         && r.hold_id.is_none()
+                        && !r.caps.steps_locally
                         && r.assignment.as_ref().is_some_and(|a| {
                             a.windows.len() > 1
                                 && now.duration_since(a.dwell_started) >= self.timing.hop_dwell
@@ -4255,10 +4268,15 @@ impl FleetState {
                     } else {
                         "continuous"
                     },
-                    current_center_freq_hz: a
-                        .windows
-                        .get(a.current)
-                        .map_or(0, |w| w.center_freq_hz),
+                    current_center_freq_hz: r
+                        .status
+                        .as_ref()
+                        .map(|s| s.center_freq_hz)
+                        .filter(|&c| {
+                            r.caps.steps_locally && a.windows.iter().any(|w| w.center_freq_hz == c)
+                        })
+                        .or_else(|| a.windows.get(a.current).map(|w| w.center_freq_hz))
+                        .unwrap_or(0),
                     window_centers_hz: a.windows.iter().map(|w| w.center_freq_hz).collect(),
                     dwell_fraction: 1.0 / a.windows.len().max(1) as f64,
                     allocation_id: a.allocation_id.clone(),
@@ -6711,6 +6729,53 @@ mod tests {
             .expect("remaining shared watch stays active");
         assert_eq!(promoted.taps.len(), 1);
         assert_eq!(promoted.taps[0].watch_id, w2_id.to_string());
+    }
+
+    fn applied(out: &[Outbound]) -> Vec<pb::AllocationSpec> {
+        payloads(out)
+            .into_iter()
+            .filter_map(|p| match p {
+                pb::control_command::Payload::ApplyAllocation(a) => a.allocation.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_receiver_that_steps_locally_gets_every_hop_window_and_no_core_hops() {
+        for steps_locally in [true, false] {
+            let mut rx = caps("rx-hop", &["airband"], 24_000_000, 1_766_000_000, 0);
+            rx.steps_locally = steps_locally;
+            let (fleet, _commands) = connected_fleet(vec![rx]);
+            let w = watch(
+                vec![chan("A", 119.0), chan("B", 123.0), chan("C", 127.0)],
+                "airband",
+                Priority::P2,
+                ContentionPolicy::Hop,
+            );
+            let plan = fleet.plan_watch(&w);
+            let windows = plan.windows.len();
+            assert!(windows > 1, "{plan:?}");
+            let sent = applied(&fleet.activate_watch(w, plan));
+            assert_eq!(sent.len(), 1);
+            let later = applied(&fleet.hop_tick(Instant::now() + HOP_DWELL * 2));
+            if steps_locally {
+                let cells = &sent[0].sweep_cells;
+                assert_eq!(cells.len(), windows);
+                for cell in cells {
+                    assert_eq!(u128::from(cell.dwell_ms), HOP_DWELL.as_millis());
+                    assert!(!cell.taps.is_empty());
+                    assert!(cell.taps.iter().all(|t| {
+                        t.freq_hz.abs_diff(cell.center_freq_hz) < u64::from(cell.sample_rate_hz) / 2
+                    }));
+                }
+                assert!(later.is_empty(), "core hopped a node-stepped allocation");
+            } else {
+                assert!(sent[0].sweep_cells.is_empty());
+                assert_eq!(later.len(), 1, "core hops a receiver that cannot");
+                assert_ne!(later[0].center_freq_hz, sent[0].center_freq_hz);
+            }
+        }
     }
 
     #[test]
