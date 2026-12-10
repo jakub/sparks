@@ -273,29 +273,28 @@ function stationTipHtml(list) {
 
 const pct = (v, of) => (of > 0 ? ((v / of) * 100).toFixed(v / of < 0.01 ? 2 : 1) : '0');
 
-export function rulerBlockHtml() {
+export function rulerBlockHtml({ gen = 0, anyHold = false, updatedAt = '' } = {}) {
   return (
-    `<section class="sr-block" aria-label="Spectrum ruler">` +
-      `<div class="routing-bar"><div class="routing-left"><h2>Spectrum ruler</h2></div>` +
-        `<span class="sub">Where each receiver is tuned right now, to scale · empty spectrum between missions is collapsed</span></div>` +
-      `<div class="topo-shell">` +
-        `<div class="topo-top"><div class="topo-status"><span class="topo-note sr-summary"></span></div></div>` +
-        `<div class="sr-host" id="spectrum-ruler"></div>` +
-        `<div class="topo-legend"><div class="leg-items">` +
-          `<span class="leg-item"><i class="sr-key bar"></i>Tuned window</span>` +
-          `<span class="leg-item"><i class="sr-key hold"></i>Hold / cover</span>` +
-          `<span class="leg-item"><i class="sr-key ghost"></i>Hop window</span>` +
-          `<span class="leg-item"><i class="sr-key heard"></i>Heard (20 s)</span>` +
-          `<span class="leg-item"><i class="sr-key on"></i>Parked</span>` +
-          `<span class="leg-item"><i class="sr-key shared"></i>Time-shared</span>` +
-          `<span class="leg-item"><i class="sr-key gap"></i>Target, no window</span>` +
-          `<span class="leg-item"><i class="sr-key gap-ctx"></i>Station, no window</span>` +
-          `<span class="leg-item"><i class="sr-key st"></i>Verified station</span>` +
-          `<span class="leg-item"><i class="sr-key st open"></i>Unverified</span>` +
-          `<span class="leg-item"><i class="sr-key st lit"></i>In a window now</span>` +
-        `</div></div>` +
+    `<div class="topo-shell">` +
+      `<div class="topo-top">` +
+        `<div class="topo-status"><span class="topo-gen ${anyHold ? 'hold' : ''}">gen ${esc(String(gen))}</span><span class="topo-note sr-summary"></span></div>` +
+        (updatedAt ? `<span class="sub mono" style="color:var(--canvas-dim)">${esc(updatedAt)}</span>` : '') +
       `</div>` +
-    `</section>`
+      `<div class="sr-host" id="spectrum-ruler"></div>` +
+      `<div class="topo-legend"><div class="leg-items">` +
+        `<span class="leg-item"><i class="sr-key bar"></i>Tuned window</span>` +
+        `<span class="leg-item"><i class="sr-key hold"></i>Hold / cover</span>` +
+        `<span class="leg-item"><i class="sr-key ghost"></i>Hop window</span>` +
+        `<span class="leg-item"><i class="sr-key heard"></i>Heard (20 s)</span>` +
+        `<span class="leg-item"><i class="sr-key on"></i>Parked</span>` +
+        `<span class="leg-item"><i class="sr-key shared"></i>Time-shared</span>` +
+        `<span class="leg-item"><i class="sr-key gap"></i>Target, no window</span>` +
+        `<span class="leg-item"><i class="sr-key gap-ctx"></i>Station, no window</span>` +
+        `<span class="leg-item"><i class="sr-key st"></i>Verified station</span>` +
+        `<span class="leg-item"><i class="sr-key st open"></i>Unverified</span>` +
+        `<span class="leg-item"><i class="sr-key st lit"></i>In a window now</span>` +
+      `</div></div>` +
+    `</div>`
   );
 }
 
@@ -388,7 +387,7 @@ function render() {
   });
 
   const tunable = hasDial ? total(union(receivers.map(r => ({ lo: r.freq_min_hz, hi: r.freq_max_hz })))) : 0;
-  const summary = host.closest('.sr-block')?.querySelector('.sr-summary');
+  const summary = host.closest('.topo-shell')?.querySelector('.sr-summary');
   if (summary) {
     const hopping = rx.filter(x => x.ghosts.length > 1).length;
     const nowHz = live.reduce((t, x) => t + x.r.usable_bw_hz - (Number(x.r.dc_notch_hz) || 0), 0);
@@ -400,7 +399,7 @@ function render() {
       `${Math.round(stExp)}/${stations.length} stations`,
       `${Math.round(tgExp)}/${allTargets.length} mission targets`,
       tunable ? `${(nowHz / 1e6).toFixed(1)} MHz of ${Math.round(tunable / 1e6)} tuned (${pct(nowHz, tunable)}%)` : null,
-      `${hopping} hopping · ${parked.length} parked · ${gapped} with uncovered targets`,
+      `${hopping} hopping · ${parked.length} parked` + (gapped ? ` · ${gapped} gapped` : ''),
     ].filter(Boolean).join(' · ');
   }
 
@@ -410,9 +409,13 @@ function render() {
     const a = pxIn(s, m.span.lo);
     const b = Math.max(pxIn(s, m.span.hi), a + 3);
     const name = m.ws.watch.name;
+    const prio = m.ws.watch.priority ? `${m.ws.watch.priority} ` : '';
     const short = name.includes(':') ? name.slice(name.indexOf(':') + 1) : name;
-    const label = fit(name.length * 6.3 <= s.w - 4 ? name : short, s.w - 4, 6.3);
-    const half = (label.length * 6.3) / 2 + 4;
+    const full = `${prio}${name}`;
+    const compact = `${prio}${short}`;
+    const candidate = full.length * 6.0 <= s.w - 4 ? full : compact.length * 6.0 <= s.w - 4 ? compact : short;
+    const label = fit(candidate, s.w - 4, 6.0);
+    const half = (label.length * 6.0) / 2 + 4;
     const cx = Math.min(s.x + s.w - half, Math.max(s.x + half, (a + b) / 2));
     let row = 0;
     while (placed.some(p => p.row === row && cx - half < p.cx + p.half && cx + half > p.cx - p.half)) row++;
@@ -501,16 +504,25 @@ function render() {
   parts.push(`<text class="sr-gutter-head" x="8" y="${bracketY + 3}">Missions</text>`);
   placed.forEach(({ m, s, a, b, label, cx, row }, i) => {
     const missing = missionTargets[i].filter(uncovered).length;
-    const gappy = missing > 0;
+    const cont = m.ws.plan?.contention;
+    const gappy = missing > 0 || m.ws.plan?.status === 'contention';
     const rep = m.ws.plan?.report || {};
     const planMissing = new Set(rep.uncovered_targets || []);
+    const prio = m.ws.watch.priority ? ` · ${esc(m.ws.watch.priority)}` : '';
+    const blockers = (cont?.blockers || []).length
+      ? [...new Set(cont.blockers.map(bl => bl.priority).filter(Boolean))].sort().join('/')
+      : '';
+    const contLine = cont?.reason
+      ? `<br>contention: ${esc(cont.reason)}${blockers ? ` (${esc(blockers)})` : ''}`
+      : '';
     const key = `ms:${m.ws.watch.id}`;
     tips.set(
       key,
-      `<b>${esc(m.ws.watch.name)}</b><br>${mhz(m.span.lo)}–${mhz(m.span.hi)} MHz · ${(m.ws.watch.spec.targets || []).length} targets` +
+      `<b>${esc(m.ws.watch.name)}</b>${prio}<br>${mhz(m.span.lo)}–${mhz(m.span.hi)} MHz · ${(m.ws.watch.spec.targets || []).length} targets` +
         `<br>plan ${esc(m.ws.plan?.status || '—')} · continuous ${Math.round(rep.continuous_pct || 0)}% · duty ${Math.round((rep.scan_duty_cycle || 0) * 100)}%` +
+        contLine +
         (planMissing.size ? `<br>${planMissing.size} uncovered target${planMissing.size === 1 ? '' : 's'}` : '') +
-        (gappy ? `<br>${missing} target${missing === 1 ? '' : 's'} with no window` : '')
+        (missing > 0 ? `<br>${missing} target${missing === 1 ? '' : 's'} with no window` : '')
     );
     parts.push(`<g class="sr-mission${gappy ? ' gappy' : ''}" data-tip="${key}">`);
     parts.push(`<rect class="sr-hit" x="${a - 2}" y="${bracketY - 12}" width="${b - a + 4}" height="18"/>`);
@@ -595,13 +607,22 @@ function render() {
     const c = pxIn(s, current.center);
     const notch = Math.max(2, ((Number(r.dc_notch_hz) || 0) / (s.hi - s.lo)) * s.w);
     const cls = `sr-bar${isHold(r) ? ' hold' : ''}`;
+    const st = r.status || {};
+    const rfHealth = [
+      st.gain_db != null ? `gain ${Number(st.gain_db).toFixed(1)} dB` : null,
+      st.noise_floor_dbfs != null ? `floor ${Number(st.noise_floor_dbfs).toFixed(1)} dBFS` : null,
+      st.adc_clip_pct != null ? `${Number(st.adc_clip_pct).toFixed(1)}% clip` : null,
+    ].filter(Boolean).join(' · ');
     const key = `rx:${r.receiver_id}`;
     tips.set(
       key,
       `<b>${esc(r.receiver_id)}</b> · ${esc(r.state)}${r.status?.hold_id ? ' (hold)' : ''}` +
+        (r.node_id ? ` · ${esc(r.node_id)}` : '') +
         `<br>${mhz(current.center)} MHz · ${mhz(current.lo, 2)}–${mhz(current.hi, 2)}` +
         `<br>${esc(ws?.watch.name || 'no mission')}` +
-        (r.assignment ? `<br>${esc(r.assignment.mode)} · dwell ${Math.round((dwell || 0) * 100)}%` : '')
+        (r.assignment ? `<br>${esc(r.assignment.mode)} · dwell ${Math.round((dwell || 0) * 100)}%` : '') +
+        (rfHealth ? `<br>${esc(rfHealth)}` : '') +
+        (r.antenna_desc ? `<br>${esc(r.antenna_desc)}` : '')
     );
     parts.push(`<g class="${cls}" data-tip="${key}">`);
     parts.push(`<rect x="${a}" y="${y + 4}" width="${Math.max(0, c - notch / 2 - a)}" height="${LANE_H - 8}"/>`);

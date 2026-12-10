@@ -143,21 +143,6 @@ body.has-live-audio { padding-bottom: var(--live-bar-h, 96px); }
 .ll-btn[disabled], .ll-btn[aria-disabled="true"] { opacity: 0.42; cursor: not-allowed; background: transparent; color: inherit; border-color: currentColor; }
 .ll-btn[disabled]::before, .ll-btn[aria-disabled="true"]::before { background: currentColor; }
 
-.sdr-slot { position: relative; }
-.sdr-slot .sdr-card.has-ll { padding-bottom: 40px; }
-.ll-btn.ll-card {
-  position: absolute;
-  left: 15px;
-  bottom: 10px;
-  z-index: 3;
-  padding: 2px 8px;
-  font-size: 11px;
-  background: rgba(79, 209, 165, 0.12);
-  border-color: rgba(79, 209, 165, 0.5);
-  color: #d9faee;
-}
-.ll-btn.ll-card:hover { background: rgba(79, 209, 165, 0.24); }
 .ll-btn.ll-row { padding: 1px 7px; font-size: 11px; }
 
 .mx-pop-btn.mx-pop-ll { border-color: rgba(79, 209, 165, 0.55); color: #a8f0d7; }
-.sdr-slot.dimmed .ll-card { opacity: 0.34; }

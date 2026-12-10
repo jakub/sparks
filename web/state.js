@@ -85,9 +85,7 @@ export const state = {
   fleetDigest: '',
   heatmapBand: 'all',
   heatmapLayer: 'p95',
-  fleetView: 'map', // 'map' | 'list'
-  topoFocus: null, // { kind: 'sdr'|'mission', id: string } | null
-  topoObserver: null,
+  fleetView: 'ruler', // 'ruler' | 'list'
   waveObserver: null,
   sse: null,
   sseHadError: false,

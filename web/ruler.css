@@ -1,4 +1,3 @@
-.sr-block { margin-bottom: 26px; }
 .sr-host { position: relative; background: var(--canvas); }
 .sr-scroll { overflow-x: auto; overscroll-behavior-x: contain; }
 .sr-svg { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
