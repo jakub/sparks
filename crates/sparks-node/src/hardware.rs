@@ -2313,6 +2313,13 @@ impl Dongle {
         let window = ring
             .rewind_covering(from, to, target_freq)
             .context("rewind IQ ring")?;
+        if let Some(id) = epoch_id {
+            let middle = t0 + (t1 - t0) / 2;
+            let hit = ring.rewind_covering(middle, middle + 1, target_freq);
+            if !hit.is_ok_and(|hit| hit.epoch_id == id && !hit.samples_cu8.is_empty()) {
+                bail!("ring no longer holds the snippet's hit at {middle}");
+            }
+        }
         drop(ring);
         if epoch_id.is_some_and(|id| id != window.epoch_id) {
             bail!("ring rewound another epoch than the one that heard the snippet");
@@ -4092,6 +4099,74 @@ mod tests {
         assert!(
             d.capture(&plane, &snippet(2_960, 3_200)).is_err(),
             "the epoch holding the burst's middle does not cover it"
+        );
+    }
+
+    /// A burst heard at 1060-1100 ms, then the ring evicts past it while the receiver stays on the
+    /// same tuning. A delayed snippet 960-1200 ms finds the epoch that heard the burst, but the
+    /// ring holds only post-roll from 1100 ms on, so there is no snippet.
+    #[test]
+    fn a_snippet_whose_burst_the_ring_evicted_fails_instead_of_shipping_post_roll() {
+        const RATE: u32 = 240_000;
+        const BASE: i64 = 1_800_000_000_000;
+        let rx = crate::control::tests::state();
+        let d = test_dongle(&rx);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        let ten_ms = RATE as usize / 100 * 2;
+        let fill = |ring: &mut TuneEpochRing, to_ms: i64| {
+            ring.begin_epoch(
+                TuneParams {
+                    center_freq_hz: 146_400_000,
+                    sample_rate_hz: RATE,
+                    gain_db: 30.0,
+                },
+                BASE,
+                0,
+            )
+            .unwrap();
+            for t in (0..to_ms).step_by(10) {
+                ring.push_samples(&vec![128u8; ten_ms], BASE + t).unwrap();
+            }
+        };
+        let snippet = pb::CaptureRequest {
+            capture_id: "snip".into(),
+            receiver_id: d.receiver_id.clone(),
+            freq_hz: 146_500_000,
+            bw_hz: 12_500,
+            t0_unix_ms: BASE + 960,
+            t1_unix_ms: BASE + 1_200,
+            include_iq: true,
+            snippet: true,
+            ..Default::default()
+        };
+        let capacity_ms = (lock(&d.ring).capacity_bytes() / ten_ms * 10) as i64;
+        {
+            let mut ring = lock(&d.ring);
+            fill(&mut ring, capacity_ms + 1_140);
+        }
+        let oldest = lock(&d.ring)
+            .rewind(BASE, BASE + 2_000, 146_400_000)
+            .unwrap()
+            .start_unix_ms
+            .unwrap();
+        assert!(
+            (BASE as f64 + 1_100.0..BASE as f64 + 1_200.0).contains(&oldest),
+            "the ring keeps post-roll only: {}",
+            oldest - BASE as f64
+        );
+        let err = d.capture(&plane, &snippet).unwrap_err();
+        assert!(err.to_string().contains("hit"), "{err:#}");
+
+        *lock(&d.ring) = TuneEpochRing::new(BandPolicy::default_rx_only(), 4_000_000);
+        {
+            let mut ring = lock(&d.ring);
+            fill(&mut ring, 1_500);
+        }
+        let iq = d.capture(&plane, &snippet).unwrap();
+        assert_eq!(
+            iq.start_unix_ms,
+            BASE + 960,
+            "a retained burst still snippets"
         );
     }
 
