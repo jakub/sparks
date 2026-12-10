@@ -567,4 +567,46 @@ mod tests {
         assert_eq!(whole, pieces);
         assert_eq!(whole[0].len(), 300_000 / 3_000 * 60);
     }
+
+    /// A 12.5 kHz voice channel with a blocker 46.5 kHz away, which a 48 kHz output folds to
+    /// -1.5 kHz, through both production channelizers at every advertised RTL rate.
+    #[test]
+    fn a_blocker_46_5_khz_from_a_voice_channel_is_60_db_down_at_every_rate() {
+        const VOICE: f64 = 137_500.0;
+        for rate in [2_000_000u32, 2_048_000, 2_400_000] {
+            let n = rate as usize / 2;
+            let voice = VirtualIq::new(rate, 9)
+                .tone(VOICE + 1_000.0, -6.0)
+                .next_complex(n);
+            let blocker = VirtualIq::new(rate, 9)
+                .tone(VOICE + 46_500.0, -6.0)
+                .next_complex(n);
+            let spec = vec![ChannelSpec::new("voice", VOICE, 12_500.0)];
+            let overlap_save = |x: &[Complex32]| {
+                let out = OverlapSaveChannelizer::new(rate, spec.clone())
+                    .unwrap()
+                    .process_complex(x);
+                power(&out[0][out[0].len() / 4..])
+            };
+            let nco_fir = |x: &[Complex32]| {
+                let mut cfg = ChannelizerConfig::new(rate, VOICE);
+                cfg.cutoff_hz = 6_250.0;
+                let out = NcoFirChannelizer::new(cfg).unwrap().process(x);
+                power(&out[out.len() / 4..])
+            };
+            for (name, run) in [
+                (
+                    "overlap-save",
+                    &overlap_save as &dyn Fn(&[Complex32]) -> f64,
+                ),
+                ("nco-fir", &nco_fir),
+            ] {
+                let rejection_db = 10.0 * (run(&voice) / run(&blocker)).log10();
+                assert!(
+                    rejection_db >= 60.0,
+                    "{name} at {rate} S/s: blocker only {rejection_db:.1} dB down"
+                );
+            }
+        }
+    }
 }
