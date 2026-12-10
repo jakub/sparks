@@ -962,17 +962,19 @@ fn spec_bands(spec: &WatchSpec) -> Vec<&str> {
     bands
 }
 
-/// Weight that makes matching one more watch outrank any merit difference.
-const FAIR_SHARE_MATCH_WEIGHT: f64 = 1_000.0;
 /// Keeps a virtual receiver behind any physical one that can serve the watch.
 const FAIR_SHARE_VIRTUAL_PENALTY_DB: f64 = 100.0;
 /// Bias toward a receiver the watch already holds, so equal merit never moves work.
 const FAIR_SHARE_HOLD_BONUS_DB: f64 = 0.5;
+/// Bound on the spread of one pair's merit term: clamped merit, virtual penalty and hold bonus.
+const FAIR_SHARE_MERIT_SPAN: f64 = 250.0;
 
 /// Each watch's fair-share receiver: per priority level, highest first, a one-to-one match of
-/// active watches to receivers that maximizes matched watches, then measured merit for each
-/// watch's frequencies. A receiver held by a watch of another priority is never matched. Every
-/// watch at a level gets its match before any watch there may take a second receiver.
+/// active watches to receivers that maximizes matched watches, then matched incumbents (watches
+/// that already hold a receiver), then measured merit for each watch's frequencies. A receiver
+/// held by a watch of another priority is never matched. Every watch at a level gets its match
+/// before any watch there may take a second receiver, and a newcomer never leaves an
+/// equal-priority incumbent without a receiver.
 fn fair_share(
     views: &[ReceiverView],
     watches: &[&Watch],
@@ -996,17 +998,25 @@ fn fair_share(
                     && v.busy.as_ref().is_none_or(|b| b.priority == level)
             })
             .collect();
+        let rows = group.len() as f64 + 1.0;
+        let incumbent_weight = FAIR_SHARE_MERIT_SPAN * rows;
+        let match_weight = (incumbent_weight + FAIR_SHARE_MERIT_SPAN) * rows;
         let weights: Vec<Vec<Option<f64>>> = group
             .iter()
             .map(|w| {
                 let freqs: Vec<u64> = w.spec.targets.iter().map(|t| t.freq_hz).collect();
                 let bands = spec_bands(&w.spec);
+                let incumbent = views
+                    .iter()
+                    .any(|v| v.busy.as_ref().is_some_and(|b| b.watch_id == w.id));
                 pool.iter()
                     .map(|v| {
                         serves(v, &w.spec, policy).then(|| {
                             let merit = f64::from(antenna_merit_for_freqs(&v.caps, &freqs, &bands));
                             let held = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
-                            FAIR_SHARE_MATCH_WEIGHT + merit.clamp(-50.0, 50.0)
+                            match_weight
+                                + if incumbent { incumbent_weight } else { 0.0 }
+                                + merit.clamp(-50.0, 50.0)
                                 - if v.caps.is_virtual {
                                     FAIR_SHARE_VIRTUAL_PENALTY_DB
                                 } else {
@@ -7162,5 +7172,64 @@ mod tests {
             fleet.watch(w2_id).map(|w| w.plan.status),
             Some(PlanStatus::Ok)
         );
+    }
+
+    fn surveyed(id: &str, cells: Vec<pb::FreqRangeValue>) -> pb::ReceiverCapabilities {
+        let mut c = caps(id, &[], 24_000_000, 1_766_000_000, 0);
+        c.survey_revision = 1;
+        c.freq_merit_table = cells;
+        c
+    }
+
+    fn zero_cooldown_fleet() -> FleetState {
+        FleetState::with_timing(
+            BandPolicy::default_rx_only(),
+            FleetTiming {
+                hop_dwell: HOP_DWELL,
+                preempt_cooldown: Duration::ZERO,
+            },
+        )
+    }
+
+    fn activate(fleet: &FleetState, w: Watch) -> (CoveragePlan, Vec<Outbound>) {
+        let plan = fleet.plan_watch(&w);
+        let out = fleet.activate_watch(w, plan.clone());
+        (plan, out)
+    }
+
+    fn continuous_pct(fleet: &FleetState, id: Uuid) -> f64 {
+        fleet.watch(id).unwrap().plan.report.continuous_pct
+    }
+
+    #[test]
+    fn a_default_fail_watch_never_evicts_an_equal_priority_incumbent() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        let rx = surveyed(
+            "rx-only",
+            vec![cell(144.0, 148.0, 0.0), cell(462.5, 467.75, 6.0)],
+        );
+        fleet.connect_node(&snapshot(vec![rx]), tx);
+
+        let incumbent = watch(
+            vec![nfm("2m", 146.52)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let incumbent_id = incumbent.id;
+        let (plan, _) = activate(&fleet, incumbent);
+        assert_eq!(plan.status, PlanStatus::Ok);
+
+        let newcomer = watch(
+            vec![nfm("gmrs", 462.65)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let (plan, _) = activate(&fleet, newcomer);
+        assert_eq!(plan.status, PlanStatus::Contention, "{:?}", plan.windows);
+        assert_eq!(receivers_of(&fleet, incumbent_id), ["rx-only"]);
+        assert_eq!(continuous_pct(&fleet, incumbent_id), 100.0);
     }
 }
