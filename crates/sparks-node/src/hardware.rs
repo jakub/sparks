@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use sparks_dsp::{
     TuneParams, compute_adc_quality,
 };
 use sparks_proto::{BandPolicy, pb};
+use tokio::sync::Notify;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
 
@@ -39,7 +40,17 @@ pub const RING_SECONDS: usize = 30;
 pub const DEFAULT_CENTER_HZ: u64 = 162_475_000;
 #[cfg(test)]
 pub const NOAA_CHANNEL_HZ: u64 = 162_550_000;
-const RETUNE_SETTLE_MS: usize = 300;
+/// Discard after a retune until this tuner has measured its own settle time.
+const MAX_SETTLE_MS: u32 = 300;
+const MIN_SETTLE_MS: u32 = 5;
+const SETTLE_MARGIN_MS: u32 = 3;
+/// Samples examined after each retune, counted from the first byte after the FIFO reset.
+const SETTLE_PROBE_MS: usize = 240;
+/// A probe cut short by the next retune still measures when it holds this much.
+const SETTLE_MIN_PROBE_MS: usize = 90;
+const SETTLE_TOLERANCE_DB: f32 = 3.0;
+const SETTLE_HISTORY: usize = 16;
+const SETTLE_MIN_HISTORY: usize = 3;
 const PSD_PERIOD_TICKS: u64 = 5;
 const PSD_WINDOW_MS: i64 = 5_000;
 const PERIODIC_FIRST_DELAY_MS: i64 = 4_000;
@@ -125,6 +136,23 @@ struct Live {
     epoch_id: AtomicU64,
     dropped_samples: AtomicU64,
     failed: AtomicBool,
+    settle_ms: AtomicU32,
+    /// Woken by the reader whenever `settled` or `failed` changes.
+    edge: Notify,
+}
+
+impl Live {
+    fn set_settled(&self, settled: bool) {
+        if self.settled.swap(settled, Ordering::AcqRel) != settled {
+            self.edge.notify_one();
+        }
+    }
+
+    fn set_failed(&self, failed: bool) {
+        if self.failed.swap(failed, Ordering::AcqRel) != failed {
+            self.edge.notify_one();
+        }
+    }
 }
 
 type SharedRing = Arc<Mutex<TuneEpochRing>>;
@@ -133,8 +161,95 @@ fn gain_tenth_db(gain_db: f32) -> i32 {
     (gain_db * 10.0).round() as i32
 }
 
-fn settle_bytes(sample_rate_hz: u32) -> usize {
-    sample_rate_hz as usize * 2 * RETUNE_SETTLE_MS / 1000
+fn settle_bytes(sample_rate_hz: u32, settle_ms: u32) -> usize {
+    (sample_rate_hz as usize * settle_ms as usize / 1000) * 2
+}
+
+/// How long after the last post-retune power excursion the stream holds steady, in ms. `powers_db`
+/// holds one mean power per millisecond from the FIFO reset on; the last third is the settled
+/// reference. `None` when that reference itself is unsteady, so a burst cannot pass for settle.
+fn measure_settle_ms(powers_db: &[f32]) -> Option<u32> {
+    let n = powers_db.len();
+    if n < SETTLE_MIN_PROBE_MS {
+        return None;
+    }
+    let mut tail: Vec<f32> = powers_db[n * 2 / 3..].to_vec();
+    tail.sort_by(f32::total_cmp);
+    let reference = tail[tail.len() / 2];
+    let (lo, hi) = (tail[tail.len() / 10], tail[tail.len() * 9 / 10]);
+    if hi - lo > SETTLE_TOLERANCE_DB {
+        return None;
+    }
+    let last_excursion = powers_db[..n * 2 / 3]
+        .iter()
+        .rposition(|p| (p - reference).abs() > SETTLE_TOLERANCE_DB);
+    Some(last_excursion.map_or(0, |i| i as u32 + 1))
+}
+
+/// Per-tuner settle measurement: probes the power envelope after every retune and sets the
+/// discard from the recent measurements instead of a fixed guess.
+#[derive(Default)]
+struct SettleMeter {
+    block_samples: usize,
+    acc: f64,
+    acc_samples: usize,
+    powers_db: Vec<f32>,
+    probing: bool,
+    history: std::collections::VecDeque<u32>,
+}
+
+impl SettleMeter {
+    /// The discard to apply after the next retune.
+    fn estimate_ms(&self) -> u32 {
+        if self.history.len() < SETTLE_MIN_HISTORY {
+            return MAX_SETTLE_MS;
+        }
+        let mut sorted: Vec<u32> = self.history.iter().copied().collect();
+        sorted.sort_unstable();
+        let p75 = sorted[(sorted.len() * 3).div_ceil(4) - 1];
+        (p75 + SETTLE_MARGIN_MS).clamp(MIN_SETTLE_MS, MAX_SETTLE_MS)
+    }
+
+    /// Starts probing a retune at `sample_rate_hz`, closing any probe the retune cut short.
+    fn begin(&mut self, sample_rate_hz: u32) {
+        self.finish();
+        self.block_samples = (sample_rate_hz as usize / 1000).max(1);
+        self.probing = true;
+    }
+
+    fn feed(&mut self, cu8: &[u8]) {
+        if !self.probing {
+            return;
+        }
+        for iq in cu8.chunks_exact(2) {
+            let (i, q) = (f64::from(iq[0]) - 127.5, f64::from(iq[1]) - 127.5);
+            self.acc += i * i + q * q;
+            self.acc_samples += 1;
+            if self.acc_samples == self.block_samples {
+                let mean = self.acc / self.acc_samples as f64;
+                self.powers_db.push((10.0 * mean.max(1e-9).log10()) as f32);
+                (self.acc, self.acc_samples) = (0.0, 0);
+                if self.powers_db.len() >= SETTLE_PROBE_MS {
+                    self.finish();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.probing
+            && let Some(ms) = measure_settle_ms(&self.powers_db)
+        {
+            if self.history.len() == SETTLE_HISTORY {
+                self.history.pop_front();
+            }
+            self.history.push_back(ms);
+        }
+        self.probing = false;
+        self.powers_db.clear();
+        (self.acc, self.acc_samples) = (0.0, 0);
+    }
 }
 
 fn flavor(board: BoardVariant) -> &'static str {
@@ -222,6 +337,14 @@ impl TapSupervisor {
             || !self.digital_voice.is_empty()
             || !self.weak_signal.is_empty()
     }
+}
+
+/// What woke a dongle's producer.
+enum Job {
+    /// The reader signalled a settle or USB-fault edge.
+    Edge,
+    /// The 1 s supervisor tick: taps, decoders and the periodic PSD.
+    Tick(u64),
 }
 
 enum Emission {
@@ -774,7 +897,7 @@ impl Dongle {
                 let (ring, live, id) = (ring.clone(), live.clone(), receiver_id.clone());
                 let board = info.board;
                 move || {
-                    Reader {
+                    let mut reader = Reader {
                         sdr,
                         reopen,
                         direct_sampling: direct_sampling_register(
@@ -788,10 +911,12 @@ impl Dongle {
                         ring,
                         live,
                         tuning: initial,
-                        discard_bytes: settle_bytes(initial.sample_rate_hz),
+                        discard_bytes: 0,
+                        settle: SettleMeter::default(),
                         disconnected_at_ms: None,
-                    }
-                    .run(&command_rx);
+                    };
+                    reader.begin_settle(initial.sample_rate_hz);
+                    reader.run(&command_rx);
                     drop(stopped_tx);
                 }
             })
@@ -835,11 +960,25 @@ impl Dongle {
         let epoch_changed = state.tune_epoch_id != new_epoch;
         state.tune_epoch_id = new_epoch;
         state.dropped_samples = self.live.dropped_samples.load(Ordering::Acquire);
+        state.settle_ms = self.live.settle_ms.load(Ordering::Acquire);
         // Never carry a previous band/gain's noise floor or ADC clip alarm across a retune or USB fault.
         if failed || epoch_changed {
             state.clear_epoch_quality(new_epoch);
         }
         transitioned
+    }
+
+    /// Reports a settle or USB-fault edge the reader signalled, without waiting for the next tick.
+    fn on_edge(&self, plane: &Mutex<ControlPlane>) -> Vec<Emission> {
+        let mut plane = lock(plane);
+        let Some(rx) = plane.receiver_mut(&self.receiver_id) else {
+            return Vec::new();
+        };
+        if self.sync_live(rx) {
+            vec![Emission::Status(rx.status())]
+        } else {
+            Vec::new()
+        }
     }
 
     /// One producer pass: syncs reader state into the plane, then derives telemetry from the ring.
@@ -1493,20 +1632,29 @@ impl Dongle {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut tick = 0u64;
         loop {
-            ticker.tick().await;
-            tick += 1;
+            let job = tokio::select! {
+                () = self.live.edge.notified() => Job::Edge,
+                _ = ticker.tick() => {
+                    tick += 1;
+                    Job::Tick(tick)
+                }
+            };
             let (worker, worker_plane) = (self.clone(), plane.clone());
-            let emissions =
-                match tokio::task::spawn_blocking(move || worker.tick(&worker_plane, tick)).await {
-                    Ok(emissions) => emissions,
-                    Err(error) => {
-                        error!(
-                            receiver_id = self.receiver_id,
-                            "hardware producer panicked: {error}"
-                        );
-                        continue;
-                    }
-                };
+            let emissions = match tokio::task::spawn_blocking(move || match job {
+                Job::Edge => worker.on_edge(&worker_plane),
+                Job::Tick(tick) => worker.tick(&worker_plane, tick),
+            })
+            .await
+            {
+                Ok(emissions) => emissions,
+                Err(error) => {
+                    error!(
+                        receiver_id = self.receiver_id,
+                        "hardware producer panicked: {error}"
+                    );
+                    continue;
+                }
+            };
             for emission in emissions {
                 match emission {
                     Emission::Telemetry(item) => uplink.emit(*item),
@@ -1564,7 +1712,7 @@ impl Dongle {
                 && gain_tenth_db(e.gain_db) == gain_tenth_db(tuning.gain_db)
         });
         if !unchanged {
-            self.live.settled.store(false, Ordering::Release);
+            self.live.set_settled(false);
         }
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         let state = Arc::new(AtomicU8::new(RETUNE_PENDING));
@@ -1596,7 +1744,7 @@ impl Dongle {
     }
 
     fn realize_default(&self, tuning: &Tuning) -> anyhow::Result<()> {
-        self.live.settled.store(false, Ordering::Release);
+        self.live.set_settled(false);
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         lock(&self.commands)
             .send(ReaderCommand::ApplyOrStage {
@@ -1769,10 +1917,20 @@ struct Reader<S: SdrIo = RtlSdr> {
     live: Arc<Live>,
     tuning: Tuning,
     discard_bytes: usize,
+    settle: SettleMeter,
     disconnected_at_ms: Option<i64>,
 }
 
 impl<S: SdrIo> Reader<S> {
+    /// Discards this tuner's measured settle time from the stream at `sample_rate_hz` and probes
+    /// the retune to refine that measurement.
+    fn begin_settle(&mut self, sample_rate_hz: u32) {
+        self.settle.begin(sample_rate_hz);
+        let settle_ms = self.settle.estimate_ms();
+        self.live.settle_ms.store(settle_ms, Ordering::Release);
+        self.discard_bytes = settle_bytes(sample_rate_hz, settle_ms);
+    }
+
     fn apply_tuning_io(
         &mut self,
         prev: Tuning,
@@ -1780,7 +1938,7 @@ impl<S: SdrIo> Reader<S> {
         writes: &mut Writes,
     ) -> anyhow::Result<()> {
         let next_hw_freq = hw_set_freq(next.center_freq_hz, self.board, &self.settings)?;
-        let Some(sdr) = self.sdr.as_mut() else {
+        let Some(sdr) = self.sdr.as_ref() else {
             bail!("IQ stream is down");
         };
         next.gain_db = sdr.nearest_gain(gain_tenth_db(next.gain_db)) as f32 / 10.0;
@@ -1792,8 +1950,11 @@ impl<S: SdrIo> Reader<S> {
             return Ok(());
         }
         lock(&self.ring).end_epoch();
-        self.discard_bytes = settle_bytes(next.sample_rate_hz);
-        self.live.settled.store(false, Ordering::Release);
+        self.begin_settle(next.sample_rate_hz);
+        self.live.set_settled(false);
+        let Some(sdr) = self.sdr.as_mut() else {
+            bail!("IQ stream is down");
+        };
         // Reset RTL2832U USB FIFO before I2C writes to avoid EP0 stall (-9) after bulk reads on Blog V4.
         let _ = sdr.reset_buffer();
         if next.sample_rate_hz != prev.sample_rate_hz {
@@ -1830,13 +1991,13 @@ impl<S: SdrIo> Reader<S> {
         self.sdr = None;
         self.disconnected_at_ms.get_or_insert_with(now_unix_ms);
         lock(&self.ring).end_epoch();
-        self.live.failed.store(true, Ordering::Release);
-        self.live.settled.store(false, Ordering::Release);
+        self.live.set_settled(false);
+        self.live.set_failed(true);
     }
 
     fn rollback_or_reset(&mut self, prev: Tuning, writes: Writes) {
         if writes == Writes::default() {
-            self.discard_bytes = settle_bytes(prev.sample_rate_hz);
+            self.begin_settle(prev.sample_rate_hz);
             return;
         }
         lock(&self.ring).end_epoch();
@@ -1867,8 +2028,8 @@ impl<S: SdrIo> Reader<S> {
             self.direct_sampling = prev_direct_sampling;
         }
         if rolled_back {
-            self.discard_bytes = settle_bytes(prev.sample_rate_hz);
-            self.live.settled.store(false, Ordering::Release);
+            self.begin_settle(prev.sample_rate_hz);
+            self.live.set_settled(false);
         } else {
             error!(
                 receiver_id = self.receiver_id,
@@ -1888,7 +2049,7 @@ impl<S: SdrIo> Reader<S> {
             } => {
                 if self.sdr.is_none() {
                     self.tuning = next;
-                    self.live.settled.store(false, Ordering::Release);
+                    self.live.set_settled(false);
                     let _ = ack.send(Ok(()));
                     return true;
                 }
@@ -1896,9 +2057,7 @@ impl<S: SdrIo> Reader<S> {
                 match self.apply_tuning_io(prev, &mut next, &mut Writes::default()) {
                     Ok(()) => {
                         self.tuning = next;
-                        self.live
-                            .settled
-                            .store(self.discard_bytes == 0, Ordering::Release);
+                        self.live.set_settled(self.discard_bytes == 0);
                         let _ = ack.send(Ok(()));
                     }
                     Err(err) => {
@@ -1944,9 +2103,7 @@ impl<S: SdrIo> Reader<S> {
                     return true;
                 }
                 self.tuning = next;
-                self.live
-                    .settled
-                    .store(self.discard_bytes == 0, Ordering::Release);
+                self.live.set_settled(self.discard_bytes == 0);
                 let _ = ack.send(Ok(()));
             }
             Err(err) => {
@@ -1977,8 +2134,8 @@ impl Reader<RtlSdr> {
                     self.board,
                     &self.settings,
                 );
-                self.discard_bytes = settle_bytes(self.tuning.sample_rate_hz);
-                self.live.failed.store(false, Ordering::Release);
+                self.begin_settle(self.tuning.sample_rate_hz);
+                self.live.set_failed(false);
             }
             Err(error) => debug!(receiver_id = self.receiver_id, "reopen failed: {error:#}"),
         }
@@ -2031,6 +2188,7 @@ impl Reader<RtlSdr> {
 
 impl<S: SdrIo> Reader<S> {
     fn ingest(&mut self, mut samples: &[u8]) {
+        self.settle.feed(samples);
         if self.discard_bytes > 0 {
             let skip = self.discard_bytes.min(samples.len()) & !1;
             self.discard_bytes -= skip;
@@ -2064,10 +2222,10 @@ impl<S: SdrIo> Reader<S> {
                 if let Some(epoch) = ring.current_epoch() {
                     self.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
                 }
-                self.live.settled.store(true, Ordering::Release);
+                self.live.set_settled(true);
             }
             Err(error) => {
-                self.live.settled.store(false, Ordering::Release);
+                self.live.set_settled(false);
                 error!("ring rejected IQ: {error}");
             }
         }
@@ -2273,7 +2431,7 @@ mod tests {
             RING_SECONDS * SUPPORTED_SAMPLE_RATE_HZ as usize * 2,
             144_000_000
         );
-        assert_eq!(settle_bytes(2_400_000), 1_440_000);
+        assert_eq!(settle_bytes(2_400_000, MAX_SETTLE_MS), 1_440_000);
         assert_eq!(gain_tenth_db(29.7), 297);
     }
 
@@ -2531,6 +2689,7 @@ mod tests {
             live,
             tuning: initial,
             discard_bytes: 0,
+            settle: SettleMeter::default(),
             disconnected_at_ms: None,
         }
     }
@@ -2558,7 +2717,10 @@ mod tests {
                 assert_eq!(reader.discard_bytes, 0);
                 assert_eq!(lock(&reader.ring).current_epoch().unwrap().epoch_id, epoch);
             } else {
-                assert_eq!(reader.discard_bytes, settle_bytes(prev.sample_rate_hz));
+                assert_eq!(
+                    reader.discard_bytes,
+                    settle_bytes(prev.sample_rate_hz, MAX_SETTLE_MS)
+                );
                 assert!(lock(&reader.ring).current_epoch().is_none());
                 assert_eq!(reader.tuning.gain_db, 29.7);
             }
@@ -2740,7 +2902,7 @@ mod tests {
         rx.recv().unwrap().unwrap();
         assert_eq!(reader.sdr.as_ref().unwrap().rate_hz, 240_000);
         assert_eq!(reader.tuning, slow);
-        assert_eq!(reader.discard_bytes, settle_bytes(240_000));
+        assert_eq!(reader.discard_bytes, settle_bytes(240_000, MAX_SETTLE_MS));
         assert!(lock(&reader.ring).current_epoch().is_none());
         reader.discard_bytes = 0;
         reader.ingest(&[128; 10]);
@@ -2788,8 +2950,11 @@ mod tests {
         assert!(reader.sdr.is_some(), "no write landed, so no USB reset");
         assert_eq!(reader.tuning, prev);
         assert_eq!(reader.sdr.as_ref().unwrap().rate_hz, prev.sample_rate_hz);
-        assert_eq!(reader.discard_bytes, settle_bytes(prev.sample_rate_hz));
-        assert_ne!(reader.discard_bytes, settle_bytes(240_000));
+        assert_eq!(
+            reader.discard_bytes,
+            settle_bytes(prev.sample_rate_hz, MAX_SETTLE_MS)
+        );
+        assert_ne!(reader.discard_bytes, settle_bytes(240_000, MAX_SETTLE_MS));
     }
 
     #[test]
@@ -3406,6 +3571,132 @@ mod tests {
                 .any(|e| matches!(e, Emission::Status(s) if !s.settled)),
             "true -> false settled transition must emit status immediately"
         );
+    }
+
+    /// IQ for one retune: `transient_ms` of a loud front-end excursion, then the steady floor.
+    fn retune_iq(rate: u32, seed: u64, transient_ms: usize, total_ms: usize) -> Vec<u8> {
+        let per_ms = rate as usize / 1000;
+        let mut cu8 = VirtualIq::new(rate, seed)
+            .noise_floor_dbfs(-18.0)
+            .next_cu8(per_ms * transient_ms);
+        cu8.extend(
+            VirtualIq::new(rate, seed + 1)
+                .noise_floor_dbfs(-45.0)
+                .next_cu8(per_ms * (total_ms - transient_ms)),
+        );
+        cu8
+    }
+
+    fn retune_to(reader: &mut Reader<MockSdr>, center_freq_hz: u64) {
+        let (ack, rx) = std::sync::mpsc::sync_channel(1);
+        reader.handle(ReaderCommand::Retune {
+            tuning: Tuning {
+                center_freq_hz,
+                ..reader.tuning
+            },
+            ack,
+            state: Arc::new(AtomicU8::new(RETUNE_PENDING)),
+        });
+        rx.recv().unwrap().unwrap();
+    }
+
+    #[test]
+    fn settle_is_where_the_post_retune_excursion_ends() {
+        let rate = 960_000;
+        let mut meter = SettleMeter::default();
+        meter.begin(rate);
+        meter.feed(&retune_iq(rate, 3, 27, 250));
+        assert_eq!(meter.history.len(), 1);
+        assert!(meter.history[0].abs_diff(27) <= 1, "{:?}", meter.history);
+
+        meter.begin(rate);
+        meter.feed(&retune_iq(rate, 5, 0, 250));
+        assert!(meter.history[1] <= 1, "{:?}", meter.history);
+
+        let mut bursty = retune_iq(rate, 7, 0, 160);
+        bursty.extend(retune_iq(rate, 9, 40, 90));
+        meter.begin(rate);
+        meter.feed(&bursty);
+        meter.finish();
+        assert_eq!(
+            meter.history.len(),
+            2,
+            "an unsteady tail is not a measurement"
+        );
+
+        meter.begin(rate);
+        meter.feed(&retune_iq(rate, 11, 10, 60));
+        meter.begin(rate);
+        assert_eq!(
+            meter.history.len(),
+            2,
+            "too short a probe is not a measurement"
+        );
+    }
+
+    #[test]
+    fn reader_discards_its_measured_settle_and_signals_the_settle_edge() {
+        let rate = 960_000;
+        let initial = Tuning {
+            sample_rate_hz: rate,
+            ..crate::control::tests::state().tuning
+        };
+        let mut reader = mock_reader(Some(MockSdr::new(initial)), initial);
+        let mut seed = 20;
+        for k in 0..SETTLE_MIN_HISTORY as u64 {
+            retune_to(&mut reader, 146_000_000 + k * 2_000_000);
+            assert_eq!(
+                reader.discard_bytes,
+                settle_bytes(rate, MAX_SETTLE_MS),
+                "no measurement yet"
+            );
+            seed += 2;
+            reader.ingest(&retune_iq(rate, seed, 12, 400));
+        }
+        retune_to(&mut reader, 160_000_000);
+        let measured = reader.live.settle_ms.load(Ordering::Acquire);
+        assert!(
+            (12..=12 + SETTLE_MARGIN_MS + 1).contains(&measured),
+            "measured {measured} ms"
+        );
+        assert_eq!(reader.discard_bytes, settle_bytes(rate, measured));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let live = reader.live.clone();
+        let edge = || {
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(20), live.edge.notified())
+                    .await
+                    .is_ok()
+            })
+        };
+        edge();
+        let per_ms = rate as usize / 1000;
+        reader.ingest(&retune_iq(rate, 40, 12, measured as usize - 1));
+        assert!(!reader.live.settled.load(Ordering::Acquire));
+        assert!(!edge(), "still settling");
+        reader.ingest(
+            &VirtualIq::new(rate, 41)
+                .noise_floor_dbfs(-45.0)
+                .next_cu8(per_ms * 5),
+        );
+        assert!(reader.live.settled.load(Ordering::Acquire));
+        assert!(edge(), "the settle edge wakes the producer");
+    }
+
+    #[test]
+    fn settle_edge_reports_status_without_a_tick() {
+        let rx = crate::control::tests::state();
+        let d = test_dongle(&rx);
+        d.live.settle_ms.store(17, Ordering::Release);
+        d.live.set_settled(true);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        assert!(matches!(d.on_edge(&plane).as_slice(),
+            [Emission::Status(s)] if s.settled && s.settle_ms == 17));
+        assert!(d.on_edge(&plane).is_empty(), "no edge, no status");
     }
 
     #[test]
