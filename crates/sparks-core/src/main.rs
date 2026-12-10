@@ -170,6 +170,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(workers = workers.len(), requeued, "asr worker pool started");
     }
     let restored = state.restore_watches().await?;
+    let merit_cells = sparks_core::storage_merit::restore_fleet_merit(&state.storage, &state.fleet)
+        .await
+        .context("loading receiver merit")?;
+    sparks_core::storage_merit::spawn_merit_persister(
+        state.storage.clone(),
+        state.fleet.clone(),
+        Duration::from_secs(60),
+    );
     state
         .reload_birdie_masks()
         .await
@@ -177,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
     let seeded = apply_bootstrap_profile(&state, &args.bootstrap_profile).await?;
     tracing::info!(
         restored,
+        merit_cells,
         seeded_profiles = seeded.profiles_seeded,
         seeded_triggers = seeded.triggers_seeded,
         seeded_watches = seeded.watches_seeded,
@@ -235,12 +244,17 @@ async fn main() -> anyhow::Result<()> {
         .context("binding HTTP")?;
     tracing::info!(http_addr = %args.http_addr, public_url = %args.public_url, "HTTP API, dashboard and MCP listening");
     let mut http_shutdown = state.shutdown_rx();
-    axum::serve(listener, sparks_core::http_api::router(state))
+    axum::serve(listener, sparks_core::http_api::router(state.clone()))
         .with_graceful_shutdown(async move {
             let _ = http_shutdown.wait_for(|&stopped| stopped).await;
         })
         .await?;
     grpc_task.await??;
+    if let Err(err) =
+        sparks_core::storage_merit::persist_fleet_merit(&state.storage, &state.fleet).await
+    {
+        tracing::warn!(error = %err, "final receiver merit save failed");
+    }
     Ok(())
 }
 

@@ -9231,3 +9231,170 @@ async fn phase4d_hf_weak_signal_propagation_against_postgres() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&blob_dir);
 }
+
+#[tokio::test]
+async fn merit_findings_and_power_offsets_survive_a_core_restart() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-blobs-{}", Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&blob_dir).unwrap();
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+
+    let survey_snapshot = pb::ReceiverSnapshot {
+        node_id: "phx-pi".into(),
+        site_tag: "PHX".into(),
+        receivers: vec![
+            pb::ReceiverCapabilities {
+                receiver_id: "phx-pi-vhf-01".into(),
+                site_tag: "PHX".into(),
+                freq_min_hz: 24_000_000,
+                freq_max_hz: 1_766_000_000,
+                usable_bw_hz: 2_000_000,
+                survey_revision: 1_765_000_000_001,
+                freq_merit_table: vec![
+                    pb::FreqRangeValue {
+                        start_hz: 144_000_000,
+                        end_hz: 148_000_000,
+                        value_db: 4.6,
+                        uncertainty_db: 2.0,
+                        sample_count: 3,
+                    },
+                    pb::FreqRangeValue {
+                        start_hz: 1_089_000_000,
+                        end_hz: 1_091_000_000,
+                        value_db: -4.0,
+                        uncertainty_db: 6.0,
+                        sample_count: 0,
+                    },
+                ],
+                ..Default::default()
+            },
+            pb::ReceiverCapabilities {
+                receiver_id: "phx-v4-01".into(),
+                site_tag: "PHX".into(),
+                freq_min_hz: 24_000_000,
+                freq_max_hz: 1_766_000_000,
+                usable_bw_hz: 2_000_000,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let before = FleetState::new(BandPolicy::default_rx_only());
+    let (tx, _rx) = mpsc::channel(16);
+    before.connect_node(&survey_snapshot, tx);
+    before.observe_noise_floor("phx-v4-01", "PHX", 146_520_000, -72.0);
+    before.observe_noise_floor("phx-pi-vhf-01", "PHX", 146_520_000, -58.5);
+    let merit_before = before.merit_snapshot();
+    let findings_before = before.health_findings();
+    assert_eq!(merit_before.estimates.len(), 2);
+    assert_eq!(findings_before.len(), 1);
+    sparks_core::storage_merit::persist_fleet_merit(&storage, &before)
+        .await
+        .unwrap();
+    let offset = sparks_core::emissions::PowerCalibration {
+        site_tag: "PHX".into(),
+        receiver_a: "phx-pi-vhf-01".into(),
+        receiver_b: "phx-v4-01".into(),
+        offset_db: 3.25,
+        sample_count: 17,
+        updated_at: Utc::now(),
+    };
+    storage
+        .save_power_offsets(std::slice::from_ref(&offset))
+        .await
+        .unwrap();
+
+    // A fresh core loads the same merit and findings before any node reconnects.
+    let after = FleetState::new(BandPolicy::default_rx_only());
+    let cells = sparks_core::storage_merit::restore_fleet_merit(&storage, &after)
+        .await
+        .unwrap();
+    assert_eq!(cells, merit_before.estimates.len());
+    let merit_after = after.merit_snapshot();
+    assert_eq!(merit_after.survey_revisions, merit_before.survey_revisions);
+    let finding_key = |fs: &[sparks_core::merit::HealthFinding]| {
+        fs.iter()
+            .map(|f| {
+                (
+                    f.receiver_id.clone(),
+                    f.kind.clone(),
+                    f.freq_hz,
+                    f.delta_db,
+                    f.summary.clone(),
+                    f.detected_at.timestamp_micros(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        finding_key(&merit_after.findings),
+        finding_key(&merit_before.findings)
+    );
+    assert_eq!(merit_after.estimates.len(), merit_before.estimates.len());
+    for ((rx_a, a), (rx_b, b)) in merit_after.estimates.iter().zip(&merit_before.estimates) {
+        assert_eq!(rx_a, rx_b);
+        assert_eq!((a.start_hz, a.end_hz), (b.start_hz, b.end_hz));
+        assert_eq!(a.mean_db, b.mean_db);
+        assert_eq!(a.uncertainty_db, b.uncertainty_db);
+        assert_eq!(a.sample_count, b.sample_count);
+        assert_eq!(a.sources, b.sources);
+    }
+    assert_eq!(
+        finding_key(&after.health_findings()),
+        finding_key(&findings_before)
+    );
+
+    // The node reconnects with the survey the old core already folded: nothing is re-counted.
+    let (tx, _rx) = mpsc::channel(16);
+    after.connect_node(&survey_snapshot, tx);
+    let vhf_merit = |fleet: &FleetState| {
+        fleet
+            .snapshot()
+            .1
+            .into_iter()
+            .find(|r| r.receiver_id == "phx-pi-vhf-01")
+            .unwrap()
+            .freq_merit_table
+            .iter()
+            .map(|c| (c.start_hz, c.sample_count))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(vhf_merit(&after), vhf_merit(&before));
+
+    // Saving again from the restored core is stable.
+    sparks_core::storage_merit::persist_fleet_merit(&storage, &after)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.load_merit().await.unwrap().estimates.len(),
+        merit_before.estimates.len()
+    );
+
+    let offsets = storage.load_power_offsets().await.unwrap();
+    assert_eq!(offsets.len(), 1);
+    assert_eq!(
+        (
+            offsets[0].receiver_a.as_str(),
+            offsets[0].receiver_b.as_str(),
+            offsets[0].offset_db,
+            offsets[0].sample_count
+        ),
+        (
+            offset.receiver_a.as_str(),
+            offset.receiver_b.as_str(),
+            offset.offset_db,
+            offset.sample_count
+        )
+    );
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
