@@ -11093,3 +11093,43 @@ async fn marked_replay_adsb_and_spectrum_never_land_as_physical() {
     assert_eq!(psd_source, "replay");
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_emergency_and_orbit_raise_only_replay_evidence() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let start_ms = Utc::now().timestamp_millis() - 290_000;
+    let items: Vec<_> = orbit_frames(start_ms, 290)
+        .into_iter()
+        .map(|mut item| {
+            if let Some(pb::telemetry_item::Item::AdsbFrame(f)) = &mut item.item {
+                f.receiver_id = "phx-archive-01".into();
+                f.replay = true;
+                if f.ts_unix_ms == start_ms {
+                    f.squawk = "7700".into();
+                }
+            }
+            item
+        })
+        .collect();
+    let ingest = env.ingest();
+    for item in items {
+        ingest.process_item(item).await.unwrap();
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT payload->>'anomaly_kind', source FROM observations WHERE kind = 'adsb_anomaly' \
+         ORDER BY payload->>'anomaly_kind'",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("emergency_squawk".to_string(), "replay".to_string()),
+            ("orbit".to_string(), "replay".to_string()),
+        ]
+    );
+    env.close().await;
+}

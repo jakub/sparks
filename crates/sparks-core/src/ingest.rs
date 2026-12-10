@@ -989,8 +989,8 @@ impl Ingestor {
             .ingest_scoped(point.clone(), source.as_str());
         for event in events {
             let result = match event {
-                AdsbEvent::Orbit(anomaly) => self.orbit_anomaly(&anomaly).await,
-                AdsbEvent::Emergency(e) => self.emergency(&e).await,
+                AdsbEvent::Orbit(anomaly) => self.orbit_anomaly(&anomaly, source).await,
+                AdsbEvent::Emergency(e) => self.emergency(&e, source).await,
             };
             if let Err(err) = result {
                 // Un-arm the detector so the node's retry of this frame re-detects the event.
@@ -1001,12 +1001,15 @@ impl Ingestor {
         Ok(())
     }
 
-    async fn orbit_anomaly(&self, a: &OrbitAnomaly) -> Result<(), IngestError> {
+    async fn orbit_anomaly(
+        &self,
+        a: &OrbitAnomaly,
+        source: SourceClass,
+    ) -> Result<(), IngestError> {
         let bundle = sparks_proto::new_uuid_v7();
         let mut obs =
             NewObservation::new(sparks_proto::new_uuid_v7(), a.detected_at, "adsb_anomaly");
         let orbit_site = opt_str(&a.site_tag);
-        let source = self.source_of(Some(&a.receiver_id));
         let recent: Vec<_> = self
             .state
             .storage
@@ -1132,8 +1135,7 @@ impl Ingestor {
         Ok(())
     }
 
-    async fn emergency(&self, e: &EmergencySquawk) -> Result<(), IngestError> {
-        let source = self.source_of(Some(&e.receiver_id));
+    async fn emergency(&self, e: &EmergencySquawk, source: SourceClass) -> Result<(), IngestError> {
         let mut obs =
             NewObservation::new(sparks_proto::new_uuid_v7(), e.detected_at, "adsb_anomaly");
         obs.band = "adsb".into();
