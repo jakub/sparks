@@ -1951,8 +1951,14 @@ fn health_resource(state: &AppState) -> Value {
             let deaf_bands: Vec<Value> = merit_bands
                 .iter()
                 .filter(|b| {
+                    let start = b["start_hz"].as_u64().unwrap_or(0);
+                    let end = b["end_hz"].as_u64().unwrap_or(0);
                     b["merit_db"].as_f64().unwrap_or(0.0) <= -1.5
                         && b["sample_count"].as_u64().unwrap_or(0) > 0
+                        && !r
+                            .survey_overload_cells
+                            .iter()
+                            .any(|c| start < c.end_hz && end > c.start_hz)
                 })
                 .cloned()
                 .collect();
@@ -6588,5 +6594,56 @@ pub(crate) mod tests {
             .unwrap();
         assert!(doc_text.contains("phx-v4-01"), "{doc_text}");
         assert!(doc_text.contains("floor_outlier"), "{doc_text}");
+    }
+
+    #[tokio::test]
+    async fn an_overloaded_cell_is_never_also_deaf() {
+        let state = test_state(None);
+        let fm = |value_db: f32| pb::FreqRangeValue {
+            start_hz: 87_500_000,
+            end_hz: 108_000_000,
+            value_db,
+            uncertainty_db: 2.0,
+            sample_count: 3,
+        };
+        let mut v4 = pb::ReceiverCapabilities {
+            receiver_id: "phx-v4-01".into(),
+            site_tag: "PHX".into(),
+            freq_min_hz: 24_000_000,
+            freq_max_hz: 1_766_000_000,
+            usable_bw_hz: 2_000_000,
+            survey_revision: 1,
+            freq_merit_table: vec![fm(-3.0)],
+            ..Default::default()
+        };
+        let mut snap = pb::ReceiverSnapshot {
+            node_id: "phx-v4".into(),
+            site_tag: "PHX".into(),
+            receivers: vec![v4.clone()],
+            ..Default::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let (conn_id, _) = state.fleet.connect_node(&snap, tx);
+        let deaf = |state: &AppState| health_resource(state)["receivers"][0]["deaf_bands"].clone();
+        assert_eq!(deaf(&state).as_array().map(Vec::len), Some(1));
+
+        // A later survey finds FM overloaded at every gain step and reports no FM merit.
+        v4.survey_revision = 2;
+        v4.freq_merit_table = Vec::new();
+        v4.survey_overload_cells = vec![pb::FreqRangeValue {
+            value_db: 12.5,
+            sample_count: 3,
+            ..fm(0.0)
+        }];
+        snap.receivers = vec![v4];
+        state.fleet.refresh_node(&snap, conn_id);
+        let health = health_resource(&state);
+        let rx = &health["receivers"][0];
+        assert_eq!(
+            rx["overloaded_bands"].as_array().map(Vec::len),
+            Some(1),
+            "{rx}"
+        );
+        assert_eq!(rx["deaf_bands"], json!([]), "{rx}");
     }
 }
