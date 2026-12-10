@@ -143,10 +143,14 @@ fn longitude(raw: &str) -> Result<f64, String> {
     coordinate(raw, DEFAULT_SITE_LON, 180.0)
 }
 
-fn run_site_tag(node_id: &str, site_tag: &str) -> String {
-    match site_tag.trim() {
-        "" => node_id.to_string(),
-        tag => tag.to_string(),
+/// The virtual node synthesizes Phoenix's RF, so the Phoenix bootstrap watches can select it.
+const VIRTUAL_SITE_TAG: &str = "PHX";
+
+fn run_site_tag(mode: Mode, node_id: &str, site_tag: &str) -> String {
+    match (site_tag.trim(), mode) {
+        ("", Mode::Virtual) => VIRTUAL_SITE_TAG.to_string(),
+        ("", Mode::Hardware) => node_id.to_string(),
+        (tag, _) => tag.to_string(),
     }
 }
 
@@ -184,7 +188,7 @@ fn main() -> anyhow::Result<()> {
             receiver_config,
             site,
         } => {
-            let site_tag = run_site_tag(&node_id, &site_tag);
+            let site_tag = run_site_tag(mode, &node_id, &site_tag);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -299,27 +303,33 @@ mod tests {
         assert!(site(&["--lon", "east"]).is_err());
     }
 
-    fn run_site(args: &[&str]) -> String {
-        let argv = [
-            "sparks-node",
-            "run",
-            "--mode=hardware",
-            "--node-id=node-west",
-        ]
-        .into_iter()
-        .chain(args.iter().copied());
+    fn run_site(mode: &str, args: &[&str]) -> String {
+        let mode = format!("--mode={mode}");
+        let argv = ["sparks-node", "run", mode.as_str(), "--node-id=node-west"]
+            .into_iter()
+            .chain(args.iter().copied());
         match Cli::try_parse_from(argv).unwrap().command {
             Command::Run {
-                node_id, site_tag, ..
-            } => run_site_tag(&node_id, &site_tag),
+                mode,
+                node_id,
+                site_tag,
+                ..
+            } => run_site_tag(mode, &node_id, &site_tag),
             _ => unreachable!(),
         }
     }
 
     #[test]
     fn a_node_with_no_site_tag_is_its_own_site() {
-        assert_eq!(run_site(&[]), "node-west");
-        assert_eq!(run_site(&["--site-tag", " "]), "node-west");
-        assert_eq!(run_site(&["--site-tag", "PHX"]), "PHX");
+        assert_eq!(run_site("hardware", &[]), "node-west");
+        assert_eq!(run_site("hardware", &["--site-tag", " "]), "node-west");
+        assert_eq!(run_site("hardware", &["--site-tag", "PHX"]), "PHX");
+    }
+
+    #[test]
+    fn the_virtual_demo_node_is_in_phoenix_unless_told_otherwise() {
+        assert_eq!(run_site("virtual", &[]), "PHX");
+        assert_eq!(run_site("virtual", &["--site-tag", " "]), "PHX");
+        assert_eq!(run_site("virtual", &["--site-tag", "DEN"]), "DEN");
     }
 }
