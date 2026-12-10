@@ -444,7 +444,8 @@ impl EmissionStore {
         self.emissions[idx].revision = self.revision;
     }
 
-    /// Bumps every other tooth of `idx`'s interference family, then `idx` itself.
+    /// Bumps every other tooth of `idx`'s interference family, then `idx` itself. Ingest saves a
+    /// family whole, so any change to one tooth brings every tooth to the top of [`Self::list`].
     fn bump_family(&mut self, idx: usize) {
         let anchor = &self.emissions[idx];
         if anchor.is_family_member() {
@@ -591,7 +592,7 @@ impl EmissionStore {
         self.detect_family(idx);
         let idx = self.absorb_fm_sidebands(idx);
         self.refresh_sigmf(idx);
-        self.bump(idx);
+        self.bump_family(idx);
         let id = self.emissions[idx].id;
         self.evict(Some(id));
         id
@@ -888,7 +889,7 @@ impl EmissionStore {
         rec.status = EmissionStatus::Identified;
         rec.identity_label = label.to_string();
         rec.identity_source = IDENTITY_SOURCE_JUDGMENT.into();
-        self.bump(idx);
+        self.bump_family(idx);
         true
     }
 

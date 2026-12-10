@@ -10637,3 +10637,127 @@ async fn redelivering_a_judged_hit_keeps_the_newest_judgment() {
     assert_eq!(rows[0].identity_label, "Beta");
     env.close().await;
 }
+async fn comb_directory(pool: &PgPool) {
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 145847000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn assert_one_family(rows: &[sparks_core::emissions::EmissionRecord]) {
+    let family: Vec<_> = rows.iter().filter(|e| e.band == "2m").collect();
+    assert_eq!(family.len(), 3, "{family:?}");
+    assert!(
+        family.iter().all(|e| e.cluster_id == family[0].cluster_id
+            && e.is_family_member()
+            && e.status == sparks_core::emissions::EmissionStatus::Unknown
+            && e.identity_label.is_empty()),
+        "{family:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_hit_on_the_forming_tooth_never_acknowledges_the_family_early() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    comb_directory(&env.pool).await;
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let teeth = [146_768_000u64, 145_847_000, 146_307_500];
+    let tooth = |ts: i64, k: usize| rf_hit_item(teeth[k], "2m", 25_000, -38.0, ts, true).1;
+    let ack = send_rf(
+        &ingest,
+        1,
+        vec![
+            tooth(t0, 0),
+            tooth(t0 + 3, 1),
+            tooth(t0 + 6, 2),
+            tooth(t0 + 210, 1),
+            tooth(t0 + 213, 2),
+        ],
+    )
+    .await;
+    assert_eq!(ack.committed_event_ids.len(), 5, "{ack:?}");
+
+    let forming = tooth(t0 + 216, 0);
+    rename_table(&env.pool, "emissions", "emissions_hidden").await;
+    let failed = send_rf(&ingest, 2, vec![forming.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(&env.pool, "emissions_hidden", "emissions").await;
+
+    let others: Vec<pb::TelemetryItem> = (0..70u64)
+        .map(|k| {
+            rf_hit_item(
+                430_000_000 + k * 100_000,
+                "70cm",
+                12_500,
+                -45.0,
+                t0 + 500,
+                true,
+            )
+            .1
+        })
+        .collect();
+    let ack = send_rf(&ingest, 3, others).await;
+    assert_eq!(ack.committed_event_ids.len(), 70, "{ack:?}");
+    let later = send_rf(&ingest, 4, vec![tooth(t0 + 5_000, 0)]).await;
+    assert_eq!(later.committed_event_ids.len(), 1, "{later:?}");
+
+    let retried = send_rf(&ingest, 5, vec![forming]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    assert_one_family(&env.storage.load_emissions(100).await.unwrap());
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sibling_write_failure_leaves_the_forming_hit_unacknowledged() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    comb_directory(&env.pool).await;
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (low, mid, high) = (145_847_000u64, 146_307_500, 146_768_000);
+    let tooth = |ts: i64, f: u64| rf_hit_item(f, "2m", 25_000, -38.0, ts, true).1;
+    let ack = send_rf(
+        &ingest,
+        1,
+        vec![
+            tooth(t0, low),
+            tooth(t0 + 3, mid),
+            tooth(t0 + 6, high),
+            tooth(t0 + 210, low),
+            tooth(t0 + 213, mid),
+        ],
+    )
+    .await;
+    assert_eq!(ack.committed_event_ids.len(), 5, "{ack:?}");
+
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION fail_mid() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.freq_hz = {mid} THEN RAISE EXCEPTION 'lock timeout'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER fail_mid BEFORE UPDATE ON emissions FOR EACH ROW EXECUTE FUNCTION fail_mid();"
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let forming = tooth(t0 + 216, high);
+    let failed = send_rf(&ingest, 2, vec![forming.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    let failed = send_rf(&ingest, 3, vec![tooth(t0 + 5_000, low)]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    sqlx::raw_sql("DROP TRIGGER fail_mid ON emissions")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let retried = send_rf(&ingest, 4, vec![forming]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    assert_one_family(&env.storage.load_emissions(100).await.unwrap());
+    env.close().await;
+}

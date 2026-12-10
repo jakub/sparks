@@ -145,6 +145,38 @@ async fn upsert_emission(
     Ok(())
 }
 
+/// Writes `e` and its links inside a transaction holding its advisory locks.
+async fn write_emission(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    e: &EmissionRecord,
+    observation: Option<(Uuid, DateTime<Utc>)>,
+) -> Result<()> {
+    let absorbed_into: Option<(Uuid,)> =
+        sqlx::query_as("SELECT into_id FROM emission_absorptions WHERE absorbed_id = $1")
+            .bind(e.id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let link_to = match absorbed_into {
+        Some((into,)) => into,
+        None => {
+            upsert_emission(tx, e).await?;
+            e.id
+        }
+    };
+    let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) = e.observations().chain(observation).unzip();
+    sqlx::query(
+        "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
+         SELECT $1, o, t FROM unnest($2::uuid[], $3::timestamptz[]) AS l(o, t) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(link_to)
+    .bind(&ids)
+    .bind(&ts)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl Storage {
     /// Upserts one emission, links `observation` and every observation `e` counts and still
     /// lists, and folds any emissions it absorbed into it: their observation links move over,
@@ -158,9 +190,22 @@ impl Storage {
         e: &EmissionRecord,
         observation: Option<(Uuid, DateTime<Utc>)>,
     ) -> Result<()> {
+        self.save_family(e, &[], observation).await
+    }
+
+    /// [`Self::save_emission`] for `e` and the other teeth of its interference family, in one
+    /// transaction: a link that marks a hit done never commits without the family it formed.
+    pub async fn save_family(
+        &self,
+        e: &EmissionRecord,
+        siblings: &[EmissionRecord],
+        observation: Option<(Uuid, DateTime<Utc>)>,
+    ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
-        let mut locked: Vec<Uuid> = std::iter::once(e.id)
-            .chain(e.absorbed_ids.iter().copied())
+        let mut locked: Vec<Uuid> = siblings
+            .iter()
+            .chain(std::iter::once(e))
+            .flat_map(|r| std::iter::once(r.id).chain(r.absorbed_ids.iter().copied()))
             .collect();
         locked.sort_unstable();
         locked.dedup();
@@ -172,30 +217,10 @@ impl Storage {
             .execute(&mut *tx)
             .await?;
         }
-        let absorbed_into: Option<(Uuid,)> =
-            sqlx::query_as("SELECT into_id FROM emission_absorptions WHERE absorbed_id = $1")
-                .bind(e.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let link_to = match absorbed_into {
-            Some((into,)) => into,
-            None => {
-                upsert_emission(&mut tx, e).await?;
-                e.id
-            }
-        };
-        let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) =
-            e.observations().chain(observation).unzip();
-        sqlx::query(
-            "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
-             SELECT $1, o, t FROM unnest($2::uuid[], $3::timestamptz[]) AS l(o, t) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(link_to)
-        .bind(&ids)
-        .bind(&ts)
-        .execute(&mut *tx)
-        .await?;
+        for sibling in siblings {
+            write_emission(&mut tx, sibling, None).await?;
+        }
+        write_emission(&mut tx, e, observation).await?;
         tx.commit().await?;
         Ok(())
     }
