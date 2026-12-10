@@ -213,15 +213,16 @@ fn burst_end_ms(hit: &pb::RfHitEvent) -> i64 {
     hit.ts_unix_ms + i64::from(hit.duration_ms)
 }
 
-/// Whether `next`, from the following tile, carries on the burst `prev` cut off at its tile's end.
+/// Whether `next`, from the following tile, carries on the transmission `prev` cut off at its
+/// tile's end.
 fn continues_burst(prev: &pb::RfHitEvent, next: &pb::RfHitEvent) -> bool {
     let reach = u64::from(prev.bw_hz.max(next.bw_hz) / 2).max(2_500);
-    next.is_burst
-        && next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
+    next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
         && prev.freq_hz.abs_diff(next.freq_hz) <= reach
 }
 
-/// One burst from its two halves on either side of a tile boundary.
+/// One transmission from its parts on either side of a tile boundary. It stays a burst only if
+/// every part was one.
 fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
     let end = burst_end_ms(&prev).max(burst_end_ms(&next));
     let (modulation_hint, confidence) = if next.confidence > prev.confidence {
@@ -236,12 +237,13 @@ fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
         snr_db: prev.snr_db.max(next.snr_db),
         modulation_hint,
         confidence,
+        is_burst: prev.is_burst && next.is_burst,
         ..prev
     }
 }
 
-/// Runs one recording through the same DSP and decoder pipeline a live receiver uses. A burst
-/// the 5 s tiling cuts in two is reported once.
+/// Runs one recording through the same DSP and decoder pipeline a live receiver uses. A
+/// transmission the 5 s tiling cuts into parts is reported once.
 pub fn replay_capture(
     entry: &CaptureEntry,
     cu8: &[u8],
@@ -297,7 +299,7 @@ pub fn replay_capture(
             }
         }
         for hit in hits {
-            if hit.is_burst && burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= tile_end_ms {
+            if burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= tile_end_ms {
                 open.push(hit);
             } else {
                 out.push(pb::telemetry_item::Item::RfHit(hit));
@@ -830,6 +832,37 @@ mod tests {
     }
 
     #[test]
+    fn a_transmission_filling_a_whole_tile_is_one_hit() {
+        let rate = 960_000u32;
+        let center = 162_475_000u64;
+        let quiet = |seed, secs: f64| {
+            VirtualIq::new(rate, seed)
+                .noise_floor_dbfs(-50.0)
+                .next_cu8((f64::from(rate) * secs) as usize)
+        };
+        let mut cu8 = quiet(1, 4.9);
+        cu8.extend(
+            VirtualIq::new(rate, 2)
+                .noise_floor_dbfs(-50.0)
+                .tone(244_500.0, -28.0)
+                .next_cu8((f64::from(rate) * 5.2) as usize),
+        );
+        cu8.extend(quiet(3, 1.9));
+        let mut e = entry(center, "keyed.cu8");
+        e.sample_rate_hz = rate;
+        let items = replay_capture(&e, &cu8, &ctx());
+        let hits: Vec<_> = rf_hits(&items)
+            .into_iter()
+            .filter(|h| h.freq_hz.abs_diff(center + 244_500) <= 2_000)
+            .collect();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let start = hits[0].ts_unix_ms - e.captured_unix_ms;
+        assert!((start - 4_900).abs() <= 60, "starts at {start} ms");
+        assert!(hits[0].duration_ms.abs_diff(5_200) <= 60, "{hits:?}");
+        assert!(!hits[0].is_burst, "a 5.2 s transmission is not a burst");
+    }
+
+    #[test]
     fn replay_emits_rf_hits_with_wall_times_and_modulation_hints() {
         let rate = 2_400_000u32;
         let center = 162_475_000u64;
@@ -879,13 +912,13 @@ mod tests {
             .collect();
         assert_eq!(
             station_hits.len(),
-            2,
-            "one steady hit per 5 s tile: {station_hits:?}"
+            1,
+            "a station on through both tiles is one steady hit: {station_hits:?}"
         );
         assert!(
             station_hits
                 .iter()
-                .all(|h| !h.is_burst && h.modulation_hint == "FM")
+                .all(|h| !h.is_burst && h.modulation_hint == "FM" && h.duration_ms >= 5_900)
         );
     }
 }
