@@ -1595,25 +1595,7 @@ impl<'a> Planner<'a> {
         exact: bool,
         uncovered: Vec<UncoveredTarget>,
     ) -> CoverageReport {
-        let n = self.req.targets.len().max(1) as f64;
-        let mut dwell = vec![0.0f64; self.req.targets.len()];
-        for w in windows {
-            for &t in &w.targets {
-                dwell[t] = dwell[t].max(w.dwell_fraction);
-            }
-        }
-        let continuous = dwell.iter().filter(|&&d| d >= 1.0 - 1e-9).count() as f64;
-        let mut assigned: Vec<String> = windows.iter().map(|w| w.receiver_id.clone()).collect();
-        assigned.sort();
-        assigned.dedup();
-        CoverageReport {
-            continuous_pct: round2(100.0 * continuous / n),
-            scan_duty_cycle: round2(dwell.iter().sum::<f64>() / n),
-            assigned_receivers: assigned,
-            uncovered_targets: uncovered,
-            min_windows: windows.len(),
-            exact,
-        }
+        coverage_report(self.req.targets.len(), windows, exact, uncovered)
     }
 
     fn uncovered(&self, covered: u128, reason: &str) -> Vec<UncoveredTarget> {
@@ -2044,6 +2026,85 @@ impl<'a> Planner<'a> {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+fn coverage_report(
+    n_targets: usize,
+    windows: &[PlannedWindow],
+    exact: bool,
+    uncovered: Vec<UncoveredTarget>,
+) -> CoverageReport {
+    let n = n_targets.max(1) as f64;
+    let mut dwell = vec![0.0f64; n_targets];
+    for w in windows {
+        for &t in &w.targets {
+            if let Some(d) = dwell.get_mut(t) {
+                *d = d.max(w.dwell_fraction);
+            }
+        }
+    }
+    let continuous = dwell.iter().filter(|&&d| d >= 1.0 - 1e-9).count() as f64;
+    let mut assigned: Vec<String> = windows.iter().map(|w| w.receiver_id.clone()).collect();
+    assigned.sort();
+    assigned.dedup();
+    CoverageReport {
+        continuous_pct: round2(100.0 * continuous / n),
+        scan_duty_cycle: round2(dwell.iter().sum::<f64>() / n),
+        assigned_receivers: assigned,
+        uncovered_targets: uncovered,
+        min_windows: windows.len(),
+        exact,
+    }
+}
+
+/// `plan` without its windows on `dropped` receivers, with coverage recomputed from what is left.
+fn without_receivers(
+    plan: CoveragePlan,
+    targets: &[Target],
+    dropped: &HashSet<String>,
+    reason: &str,
+) -> CoveragePlan {
+    if dropped.is_empty() {
+        return plan;
+    }
+    let (windows, lost): (Vec<PlannedWindow>, Vec<PlannedWindow>) = plan
+        .windows
+        .into_iter()
+        .partition(|w| !dropped.contains(&w.receiver_id));
+    let kept: HashSet<usize> = windows
+        .iter()
+        .flat_map(|w| w.targets.iter().copied())
+        .collect();
+    let mut uncovered = plan.report.uncovered_targets;
+    let mut newly: Vec<usize> = lost
+        .iter()
+        .flat_map(|w| w.targets.iter().copied())
+        .filter(|t| !kept.contains(t))
+        .collect();
+    newly.sort_unstable();
+    newly.dedup();
+    uncovered.extend(
+        newly
+            .into_iter()
+            .filter_map(|i| targets.get(i))
+            .map(|t| UncoveredTarget {
+                label: t.label.clone(),
+                freq_hz: t.freq_hz,
+                bw_hz: t.bw_hz,
+                reason: reason.to_string(),
+            }),
+    );
+    let report = coverage_report(targets.len(), &windows, plan.report.exact, uncovered);
+    CoveragePlan {
+        status: if windows.is_empty() {
+            PlanStatus::Contention
+        } else {
+            PlanStatus::Degraded
+        },
+        windows,
+        report,
+        contention: plan.contention,
+    }
 }
 
 pub fn plan_coverage(
@@ -3458,11 +3519,12 @@ impl FleetState {
         out
     }
 
+    /// Installs `plan` for an active watch and stores the part of it the watch acquired.
     fn install_plan(
         &self,
         inner: &mut FleetInner,
         watch_id: Uuid,
-        plan: &CoveragePlan,
+        plan: CoveragePlan,
     ) -> Vec<Outbound> {
         let mut out = Vec::new();
         let Some(priority) = inner.watches.get(&watch_id).map(|w| w.watch.priority) else {
@@ -3519,13 +3581,14 @@ impl FleetState {
             tracing::warn!(%watch_id, receiver_id = %rid, "refusing to displace a peer watch without a valid preemption");
             grouped.remove(rid);
         }
-        if !blocked.is_empty()
-            && let Some(ws) = inner.watches.get_mut(&watch_id)
-        {
-            ws.plan.status = PlanStatus::Degraded;
-            ws.plan
-                .windows
-                .retain(|w| !blocked.contains(&w.receiver_id));
+        if let Some(ws) = inner.watches.get_mut(&watch_id) {
+            let blocked: HashSet<String> = blocked.into_iter().collect();
+            ws.plan = without_receivers(
+                plan,
+                &ws.watch.spec.targets,
+                &blocked,
+                "receiver kept by an equal/higher-priority watch",
+            );
         }
         let keep: HashSet<String> = grouped.keys().cloned().collect();
         out.extend(self.release_watch_receivers(inner, watch_id, &keep));
@@ -3617,6 +3680,10 @@ impl FleetState {
                 tracing::info!(watch_id = %id, "fleet changed while activating watch; re-planned");
                 fresh
             };
+            let install = !matches!(
+                plan.status,
+                PlanStatus::Contention | PlanStatus::Unsatisfiable
+            );
             inner.watches.insert(
                 id,
                 WatchState {
@@ -3624,11 +3691,8 @@ impl FleetState {
                     plan: plan.clone(),
                 },
             );
-            if !matches!(
-                plan.status,
-                PlanStatus::Contention | PlanStatus::Unsatisfiable
-            ) {
-                out.extend(self.install_plan(&mut inner, id, &plan));
+            if install {
+                out.extend(self.install_plan(&mut inner, id, plan));
             }
         }
         out.extend(self.rebalance());
@@ -3676,13 +3740,17 @@ impl FleetState {
         out
     }
 
+    /// Re-plans an active watch and returns the plan it holds once the fleet has rebalanced.
     pub fn update_watch(&self, watch: Watch) -> (CoveragePlan, Vec<Outbound>) {
         let mut out = Vec::new();
-        let plan;
+        let id = watch.id;
         {
             let mut inner = self.write();
-            let id = watch.id;
-            plan = Self::plan_with(&inner, &watch, watch.spec.on_contention, &self.policy);
+            let plan = Self::plan_with(&inner, &watch, watch.spec.on_contention, &self.policy);
+            let install = !matches!(
+                plan.status,
+                PlanStatus::Contention | PlanStatus::Unsatisfiable
+            );
             inner.watches.insert(
                 id,
                 WatchState {
@@ -3690,16 +3758,17 @@ impl FleetState {
                     plan: plan.clone(),
                 },
             );
-            if matches!(
-                plan.status,
-                PlanStatus::Contention | PlanStatus::Unsatisfiable
-            ) {
-                out.extend(self.release_watch_receivers(&mut inner, id, &HashSet::new()));
+            if install {
+                out.extend(self.install_plan(&mut inner, id, plan));
             } else {
-                out.extend(self.install_plan(&mut inner, id, &plan));
+                out.extend(self.release_watch_receivers(&mut inner, id, &HashSet::new()));
             }
         }
         out.extend(self.rebalance());
+        let plan = self
+            .watch(id)
+            .map(|w| w.plan)
+            .unwrap_or_else(|| CoveragePlan::empty(PlanStatus::Degraded));
         (plan, out)
     }
 
@@ -3866,10 +3935,7 @@ impl FleetState {
                     let merit_upgrade = cand_merit > cur_merit + 0.5 && !(!cur_virt && cand_virt);
                     let hw_upgrade = cur_virt && !cand_virt && cand_merit >= cur_merit - 0.5;
                     if merit_upgrade || hw_upgrade {
-                        out.extend(self.install_plan(inner, id, &candidate));
-                        if let Some(ws) = inner.watches.get_mut(&id) {
-                            ws.plan = candidate;
-                        }
+                        out.extend(self.install_plan(inner, id, candidate));
                     }
                 }
                 continue;
@@ -3898,10 +3964,7 @@ impl FleetState {
                 || candidate.report.scan_duty_cycle > current.report.scan_duty_cycle + 1e-9
                 || current.windows.is_empty();
             if better {
-                out.extend(self.install_plan(inner, id, &candidate));
-                if let Some(ws) = inner.watches.get_mut(&id) {
-                    ws.plan = candidate;
-                }
+                out.extend(self.install_plan(inner, id, candidate));
             }
         }
         Self::assignment_fingerprint(inner) != before
@@ -6723,11 +6786,15 @@ mod tests {
         // install_plan itself refuses a stale window that declares no preemption.
         let out = {
             let mut inner = fleet.write();
-            fleet.install_plan(&mut inner, b.id, &stale_b)
+            fleet.install_plan(&mut inner, b.id, stale_b)
         };
         assert!(out.is_empty());
         assert_eq!(assigned_watch(&fleet, "rx"), Some(a.id));
-        assert_eq!(fleet.watch(b.id).unwrap().plan.status, PlanStatus::Degraded);
+        let stored = fleet.watch(b.id).unwrap().plan;
+        assert_eq!(stored.status, PlanStatus::Contention);
+        assert!(stored.windows.is_empty());
+        assert_eq!(stored.report.continuous_pct, 0.0);
+        assert_eq!(stored.report.uncovered_targets.len(), 1);
     }
 
     #[test]
@@ -8309,5 +8376,80 @@ mod tests {
             1,
             "a stale survey replaced the current one"
         );
+    }
+
+    fn connect_as(
+        fleet: &FleetState,
+        node: &str,
+        receivers: Vec<pb::ReceiverCapabilities>,
+    ) -> Uuid {
+        let (tx, _rx) = mpsc::channel(256);
+        let mut snap = snapshot(receivers);
+        snap.node_id = node.into();
+        fleet.connect_node(&snap, tx).0
+    }
+
+    fn any_band(mut w: Watch) -> Watch {
+        w.spec.band = None;
+        w
+    }
+
+    /// A watch's stored plan names exactly the receivers that carry it, and reports no
+    /// continuous coverage when it carries none.
+    fn assert_acquired(fleet: &FleetState, id: Uuid) {
+        let plan = fleet.watch(id).unwrap().plan;
+        let carrying = receivers_of(fleet, id);
+        assert_eq!(plan.report.assigned_receivers, carrying, "{plan:?}");
+        let mut named: Vec<String> = plan.windows.iter().map(|w| w.receiver_id.clone()).collect();
+        named.sort();
+        named.dedup();
+        assert_eq!(named, carrying, "{plan:?}");
+        if carrying.is_empty() {
+            assert_eq!(plan.report.continuous_pct, 0.0, "{plan:?}");
+            assert_ne!(plan.status, PlanStatus::Ok, "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn a_watch_never_reports_coverage_on_a_receiver_a_higher_watch_keeps_for_reach() {
+        let fleet = zero_cooldown_fleet();
+        let mut vhf = caps("rx-vhf", &[], 24_000_000, 300_000_000, 0);
+        vhf.survey_revision = 1;
+        vhf.freq_merit_table = vec![cell(144.0, 148.0, 3.0)];
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![vhf, caps("rx-uhf", &[], 300_000_000, 1_766_000_000, 0)],
+        );
+        let mixed = any_band(watch(
+            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        let mixed_id = mixed.id;
+        activate(&fleet, mixed);
+        assert_eq!(receivers_of(&fleet, mixed_id), ["rx-uhf", "rx-vhf"]);
+
+        let ham = any_band(watch(
+            vec![nfm("70cm", 446.0)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        ));
+        let ham_id = ham.id;
+        let (_, out) = activate(&fleet, ham);
+        assert!(
+            applied(&out)
+                .iter()
+                .all(|a| a.taps.iter().all(|t| t.watch_id != ham_id.to_string())),
+            "{:?}",
+            payloads(&out)
+        );
+        assert_acquired(&fleet, ham_id);
+        assert_acquired(&fleet, mixed_id);
+        fleet.rebalance();
+        assert_acquired(&fleet, ham_id);
+        assert_eq!(continuous_pct(&fleet, mixed_id), 100.0);
     }
 }
