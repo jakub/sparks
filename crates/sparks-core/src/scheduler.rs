@@ -898,16 +898,22 @@ impl<'a> Planner<'a> {
 
     fn mask_for(&self, ri: usize, g: &Geometry, left: i64) -> u128 {
         let caps = &self.receivers[ri].caps;
+        let adsb_only = !caps.supported_bands.is_empty()
+            && caps
+                .supported_bands
+                .iter()
+                .all(|b| band_tag_covers(b, "adsb"));
         let mut mask = 0u128;
         for bit in 0..self.order.len() {
             let t = self.target(bit);
             if !g.covers(left, t) {
                 continue;
             }
-            if self.req.band.is_none()
-                && !band_compatible(caps, band_for_freq(t.freq_hz).map(|b| b.tag))
-            {
-                continue;
+            if self.req.band.is_none() {
+                let target_band = band_for_freq(t.freq_hz).map(|b| b.tag);
+                if !band_compatible(caps, target_band) || (target_band.is_none() && adsb_only) {
+                    continue;
+                }
             }
             mask |= 1 << bit;
         }
@@ -3233,7 +3239,12 @@ impl FleetState {
         let mut any_virtual = false;
         for w in &plan.windows {
             if let Some(r) = inner.receivers.get(&w.receiver_id) {
-                sum += antenna_merit_db(&r.caps, &req_bands);
+                let win_freqs: Vec<u64> = w
+                    .targets
+                    .iter()
+                    .filter_map(|&i| watch.spec.targets.get(i).map(|t| t.freq_hz))
+                    .collect();
+                sum += antenna_merit_for_freqs(&r.caps, &win_freqs, &req_bands);
                 count += 1;
                 any_virtual |= r.caps.is_virtual;
             }
@@ -3358,35 +3369,51 @@ impl FleetState {
 
     pub fn hop_tick(&self, now: Instant) -> Vec<Outbound> {
         let mut out = Vec::new();
-        let mut inner = self.write();
-        let due: Vec<String> = inner
-            .receivers
-            .iter()
-            .filter(|(_, r)| {
-                r.is_available()
-                    && r.cover.is_none()
-                    && r.hold_id.is_none()
-                    && r.assignment.as_ref().is_some_and(|a| {
-                        a.windows.len() > 1
-                            && now.duration_since(a.dwell_started) >= self.timing.hop_dwell
-                    })
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in due {
-            if let Some(a) = inner
+        let has_idle_rx = {
+            let mut inner = self.write();
+            let due: Vec<String> = inner
                 .receivers
-                .get_mut(&id)
-                .and_then(|r| r.assignment.as_mut())
-            {
-                a.current = (a.current + 1) % a.windows.len();
-                a.allocation_id = command_id();
-                a.dwell_started = now;
+                .iter()
+                .filter(|(_, r)| {
+                    r.is_available()
+                        && r.cover.is_none()
+                        && r.hold_id.is_none()
+                        && r.assignment.as_ref().is_some_and(|a| {
+                            a.windows.len() > 1
+                                && now.duration_since(a.dwell_started) >= self.timing.hop_dwell
+                        })
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in due {
+                if let Some(a) = inner
+                    .receivers
+                    .get_mut(&id)
+                    .and_then(|r| r.assignment.as_mut())
+                {
+                    a.current = (a.current + 1) % a.windows.len();
+                    a.allocation_id = command_id();
+                    a.dwell_started = now;
+                }
+                if let Some(r) = inner.receivers.get_mut(&id) {
+                    r.last_reconcile = Some(now);
+                }
+                out.extend(self.current_apply(&mut inner, &id));
             }
-            if let Some(r) = inner.receivers.get_mut(&id) {
-                r.last_reconcile = Some(now);
-            }
-            out.extend(self.current_apply(&mut inner, &id));
+            let any_active_watch = inner
+                .watches
+                .values()
+                .any(|w| w.watch.status == WatchStatus::Active);
+            any_active_watch
+                && inner.receivers.values().any(|r| {
+                    r.is_available()
+                        && r.assignment.is_none()
+                        && r.cover.is_none()
+                        && r.hold_id.is_none()
+                })
+        };
+        if has_idle_rx {
+            out.extend(self.rebalance());
         }
         out
     }
