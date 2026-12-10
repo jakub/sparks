@@ -24,7 +24,8 @@ use crate::control::{
 use crate::decoders::{
     ADSB_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
     DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
-    RTL433_CONTRACT, RdsPipe, Rtl433Pipe, aprs_contract_for_region, decoder_program,
+    RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TRIAL_MAX_MS, TRIAL_PAD_MS, TrialDecoder, TrialJob,
+    aprs_contract_for_region, decoder_program, rtl433_half_channel_hz, wants_rtl433_trial,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -526,6 +527,8 @@ struct Dongle {
     psd_cursor: Mutex<Option<(u64, u64)>>,
     bursts: Mutex<BurstJoiner>,
     last_autogain_ms: Mutex<i64>,
+    /// `rtl_433` tried on each OOK or FSK burst the PSD finds, wherever it is.
+    trial: TrialDecoder,
 }
 
 pub struct HardwareNode {
@@ -1012,6 +1015,7 @@ impl Dongle {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
+            trial: TrialDecoder::spawn(decoder_program(RTL433_BIN_ENV, "rtl_433")),
         }))
     }
 
@@ -1183,6 +1187,7 @@ impl Dongle {
         let hits = rf_hit_events(&summary, &window.samples_cu8, &source);
         let hits =
             lock(&self.bursts).push(window.epoch_id, window.end_unix_ms.round() as i64, hits);
+        self.try_decoders_on(state, &hits);
         out.extend(hits.into_iter().map(rf_hit_emission));
         (summary, quality, out)
     }
@@ -1436,7 +1441,9 @@ impl Dongle {
     ) -> PsdSummary {
         let (summary, _, emissions) = self.psd_emissions(state, window, now);
         out.extend(emissions);
-        out.extend(lock(&self.bursts).flush().into_iter().map(rf_hit_emission));
+        let held = lock(&self.bursts).flush();
+        self.try_decoders_on(state, &held);
+        out.extend(held.into_iter().map(rf_hit_emission));
         summary
     }
 
@@ -1498,6 +1505,7 @@ impl Dongle {
             .as_mut()
             .map(|p| p.drain(now))
             .into_iter()
+            .chain(Some(self.trial.drain()))
             .chain(aprs)
             .chain(taps.rds.iter_mut().map(|p| p.drain(now)))
             .flatten();
@@ -1851,6 +1859,50 @@ impl Dongle {
                 ctx(target.freq_hz, watch_id),
             ) {
                 plan.weak_signal.push(pipe);
+            }
+        }
+    }
+
+    /// The trial-decode cascade on each hit: an OOK or FSK burst anywhere, or any burst on an
+    /// ISM range, gets a one-shot `rtl_433` on the IQ rewound around it, unless the streaming
+    /// `rtl_433` already hears its channel.
+    fn try_decoders_on(&self, state: &ReceiverState, hits: &[pb::RfHitEvent]) {
+        let region = sparks_proto::ItuRegion::from_env();
+        let streamed = lock(&self.taps).ism.as_ref().map(Rtl433Pipe::freq_hz);
+        let half_channel = rtl433_half_channel_hz(state.tuning.sample_rate_hz);
+        for hit in hits {
+            if !wants_rtl433_trial(hit, region)
+                || streamed.is_some_and(|f| f.abs_diff(hit.freq_hz) <= half_channel)
+            {
+                continue;
+            }
+            let t0 = hit.ts_unix_ms - TRIAL_PAD_MS;
+            let t1 = hit.ts_unix_ms + i64::from(hit.duration_ms).min(TRIAL_MAX_MS) + TRIAL_PAD_MS;
+            let Ok(window) = lock(&self.ring).rewind_covering(t0, t1, hit.freq_hz) else {
+                continue;
+            };
+            if window.samples_cu8.is_empty() {
+                continue;
+            }
+            let job = TrialJob {
+                ctx: Self::decoder_ctx(
+                    &self.receiver_id,
+                    &self.site_tag,
+                    state,
+                    hit.freq_hz,
+                    &hit.watch_id,
+                ),
+                hit: hit.clone(),
+                cu8: window.samples_cu8,
+                sample_rate_hz: window.sample_rate_hz,
+                center_freq_hz: window.center_freq_hz,
+            };
+            if !self.trial.submit(job) {
+                debug!(
+                    receiver_id = self.receiver_id,
+                    freq_hz = hit.freq_hz,
+                    "trial decode queue full"
+                );
             }
         }
     }
@@ -3481,6 +3533,7 @@ mod tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
+            trial: TrialDecoder::spawn("/nonexistent/sparks-test-rtl_433".into()),
         }
     }
 
@@ -4883,5 +4936,235 @@ mod tests {
         assert_eq!(freqs.len(), 1, "{freqs:?}");
         assert!(freqs[0].abs_diff(center - 310_000) <= 600);
         assert_eq!(rf_hit_events(&summary, &cu8, &source(&[])).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use sparks_dsp::VirtualIq;
+
+    use super::*;
+
+    const RATE: u32 = 2_400_000;
+    const SHORT_US: f64 = 464.0;
+    const LONG_US: f64 = 1_404.0;
+    const SYNC_GAP_US: f64 = 14_000.0;
+
+    /// Noise plus an EV1527 remote keying a carrier `offset_hz` from center, `lead_ms` in: its
+    /// 24-bit `code` as PWM pulses (long is 1) and a short sync pulse, sent `repeats` times.
+    fn ev1527_cu8(
+        offset_hz: f64,
+        code: u32,
+        repeats: usize,
+        lead_ms: f64,
+        total_ms: f64,
+    ) -> Vec<u8> {
+        let mut edges = Vec::new();
+        let mut t = lead_ms * 1_000.0;
+        for _ in 0..repeats {
+            for bit in (0..24).rev().map(|i| code >> i & 1 == 1).chain([false]) {
+                let (on, off) = if bit {
+                    (LONG_US, SHORT_US)
+                } else {
+                    (SHORT_US, LONG_US)
+                };
+                edges.push((t, t + on));
+                t += on + off;
+            }
+            t += SYNC_GAP_US - LONG_US;
+        }
+        let n = (total_ms * f64::from(RATE) / 1_000.0) as usize;
+        let noise = VirtualIq::new(RATE, 11)
+            .noise_floor_dbfs(-45.0)
+            .next_complex(n);
+        let amplitude = 10f64.powf(-14.0 / 20.0);
+        let step = std::f64::consts::TAU * offset_hz / f64::from(RATE);
+        let mut cu8 = Vec::with_capacity(n * 2);
+        let mut edge = 0;
+        for (k, z) in noise.into_iter().enumerate() {
+            let us = k as f64 * 1e6 / f64::from(RATE);
+            while edge < edges.len() && edges[edge].1 <= us {
+                edge += 1;
+            }
+            let on = edges.get(edge).is_some_and(|&(a, _)| a <= us);
+            let (mut re, mut im) = (f64::from(z.re), f64::from(z.im));
+            if on {
+                let phase = step * k as f64;
+                re += amplitude * phase.cos();
+                im += amplitude * phase.sin();
+            }
+            for v in [re, im] {
+                cu8.push((v * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8);
+            }
+        }
+        cu8
+    }
+
+    /// A settled receiver at `center_hz` with no allocation whose ring already holds `iq`, and
+    /// the plane that tracks it.
+    fn tuned(center_hz: u64, iq: &[u8], trial_program: &str) -> (Dongle, Mutex<ControlPlane>) {
+        let mut rx = crate::control::tests::state();
+        rx.tuning = Tuning {
+            center_freq_hz: center_hz,
+            sample_rate_hz: RATE,
+            gain_db: 32.8,
+        };
+        rx.allocation = None;
+        let (tx, _) = channel();
+        let dongle = Dongle {
+            receiver_id: rx.caps.receiver_id.clone(),
+            site_tag: "test".into(),
+            lat: 0.0,
+            lon: 0.0,
+            info: DeviceInfo {
+                serial: "00000001".into(),
+                board: BoardVariant::Generic,
+                tuner: TunerType::R828D,
+            },
+            ring: Arc::new(Mutex::new(TuneEpochRing::new(
+                BandPolicy::default_rx_only(),
+                iq.len() + 1_000_000,
+            ))),
+            live: Default::default(),
+            commands: Mutex::new(tx),
+            reader_stopped: Mutex::new(None),
+            taps: Default::default(),
+            rds_history: Default::default(),
+            sweep: Mutex::new(LocalSweepState::default()),
+            psd_cursor: Mutex::new(None),
+            bursts: Mutex::default(),
+            last_autogain_ms: Mutex::new(now_unix_ms()),
+            trial: TrialDecoder::spawn(trial_program.into()),
+        };
+        let t0 = now_unix_ms() - (iq.len() / 2) as i64 * 1_000 / i64::from(RATE);
+        let epoch = lock(&dongle.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: center_hz,
+                    sample_rate_hz: RATE,
+                    gain_db: 32.8,
+                },
+                t0,
+                0,
+            )
+            .unwrap();
+        lock(&dongle.ring).push_samples(iq, t0).unwrap();
+        dongle
+            .live
+            .epoch_id
+            .store(epoch.epoch_id, Ordering::Release);
+        dongle.live.settled.store(true, Ordering::Release);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        {
+            let mut guard = lock(&plane);
+            dongle.sync_live(guard.receiver_mut(&dongle.receiver_id).unwrap());
+        }
+        (dongle, plane)
+    }
+
+    fn telemetry(out: &[Emission]) -> impl Iterator<Item = &pb::telemetry_item::Item> {
+        out.iter().filter_map(|e| match e {
+            Emission::Telemetry(item) => Some(item.as_ref()),
+            _ => None,
+        })
+    }
+
+    /// Ticks until the trial decoder hands back packets, as the producer would.
+    fn ticked_packets(
+        dongle: &Dongle,
+        plane: &Mutex<ControlPlane>,
+    ) -> (Vec<pb::RfHitEvent>, Vec<pb::DecodedPacketEvent>) {
+        let mut hits = Vec::new();
+        let mut packets = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while packets.is_empty() && Instant::now() < deadline {
+            let out = dongle.tick(plane);
+            for item in telemetry(&out) {
+                match item {
+                    pb::telemetry_item::Item::RfHit(h) => hits.push(h.clone()),
+                    pb::telemetry_item::Item::DecodedPacket(p) => packets.push(p.clone()),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        (hits, packets)
+    }
+
+    #[test]
+    fn an_ook_burst_outside_the_ism_ranges_gets_an_rtl433_trial_on_its_own_channel() {
+        let dir = std::env::temp_dir().join(format!("sparks-trial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("rtl_433");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+echo "$@" > "$(dirname "$0")/args"
+wc -c > "$(dirname "$0")/bytes"
+echo '{"model":"Generic-Remote","id":23100,"cmd":129,"freq":345.01}'
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (center, burst) = (344_750_000u64, 345_000_000u64);
+        let iq = ev1527_cu8((burst - center) as f64, 0x5A_3C81, 6, 1_000.0, 5_200.0);
+        let (dongle, plane) = tuned(center, &iq, script.to_str().unwrap());
+        let (hits, packets) = ticked_packets(&dongle, &plane);
+
+        let hit = hits
+            .iter()
+            .find(|h| h.freq_hz.abs_diff(burst) <= 5_000)
+            .unwrap_or_else(|| panic!("the burst is a hit: {hits:?}"));
+        assert!(hit.is_burst, "{hit:?}");
+        assert_eq!(packets.len(), 1, "{packets:?}");
+        assert_eq!(packets[0].decoder, "rtl_433");
+        assert_eq!(packets[0].freq_hz, hit.freq_hz);
+        assert_eq!(packets[0].bw_hz, hit.bw_hz);
+        assert_eq!(packets[0].ts_unix_ms, hit.ts_unix_ms);
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert_eq!(
+            args.trim(),
+            format!("-r cs16:- -s 250000 -f {} -F json -M level", hit.freq_hz)
+        );
+        let bytes: i64 = std::fs::read_to_string(dir.join("bytes"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let rewound_ms = i64::from(hit.duration_ms) + 2 * TRIAL_PAD_MS;
+        let expected = rewound_ms * 250 * 4;
+        assert!(
+            (bytes - expected).abs() <= expected / 10,
+            "{bytes} bytes of 250 kS/s cs16 for the {rewound_ms} ms around the burst"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Acceptance: `rtl_433` decodes a 315 MHz burst through the live hit path. It needs the real
+    /// program, named by `SPARKS_TEST_RTL433_BIN`; without it the test says so and passes.
+    #[test]
+    fn rtl433_decodes_a_315_mhz_remote_burst_from_the_live_hit_path() {
+        let Ok(program) = std::env::var("SPARKS_TEST_RTL433_BIN") else {
+            eprintln!("SPARKS_TEST_RTL433_BIN unset; skipping the real rtl_433 decode");
+            return;
+        };
+        let (center, burst) = (314_750_000u64, 315_000_000u64);
+        let iq = ev1527_cu8((burst - center) as f64, 0x5A_3C81, 6, 1_000.0, 5_200.0);
+        let (dongle, plane) = tuned(center, &iq, &program);
+        let (hits, packets) = ticked_packets(&dongle, &plane);
+        let hit = hits
+            .iter()
+            .find(|h| h.freq_hz.abs_diff(burst) <= 5_000)
+            .unwrap_or_else(|| panic!("the burst is a hit: {hits:?}"));
+        let remote = packets
+            .iter()
+            .find(|p| p.decoder == "rtl_433" && p.freq_hz == hit.freq_hz)
+            .unwrap_or_else(|| panic!("rtl_433 decoded the burst: {packets:?}"));
+        let payload: serde_json::Value = serde_json::from_str(&remote.payload_json).unwrap();
+        assert_eq!(payload["model"], "Generic-Remote", "{payload}");
+        assert_eq!(payload["id"], 0x5A3C, "{payload}");
+        assert_eq!(payload["cmd"], 0x81, "{payload}");
     }
 }

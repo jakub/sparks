@@ -467,6 +467,11 @@ pub fn rtl433_rate_hz(input_rate_hz: u32) -> Option<u32> {
         .find(|&rate| sparks_dsp::supports_decimation_rate(input_rate_hz, rate))
 }
 
+/// Half the channel `rtl_433` hears around its target.
+pub fn rtl433_half_channel_hz(input_rate_hz: u32) -> u64 {
+    rtl433_rate_hz(input_rate_hz).map_or(0, |rate| (f64::from(rate) * RTL433_CUTOFF_SHARE) as u64)
+}
+
 /// Raw receiver `cu8` channelized around one frequency down to [`rtl433_rate_hz`], as complex
 /// s16le: the input of every `rtl_433` child.
 struct Rtl433FrontEnd {
@@ -563,6 +568,11 @@ impl Rtl433Pipe {
         self
     }
 
+    /// The frequency this pipe's channel is centred on.
+    pub fn freq_hz(&self) -> u64 {
+        self.ctx.freq_hz
+    }
+
     pub fn feed(&mut self, cu8: &[u8]) {
         let baseband = self.front_end.cs16(cu8);
         if !baseband.is_empty() {
@@ -586,6 +596,115 @@ impl Rtl433Pipe {
             .filter_map(|l| parse_rtl433_line(l, &ctx, now_ms))
             .collect()
     }
+}
+
+/// IQ a trial decode reads on either side of its burst.
+pub const TRIAL_PAD_MS: i64 = 150;
+/// The longest stretch of one burst a trial decode reads.
+pub const TRIAL_MAX_MS: i64 = 4_000;
+const TRIAL_QUEUE_JOBS: usize = 8;
+const TRIAL_FINISH: Duration = Duration::from_secs(10);
+
+/// One burst and the IQ rewound around it, for a one-shot `rtl_433` trial decode.
+pub struct TrialJob {
+    pub hit: pb::RfHitEvent,
+    pub ctx: DecoderContext,
+    pub cu8: Vec<u8>,
+    pub sample_rate_hz: u32,
+    pub center_freq_hz: u64,
+}
+
+/// Runs one `rtl_433` per submitted burst on its own thread, off the producer's clock. A packet
+/// it decodes carries the burst's frequency, width and time, so core folds it into the emission
+/// the burst belongs to.
+pub struct TrialDecoder {
+    jobs: SyncSender<TrialJob>,
+    packets: Mutex<Receiver<pb::DecodedPacketEvent>>,
+}
+
+impl TrialDecoder {
+    pub fn spawn(program: String) -> Self {
+        let (jobs, job_rx) = sync_channel::<TrialJob>(TRIAL_QUEUE_JOBS);
+        let (packet_tx, packets) = sync_channel(OUTPUT_QUEUE_LINES);
+        let worker = std::thread::Builder::new()
+            .name("sparks-rtl_433-trial".into())
+            .spawn(move || {
+                for job in job_rx {
+                    for packet in run_trial(&program, job) {
+                        if packet_tx.try_send(packet).is_err() {
+                            warn!(decoder = "rtl_433", "trial decode output dropped");
+                        }
+                    }
+                }
+            });
+        if let Err(error) = worker {
+            warn!(decoder = "rtl_433", "trial decoder not started: {error}");
+        }
+        Self {
+            jobs,
+            packets: Mutex::new(packets),
+        }
+    }
+
+    /// Queues `job`; a full queue drops it.
+    pub fn submit(&self, job: TrialJob) -> bool {
+        self.jobs.try_send(job).is_ok()
+    }
+
+    pub fn drain(&self) -> Vec<pb::DecodedPacketEvent> {
+        self.packets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_iter()
+            .collect()
+    }
+}
+
+fn run_trial(program: &str, job: TrialJob) -> Vec<pb::DecodedPacketEvent> {
+    let Some(pipe) = Rtl433Pipe::spawn(program, job.sample_rate_hz, job.center_freq_hz, job.ctx)
+    else {
+        return Vec::new();
+    };
+    let mut pipe = pipe.lossless();
+    pipe.feed(&job.cu8);
+    let hit = job.hit;
+    pipe.finish(TRIAL_FINISH, hit.ts_unix_ms)
+        .into_iter()
+        .map(|p| pb::DecodedPacketEvent {
+            freq_hz: hit.freq_hz,
+            bw_hz: hit.bw_hz,
+            ..p
+        })
+        .collect()
+}
+
+/// The node's modulation hint from its wire name.
+pub fn modulation_hint(name: &str) -> sparks_dsp::ModulationHint {
+    use sparks_dsp::ModulationHint as H;
+    [
+        H::CwCarrier,
+        H::Am,
+        H::OokAsk,
+        H::Fm,
+        H::Fsk,
+        H::WidebandNoise,
+    ]
+    .into_iter()
+    .find(|h| h.as_str() == name)
+    .unwrap_or(H::Unknown)
+}
+
+/// Whether the cascade tries `rtl_433` on `hit`.
+pub fn wants_rtl433_trial(hit: &pb::RfHitEvent, region: sparks_proto::ItuRegion) -> bool {
+    trial_decoders_for_emission(
+        hit.freq_hz,
+        hit.bw_hz,
+        modulation_hint(&hit.modulation_hint),
+        hit.is_burst,
+        region,
+    )
+    .iter()
+    .any(|c| c.name == RTL433_CONTRACT.name)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1202,9 +1321,8 @@ pub fn unified_decoder_registry(region: sparks_proto::ItuRegion) -> Vec<&'static
 
 /// Emission-driven trial-decode cascade: combines band-plan prior and measured RF features
 /// (`ModulationHint`, occupied bandwidth, burst flag) to recommend candidate decoders without
-/// requiring an explicit operator tap mode (e.g., `rtl_433` on 315 MHz ISM bursts and automatic
-/// `dsd-fme` on narrowband digital-voice-like FSK emissions).
-#[allow(dead_code)]
+/// requiring an explicit operator tap mode (e.g., `rtl_433` on an OOK or FSK burst at any
+/// frequency and automatic `dsd-fme` on narrowband digital-voice-like FSK emissions).
 pub fn trial_decoders_for_emission(
     freq_hz: u64,
     bw_hz: u32,
@@ -1257,15 +1375,11 @@ pub fn trial_decoders_for_emission(
         push_unique(&WSPR_CONTRACT);
     }
 
-    // 2. ISM/SRD bursts (315/433/868/915 MHz or OOK bursts anywhere in VHF/UHF): try rtl_433.
+    // 2. Bursts on the ISM ranges, and OOK or FSK bursts at any frequency: try rtl_433.
     let in_ism_range = RTL433_ISM_RANGES_HZ
         .iter()
         .any(|&(lo, hi)| (lo..=hi).contains(&freq_hz));
-    if in_ism_range
-        || (is_burst
-            && matches!(hint, ModulationHint::OokAsk | ModulationHint::Fsk)
-            && (290_000_000..=960_000_000).contains(&freq_hz))
-    {
+    if is_burst && (in_ism_range || matches!(hint, ModulationHint::OokAsk | ModulationHint::Fsk)) {
         push_unique(&RTL433_CONTRACT);
     }
 
