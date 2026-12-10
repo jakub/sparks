@@ -1589,9 +1589,20 @@ impl Storage {
             "CREATE TABLE IF NOT EXISTS {name} PARTITION OF {table} \
              FOR VALUES FROM ('{start} 00:00:00+00') TO ('{end} 00:00:00+00')"
         );
-        sqlx::raw_sql(&ddl).execute(&self.pool).await?;
-        tracing::info!(table, partition = %name, "created missing partition on demand");
-        Ok(())
+        match sqlx::raw_sql(&ddl).execute(&self.pool).await {
+            Ok(_) => {
+                tracing::info!(table, partition = %name, "created missing partition on demand");
+                Ok(())
+            }
+            // IF NOT EXISTS does not serialize concurrent creators: the loser of the race sees
+            // duplicate_table (42P07) or unique_violation (23505) on pg_type, and the partition exists.
+            Err(sqlx::Error::Database(e))
+                if matches!(e.code().as_deref(), Some("42P07") | Some("23505")) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn insert_spectrum_tile(&self, tile: &SpectrumTile) -> Result<bool> {

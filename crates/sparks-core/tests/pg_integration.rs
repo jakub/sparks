@@ -10875,3 +10875,41 @@ async fn a_retry_without_a_restart_counts_once_after_a_long_save_outage() {
     assert_eq!(link_count(&env.pool, rows[0].id).await, 130);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_inserts_into_a_missing_partition_all_land() {
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-partition-race-{db}"));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.expect("migrations apply");
+    let ts = Utc::now();
+    for round in 0..4 {
+        let at = ts - chrono::Duration::days(7 * round);
+        let inserts: Vec<_> = (0..8)
+            .map(|i| {
+                let storage = storage.clone();
+                let obs = voice_obs(at, 146_520_000 + i, None, 10.0);
+                tokio::spawn(async move { storage.insert_observation(&obs).await })
+            })
+            .collect();
+        for insert in inserts {
+            insert
+                .await
+                .unwrap()
+                .expect("a concurrent first insert into a missing partition failed");
+        }
+    }
+    let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM observations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 32);
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}
