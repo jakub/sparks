@@ -425,8 +425,8 @@ fn local_cells(state: &ReceiverState) -> Option<&pb::AllocationSpec> {
 #[derive(Default, Debug, Clone)]
 struct LocalSweepState {
     allocation_id: String,
-    /// Sample rate and gain of the allocation as applied, for cells that leave them unset.
-    base: (u32, f32),
+    /// Sample rate of the allocation as applied, for cells that leave it unset.
+    base_rate_hz: u32,
     cell_index: usize,
     deadline: Option<Instant>,
     cycle_started: Option<Instant>,
@@ -444,7 +444,7 @@ impl LocalSweepState {
         if self.allocation_id != alloc.allocation_id {
             *self = Self {
                 allocation_id: alloc.allocation_id.clone(),
-                base: (alloc.sample_rate_hz, alloc.fixed_gain_db),
+                base_rate_hz: alloc.sample_rate_hz,
                 cell_index: alloc
                     .sweep_cells
                     .iter()
@@ -482,15 +482,11 @@ impl LocalSweepState {
         let tuning = Tuning {
             center_freq_hz: cell.center_freq_hz,
             sample_rate_hz: if cell.sample_rate_hz == 0 {
-                self.base.0
+                self.base_rate_hz
             } else {
                 cell.sample_rate_hz
             },
-            gain_db: if cell.fixed_gain_db > 0.0 {
-                cell.fixed_gain_db
-            } else {
-                self.base.1
-            },
+            gain_db: cell.fixed_gain_db,
         };
         let view = pb::AllocationSpec {
             center_freq_hz: tuning.center_freq_hz,
@@ -4341,6 +4337,137 @@ mod tests {
                 .all(|(_, gap)| *gap < Duration::from_millis(150)),
             "unsettled per hop once settle is measured: {measured:?}"
         );
+    }
+
+    /// A dongle whose dwell on cell 0 of a node-local allocation is over, with `iq` in that
+    /// cell's epoch, and a reader that fails the retunes `fails` marks and logs every tuning
+    /// asked of it.
+    struct StepRig {
+        dongle: Dongle,
+        plane: Mutex<ControlPlane>,
+        retunes: Arc<Mutex<Vec<Tuning>>>,
+    }
+
+    fn step_rig(sweep_cells: Vec<pb::SweepCellSpec>, iq: &[u8], fails: &[bool]) -> StepRig {
+        let first = sweep_cells[0].clone();
+        let mut rx = crate::control::tests::state();
+        rx.tuning = Tuning {
+            center_freq_hz: first.center_freq_hz,
+            sample_rate_hz: RIG_RATE,
+            gain_db: first.fixed_gain_db,
+        };
+        rx.band = first.band.clone();
+        rx.allocation = Some(pb::AllocationSpec {
+            allocation_id: "local-1".into(),
+            receiver_id: rx.caps.receiver_id.clone(),
+            center_freq_hz: first.center_freq_hz,
+            sample_rate_hz: RIG_RATE,
+            fixed_gain_db: first.fixed_gain_db,
+            band: first.band.clone(),
+            taps: first.taps.clone(),
+            sweep_cells,
+            ..Default::default()
+        });
+        let (tx, commands) = channel();
+        let mut dongle = test_dongle(&rx);
+        dongle.commands = Mutex::new(tx);
+        dongle.ring = Arc::new(Mutex::new(TuneEpochRing::new(
+            BandPolicy::default_rx_only(),
+            40_000_000,
+        )));
+        let retunes = Arc::new(Mutex::new(Vec::new()));
+        let log = retunes.clone();
+        let mut fails: std::collections::VecDeque<bool> = fails.iter().copied().collect();
+        let live = dongle.live.clone();
+        std::thread::spawn(move || {
+            while let Ok(command) = commands.recv() {
+                if let ReaderCommand::Retune { tuning, ack, .. } = command {
+                    lock(&log).push(tuning);
+                    let result = if fails.pop_front().unwrap_or(false) {
+                        // Rolled back: the old tuning keeps streaming.
+                        live.set_settled(true);
+                        Err(anyhow!("usb write failed"))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = ack.send(result);
+                }
+            }
+        });
+        let t0 = now_unix_ms() - (iq.len() / 2) as i64 * 1000 / i64::from(RIG_RATE);
+        let epoch = lock(&dongle.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: RIG_RATE,
+                    gain_db: rx.tuning.gain_db,
+                },
+                t0,
+                0,
+            )
+            .unwrap();
+        lock(&dongle.ring).push_samples(iq, t0).unwrap();
+        dongle
+            .live
+            .epoch_id
+            .store(epoch.epoch_id, Ordering::Release);
+        dongle.live.settled.store(true, Ordering::Release);
+        *lock(&dongle.last_autogain_ms) = now_unix_ms();
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        {
+            let mut guard = lock(&plane);
+            let rx = guard.receiver_mut(&dongle.receiver_id).unwrap();
+            dongle.sync_live(rx);
+            lock(&dongle.sweep).arm(rx, Instant::now(), Duration::from_secs(3_600));
+        }
+        StepRig {
+            dongle,
+            plane,
+            retunes,
+        }
+    }
+
+    impl StepRig {
+        fn rx(&self) -> ReceiverState {
+            lock(&self.plane)
+                .receiver(&self.dongle.receiver_id)
+                .cloned()
+                .unwrap()
+        }
+
+        /// Steps once the current dwell has ended, as the producer would.
+        fn step_due(&self) -> Vec<Emission> {
+            lock(&self.dongle.sweep).deadline = Some(Instant::now());
+            self.dongle.step(&self.plane)
+        }
+    }
+
+    fn survey_cells(centers: &[u64]) -> Vec<pb::SweepCellSpec> {
+        let mut cells = cells(centers, 140);
+        for cell in &mut cells {
+            cell.taps.clear();
+        }
+        cells
+    }
+
+    fn noise(samples: usize) -> Vec<u8> {
+        VirtualIq::new(RIG_RATE, 5)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(samples)
+    }
+
+    #[test]
+    fn a_cell_asking_for_zero_gain_is_tuned_at_zero_gain() {
+        let centers = [88_500_000, 98_500_000];
+        let mut cells = survey_cells(&centers);
+        cells[1].fixed_gain_db = 0.0;
+        let rig = step_rig(cells, &noise(RIG_RATE as usize / 5), &[]);
+        rig.step_due();
+        let retunes = lock(&rig.retunes).clone();
+        assert_eq!(retunes.len(), 1);
+        assert_eq!(retunes[0].center_freq_hz, centers[1]);
+        assert_eq!(retunes[0].gain_db, 0.0);
+        assert_eq!(rig.rx().tuning.gain_db, 0.0);
     }
 
     #[test]
