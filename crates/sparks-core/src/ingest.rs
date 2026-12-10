@@ -1183,6 +1183,7 @@ impl Ingestor {
                 include_iq: false,
                 include_spectrogram: true,
                 reflex_bundle_id: bundle.to_string(),
+                snippet: false,
             };
             if let Some(granted) = self.state.fleet.request_capture(req, band) {
                 records.push(granted);

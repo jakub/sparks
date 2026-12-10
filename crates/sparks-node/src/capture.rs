@@ -1,11 +1,24 @@
 use anyhow::{Context, ensure};
-use serde_json::json;
-use sparks_dsp::{RfFeatures, extract_channel_rf_features, render_spectrogram_png};
+use serde_json::{Value, json};
+use sparks_dsp::{
+    ChannelizerConfig, NcoFirChannelizer, RfFeatures, extract_channel_rf_features,
+    render_spectrogram_png, supports_decimation_rate,
+};
 use sparks_proto::pb;
 
 pub const SPECTROGRAM_WIDTH: u32 = 1024;
 pub const SPECTROGRAM_HEIGHT: u32 = 512;
 pub const ARTIFACT_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Rates a snippet is channelized to, narrowest first.
+const SNIPPET_RATES_HZ: [u32; 6] = [48_000, 96_000, 250_000, 256_000, 480_000, 960_000];
+/// The narrowest band a snippet holds: room for a narrowband transmitter's drift.
+const SNIPPET_MIN_BW_HZ: u32 = 25_000;
+/// A snippet's one-sided passband as a share of its rate.
+const SNIPPET_CUTOFF_SHARE: f64 = 0.4;
+/// Peak magnitude a channelized snippet is scaled to, as a share of 8-bit full scale.
+const SNIPPET_PEAK: f32 = 0.9;
+const SIGMF_VERSION: &str = "1.2.0";
 
 #[derive(Debug, Clone)]
 pub struct CapturedIq {
@@ -22,6 +35,97 @@ pub struct Artifact {
     pub name: String,
     pub content_type: &'static str,
     pub data: Vec<u8>,
+}
+
+/// IQ around one emission, narrowed from the receiver's span.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snippet {
+    pub samples_cu8: Vec<u8>,
+    pub sample_rate_hz: u32,
+    pub center_freq_hz: u64,
+    /// Gain applied after channelizing so the peak sample sits near 8-bit full scale.
+    pub scale: f32,
+}
+
+/// The narrowest snippet rate below `input_rate_hz` that holds `bw_hz`; `None` keeps the span.
+pub fn snippet_rate_hz(input_rate_hz: u32, bw_hz: u32) -> Option<u32> {
+    let needed = f64::from(bw_hz.max(SNIPPET_MIN_BW_HZ)) / (2.0 * SNIPPET_CUTOFF_SHARE);
+    SNIPPET_RATES_HZ.into_iter().find(|&rate| {
+        f64::from(rate) >= needed
+            && rate < input_rate_hz
+            && supports_decimation_rate(input_rate_hz, rate)
+    })
+}
+
+/// `iq` channelized around `freq_hz` to [`snippet_rate_hz`], or all of it when no narrower rate
+/// holds `bw_hz`.
+pub fn channelize_snippet(iq: &CapturedIq, freq_hz: u64, bw_hz: u32) -> anyhow::Result<Snippet> {
+    let Some(rate) = snippet_rate_hz(iq.sample_rate_hz, bw_hz) else {
+        return Ok(Snippet {
+            samples_cu8: iq.samples_cu8.clone(),
+            sample_rate_hz: iq.sample_rate_hz,
+            center_freq_hz: iq.center_freq_hz,
+            scale: 1.0,
+        });
+    };
+    let mut channelizer = NcoFirChannelizer::new(ChannelizerConfig {
+        input_rate_hz: iq.sample_rate_hz,
+        offset_hz: freq_hz as f64 - iq.center_freq_hz as f64,
+        output_rate_hz: rate,
+        cutoff_hz: f64::from(rate) * SNIPPET_CUTOFF_SHARE,
+    })?;
+    let baseband = channelizer.process_cu8(&iq.samples_cu8);
+    let peak = baseband
+        .iter()
+        .map(|s| s.re.abs().max(s.im.abs()))
+        .fold(0.0f32, f32::max);
+    let scale = if peak > 0.0 { SNIPPET_PEAK / peak } else { 1.0 };
+    let samples_cu8 = baseband
+        .iter()
+        .flat_map(|s| [s.re, s.im])
+        .map(|v| (v * scale * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8)
+        .collect();
+    Ok(Snippet {
+        samples_cu8,
+        sample_rate_hz: rate,
+        center_freq_hz: freq_hz,
+        scale,
+    })
+}
+
+/// The `.sigmf-meta` of a snippet that starts at `start_unix_ms`, with the emission's band
+/// `freq_hz ± bw_hz / 2` annotated.
+pub fn sigmf_meta(
+    receiver_id: &str,
+    snippet: &Snippet,
+    start_unix_ms: i64,
+    freq_hz: u64,
+    bw_hz: u32,
+) -> Value {
+    let datetime = chrono::DateTime::from_timestamp_millis(start_unix_ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let half = u64::from(bw_hz.max(1) / 2);
+    json!({
+        "global": {
+            "core:datatype": "cu8",
+            "core:sample_rate": snippet.sample_rate_hz,
+            "core:version": SIGMF_VERSION,
+            "core:recorder": "sparks-node",
+            "core:hw": receiver_id,
+            "sparks:scale": snippet.scale,
+        },
+        "captures": [{
+            "core:sample_start": 0,
+            "core:frequency": snippet.center_freq_hz,
+            "core:datetime": datetime,
+        }],
+        "annotations": [{
+            "core:sample_start": 0,
+            "core:sample_count": snippet.samples_cu8.len() / 2,
+            "core:freq_lower_edge": freq_hz.saturating_sub(half),
+            "core:freq_upper_edge": freq_hz.saturating_add(half),
+        }],
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +176,10 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: CapturedIq) -> anyhow::Result<
             }
         }
     }
+    ensure!(
+        !req.snippet || req.freq_hz > 0,
+        "a snippet capture needs the emission's frequency"
+    );
     let features = extract_channel_rf_features(
         &iq.samples_cu8,
         iq.sample_rate_hz,
@@ -79,7 +187,12 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: CapturedIq) -> anyhow::Result<
         (req.freq_hz > 0).then_some(req.freq_hz),
         (effective_bw_hz > 0).then_some(effective_bw_hz),
     );
-    let metadata = json!({
+    let snippet = if req.snippet {
+        Some(channelize_snippet(&iq, req.freq_hz, effective_bw_hz).context("channelize snippet")?)
+    } else {
+        None
+    };
+    let mut metadata = json!({
         "capture_id": req.capture_id,
         "receiver_id": req.receiver_id,
         "reflex_bundle_id": req.reflex_bundle_id,
@@ -95,6 +208,20 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: CapturedIq) -> anyhow::Result<
         "partial_coverage": iq.partial_coverage || bw_clipped_to_span,
         "features": features,
     });
+    if let Some(snippet) = &snippet {
+        metadata["snippet"] = json!({
+            "sample_rate_hz": snippet.sample_rate_hz,
+            "center_freq_hz": snippet.center_freq_hz,
+            "scale": snippet.scale,
+        });
+        metadata["sigmf_meta"] = sigmf_meta(
+            &req.receiver_id,
+            snippet,
+            iq.start_unix_ms,
+            req.freq_hz,
+            effective_bw_hz,
+        );
+    }
 
     let mut artifacts = Vec::new();
     if req.include_spectrogram || !req.include_iq {
@@ -116,7 +243,7 @@ pub fn build_bundle(req: &pb::CaptureRequest, iq: CapturedIq) -> anyhow::Result<
         artifacts.push(Artifact {
             name: "iq.cu8".into(),
             content_type: "application/octet-stream",
-            data: iq.samples_cu8,
+            data: snippet.map_or(iq.samples_cu8, |s| s.samples_cu8),
         });
     }
     Ok(CaptureBundle {
@@ -248,6 +375,77 @@ mod tests {
         let both = build_bundle(&request(true, true), iq()).unwrap();
         let names: Vec<_> = both.artifacts.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["spectrogram.png", "iq.cu8"]);
+    }
+
+    #[test]
+    fn a_snippet_is_the_emission_channel_with_sigmf_metadata_that_matches_its_bytes() {
+        let rate = 2_400_000;
+        let center = 433_920_000;
+        let wideband = CapturedIq {
+            samples_cu8: VirtualIq::new(rate, 5)
+                .noise_floor_dbfs(-45.0)
+                .tone(300_000.0, -20.0)
+                .tone(-600_000.0, -6.0)
+                .next_cu8(rate as usize / 2),
+            sample_rate_hz: rate,
+            center_freq_hz: center,
+            start_unix_ms: 1_796_706_263_111,
+            ..iq()
+        };
+        let req = pb::CaptureRequest {
+            freq_hz: center + 300_000,
+            bw_hz: 12_500,
+            include_iq: true,
+            include_spectrogram: false,
+            snippet: true,
+            ..request(true, false)
+        };
+        let bundle = build_bundle(&req, wideband.clone()).unwrap();
+        let names: Vec<_> = bundle.artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["iq.cu8"]);
+        let data = &bundle.artifacts[0].data;
+        let meta: serde_json::Value = serde_json::from_str(&bundle.metadata_json).unwrap();
+        let sigmf = &meta["sigmf_meta"];
+        let snippet_rate = sigmf["global"]["core:sample_rate"].as_u64().unwrap();
+        assert!(snippet_rate < u64::from(rate) / 10, "{sigmf}");
+        assert_eq!(
+            sigmf["annotations"][0]["core:sample_count"]
+                .as_u64()
+                .unwrap()
+                * 2,
+            data.len() as u64
+        );
+        let expected = (wideband.samples_cu8.len() / 2) as u64 * snippet_rate / u64::from(rate);
+        assert!(((data.len() / 2) as u64).abs_diff(expected) <= expected / 50);
+        assert_eq!(sigmf["global"]["core:datatype"], "cu8");
+        assert_eq!(
+            sigmf["captures"][0]["core:datetime"],
+            "2026-12-08T05:04:23.111Z"
+        );
+
+        let settled = &data[data.len() / 2..];
+        let n = (settled.len() / 2) as f64;
+        let iq_at = |k: usize| {
+            (
+                f64::from(settled[2 * k]) - 127.5,
+                f64::from(settled[2 * k + 1]) - 127.5,
+            )
+        };
+        let (mut mi, mut mq, mut power) = (0.0, 0.0, 0.0);
+        for k in 0..settled.len() / 2 {
+            let (i, q) = iq_at(k);
+            mi += i / n;
+            mq += q / n;
+            power += (i * i + q * q) / n;
+        }
+        assert!(
+            mi.hypot(mq) / power.sqrt() > 0.9,
+            "the emission's tone sits at DC of the snippet; the stronger tone 900 kHz away is gone"
+        );
+        assert!(
+            mi.hypot(mq) > 80.0,
+            "the snippet is scaled to use the 8-bit range"
+        );
     }
 
     #[test]

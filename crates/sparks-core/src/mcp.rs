@@ -3237,6 +3237,7 @@ async fn capture(state: &AppState, args: &Value) -> ToolResult {
             include_iq: arg_bool(args, "include_iq")?.unwrap_or(false),
             include_spectrogram: arg_bool(args, "include_spectrogram")?.unwrap_or(true),
             reflex_bundle_id: bundle.map(|b| b.to_string()).unwrap_or_default(),
+            snippet: false,
         };
         match state.fleet.request_capture(req, &band) {
             Some((record, outbound)) => {
