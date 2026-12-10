@@ -2477,6 +2477,9 @@ struct ReceiverEntry {
     last_reconcile: Option<Instant>,
     /// When the periodic merit pass last moved a watch onto or off this receiver.
     last_reoptimized: Option<Instant>,
+    /// Survey cells that clipped only at their top gain steps, so the node fell back to a lower
+    /// gain. `caps.survey_overload_cells` keeps the cells that overloaded at every step.
+    survey_gain_capped_cells: Vec<pb::FreqRangeValue>,
     last_error: Option<String>,
 }
 
@@ -2980,12 +2983,22 @@ impl FleetState {
                     last_change: None,
                     last_reconcile: None,
                     last_reoptimized: None,
+                    survey_gain_capped_cells: Vec::new(),
                     last_error: None,
                 });
             if caps.survey_revision < entry.caps.survey_revision {
                 caps.survey_revision = entry.caps.survey_revision;
                 caps.survey_overload_cells = entry.caps.survey_overload_cells.clone();
                 caps.freq_gain_table = entry.caps.freq_gain_table.clone();
+            } else {
+                let (capped, overloaded) =
+                    caps.survey_overload_cells.iter().cloned().partition(|c| {
+                        caps.freq_merit_table.iter().any(|m| {
+                            m.sample_count > 0 && m.start_hz == c.start_hz && m.end_hz == c.end_hz
+                        })
+                    });
+                caps.survey_overload_cells = overloaded;
+                entry.survey_gain_capped_cells = capped;
             }
             entry.caps = caps.clone();
             if caps.lat == 0.0
@@ -5396,6 +5409,27 @@ impl FleetState {
     }
 
     /// A receiver's own site, or else the site of a located receiver sharing its site tag.
+    /// Survey cells of `receiver_id` that clipped only at their top gain steps; `value_db` is the
+    /// gain the node fell back to.
+    pub fn survey_gain_capped_cells(&self, receiver_id: &str) -> Vec<FreqRangeView> {
+        self.read()
+            .receivers
+            .get(receiver_id)
+            .map(|r| {
+                r.survey_gain_capped_cells
+                    .iter()
+                    .map(|f| FreqRangeView {
+                        start_hz: f.start_hz,
+                        end_hz: f.end_hz,
+                        value_db: f.value_db,
+                        uncertainty_db: f.uncertainty_db,
+                        sample_count: f.sample_count,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn receiver_location(&self, receiver_id: &str) -> Option<(f64, f64)> {
         let inner = self.read();
         let r = inner.receivers.get(receiver_id)?;
@@ -9080,7 +9114,10 @@ mod tests {
         v42.survey_revision = 42;
         v42.survey_overload_cells = vec![cell(88.0, 108.0, 0.0)];
         fleet.refresh_node(&snapshot(vec![v42]), conn);
-        let overloads = |fleet: &FleetState| fleet.snapshot().1[0].survey_overload_cells.len();
+        let overloads = |fleet: &FleetState| {
+            fleet.snapshot().1[0].survey_overload_cells.len()
+                + fleet.survey_gain_capped_cells("phx-v4-01").len()
+        };
         assert_eq!(overloads(&fleet), 1);
 
         fleet.refresh_node(&snapshot(vec![v41]), conn);

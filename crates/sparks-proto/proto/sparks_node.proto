@@ -88,7 +88,9 @@ message ReceiverCapabilities {
   // Identifies the node survey run that produced freq_merit_table. Core folds each revision
   // once; 0 means the receiver carries no survey.
   uint64 survey_revision = 28;
-  // Survey cells that overloaded at every gain step; value_db is the gain the node fell back to.
+  // Survey cells where a gain step overloaded; value_db is the gain the node fell back to. A cell
+  // this survey's freq_merit_table also measures (sample_count > 0) clipped only at its top steps
+  // and is gain-capped; one it does not measure overloaded at every step.
   repeated FreqRangeValue survey_overload_cells = 29;
   // The node steps AllocationSpec.sweep_cells on its own dwell clock; Core does not hop it.
   bool steps_locally = 30;
