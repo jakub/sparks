@@ -5,13 +5,18 @@
 
 use serde::{Deserialize, Serialize};
 use sparks_dsp::{
-    GainLadderPoint, GainLadderResult, PpmEstimate, analyze_gain_ladder, confirm_spur_offset_retune,
+    GainLadderPoint, GainLadderResult, PpmEstimate, analyze_gain_ladder,
+    confirm_spur_offset_retune, estimate_ppm_from_carrier, measure_gain_ladder_point,
 };
 use sparks_proto::{BandPolicy, pb};
+use tracing::{info, warn};
 
+use crate::config::RtlSettings;
 use crate::control::{
     HF_FRONTEND_DIRECT_SAMPLING_I, HF_FRONTEND_DIRECT_SAMPLING_Q, resolve_caps_tuning,
+    resolve_hf_tuning,
 };
+use crate::rtlsdr::{BoardVariant, RtlSdr};
 
 /// One frequency cell scheduled for a first-attach site survey.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +108,248 @@ pub fn plan_survey_cells(
 
 /// Default 3-step gain ladder probe points for R82xx tuners (low, mid, high).
 pub const DEFAULT_LADDER_GAINS_DB: [f32; 3] = [12.5, 25.4, 38.6];
+
+/// Key reference bands probed during fast startup commissioning (~8–12 s per dongle).
+const COMMISSIONING_BANDS: &[(&str, u64, u64, u64)] = &[
+    ("40m", 7_000_000, 7_300_000, 7_074_000),
+    ("20m", 14_000_000, 14_350_000, 14_074_000),
+    ("fm", 87_500_000, 108_000_000, 98_000_000),
+    ("airband", 108_000_000, 137_000_000, 119_500_000),
+    ("2m", 144_000_000, 148_000_000, 146_500_000),
+    ("noaa", 162_400_000, 162_550_000, 162_450_000),
+    ("ism315", 314_000_000, 316_000_000, 315_000_000),
+    ("ism433", 433_050_000, 434_790_000, 433_920_000),
+    ("70cm", 420_000_000, 450_000_000, 446_000_000),
+    ("gmrs", 462_500_000, 467_750_000, 462_650_000),
+    ("ism915", 902_000_000, 928_000_000, 915_000_000),
+    ("adsb", 1_089_000_000, 1_091_000_000, 1_090_000_000),
+];
+
+/// Plans fast commissioning band probes covering every legal band inside `caps`'s range.
+pub fn plan_commissioning_probes(
+    caps: &pb::ReceiverCapabilities,
+    policy: &BandPolicy,
+    sample_rate_hz: u32,
+) -> Vec<(&'static str, SurveyCell)> {
+    let mut out = Vec::new();
+    for &(label, start_hz, end_hz, center_hz) in COMMISSIONING_BANDS {
+        if !(caps.freq_min_hz..=caps.freq_max_hz).contains(&center_hz) {
+            continue;
+        }
+        if policy.check_span(center_hz, sample_rate_hz).is_err() {
+            continue;
+        }
+        if let Ok((_, tuner_freq_hz, mode)) = resolve_caps_tuning(caps, center_hz) {
+            let has_tuner_gain =
+                mode != HF_FRONTEND_DIRECT_SAMPLING_I && mode != HF_FRONTEND_DIRECT_SAMPLING_Q;
+            out.push((
+                label,
+                SurveyCell {
+                    start_hz,
+                    end_hz,
+                    center_hz,
+                    tuner_freq_hz,
+                    hf_frontend_mode: mode.to_string(),
+                    has_tuner_gain,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Runs a live fast startup commissioning survey on a physical RTL-SDR handle before handing it
+/// to the IQ reader thread: measures the 3-step gain-ladder floor slope & merit per band, picks
+/// optimal gain per frequency range, and attempts carrier PPM calibration against NOAA 162.550 MHz.
+pub fn run_live_rtl_survey(
+    sdr: &mut RtlSdr,
+    caps: &pb::ReceiverCapabilities,
+    settings: &RtlSettings,
+    board: BoardVariant,
+    policy: &BandPolicy,
+) -> SurveyReport {
+    let sample_rate_hz = caps
+        .supported_sample_rates_hz
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(2_400_000);
+    let probes = plan_commissioning_probes(caps, policy, sample_rate_hz);
+    let mut report = SurveyReport {
+        receiver_id: caps.receiver_id.clone(),
+        ..Default::default()
+    };
+    if probes.is_empty() {
+        return report;
+    }
+    let _ = sdr.reset_buffer();
+    if let Err(err) = sdr.set_sample_rate(sample_rate_hz) {
+        warn!(receiver_id = %caps.receiver_id, "startup survey set_sample_rate failed: {err:#}");
+        return report;
+    }
+    info!(
+        receiver_id = %caps.receiver_id,
+        probes = probes.len(),
+        sample_rate_hz,
+        "starting live hardware commissioning survey"
+    );
+
+    let settle_len = (sample_rate_hz as usize * 2 * 120 / 1000).max(65_536) & !16_383;
+    let measure_len = 131_072usize; // ~27 ms at 2.4 MS/s
+    let mut settle_buf = vec![0u8; settle_len.min(524_288)];
+    let mut meas_buf = vec![0u8; measure_len];
+    let mut last_ds = u32::MAX;
+
+    for (label, cell) in &probes {
+        let Ok((hw_freq, _, mode)) = resolve_hf_tuning(
+            cell.center_hz,
+            board,
+            settings.direct_sampling_mode,
+            settings.upconverter_offset_hz,
+        ) else {
+            continue;
+        };
+        let ds_reg = match mode {
+            HF_FRONTEND_DIRECT_SAMPLING_I => 1,
+            HF_FRONTEND_DIRECT_SAMPLING_Q => 2,
+            _ => 0,
+        };
+        let _ = sdr.reset_buffer();
+        if settings.direct_sampling_mode != 0 && ds_reg != last_ds {
+            let _ = sdr.set_direct_sampling(ds_reg);
+            last_ds = ds_reg;
+        }
+        if let Err(err) = sdr.set_center_freq(hw_freq as u32) {
+            warn!(receiver_id = %caps.receiver_id, band = label, "survey retune failed: {err:#}");
+            continue;
+        }
+
+        let gains: &[f32] = if cell.has_tuner_gain {
+            &DEFAULT_LADDER_GAINS_DB
+        } else {
+            &[0.0]
+        };
+        let mut points = Vec::with_capacity(gains.len());
+        for &g in gains {
+            let actual_gain_db = if cell.has_tuner_gain {
+                match sdr.set_gain_manual((g * 10.0).round() as i32) {
+                    Ok(actual) => actual as f32 / 10.0,
+                    Err(_) => g,
+                }
+            } else {
+                0.0
+            };
+            let _ = sdr.reset_buffer();
+            if sdr.read_sync(&mut settle_buf).is_err() {
+                continue;
+            }
+            if let Ok(n) = sdr.read_sync(&mut meas_buf)
+                && n >= 16_384
+            {
+                points.push(measure_gain_ladder_point(
+                    &meas_buf[..n],
+                    sample_rate_hz,
+                    cell.center_hz,
+                    actual_gain_db,
+                ));
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        let result = analyze_gain_ladder(&points);
+        info!(
+            receiver_id = %caps.receiver_id,
+            band = label,
+            center_mhz = format_args!("{:.3}", cell.center_hz as f64 / 1e6),
+            mode = %cell.hf_frontend_mode,
+            merit_db = format_args!("{:+.1}", result.merit_db),
+            uncertainty_db = format_args!("{:.1}", result.uncertainty_db),
+            slope = format_args!("{:.2}", result.floor_slope),
+            rec_gain_db = format_args!("{:.1}", result.recommended_gain_db),
+            "survey cell measured"
+        );
+        report.cells_swept += 1;
+        report.freq_gain_table.push(pb::FreqRangeValue {
+            start_hz: cell.start_hz,
+            end_hz: cell.end_hz,
+            value_db: result.recommended_gain_db,
+            uncertainty_db: 0.0,
+            sample_count: points.len() as u32,
+        });
+        report.freq_merit_table.push(pb::FreqRangeValue {
+            start_hz: cell.start_hz,
+            end_hz: cell.end_hz,
+            value_db: result.merit_db,
+            uncertainty_db: result.uncertainty_db,
+            sample_count: points.len() as u32,
+        });
+
+        // Attempt NOAA 162.550 MHz carrier PPM calibration while already tuned to 162.450 MHz (+100 kHz offset).
+        if *label == "noaa" && report.ppm_estimate.is_none() {
+            if cell.has_tuner_gain {
+                let _ = sdr.set_gain_manual((result.recommended_gain_db * 10.0).round() as i32);
+            }
+            let _ = sdr.reset_buffer();
+            let _ = sdr.read_sync(&mut settle_buf);
+            // ~0.55 s at 2.4 MS/s -> ~26k baseband samples @ 48 kHz for 16384-pt Hann FFT.
+            let ppm_bytes =
+                ((sample_rate_hz as usize * 11 / 10).max(524_288) & !16_383).min(3_145_728);
+            let mut ppm_buf = vec![0u8; ppm_bytes];
+            let mut filled = 0usize;
+            while filled < ppm_buf.len() {
+                let end = (filled + 262_144).min(ppm_buf.len());
+                match sdr.read_sync(&mut ppm_buf[filled..end]) {
+                    Ok(n) if n > 0 => filled += n,
+                    _ => break,
+                }
+            }
+            if filled >= 262_144
+                && let Some(est) = estimate_ppm_from_carrier(
+                    &ppm_buf[..filled],
+                    sample_rate_hz,
+                    cell.center_hz,
+                    162_550_000,
+                    6_000.0,
+                )
+            {
+                info!(
+                    receiver_id = %caps.receiver_id,
+                    nominal_mhz = 162.550,
+                    measured_ppm = format_args!("{:+.2}", est.ppm),
+                    snr_db = format_args!("{:.1}", est.snr_db),
+                    uncertainty_ppm = format_args!("{:.2}", est.uncertainty_ppm),
+                    "survey PPM carrier estimate"
+                );
+                if est.snr_db >= 12.0 && est.uncertainty_ppm <= 1.0 {
+                    let ppm_int = est.ppm.round() as i32;
+                    if ppm_int != 0 && ppm_int.abs() <= 150 {
+                        match sdr.set_freq_correction(ppm_int) {
+                            Ok(()) => info!(
+                                receiver_id = %caps.receiver_id,
+                                ppm = ppm_int,
+                                "applied measured crystal PPM correction"
+                            ),
+                            Err(err) => warn!(
+                                receiver_id = %caps.receiver_id,
+                                ppm = ppm_int,
+                                "failed applying measured PPM: {err:#}"
+                            ),
+                        }
+                    }
+                    report.ppm_estimate = Some(est);
+                }
+            }
+        }
+    }
+    info!(
+        receiver_id = %caps.receiver_id,
+        cells = report.cells_swept,
+        ppm = ?report.ppm_estimate.map(|e| e.ppm),
+        "live hardware commissioning survey complete"
+    );
+    report
+}
 
 /// Runs a first-attach survey over `cells` using caller-supplied probe closures (allowing both
 /// real SDR hardware and deterministic unit-test harnesses to share the exact survey state

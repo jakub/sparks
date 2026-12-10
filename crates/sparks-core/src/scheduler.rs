@@ -1977,6 +1977,15 @@ pub struct CoverView {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct FreqRangeView {
+    pub start_hz: u64,
+    pub end_hz: u64,
+    pub value_db: f32,
+    pub uncertainty_db: f32,
+    pub sample_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ReceiverInfo {
     pub receiver_id: String,
     pub node_id: String,
@@ -1988,6 +1997,8 @@ pub struct ReceiverInfo {
     pub ppm: i32,
     pub antenna_desc: String,
     pub antenna_band_gain_db: BTreeMap<String, f32>,
+    pub freq_gain_table: Vec<FreqRangeView>,
+    pub freq_merit_table: Vec<FreqRangeView>,
     pub supported_bands: Vec<String>,
     pub filters: Vec<String>,
     pub freq_min_hz: u64,
@@ -2199,11 +2210,25 @@ impl FleetState {
                     last_reconcile: None,
                     last_error: None,
                 });
-            entry.caps = caps;
+            entry.caps = caps.clone();
             entry.node_id = snapshot.node_id.clone();
             entry.connected = true;
             if force_reconcile {
                 entry.last_reconcile = None;
+            }
+            // Fold any node-measured startup survey merit cells into Core's Bayesian MeritStore.
+            let now = Utc::now();
+            for cell in &caps.freq_merit_table {
+                inner.merit.observe_merit(crate::merit::MeritObservation {
+                    receiver_id: &caps.receiver_id,
+                    site_tag: &caps.site_tag,
+                    start_hz: cell.start_hz,
+                    end_hz: cell.end_hz,
+                    obs_db: cell.value_db,
+                    obs_uncertainty_db: cell.uncertainty_db.max(1.5),
+                    source: "startup_survey",
+                    now,
+                });
             }
         }
         let mut faulted_holds: Vec<String> = Vec::new();
@@ -3851,6 +3876,30 @@ impl FleetState {
                         .antenna_band_gain_db
                         .iter()
                         .map(|(k, v)| (k.clone(), *v))
+                        .collect(),
+                    freq_gain_table: r
+                        .caps
+                        .freq_gain_table
+                        .iter()
+                        .map(|f| FreqRangeView {
+                            start_hz: f.start_hz,
+                            end_hz: f.end_hz,
+                            value_db: f.value_db,
+                            uncertainty_db: f.uncertainty_db,
+                            sample_count: f.sample_count,
+                        })
+                        .collect(),
+                    freq_merit_table: r
+                        .caps
+                        .freq_merit_table
+                        .iter()
+                        .map(|f| FreqRangeView {
+                            start_hz: f.start_hz,
+                            end_hz: f.end_hz,
+                            value_db: f.value_db,
+                            uncertainty_db: f.uncertainty_db,
+                            sample_count: f.sample_count,
+                        })
                         .collect(),
                     supported_bands: r.caps.supported_bands.clone(),
                     filters: r.caps.filters.clone(),

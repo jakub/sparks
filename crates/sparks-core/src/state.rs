@@ -796,6 +796,8 @@ mod tests {
             ppm: 0,
             antenna_desc: String::new(),
             antenna_band_gain_db: Default::default(),
+            freq_gain_table: vec![],
+            freq_merit_table: vec![],
             supported_bands: vec![],
             filters: vec![],
             freq_min_hz: 0,

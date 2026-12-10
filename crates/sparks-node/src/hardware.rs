@@ -327,6 +327,7 @@ struct Dongle {
     taps: Mutex<TapSupervisor>,
     rds_history: Mutex<std::collections::HashMap<u64, crate::decoders::RdsAssembler>>,
     sweep: Mutex<LocalSweepState>,
+    last_autogain_ms: Mutex<i64>,
 }
 
 pub struct HardwareNode {
@@ -508,7 +509,7 @@ impl HardwareNode {
                 sample_rate_hz: effective_sample_rate(&caps, 0),
                 gain_db: options.gain_db,
             };
-            let sdr = match open_configured(
+            let mut sdr = match open_configured(
                 DeviceId::Index(descriptor.index),
                 &mut initial,
                 &settings,
@@ -521,6 +522,29 @@ impl HardwareNode {
                 }
             };
             info.tuner = sdr.as_ref().map_or(TunerType::Unknown, RtlSdr::tuner_type);
+            let auto_survey = !matches!(
+                std::env::var("SPARKS_AUTO_SURVEY")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF")
+            );
+            if auto_survey && let Some(handle) = sdr.as_mut() {
+                let policy = BandPolicy::default_rx_only();
+                let report = crate::survey::run_live_rtl_survey(
+                    handle,
+                    &caps,
+                    &settings,
+                    descriptor.board_variant,
+                    &policy,
+                );
+                report.apply_to_caps(&mut caps);
+                if let Err(err) =
+                    configure(handle, &mut initial, &settings, descriptor.board_variant)
+                {
+                    warn!(receiver_id, "post-survey restore configure failed: {err:#}");
+                }
+            }
             info!(
                 receiver_id,
                 board = ?info.board,
@@ -785,6 +809,7 @@ impl Dongle {
             taps: Mutex::new(TapSupervisor::default()),
             rds_history: Default::default(),
             sweep: Mutex::new(LocalSweepState::default()),
+            last_autogain_ms: Mutex::new(0),
         }))
     }
 
@@ -883,6 +908,48 @@ impl Dongle {
                     tile.site_tag = self.site_tag.clone();
                     tile.band = state.band.clone();
                     let quality = compute_adc_quality(&window.samples_cu8);
+                    // Online passive auto-gain adjustment: backs off immediately on ADC overload
+                    // or steps up gently on persistent >24 dB excess headroom (60 s cooldown).
+                    let hold_active = !state.hold_id.is_empty();
+                    let min_cooldown_ms = if summary.adc_clip_pct >= 0.5 {
+                        10_000
+                    } else {
+                        60_000
+                    };
+                    if !hold_active
+                        && quality.sample_count >= 500_000
+                        && now.saturating_sub(*lock(&self.last_autogain_ms)) >= min_cooldown_ms
+                        && let sparks_dsp::GainAction::AdjustTo(new_gain) =
+                            sparks_dsp::next_auto_gain(
+                                state.tuning.gain_db,
+                                quality,
+                                crate::device::RTL_R82XX_GAINS_DB,
+                            )
+                        && (new_gain - state.tuning.gain_db).abs() >= 0.5
+                    {
+                        let next_tuning = Tuning {
+                            gain_db: new_gain,
+                            ..state.tuning
+                        };
+                        if self.realize(&next_tuning).is_ok() {
+                            *lock(&self.last_autogain_ms) = now;
+                            info!(
+                                receiver_id = %self.receiver_id,
+                                center_mhz = format_args!("{:.3}", center as f64 / 1e6),
+                                old_gain_db = state.tuning.gain_db,
+                                new_gain_db = new_gain,
+                                headroom_db = format_args!("{:.1}", quality.headroom_p999_db),
+                                clip_pct = format_args!("{:.3}", summary.adc_clip_pct),
+                                "online auto-gain adjusted"
+                            );
+                            let mut plane_guard = lock(plane);
+                            if let Some(rx) = plane_guard.receiver_mut(&self.receiver_id) {
+                                rx.tuning.gain_db = new_gain;
+                                rx.settled = false;
+                                out.push(Emission::Status(rx.status()));
+                            }
+                        }
+                    }
                     out.push(Emission::Noise {
                         epoch_id: window.epoch_id,
                         floor_dbfs: summary.noise_floor_dbfs,
@@ -2771,6 +2838,7 @@ mod tests {
             taps: Default::default(),
             rds_history: Default::default(),
             sweep: Mutex::new(LocalSweepState::default()),
+            last_autogain_ms: Mutex::new(0),
         }
     }
 
