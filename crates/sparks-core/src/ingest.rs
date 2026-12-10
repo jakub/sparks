@@ -616,7 +616,11 @@ impl Ingestor {
         }
         let mut row = SpectrumTile::from_pb(&tile);
         row.band = band_or_infer(&tile.band, tile.center_freq_hz);
-        let src = self.source_of(Some(&tile.receiver_id));
+        let src = if tile.replay {
+            SourceClass::Replay
+        } else {
+            self.source_of(Some(&tile.receiver_id))
+        };
         row.source = src.as_str().into();
         dispatch(self.state.fleet.expire_cues(Utc::now())).await;
         self.state.storage.insert_spectrum_tile(&row).await?;
@@ -702,7 +706,11 @@ impl Ingestor {
         let audio = clip_audio(&clip).map_err(|e| IngestError::Audio(e.to_string()))?;
         let band = band_or_infer(&clip.band, clip.freq_hz);
         let receiver_id = opt_str(&clip.receiver_id);
-        let source = self.source_of(receiver_id.as_deref());
+        let source = if clip.replay {
+            SourceClass::Replay
+        } else {
+            self.source_of(receiver_id.as_deref())
+        };
         let precomputed = !clip.precomputed_transcript.trim().is_empty();
         let deferred = !precomputed && self.state.asr.enabled() && audio.is_some();
         let transcript = if precomputed {
@@ -881,7 +889,11 @@ impl Ingestor {
         validate_event_ts(frame.ts_unix_ms)?;
         let mut point = AdsbTrackPoint::from_pb(&frame)
             .ok_or_else(|| IngestError::Invalid("malformed ADS-B frame".into()))?;
-        let source = self.source_of(Some(&point.receiver_id));
+        let source = if frame.replay {
+            SourceClass::Replay
+        } else {
+            self.source_of(Some(&point.receiver_id))
+        };
         point.source = source.as_str().into();
         let inserted = self.state.storage.insert_adsb_point(&point).await?;
         // A retried frame whose first attempt inserted the point but failed later must still
@@ -1266,7 +1278,7 @@ impl Ingestor {
             kind
         };
         let decoded = serde_json::from_str::<Value>(&p.payload_json).ok();
-        let source = if is_corpus_replay_packet(decoded.as_ref()) {
+        let source = if p.replay || is_corpus_replay_packet(decoded.as_ref()) {
             SourceClass::Replay
         } else {
             self.source_of(Some(&p.receiver_id))
@@ -1408,7 +1420,13 @@ impl Ingestor {
         let id = event_uuid(&g.event_id)?;
         let mut obs = NewObservation::new(id, validate_event_ts(g.start_unix_ms)?, "gap");
         obs.receiver_id = opt_str(&g.receiver_id);
-        obs.source = self.source_of(obs.receiver_id.as_deref()).as_str().into();
+        obs.source = if g.replay {
+            SourceClass::Replay
+        } else {
+            self.source_of(obs.receiver_id.as_deref())
+        }
+        .as_str()
+        .into();
         obs.payload = json!({
             "reason": g.reason,
             "dropped_events": g.dropped_events,

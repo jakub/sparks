@@ -11030,3 +11030,66 @@ async fn a_reception_with_no_site_never_verifies_a_named_sites_channel() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&blob_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn marked_replay_adsb_and_spectrum_never_land_as_physical() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let now = Utc::now().timestamp_millis() - 30_000;
+    let adsb = pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::AdsbFrame(pb::AdsbFrameEvent {
+            event_id: Uuid::now_v7().to_string(),
+            ts_unix_ms: now,
+            receiver_id: "phx-archive-01".into(),
+            site_tag: "PHX".into(),
+            icao_hex: "A1B2C3".into(),
+            lat: 33.5,
+            lon: -112.0,
+            alt_baro_ft: Some(9_000),
+            replay: true,
+            ..Default::default()
+        })),
+    };
+    let psd = pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::PsdTile(pb::PsdTile {
+            event_id: Uuid::now_v7().to_string(),
+            ts_unix_ms: now,
+            receiver_id: "phx-archive-01".into(),
+            site_tag: "PHX".into(),
+            band: "2m".into(),
+            center_freq_hz: 147_000_000,
+            bin_width_hz: 25_000,
+            observed_secs: 5,
+            gain_db: 29.7,
+            p50_db_x10: vec![-800; 96],
+            p95_db_x10: vec![-790; 96],
+            max_db_x10: vec![-780; 96],
+            occ_pct: vec![0; 96],
+            replay: true,
+            ..Default::default()
+        })),
+    };
+    let ack = env
+        .ingest()
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-replay".into(),
+            batch_seq: 1,
+            items: vec![adsb, psd],
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 2, "{ack:?}");
+    let (adsb_source,): (String,) =
+        sqlx::query_as("SELECT source FROM adsb_tracks WHERE receiver_id = 'phx-archive-01'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(adsb_source, "replay");
+    let (psd_source,): (String,) =
+        sqlx::query_as("SELECT source FROM spectrum_bins WHERE receiver_id = 'phx-archive-01'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(psd_source, "replay");
+    env.close().await;
+}
