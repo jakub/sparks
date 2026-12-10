@@ -15,3 +15,18 @@ UPDATE emissions e SET family_spacing_hz = f.spacing
          WHERE gap > 0
          GROUP BY cluster_id) f
  WHERE e.cluster_id = f.cluster_id;
+
+-- 0014 classed every existing emission physical. One whose evidence all came from replay, or
+-- that has no evidence and a corpus receiver, is replay.
+UPDATE emissions e SET source = 'replay'
+ WHERE e.source = 'physical'
+   AND NOT EXISTS (
+       SELECT 1 FROM emission_observations l
+         JOIN observations o ON o.ts = l.observation_ts AND o.id = l.observation_id
+        WHERE l.emission_id = e.id
+          AND o.source <> 'replay' AND lower(coalesce(o.receiver_id, '')) NOT LIKE '%corpus%')
+   AND (lower(e.receiver_id) LIKE '%corpus%'
+        OR EXISTS (
+            SELECT 1 FROM emission_observations l
+              JOIN observations o ON o.ts = l.observation_ts AND o.id = l.observation_id
+             WHERE l.emission_id = e.id));

@@ -10404,3 +10404,74 @@ async fn the_upgrade_keeps_the_spacing_of_families_stored_before_it() {
     );
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_classes_emissions_with_only_replayed_evidence_as_replay() {
+    use sparks_core::storage::SourceClass;
+    let Some(env) = database_before_migration(15).await else {
+        return;
+    };
+    let now = Utc::now();
+    PartitionMaintainer::new(&env.storage, RetentionPolicy::default())
+        .ensure_partitions(now)
+        .await
+        .unwrap();
+    let observation = |receiver: &str, source: &str| {
+        let (pool, receiver, source) = (env.pool.clone(), receiver.to_owned(), source.to_owned());
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO observations (ts, id, kind, receiver_id, source) VALUES ($1, $2, 'rf_hit', $3, $4)",
+            )
+            .bind(now)
+            .bind(id)
+            .bind(receiver)
+            .bind(source)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let emission = |receiver: &str, freq: i64, links: Vec<Uuid>| {
+        let (pool, receiver) = (env.pool.clone(), receiver.to_owned());
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query("INSERT INTO emissions (id, receiver_id, freq_hz) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(receiver)
+                .bind(freq)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for obs in links {
+                sqlx::query(
+                    "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) VALUES ($1, $2, $3)",
+                )
+                .bind(id)
+                .bind(obs)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            id
+        }
+    };
+    let replayed = observation("phx-corpus-01", "replay").await;
+    let archived = observation("phx-archive-01", "replay").await;
+    let live = observation("phx-pi-vhf-01", "physical").await;
+    let replay_only = emission("phx-archive-01", 162_719_900, vec![replayed, archived]).await;
+    let mixed = emission("phx-corpus-01", 162_400_000, vec![replayed, live]).await;
+    let unlinked_corpus = emission("phx-corpus-01", 97_900_000, vec![]).await;
+    let physical = emission("phx-pi-vhf-01", 146_520_000, vec![live]).await;
+
+    env.storage.migrate().await.unwrap();
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    let source = |id| rows.iter().find(|e| e.id == id).unwrap().source;
+    assert_eq!(source(replay_only), SourceClass::Replay);
+    assert_eq!(source(unlinked_corpus), SourceClass::Replay);
+    assert_eq!(source(mixed), SourceClass::Physical);
+    assert_eq!(source(physical), SourceClass::Physical);
+    env.close().await;
+}
