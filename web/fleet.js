@@ -4,6 +4,7 @@ import {
 import { state, emit, actions, MODE_FLEET, MODE_STATIONS } from './state.js';
 import { receiverTapFit } from './live_audio.js';
 import { hfFrontendLabel, isUpconverterMode } from './rf_meta.js';
+import { rulerBlockHtml, mountRuler, teardownRuler } from './ruler.js';
 
 let fleetReqSeq = 0;
 let fleetAppliedSeq = 0;
@@ -340,6 +341,7 @@ export function redrawTopoWires() {
 }
 
 export function teardownFleet() {
+  teardownRuler();
   if (state.topoObserver) {
     state.topoObserver.disconnect();
     state.topoObserver = null;
@@ -570,6 +572,7 @@ export function renderFleet() {
     ]);
 
   $('#fleet').innerHTML =
+    rulerBlockHtml() +
     `<div class="routing-bar">` +
       `<div class="routing-left">` +
         `<h2>Dongle routing</h2>` +
@@ -610,6 +613,8 @@ export function renderFleet() {
           '<p class="sub">MCP 2026-07-28 · read-only audit log</p>'
       ) +
     `</div>`;
+
+  mountRuler($('#spectrum-ruler'), receivers, watches);
 
   $$('[data-fview]').forEach(b => {
     b.onclick = () => {
