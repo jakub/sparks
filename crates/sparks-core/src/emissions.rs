@@ -15,10 +15,13 @@ use crate::merit::HealthFinding;
 /// Wider emissions merge within half their bandwidth.
 pub const EMISSION_MERGE_HZ: u64 = 5_000;
 
-/// Hybrid digital FM broadcast sidebands sit up to 199 kHz from the analog carrier.
-const FM_HYBRID_SIDEBAND_HZ: u64 = 199_000;
-/// A sideband of a broadcast station is at least this much weaker than its carrier.
-const FM_SIDEBAND_MIN_DROP_DB: f32 = 6.0;
+/// HD Radio (IBOC) hybrid sidebands occupy 101.7 to 198.4 kHz either side of the analog carrier.
+const FM_IBOC_INNER_HZ: u64 = 100_000;
+const FM_IBOC_OUTER_HZ: u64 = 200_000;
+/// An analog broadcast carrier that can host sidebands is at least this wide.
+const FM_HOST_MIN_BW_HZ: u32 = 100_000;
+/// A digital sideband is at least this much weaker than its analog host.
+const FM_SIDEBAND_MIN_DROP_DB: f32 = 10.0;
 
 /// Interference family search: tooth spacing range, how many teeth, and how alike they must be.
 const FAMILY_MIN_SPACING_HZ: f64 = 50_000.0;
@@ -370,6 +373,24 @@ fn is_fm_broadcast(band: &str) -> bool {
     band == "fm"
 }
 
+/// Whether a detection of `side_bw_hz` at `side_freq_hz` and `side_power_dbfs` has the shape of
+/// an HD Radio sideband of the broadcast host: wholly inside one IBOC sideband partition and much
+/// weaker than a host wide enough to be an analog station.
+fn is_iboc_sideband(
+    host: &EmissionRecord,
+    side_freq_hz: u64,
+    side_bw_hz: u32,
+    side_power_dbfs: f32,
+) -> bool {
+    let offset = host.freq_hz.abs_diff(side_freq_hz);
+    let half = u64::from(side_bw_hz / 2);
+    is_fm_broadcast(&host.band)
+        && host.bw_hz >= FM_HOST_MIN_BW_HZ
+        && offset.saturating_sub(half) >= FM_IBOC_INNER_HZ
+        && offset + half <= FM_IBOC_OUTER_HZ
+        && host.peak_power_dbfs >= side_power_dbfs + FM_SIDEBAND_MIN_DROP_DB
+}
+
 /// Share of `own` hit times that fall within [`FAMILY_COTIME_MS`] of any time in `others`.
 fn cotimed_share(own: &VecDeque<i64>, others: &[&VecDeque<i64>]) -> f32 {
     if own.is_empty() {
@@ -435,9 +456,7 @@ impl EmissionStore {
                 .enumerate()
                 .filter(|(_, e)| {
                     site(e)
-                        && is_fm_broadcast(&e.band)
-                        && e.freq_hz.abs_diff(input.freq_hz) <= FM_HYBRID_SIDEBAND_HZ
-                        && e.peak_power_dbfs >= input.peak_power_dbfs + FM_SIDEBAND_MIN_DROP_DB
+                        && is_iboc_sideband(e, input.freq_hz, input.bw_hz, input.peak_power_dbfs)
                 })
                 .max_by(|a, b| a.1.peak_power_dbfs.total_cmp(&b.1.peak_power_dbfs))
                 .map(|(i, _)| i);
@@ -743,22 +762,16 @@ impl EmissionStore {
         if !is_fm_broadcast(&carrier.band) {
             return idx;
         }
-        let (site, freq, power, id) = (
-            carrier.site_tag.clone(),
-            carrier.freq_hz,
-            carrier.peak_power_dbfs,
-            carrier.id,
-        );
+        let id = carrier.id;
         let sidebands: Vec<Uuid> = self
             .emissions
             .iter()
             .filter(|e| {
                 e.id != id
-                    && e.site_tag == site
+                    && e.site_tag == carrier.site_tag
                     && is_fm_broadcast(&e.band)
                     && !e.judged()
-                    && e.freq_hz.abs_diff(freq) <= FM_HYBRID_SIDEBAND_HZ
-                    && power >= e.peak_power_dbfs + FM_SIDEBAND_MIN_DROP_DB
+                    && is_iboc_sideband(carrier, e.freq_hz, e.bw_hz, e.peak_power_dbfs)
             })
             .map(|e| e.id)
             .collect();
@@ -1347,6 +1360,33 @@ mod tests {
         assert_eq!(kupd.absorbed_ids, vec![side]);
         assert!(rows.iter().any(|e| e.freq_hz == 98_319_100));
         assert!(rows.iter().all(|e| e.burst_interval_s.is_none()));
+    }
+
+    #[test]
+    fn neighbouring_fm_stations_are_never_folded_as_sidebands() {
+        let pairs = [
+            (
+                fm(98_700_000, 120_000, -50.0, base()),
+                fm(98_800_000, 120_000, -38.0, base()),
+            ),
+            (
+                fm(97_901_758, 150_000, -31.0, base()),
+                fm(98_100_391, 40_000, -50.0, base()),
+            ),
+        ];
+        for (a, b) in pairs {
+            for (first, second) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+                let mut store = EmissionStore::default();
+                store.record(first);
+                store.record(second);
+                let rows = store.list(10);
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert!(
+                    rows.iter()
+                        .all(|e| e.hit_count == 1 && e.absorbed_ids.is_empty())
+                );
+            }
+        }
     }
 
     #[test]
