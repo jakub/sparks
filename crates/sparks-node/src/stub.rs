@@ -398,6 +398,7 @@ impl Stub {
                         squawk: aircraft.squawk.into(),
                         on_ground: false,
                         snr_db: Some(14.0 + (unit_hash(tick ^ 0x51) * 8.0) as f32),
+                        replay: false,
                     }));
                 }
             }

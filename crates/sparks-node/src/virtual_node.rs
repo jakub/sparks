@@ -425,6 +425,7 @@ fn adsb_frame(aircraft: &Aircraft, tick: u64) -> pb::AdsbFrameEvent {
         squawk: aircraft.squawk.into(),
         on_ground: false,
         snr_db: Some(16.0 + (unit_hash(tick ^ aircraft.alt_baro_ft as u64) * 10.0) as f32),
+        replay: false,
     }
 }
 
@@ -454,6 +455,7 @@ fn ism_packet(tick: u64) -> pb::DecodedPacketEvent {
         decoder: "rtl_433".into(),
         untrusted_text: format!("Acurite-Tower id 2914 ch B {temp_c:.1} C {humidity}%"),
         payload_json: payload.to_string(),
+        replay: false,
     }
 }
 

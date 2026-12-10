@@ -647,6 +647,7 @@ pub fn weak_signal_event(
         decoder: mode.decoder().into(),
         untrusted_text: truncate_chars(&decode.message, MAX_UNTRUSTED_TEXT),
         payload_json: payload.to_string(),
+        replay: false,
     }
 }
 

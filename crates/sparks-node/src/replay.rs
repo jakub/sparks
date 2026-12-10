@@ -180,6 +180,23 @@ fn voice_event(
     })
 }
 
+/// Marks an item as replayed evidence, whatever receiver id the replay was given.
+fn mark_replay(mut item: pb::telemetry_item::Item) -> pb::telemetry_item::Item {
+    use pb::telemetry_item::Item;
+    match &mut item {
+        Item::PsdTile(t) => t.replay = true,
+        Item::VoiceClip(v) => v.replay = true,
+        Item::AdsbFrame(a) => a.replay = true,
+        Item::DecodedPacket(p) => {
+            *p = tag_replay_packet(std::mem::take(p));
+            p.replay = true;
+        }
+        Item::Gap(g) => g.replay = true,
+        Item::RfHit(h) => h.replay = true,
+    }
+    item
+}
+
 fn tag_replay_packet(mut p: pb::DecodedPacketEvent) -> pb::DecodedPacketEvent {
     if let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str(&p.payload_json) {
         obj.insert(
@@ -284,13 +301,7 @@ pub fn replay_capture(
             birdies: &[],
         };
         let tile_end_ms = wall(start_k) + (tile_iq.len() / 2) as i64 * 1_000 / i64::from(rate);
-        let mut hits: Vec<pb::RfHitEvent> = rf_hit_events(&summary, tile_iq, &source)
-            .into_iter()
-            .map(|hit| pb::RfHitEvent {
-                replay: true,
-                ..hit
-            })
-            .collect();
+        let mut hits = rf_hit_events(&summary, tile_iq, &source);
         for prev in open.drain(..) {
             match hits.iter().position(|h| continues_burst(&prev, h)) {
                 Some(pos) => {
@@ -377,14 +388,12 @@ pub fn replay_capture(
                 out.extend(
                     rds.drain(wall(k))
                         .into_iter()
-                        .map(tag_replay_packet)
                         .map(pb::telemetry_item::Item::DecodedPacket),
                 );
             }
             out.extend(
                 rds.finish(CHILD_FINISH, wall(chunks.len()))
                     .into_iter()
-                    .map(tag_replay_packet)
                     .map(pb::telemetry_item::Item::DecodedPacket),
             );
         }
@@ -402,14 +411,12 @@ pub fn replay_capture(
                 out.extend(
                     ism.drain(wall(k))
                         .into_iter()
-                        .map(tag_replay_packet)
                         .map(pb::telemetry_item::Item::DecodedPacket),
                 );
             }
             out.extend(
                 ism.finish(CHILD_FINISH, wall(chunks.len()))
                     .into_iter()
-                    .map(tag_replay_packet)
                     .map(pb::telemetry_item::Item::DecodedPacket),
             );
         }
@@ -464,7 +471,7 @@ pub fn replay_capture(
             }
         }
     }
-    out
+    out.into_iter().map(mark_replay).collect()
 }
 
 /// The trial decodes a live receiver runs on each hit, run here to completion on the IQ around
@@ -519,7 +526,6 @@ fn trial_packets(
             out.extend(
                 job.run(programs)
                     .into_iter()
-                    .map(tag_replay_packet)
                     .map(pb::telemetry_item::Item::DecodedPacket),
             );
         }
@@ -853,6 +859,67 @@ mod tests {
         assert!(adsb.iter().all(|a| a.icao_hex == "40621D" && a.lat != 0.0));
     }
 
+    fn is_marked_replay(item: &pb::telemetry_item::Item) -> bool {
+        use pb::telemetry_item::Item;
+        match item {
+            Item::PsdTile(t) => t.replay,
+            Item::VoiceClip(v) => v.replay,
+            Item::AdsbFrame(a) => a.replay,
+            Item::DecodedPacket(p) => p.replay,
+            Item::Gap(g) => g.replay,
+            Item::RfHit(h) => h.replay,
+        }
+    }
+
+    /// Replay may be given a live receiver's id, so every item it sends says it is replayed:
+    /// spectrum tiles, voice clips and aircraft frames as much as hits and packets.
+    #[test]
+    fn every_replayed_item_is_marked_replay_under_a_live_receiver_id() {
+        let live = ReplayContext {
+            receiver_id: "phx-v4-01".into(),
+            ..ctx()
+        };
+        let rate = 2_400_000u32;
+        let mut air = VirtualIq::new(rate, 1)
+            .noise_floor_dbfs(-55.0)
+            .next_cu8(rate as usize);
+        for seed in 2..4 {
+            air.extend(
+                VirtualIq::new(rate, seed)
+                    .noise_floor_dbfs(-55.0)
+                    .am(-600_000.0, -25.0, 0.8, AudioSource::VoiceLike)
+                    .next_cu8(rate as usize),
+            );
+        }
+        let frames: Vec<[u8; 14]> = [
+            "8D40621D58C386435CC412692AD6",
+            "8D40621D58C382D690C8AC2863A7",
+        ]
+        .iter()
+        .map(|h| parse_modes_hex(h).unwrap())
+        .collect();
+        let refs: Vec<&[u8; 14]> = frames.iter().collect();
+        let adsb = encode_modes_cu8(&refs, rate, 22.0);
+        let mut items = replay_capture(&entry(119_800_000, "air.cu8"), &air, &live);
+        items.extend(replay_capture(
+            &entry(1_090_000_000, "adsb.cu8"),
+            &adsb,
+            &live,
+        ));
+        for kind in ["psd", "voice", "adsb", "rf_hit"] {
+            assert!(
+                items.iter().any(|i| super::kind(i) == kind),
+                "the recordings yield {kind}"
+            );
+        }
+        let unmarked: Vec<&str> = items
+            .iter()
+            .filter(|i| !is_marked_replay(i))
+            .map(super::kind)
+            .collect();
+        assert!(unmarked.is_empty(), "unmarked replay items: {unmarked:?}");
+    }
+
     #[test]
     fn tag_replay_packet_marks_json_objects_and_leaves_non_objects_untouched() {
         let tagged = tag_replay_packet(pb::DecodedPacketEvent {
@@ -996,6 +1063,7 @@ mod tests {
             (hit.freq_hz, hit.bw_hz, hit.ts_unix_ms)
         );
         assert!(packet.payload_json.contains("corpus_replay"), "{packet:?}");
+        assert!(packet.replay, "{packet:?}");
         let args = std::fs::read_to_string(dir.join("args")).unwrap();
         assert_eq!(
             args.trim(),

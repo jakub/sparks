@@ -286,6 +286,8 @@ message PsdTile {
   // Per-bin OS-CFAR local noise floor packed across the 256 tile bins (dBFS * 10).
   repeated sint32 floor_db_x10 = 14;
   uint64 tune_epoch_id = 15;
+  // Set by node replay of a recording: replayed evidence whatever its receiver id.
+  bool replay = 16;
 }
 
 message RfHitEvent {
@@ -334,6 +336,8 @@ message VoiceClipEvent {
   optional uint32 digital_source_id = 23;
   optional uint32 digital_color_code = 24;
   optional uint32 digital_slot = 25;
+  // Set by node replay of a recording: replayed evidence whatever its receiver id.
+  bool replay = 26;
 }
 
 message AdsbFrameEvent {
@@ -351,6 +355,8 @@ message AdsbFrameEvent {
   string squawk = 12;
   bool on_ground = 13;
   optional float snr_db = 14;
+  // Set by node replay of a recording: replayed evidence whatever its receiver id.
+  bool replay = 15;
 }
 
 message DecodedPacketEvent {
@@ -368,6 +374,8 @@ message DecodedPacketEvent {
   string decoder = 12;
   string untrusted_text = 13;
   string payload_json = 14;
+  // Set by node replay of a recording: replayed evidence whatever its receiver id.
+  bool replay = 15;
 }
 
 message GapEvent {
@@ -377,6 +385,8 @@ message GapEvent {
   string receiver_id = 4;
   string reason = 5;
   uint64 dropped_events = 6;
+  // Set by node replay of a recording: replayed evidence whatever its receiver id.
+  bool replay = 7;
 }
 
 message TelemetryItem {

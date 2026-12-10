@@ -450,6 +450,7 @@ pub fn parse_rtl433_line(
         decoder: "rtl_433".into(),
         untrusted_text: truncate_chars(&summary.join(" "), MAX_UNTRUSTED_TEXT),
         payload_json: Value::Object(obj).to_string(),
+        replay: false,
     })
 }
 
@@ -955,6 +956,7 @@ fn build_rds_event(
         decoder: "redsea".into(),
         untrusted_text: truncate_chars(&text, MAX_UNTRUSTED_TEXT),
         payload_json: Value::Object(obj).to_string(),
+        replay: false,
     }
 }
 
@@ -1728,6 +1730,7 @@ pub fn aprs_event(
         decoder: "direwolf".into(),
         untrusted_text: truncate_chars(summary.trim(), MAX_UNTRUSTED_TEXT),
         payload_json: serde_json::to_string(packet).unwrap_or_default(),
+        replay: false,
     }
 }
 
@@ -2349,6 +2352,7 @@ impl DsdFmePipe {
                 decoder: "dsd-fme".into(),
                 untrusted_text: dsd_event_summary(&event),
                 payload_json: serde_json::to_string(&event).unwrap_or_default(),
+                replay: false,
             });
             let logged = LoggedEvent {
                 call_s: dsdfme_event_call_s(&event.raw),

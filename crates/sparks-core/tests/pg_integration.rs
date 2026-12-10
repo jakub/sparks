@@ -113,6 +113,7 @@ fn orbit_frames(start_ms: i64, seconds: i64) -> Vec<pb::TelemetryItem> {
                     squawk: "1200".into(),
                     on_ground: false,
                     snr_db: Some(20.0),
+                    replay: false,
                 })),
             }
         })
@@ -1903,6 +1904,7 @@ fn adsb_frame(receiver: &str, ts_ms: i64, callsign: &str) -> pb::TelemetryItem {
             squawk: "1200".into(),
             on_ground: false,
             snr_db: Some(12.0),
+            replay: false,
         })),
     }
 }
