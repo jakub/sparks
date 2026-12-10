@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use sparks_proto::pb;
 use uuid::Uuid;
 
+use crate::scheduler::{CaptureRecord, Outbound};
 use crate::state::AppState;
-use crate::storage::StorageError;
+use crate::storage::{SourceClass, StorageError};
 
 /// IQ kept on either side of a burst.
 const SNIPPET_PAD_MS: i64 = 100;
@@ -49,7 +50,8 @@ pub fn snippet_request(hit: &pb::RfHitEvent) -> pb::CaptureRequest {
     }
 }
 
-/// The newest snippet capture linked to `emission_id`, a delivered one first.
+/// The newest snippet capture linked to an emission, a delivered one whose IQ is still stored
+/// first.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SnippetCapture {
     pub capture_id: Uuid,
@@ -57,36 +59,180 @@ pub struct SnippetCapture {
     pub error: Option<String>,
     pub observation_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    /// Whether the capture's observation, which holds the IQ, is still stored.
+    pub retained: bool,
+}
+
+/// Where a snippet capture is at `now`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnippetState {
+    /// Asked for and still within [`SNIPPET_RETRY`].
+    Pending,
+    /// Delivered and still stored.
+    Delivered,
+    /// Never delivered within [`SNIPPET_RETRY`]: the node lost the command or its reply.
+    TimedOut,
+    Failed,
+    /// Delivered, then removed by observation retention.
+    Expired,
 }
 
 impl SnippetCapture {
-    pub fn delivered(&self) -> bool {
-        matches!(self.status.as_str(), "complete" | "partial")
+    pub fn state(&self, now: DateTime<Utc>) -> SnippetState {
+        match self.status.as_str() {
+            "complete" | "partial" if self.retained => SnippetState::Delivered,
+            "complete" | "partial" => SnippetState::Expired,
+            "failed" => SnippetState::Failed,
+            _ if now - self.created_at >= SNIPPET_RETRY => SnippetState::TimedOut,
+            _ => SnippetState::Pending,
+        }
     }
+
+    /// The lifecycle name an agent reads, `get_capture`'s names plus `expired`.
+    pub fn status_name(&self, now: DateTime<Utc>) -> &str {
+        match self.state(now) {
+            SnippetState::Delivered => &self.status,
+            SnippetState::Pending => "pending",
+            SnippetState::TimedOut => "timeout",
+            SnippetState::Failed => "failed",
+            SnippetState::Expired => "expired",
+        }
+    }
+
+    /// Whether another snippet should replace this one: it timed out or its IQ is gone, or it
+    /// failed at least [`SNIPPET_RETRY`] ago.
+    fn replaceable(&self, now: DateTime<Utc>) -> bool {
+        match self.state(now) {
+            SnippetState::Pending | SnippetState::Delivered => false,
+            SnippetState::TimedOut | SnippetState::Expired => true,
+            SnippetState::Failed => now - self.created_at >= SNIPPET_RETRY,
+        }
+    }
+}
+
+async fn latest_snippet_in<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    emission_id: Uuid,
+) -> Result<Option<SnippetCapture>, StorageError> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM (SELECT c.capture_id, c.status, c.error, c.observation_id, c.created_at, \
+           EXISTS (SELECT 1 FROM observations o \
+                   WHERE o.ts = l.observation_ts AND o.id = c.observation_id) AS retained \
+         FROM emission_observations l JOIN capture_requests c ON c.capture_id = l.observation_id \
+         WHERE l.emission_id = $1 AND c.include_iq) s \
+         ORDER BY (s.status IN ('complete', 'partial') AND s.retained) DESC, s.created_at DESC \
+         LIMIT 1",
+    )
+    .bind(emission_id)
+    .fetch_optional(db)
+    .await?)
 }
 
 pub async fn latest_snippet(
     state: &AppState,
     emission_id: Uuid,
 ) -> Result<Option<SnippetCapture>, StorageError> {
-    Ok(sqlx::query_as(
-        "SELECT c.capture_id, c.status, c.error, c.observation_id, c.created_at \
-         FROM emission_observations l JOIN capture_requests c ON c.capture_id = l.observation_id \
-         WHERE l.emission_id = $1 AND c.include_iq \
-         ORDER BY c.status IN ('complete', 'partial') DESC, c.created_at DESC LIMIT 1",
-    )
-    .bind(emission_id)
-    .fetch_optional(state.storage.pool())
-    .await?)
+    latest_snippet_in(state.storage.pool(), emission_id).await
 }
 
-/// Whether `emission_id` still needs a snippet: none was asked for, or the last one failed or
-/// never arrived within [`SNIPPET_RETRY`].
-pub async fn wants_snippet(state: &AppState, emission_id: Uuid) -> Result<bool, StorageError> {
-    Ok(match latest_snippet(state, emission_id).await? {
-        None => true,
-        Some(c) => !c.delivered() && Utc::now() - c.created_at >= SNIPPET_RETRY,
-    })
+/// Asks the receiver that heard `hit` for a snippet of it, for the emission it landed in, when
+/// that emission is unknown and has no snippet delivered, pending or failed within
+/// [`SNIPPET_RETRY`]. The check, the capture request row and its link to the emission commit
+/// under one lock per emission, so simultaneous hits ask once. The request expires after
+/// [`SNIPPET_RETRY`]. Returns the capture and the command the caller must send.
+pub async fn claim_snippet(
+    state: &AppState,
+    emission_id: Uuid,
+    hit: &pb::RfHitEvent,
+    band: &str,
+) -> Result<Option<(Uuid, Outbound)>, StorageError> {
+    let mut tx = state.storage.pool().begin().await?;
+    let target: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, status FROM emissions WHERE id = COALESCE( \
+           (SELECT into_id FROM emission_absorptions WHERE absorbed_id = $1), $1)",
+    )
+    .bind(emission_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((emission_id, _)) = target.filter(|(_, status)| status == "unknown") else {
+        return Ok(None);
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('snippet:' || $1::text, 0))")
+        .bind(emission_id)
+        .execute(&mut *tx)
+        .await?;
+    let now = Utc::now();
+    if latest_snippet_in(&mut *tx, emission_id)
+        .await?
+        .is_some_and(|c| !c.replaceable(now))
+    {
+        return Ok(None);
+    }
+    let Some((grant, outbound)) = state.fleet.request_capture(snippet_request(hit), band) else {
+        return Ok(None);
+    };
+    let recorded = record_claim(&mut tx, emission_id, &grant, now).await;
+    let committed = match recorded {
+        Ok(capture_id) => tx
+            .commit()
+            .await
+            .map(|()| capture_id)
+            .map_err(StorageError::from),
+        Err(err) => Err(err),
+    };
+    match committed {
+        Ok(capture_id) => Ok(Some((capture_id, outbound))),
+        Err(err) => {
+            state.fleet.cancel_capture(&grant.capture_id);
+            Err(err)
+        }
+    }
+}
+
+async fn record_claim(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    emission_id: Uuid,
+    grant: &CaptureRecord,
+    now: DateTime<Utc>,
+) -> Result<Uuid, StorageError> {
+    let capture_id = Uuid::parse_str(&grant.capture_id).map_err(|_| {
+        StorageError::Invalid(format!("capture_id '{}' is not a UUID", grant.capture_id))
+    })?;
+    let source = if grant.is_virtual {
+        SourceClass::Virtual
+    } else {
+        SourceClass::Physical
+    };
+    sqlx::query(
+        "INSERT INTO capture_requests (capture_id, receiver_id, site_tag, source, band, freq_hz, \
+         bw_hz, t0, t1, include_spectrogram, include_iq, status, created_at, updated_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', $12, $12, $13)",
+    )
+    .bind(capture_id)
+    .bind(&grant.receiver_id)
+    .bind(&grant.site_tag)
+    .bind(source.as_str())
+    .bind(&grant.band)
+    .bind(i64::try_from(grant.freq_hz).unwrap_or(i64::MAX))
+    .bind(i32::try_from(grant.bw_hz).unwrap_or(i32::MAX))
+    .bind(grant.t0)
+    .bind(grant.t1)
+    .bind(grant.include_spectrogram)
+    .bind(grant.include_iq)
+    .bind(now)
+    .bind(now + SNIPPET_RETRY)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(emission_id)
+    .bind(capture_id)
+    .bind(grant.t0)
+    .execute(&mut **tx)
+    .await?;
+    Ok(capture_id)
 }
 
 /// What an agent or operator reads for an emission's snippet: its capture's lifecycle and, once
@@ -98,14 +244,16 @@ pub async fn snippet_view(
     let Some(capture) = latest_snippet(state, emission_id).await? else {
         return Ok(None);
     };
+    let now = Utc::now();
     let mut view = json!({
         "emission_id": emission_id,
         "capture_id": capture.capture_id,
-        "status": capture.status,
+        "status": capture.status_name(now),
         "error": capture.error,
         "requested_at": capture.created_at,
     });
-    let Some(observation_id) = capture.observation_id.filter(|_| capture.delivered()) else {
+    let delivered = capture.state(now) == SnippetState::Delivered;
+    let Some(observation_id) = capture.observation_id.filter(|_| delivered) else {
         return Ok(Some(view));
     };
     let Some(ts) = state.storage.locate_observation(observation_id).await? else {

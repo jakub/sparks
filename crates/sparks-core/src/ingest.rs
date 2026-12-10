@@ -1449,7 +1449,13 @@ impl Ingestor {
                 obs.ts,
             );
         } else if self.state.storage.emission_link_exists(id).await? {
-            return self.apply_recorded_judgment(id).await;
+            self.apply_recorded_judgment(id).await?;
+            if source != SourceClass::Replay {
+                for emission_id in self.state.storage.emissions_for_observations(&[id]).await? {
+                    self.keep_snippet(&h, emission_id, &obs.band).await?;
+                }
+            }
+            return Ok(());
         }
         // Resolve optional identity prior from the 4A ham directory before clustering.
         let dir_prior = self
@@ -1523,41 +1529,27 @@ impl Ingestor {
     }
 
     /// Asks the receiver that heard `h` for a SigMF snippet of it when its emission is still
-    /// unknown and has no snippet, and links the capture to the emission. A replayed recording
-    /// has no ring to rewind.
+    /// unknown and needs one, and sends the command. A command the node cannot take fails the
+    /// capture at once, so it never reads as pending. A replayed recording has no ring to rewind.
     async fn keep_snippet(
         &self,
         h: &pb::RfHitEvent,
         emission_id: Uuid,
         band: &str,
     ) -> Result<(), IngestError> {
-        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
-        let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
-            return Ok(());
-        };
-        if record.status != crate::emissions::EmissionStatus::Unknown
-            || !crate::snippets::wants_snippet(&self.state, emission_id).await?
-        {
-            return Ok(());
-        }
-        let Some((grant, outbound)) = self
-            .state
-            .fleet
-            .request_capture(crate::snippets::snippet_request(h), band)
+        let Some((capture_id, outbound)) =
+            crate::snippets::claim_snippet(&self.state, emission_id, h, band).await?
         else {
             return Ok(());
         };
-        if let Err(err) = self.state.persist_capture_grant(&grant).await {
-            tracing::warn!(capture_id = %grant.capture_id, error = %err, "snippet capture not dispatched: grant not persisted");
-            return Ok(());
+        if let Err(err) = outbound.tx.try_send(outbound.command) {
+            tracing::warn!(node_id = %outbound.node_id, %capture_id, error = %err, "snippet command not delivered");
+            self.state.fleet.cancel_capture(&capture_id.to_string());
+            self.state
+                .storage
+                .fail_capture_request(capture_id, &format!("command not delivered: {err}"))
+                .await?;
         }
-        let capture_id = Uuid::parse_str(&grant.capture_id)
-            .map_err(|_| IngestError::Invalid("capture id is not a UUID".into()))?;
-        self.state
-            .storage
-            .save_emission(record, Some((capture_id, grant.t0)))
-            .await?;
-        dispatch(vec![outbound]).await;
         Ok(())
     }
 

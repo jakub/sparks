@@ -646,3 +646,219 @@ async fn snippet_status(state: &AppState, emission_id: Uuid) -> String {
     view["status"].as_str().unwrap().to_string()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snippet_command_the_node_never_got_reads_failed() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    drop(connect(&state.fleet, &["rx-1"], 162_500_000));
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 8_000;
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0, "CW/Carrier"))
+        .await
+        .unwrap();
+    let emission = emission_at(&state, 162_719_000);
+    assert_eq!(snippet_status(&state, emission.id).await, "failed");
+
+    db.drop_db().await;
+}
+
+/// Moves every capture request `age` into the past.
+async fn age_captures(storage: &Storage, age: chrono::Duration) {
+    sqlx::query(
+        "UPDATE capture_requests SET created_at = created_at - $1, \
+         updated_at = updated_at - $1, expires_at = expires_at - $1",
+    )
+    .bind(age)
+    .execute(storage.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overdue_snippet_reads_timeout_and_is_asked_for_again() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let mut commands = connect(&state.fleet, &["rx-1"], 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 8_000;
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0, "CW/Carrier"))
+        .await
+        .unwrap();
+    let first = capture_requests(&mut commands).await;
+    assert_eq!(first.len(), 1);
+    let emission = emission_at(&state, 162_719_000);
+    assert_eq!(snippet_status(&state, emission.id).await, "pending");
+
+    age_captures(&db.storage, sparks_core::snippets::SNIPPET_RETRY).await;
+    assert_eq!(snippet_status(&state, emission.id).await, "timeout");
+    let capture = handle_rpc(
+        &state,
+        RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "tools/call".into(),
+            params: json!({"name": "get_capture", "arguments": {"capture_id": first[0].capture_id}}),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        capture.to_string().contains(r#"\"status\":\"timeout\""#),
+        "{capture}"
+    );
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0 + 1_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    let again = capture_requests(&mut commands).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_ne!(again[0].capture_id, first[0].capture_id);
+    assert_eq!(snippet_status(&state, emission.id).await, "pending");
+
+    db.drop_db().await;
+}
+
+async fn deliver_snippet(
+    grpc: &mut NodeControlClient<tonic::transport::Channel>,
+    req: &pb::CaptureRequest,
+) {
+    let meta = json!({
+        "partial_coverage": false,
+        "sigmf_meta": {
+            "global": {"core:datatype": "cu8", "core:sample_rate": 48_000, "core:version": "1.2.0"},
+            "captures": [{"core:sample_start": 0, "core:frequency": req.freq_hz}],
+            "annotations": [{"core:sample_start": 0, "core:sample_count": 16}],
+        },
+    });
+    let receipt = grpc
+        .upload_artifact(tokio_stream::iter(vec![pb::ArtifactChunk {
+            capture_id: req.capture_id.clone(),
+            receiver_id: req.receiver_id.clone(),
+            site_tag: "phx".into(),
+            artifact_name: "iq.cu8".into(),
+            content_type: "application/octet-stream".into(),
+            chunk_index: 0,
+            is_last: true,
+            data: vec![127; 32],
+            metadata_json: meta.to_string(),
+        }]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(receipt.error.is_empty(), "{receipt:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snippet_whose_iq_retention_removed_is_asked_for_again() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let mut commands = connect(&state.fleet, &["rx-1"], 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let (_http, mut grpc) = serve(&state).await;
+    let t0 = Utc::now().timestamp_millis() - 8_000;
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0, "CW/Carrier"))
+        .await
+        .unwrap();
+    let first = capture_requests(&mut commands).await;
+    deliver_snippet(&mut grpc, &first[0]).await;
+    let emission = emission_at(&state, 162_719_000);
+    assert_eq!(snippet_status(&state, emission.id).await, "complete");
+
+    sqlx::query("DELETE FROM observations WHERE id = $1")
+        .bind(Uuid::parse_str(&first[0].capture_id).unwrap())
+        .execute(db.storage.pool())
+        .await
+        .unwrap();
+    assert_eq!(snippet_status(&state, emission.id).await, "expired");
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0 + 1_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    let again = capture_requests(&mut commands).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(snippet_status(&state, emission.id).await, "pending");
+
+    db.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn simultaneous_hits_ask_for_one_snippet() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let receivers: Vec<String> = (0..6).map(|k| format!("rx-{k}")).collect();
+    let ids: Vec<&str> = receivers.iter().map(String::as_str).collect();
+    let mut commands = connect(&state.fleet, &ids, 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 8_000;
+    // Creates the observations partition, which concurrent first inserts would race to create.
+    ingest
+        .process_item(rf_hit("rx-0", 161_000_000, t0, "CW/Carrier"))
+        .await
+        .unwrap();
+    capture_requests(&mut commands).await;
+
+    for (round, freq) in [162_300_000u64, 162_700_000, 163_100_000]
+        .into_iter()
+        .enumerate()
+    {
+        let tasks: Vec<_> = ids
+            .iter()
+            .map(|rx| {
+                let ingest = ingest.clone();
+                let hit = rf_hit(rx, freq, t0 + round as i64 * 1_000, "CW/Carrier");
+                tokio::spawn(async move { ingest.process_item(hit).await })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let asked = capture_requests(&mut commands).await;
+        assert_eq!(asked.len(), 1, "round {round}: {asked:?}");
+    }
+
+    db.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hit_retried_after_a_snippet_failure_still_asks_for_it() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let mut commands = connect(&state.fleet, &["rx-1"], 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 8_000;
+    let pool = db.storage.pool();
+
+    let hit = rf_hit("rx-1", 162_719_000, t0, "CW/Carrier");
+    sqlx::query("ALTER TABLE capture_requests RENAME TO capture_requests_away")
+        .execute(pool)
+        .await
+        .unwrap();
+    let outage = ingest.process_item(hit.clone()).await;
+    sqlx::query("ALTER TABLE capture_requests_away RENAME TO capture_requests")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        outage.as_ref().is_err_and(|e| !e.is_permanent()),
+        "{outage:?}"
+    );
+    assert!(capture_requests(&mut commands).await.is_empty());
+
+    ingest.process_item(hit).await.unwrap();
+    let asked = capture_requests(&mut commands).await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let emission = emission_at(&state, 162_719_000);
+    assert_eq!(emission.hit_count, 1);
+    assert_eq!(snippet_status(&state, emission.id).await, "pending");
+
+    db.drop_db().await;
+}
+
