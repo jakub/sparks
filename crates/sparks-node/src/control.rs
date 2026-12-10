@@ -570,49 +570,7 @@ pub fn validate_allocation(
             spec.sample_rate_hz
         ));
     }
-    let half_span = usable_half_span_hz(spec.sample_rate_hz);
-    for tap in &spec.taps {
-        if tap.freq_hz.abs_diff(spec.center_freq_hz) > half_span {
-            return Err(format!(
-                "tap '{}' at {} Hz lies outside the usable span around {} Hz",
-                tap.tap_id, tap.freq_hz, spec.center_freq_hz
-            ));
-        }
-        let mode = tap.mode();
-        let wfm_outside_broadcast = mode == pb::DemodMode::WfmMpx
-            && !(FM_BROADCAST_HZ.0..=FM_BROADCAST_HZ.1).contains(&tap.freq_hz);
-        if mode == pb::DemodMode::Unspecified || wfm_outside_broadcast {
-            return Err(format!(
-                "tap '{}' requests unsupported demod mode {} at {} Hz",
-                tap.tap_id,
-                mode.as_str_name(),
-                tap.freq_hz
-            ));
-        }
-        if mode == pb::DemodMode::WfmMpx {
-            let offset = tap.freq_hz.abs_diff(spec.center_freq_hz);
-            let wfm_rate = sparks_dsp::WFM_MPX_RATE_HZ;
-            if !sparks_dsp::supports_decimation_rate(spec.sample_rate_hz, wfm_rate)
-                || offset + u64::from(sparks_dsp::WFM_CHANNEL_HALF_WIDTH_HZ)
-                    > u64::from(spec.sample_rate_hz) / 2
-            {
-                return Err(format!(
-                    "tap '{}' needs a multiple of {wfm_rate} Hz with ±{} Hz of room; \
-                     {} Hz offset at {} Hz sampling has neither",
-                    tap.tap_id,
-                    sparks_dsp::WFM_CHANNEL_HALF_WIDTH_HZ,
-                    offset,
-                    spec.sample_rate_hz
-                ));
-            }
-        }
-        if tap.dynamic_energy && tap.subband_end_hz < tap.subband_start_hz {
-            return Err(format!(
-                "tap '{}' has an inverted dynamic sub-band {}..{} Hz",
-                tap.tap_id, tap.subband_start_hz, tap.subband_end_hz
-            ));
-        }
-    }
+    validate_taps(&spec.taps, spec.center_freq_hz, spec.sample_rate_hz)?;
     for (idx, cell) in spec.sweep_cells.iter().enumerate() {
         let rate = if cell.sample_rate_hz == 0 {
             spec.sample_rate_hz
@@ -638,6 +596,59 @@ pub fn validate_allocation(
             ));
         }
         resolve_caps_tuning(caps, cell.center_freq_hz).map_err(|e| format!("{e:#}"))?;
+        validate_taps(&cell.taps, cell.center_freq_hz, rate)
+            .map_err(|e| format!("sweep cell {idx}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn validate_taps(
+    taps: &[pb::TapSpec],
+    center_freq_hz: u64,
+    sample_rate_hz: u32,
+) -> Result<(), String> {
+    let half_span = usable_half_span_hz(sample_rate_hz);
+    for tap in taps {
+        if tap.freq_hz.abs_diff(center_freq_hz) > half_span {
+            return Err(format!(
+                "tap '{}' at {} Hz lies outside the usable span around {} Hz",
+                tap.tap_id, tap.freq_hz, center_freq_hz
+            ));
+        }
+        let mode = tap.mode();
+        let wfm_outside_broadcast = mode == pb::DemodMode::WfmMpx
+            && !(FM_BROADCAST_HZ.0..=FM_BROADCAST_HZ.1).contains(&tap.freq_hz);
+        if mode == pb::DemodMode::Unspecified || wfm_outside_broadcast {
+            return Err(format!(
+                "tap '{}' requests unsupported demod mode {} at {} Hz",
+                tap.tap_id,
+                mode.as_str_name(),
+                tap.freq_hz
+            ));
+        }
+        if mode == pb::DemodMode::WfmMpx {
+            let offset = tap.freq_hz.abs_diff(center_freq_hz);
+            let wfm_rate = sparks_dsp::WFM_MPX_RATE_HZ;
+            if !sparks_dsp::supports_decimation_rate(sample_rate_hz, wfm_rate)
+                || offset + u64::from(sparks_dsp::WFM_CHANNEL_HALF_WIDTH_HZ)
+                    > u64::from(sample_rate_hz) / 2
+            {
+                return Err(format!(
+                    "tap '{}' needs a multiple of {wfm_rate} Hz with ±{} Hz of room; \
+                     {} Hz offset at {} Hz sampling has neither",
+                    tap.tap_id,
+                    sparks_dsp::WFM_CHANNEL_HALF_WIDTH_HZ,
+                    offset,
+                    sample_rate_hz
+                ));
+            }
+        }
+        if tap.dynamic_energy && tap.subband_end_hz < tap.subband_start_hz {
+            return Err(format!(
+                "tap '{}' has an inverted dynamic sub-band {}..{} Hz",
+                tap.tap_id, tap.subband_start_hz, tap.subband_end_hz
+            ));
+        }
     }
     Ok(())
 }
@@ -1173,6 +1184,30 @@ pub mod tests {
 
         a.taps[0].mode = pb::DemodMode::Am as i32;
         assert!(validate_allocation(&policy, &caps(), &a).is_ok());
+
+        let cell = |center_freq_hz, tap_hz| pb::SweepCellSpec {
+            center_freq_hz,
+            fixed_gain_db: 29.7,
+            dwell_ms: 5_000,
+            taps: vec![pb::TapSpec {
+                tap_id: "hop".into(),
+                freq_hz: tap_hz,
+                mode: pb::DemodMode::Am as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        a.sweep_cells = vec![
+            cell(119_500_000, 119_700_000),
+            cell(126_500_000, 126_300_000),
+        ];
+        assert!(validate_allocation(&policy, &caps(), &a).is_ok());
+        a.sweep_cells[1].taps[0].freq_hz = 119_700_000;
+        assert!(
+            validate_allocation(&policy, &caps(), &a)
+                .unwrap_err()
+                .contains("sweep cell 1: tap 'hop'")
+        );
     }
 
     #[test]
