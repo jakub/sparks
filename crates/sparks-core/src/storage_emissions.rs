@@ -369,7 +369,6 @@ impl Storage {
                     identity_source: r.identity_source,
                     family_spacing_hz: r.family_spacing_hz.map(|s| s.max(0) as u64),
                     cluster_id: r.cluster_id,
-                    sigmf_meta: None,
                     observation_ids,
                     observation_ts,
                     unsaved: Vec::new(),

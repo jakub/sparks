@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use sparks_proto::{BandPlan, ItuRegion, pb};
 use uuid::Uuid;
 
@@ -99,7 +98,6 @@ pub struct EmissionRecord {
     pub cluster_id: Option<Uuid>,
     /// Tooth spacing of the interference family this emission belongs to.
     pub family_spacing_hz: Option<u64>,
-    pub sigmf_meta: Option<Value>,
     pub observation_ids: Vec<Uuid>,
     pub hit_count: u64,
     pub first_seen_at: DateTime<Utc>,
@@ -339,7 +337,8 @@ pub struct UnknownCluster {
     pub emission_ids: Vec<Uuid>,
     /// Tooth spacing when the cluster is an interference family of equally spaced teeth.
     pub family_spacing_hz: Option<u64>,
-    pub sigmf_meta: Value,
+    /// The MCP resource holding the SigMF snippet of the cluster's first emission.
+    pub snippet_uri: String,
     pub last_seen_at: DateTime<Utc>,
 }
 
@@ -363,44 +362,6 @@ struct RecentSighting {
     rel_power_db: f32,
     gain_normalized: bool,
     ts_ms: i64,
-}
-
-/// Builds a SigMF-compliant metadata object (`core:datatype`, `core:frequency`, `core:datetime`,
-/// plus a SPARKS annotation) for an unidentified emission snippet.
-pub fn build_sigmf_meta(
-    freq_hz: u64,
-    bw_hz: u32,
-    sample_rate_hz: u32,
-    ts: DateTime<Utc>,
-    receiver_id: &str,
-    modulation_hint: &str,
-    burst_interval_s: Option<f32>,
-) -> Value {
-    json!({
-        "global": {
-            "core:datatype": "cu8",
-            "core:sample_rate": sample_rate_hz,
-            "core:version": "1.2.0",
-            "core:recorder": "sparks",
-            "core:hw": receiver_id,
-        },
-        "captures": [
-            {
-                "core:sample_start": 0,
-                "core:frequency": freq_hz,
-                "core:datetime": ts.to_rfc3339(),
-            }
-        ],
-        "annotations": [
-            {
-                "core:sample_start": 0,
-                "core:freq_lower_edge": freq_hz.saturating_sub(u64::from(bw_hz) / 2),
-                "core:freq_upper_edge": freq_hz.saturating_add(u64::from(bw_hz) / 2),
-                "core:label": if modulation_hint.is_empty() { "unknown" } else { modulation_hint },
-                "sparks:burst_interval_s": burst_interval_s,
-            }
-        ]
-    })
 }
 
 fn median_interval_s(times_ms: &VecDeque<i64>) -> Option<f32> {
@@ -470,18 +431,6 @@ fn protocol_channel(freq_hz: u64, region: ItuRegion) -> Option<(&'static str, u6
         .into_iter()
         .find(|&c| freq_hz.abs_diff(c) <= 5_000)
         .map(|c| ("NOAA Weather Radio", c))
-}
-
-fn sigmf_for(e: &EmissionRecord) -> Value {
-    build_sigmf_meta(
-        e.freq_hz,
-        e.bw_hz,
-        2_400_000,
-        e.last_seen_at,
-        &e.receiver_id,
-        &e.modulation_hint,
-        e.burst_interval_s,
-    )
 }
 
 /// Folds `sample` into `mean` of `n` measured samples. A missing sample leaves both alone.
@@ -697,7 +646,7 @@ impl EmissionStore {
         self.detect_family(idx);
         let idx = self.absorb_fm_sidebands(idx);
         self.apply_band_plan(idx, &plan);
-        self.refresh_sigmf(idx);
+        self.assign_cluster(idx);
         self.bump_family(idx);
         let id = self.emissions[idx].id;
         self.evict(Some(id));
@@ -787,7 +736,6 @@ impl EmissionStore {
             identity_source: String::new(),
             cluster_id: None,
             family_spacing_hz: None,
-            sigmf_meta: None,
             observation_ids: vec![input.observation_id],
             observation_ts: vec![input.ts],
             unsaved: vec![(input.observation_id, input.ts)],
@@ -846,13 +794,10 @@ impl EmissionStore {
         }
     }
 
-    fn refresh_sigmf(&mut self, idx: usize) {
+    fn assign_cluster(&mut self, idx: usize) {
         let e = &mut self.emissions[idx];
-        if e.status == EmissionStatus::Unknown {
-            if e.cluster_id.is_none() {
-                e.cluster_id = Some(sparks_proto::new_uuid_v7());
-            }
-            e.sigmf_meta = Some(sigmf_for(e));
+        if e.status == EmissionStatus::Unknown && e.cluster_id.is_none() {
+            e.cluster_id = Some(sparks_proto::new_uuid_v7());
         }
     }
 
@@ -1190,7 +1135,7 @@ impl EmissionStore {
                 mean_duration_ms: e.burst_duration_ms,
                 emission_ids: vec![e.id],
                 family_spacing_hz: e.family_spacing_hz,
-                sigmf_meta: e.sigmf_meta.clone().unwrap_or_else(|| sigmf_for(e)),
+                snippet_uri: format!("sparks://emissions/{}/sigmf", e.id),
                 last_seen_at: e.last_seen_at,
             });
         }
@@ -1285,7 +1230,6 @@ mod tests {
             (interval - 1.0).abs() < 0.05,
             "expected ~1.0s interval, got {interval}"
         );
-        assert_eq!(clusters[0].sigmf_meta["global"]["core:datatype"], "cu8");
 
         // record_judgment write path identifies the cluster and removes it from unknowns.
         assert!(store.apply_judgment(clusters[0].emission_ids[0], "Telemetry beacon"));
@@ -1692,6 +1636,18 @@ mod tests {
         );
         assert!((e.snr_db - 26.5).abs() < 1e-3, "{}", e.snr_db);
         assert_eq!(e.burst_duration_ms, Some(240.0));
+    }
+
+    #[test]
+    fn an_unknown_cluster_points_at_its_snippet_instead_of_inventing_sigmf() {
+        let mut store = EmissionStore::default();
+        let id = store.record(hit(162_719_900, "rx-1", -45.0, base()));
+        let cluster = serde_json::to_value(&store.unknown_clusters(1)[0]).unwrap();
+        assert!(cluster.get("sigmf_meta").is_none(), "{cluster}");
+        assert_eq!(
+            cluster["snippet_uri"],
+            format!("sparks://emissions/{id}/sigmf")
+        );
     }
 
     #[test]
