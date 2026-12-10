@@ -66,19 +66,12 @@ fn family_spacing(freqs: &mut [u64]) -> Option<u64> {
         .min()
 }
 
-impl Storage {
-    /// Upserts one emission, links `observation` and every observation `e` counts and still
-    /// lists, and folds any emissions it absorbed into it: their observation links move over
-    /// and their rows are deleted. The row changes only when `e` is newer than it by revision,
-    /// so concurrent saves never roll it back. Linking what the snapshot counts means a hit a
-    /// later save already counted is never counted again when it is retried.
-    pub async fn save_emission(
-        &self,
-        e: &EmissionRecord,
-        observation: Option<(Uuid, DateTime<Utc>)>,
-    ) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
-        sqlx::query(
+/// Writes `e`'s row unless the stored one is newer, and folds the emissions it absorbed into it.
+async fn upsert_emission(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    e: &EmissionRecord,
+) -> Result<()> {
+    sqlx::query(
             "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
              confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
              snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
@@ -126,23 +119,79 @@ impl Storage {
         .bind(i64::try_from(e.revision).unwrap_or(i64::MAX))
         .bind(e.burst_times_ms.iter().copied().collect::<Vec<i64>>())
         .bind(Json(&e.hint_votes))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        if !e.absorbed_ids.is_empty() {
-            sqlx::query(
-                "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
-                 SELECT $1, observation_id, observation_ts FROM emission_observations \
-                 WHERE emission_id = ANY($2) ON CONFLICT DO NOTHING",
-            )
+    if !e.absorbed_ids.is_empty() {
+        sqlx::query(
+            "INSERT INTO emission_absorptions (absorbed_id, into_id) \
+             SELECT a, $1 FROM unnest($2::uuid[]) AS a \
+             ON CONFLICT (absorbed_id) DO UPDATE SET into_id = EXCLUDED.into_id",
+        )
+        .bind(e.id)
+        .bind(&e.absorbed_ids)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("UPDATE emission_absorptions SET into_id = $1 WHERE into_id = ANY($2)")
             .bind(e.id)
             .bind(&e.absorbed_ids)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
+             SELECT $1, observation_id, observation_ts FROM emission_observations \
+             WHERE emission_id = ANY($2) ON CONFLICT DO NOTHING",
+        )
+        .bind(e.id)
+        .bind(&e.absorbed_ids)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("DELETE FROM emissions WHERE id = ANY($1)")
+            .bind(&e.absorbed_ids)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+impl Storage {
+    /// Upserts one emission, links `observation` and every observation `e` counts and still
+    /// lists, and folds any emissions it absorbed into it: their observation links move over,
+    /// their rows are deleted and each leaves a tombstone. The row changes only when `e` is newer
+    /// than it by revision, so concurrent saves never roll it back. Linking what the snapshot
+    /// counts means a hit a later save already counted is never counted again when it is
+    /// retried. A snapshot of an emission another one already absorbed only adds its links to
+    /// the absorbing emission.
+    pub async fn save_emission(
+        &self,
+        e: &EmissionRecord,
+        observation: Option<(Uuid, DateTime<Utc>)>,
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        let mut locked: Vec<Uuid> = std::iter::once(e.id)
+            .chain(e.absorbed_ids.iter().copied())
+            .collect();
+        locked.sort_unstable();
+        locked.dedup();
+        for id in &locked {
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended('emission:' || $1::text, 0))",
+            )
+            .bind(id)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("DELETE FROM emissions WHERE id = ANY($1)")
-                .bind(&e.absorbed_ids)
-                .execute(&mut *tx)
-                .await?;
         }
+        let absorbed_into: Option<(Uuid,)> =
+            sqlx::query_as("SELECT into_id FROM emission_absorptions WHERE absorbed_id = $1")
+                .bind(e.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let link_to = match absorbed_into {
+            Some((into,)) => into,
+            None => {
+                upsert_emission(&mut tx, e).await?;
+                e.id
+            }
+        };
         let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) =
             e.observations().chain(observation).unzip();
         sqlx::query(
@@ -150,7 +199,7 @@ impl Storage {
              SELECT $1, o, t FROM unnest($2::uuid[], $3::timestamptz[]) AS l(o, t) \
              ON CONFLICT DO NOTHING",
         )
-        .bind(e.id)
+        .bind(link_to)
         .bind(&ids)
         .bind(&ts)
         .execute(&mut *tx)

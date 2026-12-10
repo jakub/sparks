@@ -10215,3 +10215,60 @@ async fn a_retried_family_hit_saves_every_tooth_after_other_traffic() {
     );
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_sideband_save_never_recreates_a_sideband_its_station_absorbed() {
+    use sparks_core::emissions::EmissionStore;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now() - chrono::Duration::minutes(1);
+    let fm = |freq_hz, bw_hz, power, ts| {
+        let mut h = ledger_hit(freq_hz, "rx-a", ts);
+        h.band = "fm".into();
+        h.bw_hz = bw_hz;
+        h.peak_power_dbfs = power;
+        h.is_burst = false;
+        h
+    };
+    let mut store = EmissionStore::default();
+    let side = fm(97_720_900, 27_000, -55.0, t0);
+    let station = fm(
+        97_902_500,
+        160_000,
+        -35.0,
+        t0 + chrono::Duration::seconds(1),
+    );
+    let (side_obs, station_obs) = (side.observation_id, station.observation_id);
+    let side_id = store.record(side);
+    let side_snapshot = store.list(1).remove(0);
+    let station_id = store.record(station);
+    let station_snapshot = store.list(1).remove(0);
+    assert_eq!(station_snapshot.absorbed_ids, vec![side_id]);
+
+    env.storage
+        .save_emission(
+            &station_snapshot,
+            Some((station_obs, station_snapshot.last_seen_at)),
+        )
+        .await
+        .unwrap();
+    env.storage
+        .save_emission(
+            &side_snapshot,
+            Some((side_obs, side_snapshot.first_seen_at)),
+        )
+        .await
+        .unwrap();
+
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].id, station_id);
+    assert_eq!(rows[0].hit_count, 2);
+    let mut linked = rows[0].observation_ids.clone();
+    linked.sort();
+    let mut expected = vec![side_obs, station_obs];
+    expected.sort();
+    assert_eq!(linked, expected);
+    env.close().await;
+}
