@@ -5235,10 +5235,29 @@ impl FleetState {
         self.read().watches.get(&id).cloned()
     }
 
+    /// A receiver's own site, or else the site of a located receiver sharing its site tag.
     pub fn receiver_location(&self, receiver_id: &str) -> Option<(f64, f64)> {
         let inner = self.read();
         let r = inner.receivers.get(receiver_id)?;
-        (r.caps.lat != 0.0 || r.caps.lon != 0.0).then_some((r.caps.lat, r.caps.lon))
+        let located =
+            |c: &pb::ReceiverCapabilities| (c.lat != 0.0 || c.lon != 0.0).then_some((c.lat, c.lon));
+        located(&r.caps).or_else(|| {
+            let tag = r.caps.site_tag.trim();
+            if tag.is_empty() {
+                return None;
+            }
+            let mut peers: Vec<_> = inner
+                .receivers
+                .iter()
+                .filter(|(id, p)| {
+                    id.as_str() != receiver_id
+                        && !p.caps.is_virtual
+                        && p.caps.site_tag.trim().eq_ignore_ascii_case(tag)
+                })
+                .collect();
+            peers.sort_by(|a, b| a.0.cmp(b.0));
+            peers.into_iter().find_map(|(_, p)| located(&p.caps))
+        })
     }
 
     /// Unknown or disconnected receivers fall back to the `-sim-` / `virtual` naming convention so
@@ -7376,6 +7395,7 @@ mod tests {
         let unlocated = caps("rx-adsb", &["adsb"], 24_000_000, 1_766_000_000, 0);
         let mut located = caps("rx-home", &["adsb"], 24_000_000, 1_766_000_000, 0);
         (located.lat, located.lon) = (33.4484, -112.074);
+        located.site_tag = "ELSEWHERE".into();
         let snap = snapshot(vec![unlocated.clone(), located.clone()]);
         let (conn_id, _) = fleet.connect_node(&snap, tx);
         let site_of = |id: &str| {
@@ -7411,6 +7431,31 @@ mod tests {
             site_of("rx-adsb"),
             (lat, lon),
             "a node snapshot with no site keeps the located one"
+        );
+    }
+
+    #[test]
+    fn a_receiver_without_a_site_uses_a_located_peer_at_its_site() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let mut voice = caps("rx-voice", &["2m"], 24_000_000, 1_766_000_000, 0);
+        voice.site_tag = "PHX".into();
+        let mut adsb = caps("rx-adsb", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        adsb.site_tag = "PHX".into();
+        let mut away = caps("rx-away", &["2m"], 24_000_000, 1_766_000_000, 0);
+        away.site_tag = "DEN".into();
+        fleet.connect_node(&snapshot(vec![voice, adsb, away]), tx);
+        assert_eq!(fleet.receiver_location("rx-voice"), None);
+
+        for (icao, lat, lon) in &aircraft_around((52.52, 13.40), 30) {
+            fleet.observe_adsb_position("rx-adsb", icao, *lat, *lon);
+        }
+        let site = fleet.receiver_location("rx-adsb").expect("rx-adsb located");
+        assert_eq!(fleet.receiver_location("rx-voice"), Some(site));
+        assert_eq!(
+            fleet.receiver_location("rx-away"),
+            None,
+            "another site stays unlocated"
         );
     }
 

@@ -852,6 +852,14 @@ impl Ingestor {
             let sighting_id = self.state.storage.record_flight_sighting(&point).await?;
             self.state.notify_sighting_updated(sighting_id, "flight");
             let site = opt_str(&point.site_tag);
+            if source == SourceClass::Physical {
+                self.state.fleet.observe_adsb_position(
+                    &point.receiver_id,
+                    &point.icao_hex,
+                    point.lat,
+                    point.lon,
+                );
+            }
             if source == SourceClass::Physical
                 && let Some((rx_lat, rx_lon)) = self
                     .state
