@@ -313,6 +313,7 @@ impl ReceiverProfile {
                 .collect(),
             freq_gain_table: Vec::new(),
             freq_merit_table: Vec::new(),
+            survey_revision: 0,
         }
     }
 }

@@ -85,6 +85,9 @@ message ReceiverCapabilities {
   // Frequency-range-keyed gain and merit tables (preferred over band-keyed maps).
   repeated FreqRangeValue freq_gain_table = 26;
   repeated FreqRangeValue freq_merit_table = 27;
+  // Identifies the node survey run that produced freq_merit_table. Core folds each revision
+  // once; 0 means the receiver carries no survey.
+  uint64 survey_revision = 28;
 }
 
 message TapSpec {

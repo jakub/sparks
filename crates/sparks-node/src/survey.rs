@@ -46,6 +46,19 @@ pub struct SurveyReport {
     pub freq_merit_table: Vec<pb::FreqRangeValue>,
     pub learned_birdies: Vec<LearnedBirdie>,
     pub ppm_estimate: Option<PpmEstimate>,
+    /// Unique per survey run (completion time in Unix milliseconds); 0 until the run completes.
+    pub revision: u64,
+}
+
+/// Merit prior for a frequency a configured narrow SAW filter blocks.
+pub const SAW_STOPBAND_PRIOR_DB: f32 = -4.0;
+/// Uncertainty carried by any merit prior that has no measured samples.
+pub const PRIOR_UNCERTAINTY_DB: f32 = 6.0;
+
+fn survey_revision_now() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis())
+        .unwrap_or(1)
+        .max(1)
 }
 
 impl SurveyReport {
@@ -83,6 +96,9 @@ impl SurveyReport {
         }
         if !self.freq_merit_table.is_empty() {
             caps.freq_merit_table = self.freq_merit_table.clone();
+        }
+        if self.revision != 0 {
+            caps.survey_revision = self.revision;
         }
         if let Some(est) = self.ppm_estimate
             && est.snr_db >= 10.0
@@ -169,6 +185,18 @@ pub fn saw_filter_blocks_freq(filters: &[String], freq_hz: u64) -> bool {
         .any(|&(lo, hi)| (lo..=hi).contains(&freq_hz))
 }
 
+/// A configured filter exclusion is a prior, not a measurement: it carries no samples and the
+/// wide prior uncertainty, so Core never counts it as evidence.
+fn saw_stopband_prior(cell: &SurveyCell) -> pb::FreqRangeValue {
+    pb::FreqRangeValue {
+        start_hz: cell.start_hz,
+        end_hz: cell.end_hz,
+        value_db: SAW_STOPBAND_PRIOR_DB,
+        uncertainty_db: PRIOR_UNCERTAINTY_DB,
+        sample_count: 0,
+    }
+}
+
 /// Plans fast commissioning band probes covering every legal band inside `caps`'s range.
 pub fn plan_commissioning_probes(
     caps: &pb::ReceiverCapabilities,
@@ -251,16 +279,9 @@ pub fn run_live_rtl_survey(
                 band = label,
                 center_mhz = format_args!("{:.3}", cell.center_hz as f64 / 1e6),
                 filters = ?caps.filters,
-                "survey cell in narrow SAW filter stopband; clamping merit to -4.0 dB"
+                "survey cell in narrow SAW filter stopband; recording a zero-sample prior"
             );
-            report.cells_swept += 1;
-            report.freq_merit_table.push(pb::FreqRangeValue {
-                start_hz: cell.start_hz,
-                end_hz: cell.end_hz,
-                value_db: -4.0,
-                uncertainty_db: 1.0,
-                sample_count: 1,
-            });
+            report.freq_merit_table.push(saw_stopband_prior(cell));
             continue;
         }
         let Ok((hw_freq, _, mode)) = resolve_hf_tuning(
@@ -403,8 +424,10 @@ pub fn run_live_rtl_survey(
             }
         }
     }
+    report.revision = survey_revision_now();
     info!(
         receiver_id = %caps.receiver_id,
+        revision = report.revision,
         cells = report.cells_swept,
         ppm = ?report.ppm_estimate.map(|e| e.ppm),
         "live hardware commissioning survey complete"
@@ -454,6 +477,7 @@ where
         }
     }
 
+    report.revision = survey_revision_now();
     report
 }
 
@@ -678,6 +702,7 @@ mod tests {
                 snr_db: 28.0,
                 uncertainty_ppm: 0.2,
             }),
+            revision: 7,
         };
         report.apply_to_caps(&mut caps);
         assert_eq!(caps.ppm, -1);
@@ -685,6 +710,59 @@ mod tests {
         assert_eq!(caps.freq_merit_table.len(), 1);
         assert!(!caps.bias_t_allowed);
         assert!(!caps.bias_t_enabled);
+    }
+
+    #[test]
+    fn saw_stopband_is_a_zero_sample_prior_not_a_measurement() {
+        let cell = SurveyCell {
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            center_hz: 146_500_000,
+            tuner_freq_hz: 146_500_000,
+            hf_frontend_mode: HF_FRONTEND_DIRECT.into(),
+            has_tuner_gain: true,
+        };
+        let prior = saw_stopband_prior(&cell);
+        assert_eq!(prior.sample_count, 0);
+        assert!(prior.uncertainty_db >= PRIOR_UNCERTAINTY_DB);
+        assert_eq!((prior.start_hz, prior.end_hz), (cell.start_hz, cell.end_hz));
+    }
+
+    #[test]
+    fn each_survey_run_gets_a_nonzero_revision_that_rides_on_caps() {
+        let cell = SurveyCell {
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            center_hz: 146_500_000,
+            tuner_freq_hz: 146_500_000,
+            hf_frontend_mode: HF_FRONTEND_DIRECT.into(),
+            has_tuner_gain: true,
+        };
+        let probe = |_: &SurveyCell, gains: &[f32]| {
+            let pts = gains
+                .iter()
+                .map(|&g| GainLadderPoint {
+                    gain_db: g,
+                    floor_dbfs: -80.0 + 0.8 * g,
+                    headroom_p999_db: 20.0,
+                    adc_clip_pct: 0.0,
+                })
+                .collect();
+            (pts, vec![])
+        };
+        let first = run_survey_with("rx-1", std::slice::from_ref(&cell), probe, |_, _, _| vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = run_survey_with("rx-1", std::slice::from_ref(&cell), probe, |_, _, _| vec![]);
+        assert_ne!(first.revision, 0);
+        assert!(second.revision > first.revision);
+
+        let mut caps = pb::ReceiverCapabilities {
+            receiver_id: "rx-1".into(),
+            ..Default::default()
+        };
+        first.apply_to_caps(&mut caps);
+        assert_eq!(caps.survey_revision, first.revision);
+        assert_eq!(caps.freq_merit_table, first.freq_merit_table);
     }
 
     #[test]
