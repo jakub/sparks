@@ -4321,7 +4321,7 @@ async fn mcp_v2_agentic_surface_against_postgres() {
     let prompts = handle_rpc(&state, rpc("prompts/list", json!({})))
         .await
         .unwrap();
-    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 5);
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 7);
     let orbit = handle_rpc(
         &state,
         rpc(
