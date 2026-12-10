@@ -11202,3 +11202,35 @@ async fn a_hit_takes_a_directory_identity_only_from_its_own_site_or_a_siteless_p
     );
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_physical_hits_feed_the_sweep_activity_map() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (_, replay) = rf_hit_item(433_920_000, "ism", 50_000, -40.0, t0, true);
+    let ack = env
+        .ingest()
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-replay".into(),
+            batch_seq: 1,
+            items: vec![replayed("phx-pi-vhf-01", replay)],
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 1, "{ack:?}");
+    assert_eq!(env.state.fleet.activity_summary(10).total_detections, 0);
+
+    let (_, physical) = rf_hit_item(433_920_000, "ism", 50_000, -40.0, t0 + 1_000, true);
+    let ack = env
+        .ingest()
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-live".into(),
+            batch_seq: 1,
+            items: vec![physical],
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 1, "{ack:?}");
+    assert_eq!(env.state.fleet.activity_summary(10).total_detections, 1);
+    env.close().await;
+}

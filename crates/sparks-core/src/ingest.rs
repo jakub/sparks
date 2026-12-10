@@ -1467,12 +1467,14 @@ impl Ingestor {
             return Ok(());
         }
         if inserted {
-            self.state.fleet.record_detection(
-                h.freq_hz,
-                h.snr_db,
-                h.duration_ms.max(20) as f32,
-                obs.ts,
-            );
+            if source == SourceClass::Physical {
+                self.state.fleet.record_detection(
+                    h.freq_hz,
+                    h.snr_db,
+                    h.duration_ms.max(20) as f32,
+                    obs.ts,
+                );
+            }
         } else if self.state.storage.emission_link_exists(id).await? {
             self.apply_recorded_judgment(id).await?;
             if source != SourceClass::Replay {
