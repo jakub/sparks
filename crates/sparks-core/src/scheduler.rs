@@ -2128,8 +2128,10 @@ struct CoverAssignment {
     source_receiver_id: String,
     watch_id: Uuid,
     priority: Priority,
-    center_freq_hz: u64,
+    window: WindowAlloc,
     allocation_id: String,
+    /// Receiver generation the cover allocation was bound to.
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -3226,6 +3228,7 @@ impl FleetState {
                 );
                 true
             } else {
+                out.extend(self.resend_stale_cover(inner, &id));
                 out.extend(self.reconcile_receiver(inner, &id, false));
                 false
             }
@@ -4235,8 +4238,9 @@ impl FleetState {
                     source_receiver_id: hc.receiver_id.clone(),
                     watch_id: a.watch_id,
                     priority: a.priority,
-                    center_freq_hz: window.center_freq_hz,
+                    window,
                     allocation_id: alloc_id,
+                    generation: alloc.receiver_generation,
                 });
                 f.last_change = Some(now);
             }
@@ -4247,6 +4251,44 @@ impl FleetState {
             inner.covers.insert(hc.hold_id.clone(), floats);
         }
         out
+    }
+
+    /// Re-sends a cover the node never ran: a status from a newer generation that is not running
+    /// the cover means the node applied something else first (an in-flight idle sweep) and
+    /// rejected the cover as stale. The sweep yields to the cover.
+    fn resend_stale_cover(&self, inner: &mut FleetInner, receiver_id: &str) -> Option<Outbound> {
+        let (lease_of, window, generation) = {
+            let r = inner.receivers.get(receiver_id)?;
+            let c = r.cover.as_ref()?;
+            let s = r.status.as_ref()?;
+            if s.active_allocation_id == c.allocation_id || s.receiver_generation <= c.generation {
+                return None;
+            }
+            (
+                (c.watch_id, c.priority, c.hold_id.clone()),
+                c.window.clone(),
+                r.generation(),
+            )
+        };
+        let (watch_id, priority, hold_id) = lease_of;
+        let alloc_id = command_id();
+        let lease = Lease {
+            watch_id,
+            priority,
+            allocation_id: &alloc_id,
+            hold_id: Some(&hold_id),
+        };
+        let alloc = self.build_allocation(inner, receiver_id, &window, lease)?;
+        tracing::info!(%receiver_id, %hold_id, generation, "re-sending a hold cover the node never ran");
+        if let Some(c) = inner
+            .receivers
+            .get_mut(receiver_id)
+            .and_then(|r| r.cover.as_mut())
+        {
+            c.allocation_id = alloc_id;
+            c.generation = generation;
+        }
+        self.apply_command(inner, receiver_id, alloc)
     }
 
     fn revoke_cover(&self, inner: &mut FleetInner, hold_id: &str) -> Vec<Outbound> {
@@ -4695,7 +4737,7 @@ impl FleetState {
                         source_receiver_id: c.source_receiver_id.clone(),
                         watch_id: c.watch_id,
                         priority: c.priority,
-                        center_freq_hz: c.center_freq_hz,
+                        center_freq_hz: c.window.center_freq_hz,
                         allocation_id: c.allocation_id.clone(),
                     }),
                     last_error: r.last_error.clone(),
@@ -8075,6 +8117,84 @@ mod tests {
             .find(|r| r.receiver_id == shared_rx)
             .unwrap();
         assert!(shared.cover.is_none());
+    }
+
+    #[test]
+    fn an_idle_sweep_that_lands_first_still_yields_to_hold_cover() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![caps("rx-a", &[], 24_000_000, 1_766_000_000, 0)]),
+            tx,
+        );
+        let mut w = watch(
+            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        );
+        w.spec.band = None;
+        let id = w.id;
+        activate(&fleet, w);
+        let first = hold_on("rx-a", id, 146_520_000);
+        fleet.handle_hold_change("node-a", &first);
+
+        let mut float = caps("rx-b", &[], 24_000_000, 1_766_000_000, 0);
+        float.steps_locally = true;
+        connect_second_node(&fleet, float);
+        let sweep = applied(&fleet.hop_tick(Instant::now() + RECONCILE_BACKOFF))
+            .into_iter()
+            .find(|a| a.receiver_id == "rx-b")
+            .expect("the idle float sweeps");
+        fleet.handle_hold_change(
+            "node-a",
+            &pb::HoldStateChange {
+                active: false,
+                ..first
+            },
+        );
+        let cover = applied(&fleet.handle_hold_change(
+            "node-a",
+            &pb::HoldStateChange {
+                hold_id: "hold-2".into(),
+                ..hold_on("rx-a", id, 146_520_000)
+            },
+        ));
+        assert_eq!(cover.len(), 1);
+        assert_eq!(cover[0].receiver_id, "rx-b");
+        assert_eq!(cover[0].receiver_generation, 3);
+
+        // The node ran the sweep first, so it rejects the cover as stale.
+        let out = fleet.apply_status(
+            "node-b",
+            pb::ReceiverStatus {
+                receiver_id: "rx-b".into(),
+                receiver_generation: 4,
+                active_allocation_id: sweep.allocation_id.clone(),
+                ..Default::default()
+            },
+        );
+        let resent = applied(&out);
+        assert_eq!(resent.len(), 1, "{:?}", payloads(&out));
+        assert_eq!(resent[0].receiver_id, "rx-b");
+        assert_eq!(resent[0].hold_id, "hold-2");
+        assert_eq!(resent[0].receiver_generation, 4);
+        assert_eq!(resent[0].center_freq_hz, cover[0].center_freq_hz);
+        let (_, receivers) = fleet.snapshot();
+        let b = receivers.iter().find(|r| r.receiver_id == "rx-b").unwrap();
+        assert_eq!(
+            b.cover.as_ref().map(|c| c.allocation_id.clone()),
+            Some(resent[0].allocation_id.clone())
+        );
+
+        let accepted = pb::ReceiverStatus {
+            receiver_id: "rx-b".into(),
+            receiver_generation: 5,
+            active_allocation_id: resent[0].allocation_id.clone(),
+            hold_id: "hold-2".into(),
+            ..Default::default()
+        };
+        assert!(applied(&fleet.apply_status("node-b", accepted)).is_empty());
     }
 
     #[test]
