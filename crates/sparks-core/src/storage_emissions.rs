@@ -4,17 +4,18 @@ use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use sqlx::FromRow;
+use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::emissions::{EmissionRecord, EmissionStatus};
-use crate::storage::{Result, Storage};
+use crate::emissions::{EmissionRecord, EmissionStatus, IDENTITY_SOURCE_JUDGMENT};
+use crate::storage::{Result, SourceClass, Storage, StorageError};
 
 const RESTORED_OBSERVATION_IDS: usize = 128;
-const RESTORED_HIT_TIMES: usize = 64;
 
 #[derive(FromRow)]
 struct EmissionRow {
     id: Uuid,
+    source: String,
     site_tag: String,
     receiver_id: String,
     freq_hz: i64,
@@ -36,13 +37,15 @@ struct EmissionRow {
     hit_count: i64,
     first_seen_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
+    revision: i64,
+    burst_times_ms: Vec<i64>,
+    hint_votes: Json<Vec<(String, f32, u32)>>,
 }
 
 #[derive(FromRow)]
 struct LinkRow {
     emission_id: Uuid,
     observation_id: Uuid,
-    observation_ts: DateTime<Utc>,
 }
 
 fn status_str(status: EmissionStatus) -> &'static str {
@@ -64,7 +67,8 @@ fn family_spacing(freqs: &mut [u64]) -> Option<u64> {
 
 impl Storage {
     /// Upserts one emission, links `observation` to it, and folds any emissions it absorbed
-    /// into it: their observation links move over and their rows are deleted.
+    /// into it: their observation links move over and their rows are deleted. The row changes
+    /// only when `e` is newer than it by revision, so concurrent saves never roll it back.
     pub async fn save_emission(
         &self,
         e: &EmissionRecord,
@@ -75,9 +79,9 @@ impl Storage {
             "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
              confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
              snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at) \
+             first_seen_at, last_seen_at, source, revision, burst_times_ms, hint_votes) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20, $21, $22) \
+             $19, $20, $21, $22, $23, $24, $25, $26) \
              ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
              receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
              band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
@@ -88,7 +92,10 @@ impl Storage {
              peak_power_dbfs = EXCLUDED.peak_power_dbfs, status = EXCLUDED.status, \
              identity_label = EXCLUDED.identity_label, identity_source = EXCLUDED.identity_source, \
              cluster_id = EXCLUDED.cluster_id, hit_count = EXCLUDED.hit_count, \
-             first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at",
+             first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at, \
+             revision = EXCLUDED.revision, burst_times_ms = EXCLUDED.burst_times_ms, \
+             hint_votes = EXCLUDED.hint_votes \
+             WHERE emissions.revision < EXCLUDED.revision",
         )
         .bind(e.id)
         .bind(&e.site_tag)
@@ -112,6 +119,10 @@ impl Storage {
         .bind(e.hit_count as i64)
         .bind(e.first_seen_at)
         .bind(e.last_seen_at)
+        .bind(e.source.as_str())
+        .bind(i64::try_from(e.revision).unwrap_or(i64::MAX))
+        .bind(e.burst_times_ms.iter().copied().collect::<Vec<i64>>())
+        .bind(Json(&e.hint_votes))
         .execute(&mut *tx)
         .await?;
         if !e.absorbed_ids.is_empty() {
@@ -144,14 +155,51 @@ impl Storage {
         Ok(())
     }
 
+    /// Emissions linked to any of `observation_ids`.
+    pub async fn emissions_for_observations(&self, observation_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(
+            "SELECT DISTINCT emission_id FROM emission_observations WHERE observation_id = ANY($1)",
+        )
+        .bind(observation_ids)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Identifies a stored emission by an operator or agent judgment, for an emission the
+    /// in-memory ledger no longer holds.
+    pub async fn judge_emission_row(&self, emission_id: Uuid, label: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE emissions SET status = 'identified', identity_label = $2, \
+             identity_source = $3 WHERE id = $1",
+        )
+        .bind(emission_id)
+        .bind(label)
+        .bind(IDENTITY_SOURCE_JUDGMENT)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Whether `observation_id` is linked to an emission, which ingest writes last.
+    pub async fn emission_link_exists(&self, observation_id: Uuid) -> Result<bool> {
+        let (exists,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM emission_observations WHERE observation_id = $1)",
+        )
+        .bind(observation_id)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(exists)
+    }
+
     /// The `limit` most recently seen emissions with their latest observation links, ready for
     /// [`crate::emissions::EmissionStore::restore`].
     pub async fn load_emissions(&self, limit: i64) -> Result<Vec<EmissionRecord>> {
         let rows: Vec<EmissionRow> = sqlx::query_as(
-            "SELECT id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
+            "SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
              symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
              peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at \
+             first_seen_at, last_seen_at, revision, burst_times_ms, hint_votes \
              FROM emissions ORDER BY last_seen_at DESC LIMIT $1",
         )
         .bind(limit)
@@ -159,15 +207,20 @@ impl Storage {
         .await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let links: Vec<LinkRow> = sqlx::query_as(
-            "SELECT emission_id, observation_id, observation_ts FROM emission_observations \
-             WHERE emission_id = ANY($1) ORDER BY observation_ts, observation_id",
+            "SELECT l.emission_id, l.observation_id FROM unnest($1::uuid[]) AS e(id) \
+             CROSS JOIN LATERAL (SELECT emission_id, observation_id FROM emission_observations \
+             WHERE emission_id = e.id ORDER BY observation_ts DESC, observation_id DESC LIMIT $2) l",
         )
         .bind(&ids)
+        .bind(RESTORED_OBSERVATION_IDS as i64)
         .fetch_all(self.pool())
         .await?;
-        let mut by_emission: HashMap<Uuid, Vec<LinkRow>> = HashMap::new();
+        let mut by_emission: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
         for link in links {
-            by_emission.entry(link.emission_id).or_default().push(link);
+            by_emission
+                .entry(link.emission_id)
+                .or_default()
+                .push(link.observation_id);
         }
 
         let mut family_freqs: HashMap<Uuid, Vec<u64>> = HashMap::new();
@@ -185,26 +238,16 @@ impl Storage {
             .filter_map(|(cluster, mut freqs)| family_spacing(&mut freqs).map(|s| (cluster, s)))
             .collect();
 
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|r| {
-                let links = by_emission.remove(&r.id).unwrap_or_default();
-                let observation_ids = links
-                    .iter()
-                    .rev()
-                    .take(RESTORED_OBSERVATION_IDS)
-                    .rev()
-                    .map(|l| l.observation_id)
-                    .collect();
-                let hit_times_ms: VecDeque<i64> = links
-                    .iter()
-                    .rev()
-                    .take(RESTORED_HIT_TIMES)
-                    .rev()
-                    .map(|l| l.observation_ts.timestamp_millis())
-                    .collect();
-                EmissionRecord {
+                let source = SourceClass::parse(&r.source).ok_or_else(|| {
+                    StorageError::Invalid(format!("emission {} has source '{}'", r.id, r.source))
+                })?;
+                let mut observation_ids = by_emission.remove(&r.id).unwrap_or_default();
+                observation_ids.reverse();
+                Ok(EmissionRecord {
                     id: r.id,
+                    source,
                     site_tag: r.site_tag,
                     receiver_id: r.receiver_id,
                     freq_hz: r.freq_hz.max(0) as u64,
@@ -233,14 +276,13 @@ impl Storage {
                     hit_count: r.hit_count.max(0) as u64,
                     first_seen_at: r.first_seen_at,
                     last_seen_at: r.last_seen_at,
-                    revision: 0,
+                    revision: r.revision.max(0) as u64,
                     absorbed_ids: Vec::new(),
-                    hit_times_ms,
-                    burst_times_ms: VecDeque::new(),
-                    hint_votes: Vec::new(),
-                }
+                    burst_times_ms: VecDeque::from(r.burst_times_ms),
+                    hint_votes: r.hint_votes.0,
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

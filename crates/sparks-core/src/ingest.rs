@@ -25,9 +25,10 @@ const ADSB_FREQ_HZ: i64 = 1_090_000_000;
 const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
-/// The ledger lists most recently changed emissions first, so the one just recorded is near the
-/// top even when other ingest tasks record in between.
-const RECENT_EMISSION_LOOKUP: usize = 16;
+/// The ledger lists most recently changed emissions first, so the one just recorded and every
+/// tooth of a family it just formed (at most 33) are near the top even when other ingest tasks
+/// record in between.
+const RECENT_EMISSION_LOOKUP: usize = 64;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;
 /// Waits between the 3 attempts an ASR worker makes on transient failures.
@@ -189,6 +190,8 @@ pub enum IngestError {
     Storage(#[from] StorageError),
     #[error("audio: {0}")]
     Audio(String),
+    #[error("retry: {0}")]
+    Retry(String),
 }
 
 impl IngestError {
@@ -1257,7 +1260,8 @@ impl Ingestor {
         let id = event_uuid(&h.event_id)?;
         let mut obs = NewObservation::new(id, validate_event_ts(h.ts_unix_ms)?, "rf_hit");
         obs.receiver_id = opt_str(&h.receiver_id);
-        obs.source = self.source_of(obs.receiver_id.as_deref()).as_str().into();
+        let source = self.source_of(obs.receiver_id.as_deref());
+        obs.source = source.as_str().into();
         obs.site_tag = opt_str(&h.site_tag);
         obs.watch_id = opt_uuid(&h.watch_id);
         obs.band = band_or_infer(&h.band, h.freq_hz);
@@ -1273,63 +1277,79 @@ impl Ingestor {
             "is_burst": h.is_burst,
         });
         let inserted = self.state.storage.insert_observation(&obs).await?;
-        if inserted && h.freq_hz > 0 {
+        if h.freq_hz == 0 {
+            return Ok(());
+        }
+        if inserted {
             self.state.fleet.record_detection(
                 h.freq_hz,
                 h.snr_db,
                 h.duration_ms.max(20) as f32,
                 obs.ts,
             );
-            // Resolve optional identity prior from the 4A ham directory before clustering.
-            let dir_prior = self
-                .state
-                .storage
-                .directory_channels_matching(None, Some(h.freq_hz as i64), 5_000)
-                .await
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .map(|r| {
-                    if !r.callsign.is_empty() {
-                        format!("{} ({})", r.callsign, r.label)
-                    } else {
-                        r.label
-                    }
-                });
-            let emission_id = self
-                .state
-                .fleet
-                .record_emission(crate::emissions::EmissionInput {
-                    identity_label: dir_prior,
-                    identity_source: Some("ham_directory".into()),
-                    ..crate::emissions::EmissionInput::from_rf_hit(&h, id, obs.band.clone(), obs.ts)
-                });
-            self.persist_emission(emission_id, id, obs.ts).await;
+        } else if self.state.storage.emission_link_exists(id).await? {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Writes the emission an observation just landed in. A failure is logged, not returned:
-    /// the observation is already stored, and a retried batch would count the hit twice in the
-    /// in-memory ledger.
-    async fn persist_emission(&self, emission_id: Uuid, observation_id: Uuid, ts: DateTime<Utc>) {
-        let Some(record) = self
-            .state
-            .fleet
-            .emissions(RECENT_EMISSION_LOOKUP)
-            .into_iter()
-            .find(|e| e.id == emission_id)
-        else {
-            tracing::warn!(%emission_id, "emission changed again before it was persisted");
-            return;
-        };
-        if let Err(err) = self
+        // Resolve optional identity prior from the 4A ham directory before clustering.
+        let dir_prior = self
             .state
             .storage
-            .save_emission(&record, Some((observation_id, ts)))
+            .directory_channels_matching(None, Some(h.freq_hz as i64), 5_000)
             .await
-        {
-            tracing::warn!(%emission_id, "persist emission: {err}");
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .map(|r| {
+                if !r.callsign.is_empty() {
+                    format!("{} ({})", r.callsign, r.label)
+                } else {
+                    r.label
+                }
+            });
+        let emission_id = self
+            .state
+            .fleet
+            .record_emission(crate::emissions::EmissionInput {
+                identity_label: dir_prior,
+                identity_source: Some("ham_directory".into()),
+                ..crate::emissions::EmissionInput::from_rf_hit(
+                    &h,
+                    id,
+                    source,
+                    obs.band.clone(),
+                    obs.ts,
+                )
+            });
+        self.persist_emission(emission_id, id, obs.ts).await
+    }
+
+    /// Saves the emission an observation landed in, then the link that marks the observation
+    /// done. A family member's siblings are saved first: forming a family changes every tooth.
+    /// On failure the hit stays unacknowledged: the retry finds no link and records the
+    /// observation again, which the ledger counts only once.
+    async fn persist_emission(
+        &self,
+        emission_id: Uuid,
+        observation_id: Uuid,
+        ts: DateTime<Utc>,
+    ) -> Result<(), IngestError> {
+        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
+        let record = recent.iter().find(|e| e.id == emission_id).ok_or_else(|| {
+            IngestError::Retry(format!(
+                "emission {emission_id} left the ledger before it was saved"
+            ))
+        })?;
+        if record.is_family_member() {
+            for sibling in recent.iter().filter(|e| {
+                e.id != record.id && e.is_family_member() && e.cluster_id == record.cluster_id
+            }) {
+                self.state.storage.save_emission(sibling, None).await?;
+            }
         }
+        self.state
+            .storage
+            .save_emission(record, Some((observation_id, ts)))
+            .await?;
+        Ok(())
     }
 
     async fn load_clip_audio(&self, obs: &ObservationRow) -> Option<ClipAudio> {

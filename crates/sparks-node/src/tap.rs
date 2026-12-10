@@ -688,7 +688,7 @@ impl VoiceTaps {
         let spur_freqs: Vec<u64> = summary
             .rf_hits
             .iter()
-            .filter(|h| h.spur_candidate)
+            .filter(|h| h.is_static_spur)
             .map(|h| h.freq_hz)
             .collect();
         let is_spur = |f: u64| spur_freqs.iter().any(|&sf| sf.abs_diff(f) <= 3_000);
@@ -729,9 +729,9 @@ impl VoiceTaps {
                 spacing as f64,
                 |f| eligible(f) && eligible(snap_to_raster(f)),
             );
-            // Include non-spur short burst hits that Welch averaging may have flattened.
+            // Include hits that Welch averaging may have flattened, except confirmed spurs.
             for hit in &summary.rf_hits {
-                if !hit.spur_candidate
+                if !hit.is_static_spur
                     && hit.snr_db >= DYNAMIC_THRESHOLD_DB
                     && eligible(hit.freq_hz)
                     && eligible(snap_to_raster(hit.freq_hz))
@@ -1400,6 +1400,31 @@ mod tests {
         clips.extend(voice.feed(&air(93, 2.0, false), 3_800));
         assert_eq!(clips.len(), 1, "{clips:?}");
         assert_eq!(clips[0].spec.freq_hz, freqs[0]);
+    }
+
+    #[test]
+    fn an_unconfirmed_steady_carrier_still_gets_a_dynamic_tap() {
+        let carrier = CENTER + 150_000;
+        let cu8 = VirtualIq::new(RATE, 70)
+            .noise_floor_dbfs(-55.0)
+            .tone(150_000.0, -30.0)
+            .next_cu8(RATE as usize * 2);
+        let mut builder = sparks_dsp::PsdTileBuilder::new(RATE, CENTER, 30.0);
+        builder.push_cu8(&cu8);
+        let summary = builder.finish();
+        let hit = summary
+            .rf_hits
+            .iter()
+            .find(|h| h.freq_hz.abs_diff(carrier) <= 2_000)
+            .expect("the carrier is detected");
+        assert!(hit.spur_candidate && !hit.is_static_spur, "{hit:?}");
+
+        let mut voice = VoiceTaps::new(&[template()], CENTER, RATE);
+        let spawned = voice.observe_psd(&summary, 0);
+        assert!(
+            spawned.iter().any(|t| t.freq_hz.abs_diff(carrier) <= 5_000),
+            "{spawned:?}"
+        );
     }
 
     #[test]

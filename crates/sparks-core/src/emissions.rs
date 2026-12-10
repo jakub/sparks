@@ -10,31 +10,37 @@ use sparks_proto::{BandPlan, ItuRegion, pb};
 use uuid::Uuid;
 
 use crate::merit::HealthFinding;
+use crate::storage::SourceClass;
 
 /// Frequency proximity within which detections are grouped into one emission/emitter cluster.
 /// Wider emissions merge within half their bandwidth.
 pub const EMISSION_MERGE_HZ: u64 = 5_000;
 
-/// Hybrid digital FM broadcast sidebands sit up to 199 kHz from the analog carrier.
-const FM_HYBRID_SIDEBAND_HZ: u64 = 199_000;
-/// A sideband of a broadcast station is at least this much weaker than its carrier.
-const FM_SIDEBAND_MIN_DROP_DB: f32 = 6.0;
+/// HD Radio (IBOC) hybrid sidebands occupy 101.7 to 198.4 kHz either side of the analog carrier.
+const FM_IBOC_INNER_HZ: u64 = 100_000;
+const FM_IBOC_OUTER_HZ: u64 = 200_000;
+/// An analog broadcast carrier that can host sidebands is at least this wide.
+const FM_HOST_MIN_BW_HZ: u32 = 100_000;
+/// A digital sideband is at least this much weaker than its analog host.
+const FM_SIDEBAND_MIN_DROP_DB: f32 = 10.0;
 
 /// Interference family search: tooth spacing range, how many teeth, and how alike they must be.
 const FAMILY_MIN_SPACING_HZ: f64 = 50_000.0;
 const FAMILY_MAX_SPACING_HZ: f64 = 5_000_000.0;
 const FAMILY_MAX_HARMONIC: i64 = 16;
 const FAMILY_MIN_TEETH: usize = 3;
-const FAMILY_MIN_HITS: u64 = 2;
+/// Bursts each tooth needs before its timing counts as evidence. A steady hit carries only its
+/// capture window's start time, which every signal in that window shares.
+const FAMILY_MIN_BURSTS: usize = 2;
 const FAMILY_MAX_BW_RATIO: f32 = 2.5;
 const FAMILY_MAX_POWER_SPREAD_DB: f32 = 15.0;
-/// Teeth of one source switch together: this share of each tooth's hits must land within
-/// [`FAMILY_COTIME_MS`] of another tooth's hit.
+/// Teeth of one source switch together: this share of each tooth's bursts must start within
+/// [`FAMILY_COTIME_MS`] of another tooth's burst.
 const FAMILY_MIN_COTIMED: f32 = 0.5;
 const FAMILY_COTIME_MS: i64 = 100;
 
 const MAX_EMISSIONS: usize = 2_048;
-const MAX_HIT_TIMES: usize = 64;
+const MAX_BURST_TIMES: usize = 64;
 const MAX_OBSERVATION_IDS: usize = 128;
 
 pub const IDENTITY_SOURCE_JUDGMENT: &str = "judgment";
@@ -59,6 +65,8 @@ pub enum EmissionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmissionRecord {
     pub id: Uuid,
+    /// Physical, simulated and replayed hits keep separate emissions.
+    pub source: SourceClass,
     pub site_tag: String,
     pub receiver_id: String,
     pub freq_hz: u64,
@@ -85,14 +93,12 @@ pub struct EmissionRecord {
     pub hit_count: u64,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
-    /// Store-wide change counter at this record's last change; `0` for a restored record.
+    /// Store-wide change counter at this record's last change, persisted with the record.
     #[serde(skip)]
     pub revision: u64,
     /// Emissions merged into this one, whose persisted rows this record replaces.
     #[serde(skip)]
     pub absorbed_ids: Vec<Uuid>,
-    #[serde(skip)]
-    pub(crate) hit_times_ms: VecDeque<i64>,
     #[serde(skip)]
     pub(crate) burst_times_ms: VecDeque<i64>,
     /// Per modulation hint: summed confidence and hit count. The hint with the most summed
@@ -141,6 +147,7 @@ impl EmissionRecord {
 #[derive(Debug, Clone)]
 pub struct EmissionInput {
     pub observation_id: Uuid,
+    pub source: SourceClass,
     pub site_tag: String,
     pub receiver_id: String,
     pub freq_hz: u64,
@@ -171,11 +178,13 @@ impl EmissionInput {
     pub fn from_rf_hit(
         h: &pb::RfHitEvent,
         observation_id: Uuid,
+        source: SourceClass,
         band: String,
         ts: DateTime<Utc>,
     ) -> Self {
         Self {
             observation_id,
+            source,
             site_tag: h.site_tag.clone(),
             receiver_id: h.receiver_id.clone(),
             freq_hz: h.freq_hz,
@@ -203,6 +212,7 @@ impl EmissionInput {
 #[derive(Debug, Clone, Serialize)]
 pub struct UnknownCluster {
     pub cluster_id: Uuid,
+    pub source: SourceClass,
     pub site_tag: String,
     pub center_freq_hz: u64,
     pub bw_hz: u32,
@@ -313,11 +323,16 @@ pub struct EmissionStore {
 /// Known dedicated single-protocol RF anchors that identify bursts automatically even when
 /// no directory entry exists (keeping `/api/v1/emissions/unknowns` focused on real unknowns).
 pub fn protocol_identity_prior(freq_hz: u64, region: ItuRegion) -> Option<&'static str> {
+    protocol_channel(freq_hz, region).map(|(label, _)| label)
+}
+
+/// The protocol label for `freq_hz` and the centre of the protocol channel it falls on.
+fn protocol_channel(freq_hz: u64, region: ItuRegion) -> Option<(&'static str, u64)> {
     if (1_089_000_000..=1_091_000_000).contains(&freq_hz) {
-        return Some("ADS-B 1090ES");
+        return Some(("ADS-B 1090ES", 1_090_000_000));
     }
     if (977_500_000..=978_500_000).contains(&freq_hz) {
-        return Some("UAT 978 MHz");
+        return Some(("UAT 978 MHz", 978_000_000));
     }
     let aprs_hz = match region {
         ItuRegion::Region1 => sparks_proto::APRS_REGION1_FREQ_HZ,
@@ -325,7 +340,7 @@ pub fn protocol_identity_prior(freq_hz: u64, region: ItuRegion) -> Option<&'stat
         ItuRegion::Region3 => sparks_proto::APRS_REGION3_FREQ_HZ,
     };
     if freq_hz.abs_diff(aprs_hz) <= 10_000 {
-        return Some("APRS Packet");
+        return Some(("APRS Packet", aprs_hz));
     }
     const NOAA_CHANNELS_HZ: [u64; 7] = [
         162_400_000,
@@ -336,13 +351,10 @@ pub fn protocol_identity_prior(freq_hz: u64, region: ItuRegion) -> Option<&'stat
         162_525_000,
         162_550_000,
     ];
-    if NOAA_CHANNELS_HZ
-        .iter()
-        .any(|&c| freq_hz.abs_diff(c) <= 5_000)
-    {
-        return Some("NOAA Weather Radio");
-    }
-    None
+    NOAA_CHANNELS_HZ
+        .into_iter()
+        .find(|&c| freq_hz.abs_diff(c) <= 5_000)
+        .map(|c| ("NOAA Weather Radio", c))
 }
 
 fn sigmf_for(e: &EmissionRecord) -> Value {
@@ -359,7 +371,7 @@ fn sigmf_for(e: &EmissionRecord) -> Value {
 
 fn push_capped(times: &mut VecDeque<i64>, ts_ms: i64) {
     times.push_back(ts_ms);
-    while times.len() > MAX_HIT_TIMES {
+    while times.len() > MAX_BURST_TIMES {
         times.pop_front();
     }
 }
@@ -368,7 +380,25 @@ fn is_fm_broadcast(band: &str) -> bool {
     band == "fm"
 }
 
-/// Share of `own` hit times that fall within [`FAMILY_COTIME_MS`] of any time in `others`.
+/// Whether a detection of `side_bw_hz` at `side_freq_hz` and `side_power_dbfs` has the shape of
+/// an HD Radio sideband of the broadcast host: wholly inside one IBOC sideband partition and much
+/// weaker than a host wide enough to be an analog station.
+fn is_iboc_sideband(
+    host: &EmissionRecord,
+    side_freq_hz: u64,
+    side_bw_hz: u32,
+    side_power_dbfs: f32,
+) -> bool {
+    let offset = host.freq_hz.abs_diff(side_freq_hz);
+    let half = u64::from(side_bw_hz / 2);
+    is_fm_broadcast(&host.band)
+        && host.bw_hz >= FM_HOST_MIN_BW_HZ
+        && offset.saturating_sub(half) >= FM_IBOC_INNER_HZ
+        && offset + half <= FM_IBOC_OUTER_HZ
+        && host.peak_power_dbfs >= side_power_dbfs + FM_SIDEBAND_MIN_DROP_DB
+}
+
+/// Share of `own` burst times that fall within [`FAMILY_COTIME_MS`] of any time in `others`.
 fn cotimed_share(own: &VecDeque<i64>, others: &[&VecDeque<i64>]) -> f32 {
     if own.is_empty() {
         return 0.0;
@@ -391,15 +421,16 @@ impl EmissionStore {
     }
 
     /// Index of the emission an input belongs to: one whose footprint holds it, else the
-    /// emission already carrying the same protocol identity, else the broadcast carrier of an
-    /// FM sideband.
+    /// emission already carrying the same protocol identity on the same protocol channel, else
+    /// the broadcast carrier of an FM sideband.
     fn merge_target(
         &self,
         input: &EmissionInput,
         band: &str,
-        protocol: Option<&str>,
+        protocol: Option<(&str, u64)>,
+        region: ItuRegion,
     ) -> Option<usize> {
-        let site = |e: &&EmissionRecord| e.site_tag == input.site_tag;
+        let site = |e: &&EmissionRecord| e.source == input.source && e.site_tag == input.site_tag;
         let footprint = self
             .emissions
             .iter()
@@ -414,11 +445,12 @@ impl EmissionStore {
         if footprint.is_some() {
             return footprint;
         }
-        if let Some(label) = protocol {
+        if let Some((label, channel)) = protocol {
             let same = self.emissions.iter().position(|e| {
                 site(&e)
                     && e.identity_source == IDENTITY_SOURCE_PROTOCOL
                     && e.identity_label == label
+                    && protocol_channel(e.freq_hz, region) == Some((label, channel))
             });
             if same.is_some() {
                 return same;
@@ -431,9 +463,7 @@ impl EmissionStore {
                 .enumerate()
                 .filter(|(_, e)| {
                     site(e)
-                        && is_fm_broadcast(&e.band)
-                        && e.freq_hz.abs_diff(input.freq_hz) <= FM_HYBRID_SIDEBAND_HZ
-                        && e.peak_power_dbfs >= input.peak_power_dbfs + FM_SIDEBAND_MIN_DROP_DB
+                        && is_iboc_sideband(e, input.freq_hz, input.bw_hz, input.peak_power_dbfs)
                 })
                 .max_by(|a, b| a.1.peak_power_dbfs.total_cmp(&b.1.peak_power_dbfs))
                 .map(|(i, _)| i);
@@ -446,7 +476,30 @@ impl EmissionStore {
     /// calibration when multiple receivers at one site hear the same emitter.
     pub fn record(&mut self, input: EmissionInput) -> Uuid {
         let ts_ms = input.ts.timestamp_millis();
-        if input.receiver_settled
+        let region = ItuRegion::from_env();
+        let plan = BandPlan::for_region(region);
+        let band = if !input.band.is_empty() {
+            input.band.clone()
+        } else {
+            plan.band_for_freq(input.freq_hz)
+                .map(|b| b.tag.to_string())
+                .unwrap_or_default()
+        };
+        let carrier = input.modulation_hint == CARRIER_HINT;
+        let protocol = protocol_channel(input.freq_hz, region).filter(|_| !carrier);
+        let target = self.merge_target(&input, &band, protocol, region);
+        if let Some(idx) = target
+            && self.emissions[idx]
+                .observation_ids
+                .contains(&input.observation_id)
+        {
+            // A retried observation the ledger already holds: surface it for saving, count nothing.
+            self.bump(idx);
+            return self.emissions[idx].id;
+        }
+
+        if input.source == SourceClass::Physical
+            && input.receiver_settled
             && input.peak_power_dbfs.is_finite()
             && input.peak_power_dbfs > -140.0
             && input.peak_power_dbfs < 0.0
@@ -467,17 +520,6 @@ impl EmissionStore {
             );
         }
 
-        let region = ItuRegion::from_env();
-        let plan = BandPlan::for_region(region);
-        let band = if !input.band.is_empty() {
-            input.band.clone()
-        } else {
-            plan.band_for_freq(input.freq_hz)
-                .map(|b| b.tag.to_string())
-                .unwrap_or_default()
-        };
-        let carrier = input.modulation_hint == CARRIER_HINT;
-        let protocol = protocol_identity_prior(input.freq_hz, region).filter(|_| !carrier);
         let prior: Option<(String, String)> = input
             .identity_label
             .clone()
@@ -491,9 +533,11 @@ impl EmissionStore {
                         .unwrap_or_else(|| "prior".into()),
                 )
             })
-            .or_else(|| protocol.map(|label| (label.to_string(), IDENTITY_SOURCE_PROTOCOL.into())));
+            .or_else(|| {
+                protocol.map(|(label, _)| (label.to_string(), IDENTITY_SOURCE_PROTOCOL.into()))
+            });
 
-        let idx = match self.merge_target(&input, &band, protocol) {
+        let idx = match target {
             Some(idx) => {
                 self.merge_into(idx, &input, ts_ms);
                 idx
@@ -506,7 +550,7 @@ impl EmissionStore {
         self.refresh_sigmf(idx);
         self.bump(idx);
         let id = self.emissions[idx].id;
-        self.evict();
+        self.evict(Some(id));
         id
     }
 
@@ -551,7 +595,6 @@ impl EmissionStore {
         if input.bw_hz > existing.bw_hz {
             existing.bw_hz = input.bw_hz;
         }
-        push_capped(&mut existing.hit_times_ms, ts_ms);
         if input.is_burst {
             push_capped(&mut existing.burst_times_ms, ts_ms);
             if let Some(interval) = median_interval_s(&existing.burst_times_ms) {
@@ -561,15 +604,14 @@ impl EmissionStore {
     }
 
     fn insert(&mut self, input: EmissionInput, band: String, ts_ms: i64) -> usize {
-        let mut hit_times_ms = VecDeque::with_capacity(16);
-        hit_times_ms.push_back(ts_ms);
         let burst_times_ms = if input.is_burst {
-            hit_times_ms.clone()
+            VecDeque::from([ts_ms])
         } else {
             VecDeque::new()
         };
         self.emissions.push(EmissionRecord {
             id: sparks_proto::new_uuid_v7(),
+            source: input.source,
             site_tag: input.site_tag,
             receiver_id: input.receiver_id,
             freq_hz: input.freq_hz,
@@ -600,7 +642,6 @@ impl EmissionStore {
             last_seen_at: input.ts,
             revision: 0,
             absorbed_ids: Vec::new(),
-            hit_times_ms,
             burst_times_ms,
             hint_votes: Vec::new(),
         });
@@ -633,21 +674,22 @@ impl EmissionStore {
 
     fn family_compatible(a: &EmissionRecord, b: &EmissionRecord) -> bool {
         let (lo, hi) = (a.bw_hz.min(b.bw_hz).max(1), a.bw_hz.max(b.bw_hz));
-        a.site_tag == b.site_tag
+        a.source == b.source
+            && a.site_tag == b.site_tag
             && !is_fm_broadcast(&b.band)
-            && b.hit_count >= FAMILY_MIN_HITS
+            && b.burst_times_ms.len() >= FAMILY_MIN_BURSTS
             && !b.judged()
             && hi as f32 / lo as f32 <= FAMILY_MAX_BW_RATIO
             && (a.peak_power_dbfs - b.peak_power_dbfs).abs() <= FAMILY_MAX_POWER_SPREAD_DB
     }
 
-    /// Finds equally spaced, alike, co-timed emissions around `idx` and marks them one
-    /// interference family. Members lose any identity a frequency prior gave them.
+    /// Finds equally spaced, alike emissions around `idx` whose bursts start together and marks
+    /// them one interference family. Members lose any identity a frequency prior gave them.
     fn detect_family(&mut self, idx: usize) {
         let anchor = &self.emissions[idx];
         if anchor.is_family_member()
             || anchor.judged()
-            || anchor.hit_count < FAMILY_MIN_HITS
+            || anchor.burst_times_ms.len() < FAMILY_MIN_BURSTS
             || is_fm_broadcast(&anchor.band)
         {
             return;
@@ -694,9 +736,9 @@ impl EmissionStore {
             let others: Vec<&VecDeque<i64>> = teeth
                 .iter()
                 .filter(|&&(j, _)| j != i)
-                .map(|&(j, _)| &self.emissions[j].hit_times_ms)
+                .map(|&(j, _)| &self.emissions[j].burst_times_ms)
                 .collect();
-            cotimed_share(&self.emissions[i].hit_times_ms, &others) >= FAMILY_MIN_COTIMED
+            cotimed_share(&self.emissions[i].burst_times_ms, &others) >= FAMILY_MIN_COTIMED
         });
         if !cotimed {
             return;
@@ -737,22 +779,17 @@ impl EmissionStore {
         if !is_fm_broadcast(&carrier.band) {
             return idx;
         }
-        let (site, freq, power, id) = (
-            carrier.site_tag.clone(),
-            carrier.freq_hz,
-            carrier.peak_power_dbfs,
-            carrier.id,
-        );
+        let id = carrier.id;
         let sidebands: Vec<Uuid> = self
             .emissions
             .iter()
             .filter(|e| {
                 e.id != id
-                    && e.site_tag == site
+                    && e.source == carrier.source
+                    && e.site_tag == carrier.site_tag
                     && is_fm_broadcast(&e.band)
                     && !e.judged()
-                    && e.freq_hz.abs_diff(freq) <= FM_HYBRID_SIDEBAND_HZ
-                    && power >= e.peak_power_dbfs + FM_SIDEBAND_MIN_DROP_DB
+                    && is_iboc_sideband(carrier, e.freq_hz, e.bw_hz, e.peak_power_dbfs)
             })
             .map(|e| e.id)
             .collect();
@@ -785,12 +822,15 @@ impl EmissionStore {
             .expect("carrier is still stored")
     }
 
-    fn evict(&mut self) {
+    /// Drops the least recently seen emissions beyond [`MAX_EMISSIONS`], never `keep`: ingest
+    /// persists the emission it just recorded after this returns.
+    fn evict(&mut self, keep: Option<Uuid>) {
         while self.emissions.len() > MAX_EMISSIONS {
             let oldest = self
                 .emissions
                 .iter()
                 .enumerate()
+                .filter(|(_, e)| Some(e.id) != keep)
                 .min_by_key(|(_, e)| e.last_seen_at)
                 .map(|(i, _)| i)
                 .expect("store is not empty");
@@ -812,10 +852,12 @@ impl EmissionStore {
         true
     }
 
-    /// Replaces the ledger with persisted emissions, as on core start.
+    /// Replaces the ledger with persisted emissions, as on core start. The change counter
+    /// continues past every restored revision so later saves still supersede the stored rows.
     pub fn restore(&mut self, records: Vec<EmissionRecord>) {
+        self.revision = records.iter().map(|e| e.revision).max().unwrap_or(0);
         self.emissions = records;
-        self.evict();
+        self.evict(None);
     }
 
     fn observe_shared_power(
@@ -941,6 +983,7 @@ impl EmissionStore {
             }
             out.push(UnknownCluster {
                 cluster_id,
+                source: e.source,
                 site_tag: e.site_tag.clone(),
                 center_freq_hz: e.freq_hz,
                 bw_hz: e.bw_hz,
@@ -1000,6 +1043,7 @@ mod tests {
     fn hit(freq_hz: u64, rx: &str, pwr: f32, ts: DateTime<Utc>) -> EmissionInput {
         EmissionInput {
             observation_id: sparks_proto::new_uuid_v7(),
+            source: SourceClass::Physical,
             site_tag: "PHX".into(),
             receiver_id: rx.into(),
             freq_hz,
@@ -1246,6 +1290,87 @@ mod tests {
     }
 
     #[test]
+    fn steady_carriers_sharing_a_capture_window_are_not_a_family() {
+        let mut store = EmissionStore::default();
+        let tones = [146_050_000u64, 146_162_500, 146_275_000];
+        for window in 0..2i64 {
+            for (k, &f) in tones.iter().enumerate() {
+                let mut h = hit(f, "rx-1", -40.0, at(base(), window * 5_000));
+                h.bw_hz = 1_200;
+                h.modulation_hint = "CW/Carrier".into();
+                h.is_burst = false;
+                h.burst_duration_ms = Some(5_000.0);
+                h.identity_label = Some(format!("station {k}"));
+                h.identity_source = Some("ham_directory".into());
+                store.record(h);
+            }
+        }
+        let rows = store.list(10);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|e| !e.is_family_member()
+            && e.status == EmissionStatus::Identified
+            && e.identity_label.starts_with("station")));
+    }
+
+    #[test]
+    fn a_full_ledger_keeps_a_backfilled_hit_until_the_next_record() {
+        let mut store = EmissionStore::default();
+        for k in 0..MAX_EMISSIONS as u64 {
+            store.record(hit(
+                400_000_000 + k * 50_000,
+                "rx-1",
+                -40.0,
+                at(base(), 60_000),
+            ));
+        }
+        let backfilled = store.record(hit(300_000_000, "rx-1", -40.0, base()));
+        let newest = store.list(1).remove(0);
+        assert_eq!(newest.id, backfilled);
+        assert_eq!(store.list(usize::MAX).len(), MAX_EMISSIONS);
+
+        store.record(hit(301_000_000, "rx-1", -40.0, at(base(), 60_000)));
+        assert!(store.list(usize::MAX).iter().all(|e| e.id != backfilled));
+    }
+
+    #[test]
+    fn replayed_and_simulated_hits_never_join_a_physical_emission() {
+        let mut store = EmissionStore::default();
+        let physical = store.record(hit(162_400_000, "phx-pi-vhf-01", -45.0, base()));
+        let mut replay = hit(162_400_000, "phx-corpus-01", -40.0, at(base(), 1_000));
+        replay.source = SourceClass::Replay;
+        let replayed = store.record(replay);
+        let mut sim = hit(162_400_000, "sim-rx-01", -40.0, at(base(), 2_000));
+        sim.source = SourceClass::Virtual;
+        let simulated = store.record(sim);
+        assert_ne!(physical, replayed);
+        assert_ne!(physical, simulated);
+        assert_ne!(replayed, simulated);
+        let rows = store.list(10);
+        let row = |id| rows.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(row(physical).hit_count, 1);
+        assert_eq!(row(physical).source, SourceClass::Physical);
+        assert_eq!(row(replayed).source, SourceClass::Replay);
+        assert_eq!(row(simulated).source, SourceClass::Virtual);
+        assert!(
+            store.calibrations().is_empty(),
+            "only physical receivers calibrate"
+        );
+    }
+
+    #[test]
+    fn recording_an_observation_again_counts_it_once() {
+        let mut store = EmissionStore::default();
+        let first = hit(162_719_900, "rx-1", -45.0, base());
+        let id = store.record(first.clone());
+        store.record(hit(162_719_900, "rx-1", -45.0, at(base(), 1_000)));
+        let other = store.record(hit(146_520_000, "rx-1", -45.0, at(base(), 2_000)));
+        assert_eq!(store.list(1)[0].id, other);
+        assert_eq!(store.record(first), id);
+        let e = store.list(1).remove(0);
+        assert_eq!((e.id, e.hit_count, e.burst_times_ms.len()), (id, 2, 2));
+    }
+
+    #[test]
     fn hits_merge_within_the_emission_footprint() {
         let mut store = EmissionStore::default();
         let mut wide = hit(150_000_000, "rx-1", -40.0, base());
@@ -1296,6 +1421,29 @@ mod tests {
         assert_eq!(carrier.status, EmissionStatus::Unknown);
     }
 
+    #[test]
+    fn a_protocol_label_never_joins_two_weather_channels() {
+        let mut store = EmissionStore::default();
+        for (k, f) in [162_400_000u64, 162_550_000, 162_401_500]
+            .into_iter()
+            .enumerate()
+        {
+            let mut h = hit(f, "rx-1", -45.0, at(base(), k as i64 * 1_000));
+            h.bw_hz = 12_000;
+            h.modulation_hint = "FM".into();
+            h.is_burst = false;
+            store.record(h);
+        }
+        let mut rows = store.list(10);
+        rows.sort_by_key(|e| e.freq_hz);
+        let freqs: Vec<(u64, u64)> = rows.iter().map(|e| (e.freq_hz, e.hit_count)).collect();
+        assert_eq!(freqs, [(162_400_000, 2), (162_550_000, 1)]);
+        assert!(
+            rows.iter()
+                .all(|e| e.identity_label == "NOAA Weather Radio")
+        );
+    }
+
     fn fm(freq_hz: u64, bw_hz: u32, power: f32, ts: DateTime<Utc>) -> EmissionInput {
         let mut h = hit(freq_hz, "rx-1", power, ts);
         h.band = "fm".into();
@@ -1318,6 +1466,33 @@ mod tests {
         assert_eq!(kupd.absorbed_ids, vec![side]);
         assert!(rows.iter().any(|e| e.freq_hz == 98_319_100));
         assert!(rows.iter().all(|e| e.burst_interval_s.is_none()));
+    }
+
+    #[test]
+    fn neighbouring_fm_stations_are_never_folded_as_sidebands() {
+        let pairs = [
+            (
+                fm(98_700_000, 120_000, -50.0, base()),
+                fm(98_800_000, 120_000, -38.0, base()),
+            ),
+            (
+                fm(97_901_758, 150_000, -31.0, base()),
+                fm(98_100_391, 40_000, -50.0, base()),
+            ),
+        ];
+        for (a, b) in pairs {
+            for (first, second) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+                let mut store = EmissionStore::default();
+                store.record(first);
+                store.record(second);
+                let rows = store.list(10);
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert!(
+                    rows.iter()
+                        .all(|e| e.hit_count == 1 && e.absorbed_ids.is_empty())
+                );
+            }
+        }
     }
 
     #[test]
