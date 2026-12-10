@@ -3,17 +3,24 @@
 
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use chrono::Utc;
+use serde_json::{Value, json};
 use sparks_core::asr::AsrClient;
 use sparks_core::emissions::EmissionStatus;
+use sparks_core::grpc::NodeControlService;
 use sparks_core::ingest::Ingestor;
+use sparks_core::mcp::{RpcRequest, handle_rpc};
 use sparks_core::orbit::{OrbitConfig, OrbitDetector, WebhookDispatcher};
 use sparks_core::scheduler::FleetState;
 use sparks_core::state::{AppState, CoreConfig};
 use sparks_core::storage::{BlobStore, Storage};
+use sparks_proto::pb::node_control_client::NodeControlClient;
 use sparks_proto::{BandPolicy, pb};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::TcpListenerStream;
 use uuid::Uuid;
 
 struct TestDb {
@@ -212,6 +219,181 @@ async fn an_rtl433_decode_names_the_burst_s_emission_and_the_name_survives_a_res
     assert_eq!(row.status, EmissionStatus::Identified);
     assert_eq!(row.identity_label, "rtl_433 Generic-Remote");
     assert_eq!(row.identity_source, "decoder");
+
+    db.drop_db().await;
+}
+
+async fn serve(state: &AppState) -> (String, NodeControlClient<tonic::transport::Channel>) {
+    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http.local_addr().unwrap();
+    let router = sparks_core::http_api::router(state.clone());
+    tokio::spawn(async move { axum::serve(http, router).await.unwrap() });
+    let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc.local_addr().unwrap();
+    let svc = NodeControlService::new(state.clone()).into_server();
+    tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(TcpListenerStream::new(grpc))
+            .await
+            .unwrap()
+    });
+    let client = NodeControlClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+    (format!("http://{http_addr}"), client)
+}
+
+/// The capture requests the node has been sent so far.
+async fn capture_requests(rx: &mut mpsc::Receiver<pb::ControlCommand>) -> Vec<pb::CaptureRequest> {
+    let mut out = Vec::new();
+    while let Ok(Some(cmd)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+        if let Some(pb::control_command::Payload::CaptureRequest(req)) = cmd.payload {
+            out.push(req);
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_emission_keeps_a_sigmf_snippet_readable_over_http_and_mcp() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let mut commands = connect(&state.fleet, &["rx-1"], 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let (http, mut grpc) = serve(&state).await;
+    let t0 = Utc::now().timestamp_millis() - 8_000;
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0, "CW/Carrier"))
+        .await
+        .unwrap();
+    let emission = emission_at(&state, 162_719_000);
+    assert_eq!(emission.status, EmissionStatus::Unknown);
+    let asked = capture_requests(&mut commands).await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let req = &asked[0];
+    assert!(
+        req.snippet && req.include_iq && !req.include_spectrogram,
+        "{req:?}"
+    );
+    assert_eq!(req.receiver_id, "rx-1");
+    assert!(req.t0_unix_ms < t0 && req.t1_unix_ms > t0 + 360, "{req:?}");
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0 + 1_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    assert!(
+        capture_requests(&mut commands).await.is_empty(),
+        "one snippet per emission while it is pending"
+    );
+    let pending: Value = reqwest::get(format!("{http}/api/v1/emissions/{}/snippet", emission.id))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert_eq!(
+        reqwest::get(format!(
+            "{http}/api/v1/emissions/{}/snippet.sigmf-data",
+            emission.id
+        ))
+        .await
+        .unwrap()
+        .status(),
+        404
+    );
+
+    let iq: Vec<u8> = (0..9_600u32).map(|i| (i * 7 % 251) as u8).collect();
+    let node_meta = json!({
+        "partial_coverage": false,
+        "sigmf_meta": {
+            "global": {"core:datatype": "cu8", "core:sample_rate": 48_000, "core:version": "1.2.0"},
+            "captures": [{"core:sample_start": 0, "core:frequency": 162_719_000u64}],
+            "annotations": [{"core:sample_start": 0, "core:sample_count": 4_800}],
+        },
+    });
+    let receipt = grpc
+        .upload_artifact(tokio_stream::iter(vec![pb::ArtifactChunk {
+            capture_id: req.capture_id.clone(),
+            receiver_id: "rx-1".into(),
+            site_tag: "phx".into(),
+            artifact_name: "iq.cu8".into(),
+            content_type: "application/octet-stream".into(),
+            chunk_index: 0,
+            is_last: true,
+            data: iq.clone(),
+            metadata_json: node_meta.to_string(),
+        }]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(receipt.error.is_empty(), "{receipt:?}");
+
+    let view: Value = reqwest::get(format!("{http}/api/v1/emissions/{}/snippet", emission.id))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view["status"], "complete", "{view}");
+    let annotation = &view["sigmf_meta"]["annotations"][0];
+    assert_eq!(annotation["sparks:emission_id"], json!(emission.id));
+    assert_eq!(annotation["sparks:status"], "unknown");
+    assert_eq!(annotation["core:label"], "CW/Carrier");
+    let meta: Value = reqwest::get(format!(
+        "{http}/api/v1/emissions/{}/snippet.sigmf-meta",
+        emission.id
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(meta, view["sigmf_meta"]);
+    let data = reqwest::get(format!(
+        "{http}/api/v1/emissions/{}/snippet.sigmf-data",
+        emission.id
+    ))
+    .await
+    .unwrap()
+    .bytes()
+    .await
+    .unwrap();
+    assert_eq!(data.as_ref(), iq.as_slice());
+
+    let read = handle_rpc(
+        &state,
+        RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: "resources/read".into(),
+            params: json!({"uri": format!("sparks://emissions/{}/sigmf", emission.id)}),
+        },
+    )
+    .await
+    .unwrap();
+    let body: Value =
+        serde_json::from_str(read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["sigmf_meta"], view["sigmf_meta"]);
+    assert!(
+        body["sigmf_data_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(view["sigmf_data_key"].as_str().unwrap())
+    );
+
+    let mut replayed = rf_hit("phx-corpus-01", 433_500_000, t0, "OOK/ASK");
+    if let Some(pb::telemetry_item::Item::RfHit(h)) = &mut replayed.item {
+        h.replay = true;
+    }
+    ingest.process_item(replayed).await.unwrap();
+    assert!(
+        capture_requests(&mut commands).await.is_empty(),
+        "a replayed recording has no ring to rewind"
+    );
 
     db.drop_db().await;
 }

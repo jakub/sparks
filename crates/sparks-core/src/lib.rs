@@ -15,6 +15,7 @@ pub mod orbit;
 pub mod propagation;
 pub mod scheduler;
 pub mod sightings;
+pub mod snippets;
 pub mod spectrogram;
 pub mod state;
 pub mod storage;

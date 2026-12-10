@@ -1427,7 +1427,50 @@ impl Ingestor {
                 )
             });
         self.persist_emission(emission_id, id, obs.ts).await?;
-        self.apply_recorded_judgment(id).await
+        self.apply_recorded_judgment(id).await?;
+        if source != SourceClass::Replay {
+            self.keep_snippet(&h, emission_id, &obs.band).await?;
+        }
+        Ok(())
+    }
+
+    /// Asks the receiver that heard `h` for a SigMF snippet of it when its emission is still
+    /// unknown and has no snippet, and links the capture to the emission. A replayed recording
+    /// has no ring to rewind.
+    async fn keep_snippet(
+        &self,
+        h: &pb::RfHitEvent,
+        emission_id: Uuid,
+        band: &str,
+    ) -> Result<(), IngestError> {
+        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
+        let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
+            return Ok(());
+        };
+        if record.status != crate::emissions::EmissionStatus::Unknown
+            || !crate::snippets::wants_snippet(&self.state, emission_id).await?
+        {
+            return Ok(());
+        }
+        let Some((grant, outbound)) = self
+            .state
+            .fleet
+            .request_capture(crate::snippets::snippet_request(h), band)
+        else {
+            return Ok(());
+        };
+        if let Err(err) = self.state.persist_capture_grant(&grant).await {
+            tracing::warn!(capture_id = %grant.capture_id, error = %err, "snippet capture not dispatched: grant not persisted");
+            return Ok(());
+        }
+        let capture_id = Uuid::parse_str(&grant.capture_id)
+            .map_err(|_| IngestError::Invalid("capture id is not a UUID".into()))?;
+        self.state
+            .storage
+            .save_emission(record, Some((capture_id, grant.t0)))
+            .await?;
+        dispatch(vec![outbound]).await;
+        Ok(())
     }
 
     /// A judgment can be recorded while its observation still waits for the emission link that
