@@ -3,9 +3,11 @@
 //! available, confirms static spurs by offset-retuning `tuner_freq_hz`, and outputs measured
 //! `FreqRangeValue` merit/gain tables and learned birdie masks.
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sparks_dsp::survey::{
-    combine_ppm_estimates, estimate_ppm_from_pilot, find_fm_stations, noaa_ppm_estimates,
+    MIN_NOAA_SNR_DB, combine_ppm_estimates, estimate_ppm_from_pilot, find_fm_stations,
+    noaa_ppm_estimates,
 };
 use sparks_dsp::{
     GainLadderPoint, GainLadderResult, PpmEstimate, analyze_gain_ladder,
@@ -258,19 +260,28 @@ const NOAA_CAPTURE_MS: usize = 600;
 const PILOT_CAPTURE_MS: usize = 1_000;
 const REFERENCE_DEFAULT_GAIN_DB: f32 = 25.4;
 const READ_CHUNK_BYTES: usize = 262_144;
+/// librtlsdr's transfer granularity: a whole number of 512-byte high-speed USB packets. A bulk
+/// read that ends partway through a packet overflows and loses the whole transfer.
+const USB_READ_ALIGN_BYTES: usize = 16_384;
 
-/// Fills `buf` from the dongle; false as soon as a read fails or returns nothing, which ends the
+/// `bytes` rounded up to whole USB transfers.
+fn usb_read_len(bytes: usize) -> usize {
+    bytes.div_ceil(USB_READ_ALIGN_BYTES).max(1) * USB_READ_ALIGN_BYTES
+}
+
+/// Fills `buf` from the dongle, failing as soon as a read fails or returns nothing, which ends the
 /// survey rather than letting a wedged dongle hold the reader thread.
-fn read_full<S: SdrIo>(sdr: &mut S, buf: &mut [u8]) -> bool {
+fn read_full<S: SdrIo>(sdr: &mut S, buf: &mut [u8]) -> anyhow::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {
         let end = (filled + READ_CHUNK_BYTES).min(buf.len());
         match sdr.read_sync(&mut buf[filled..end]) {
-            Ok(n) if n > 0 => filled += n,
-            _ => return false,
+            Ok(0) => anyhow::bail!("read returned no samples after {filled} bytes"),
+            Ok(n) => filled += n,
+            Err(err) => return Err(err.context(format!("read failed after {filled} bytes"))),
         }
     }
-    true
+    Ok(())
 }
 
 /// Survey-time sample rate: the fastest the receiver supports.
@@ -291,8 +302,9 @@ fn reference_gain(report: &SurveyReport, freq_hz: u64) -> f32 {
         .map_or(REFERENCE_DEFAULT_GAIN_DB, |c| c.value_db)
 }
 
-/// Tunes to RF `center_hz` and captures `ms` of IQ after discarding a settle block. `None` when
-/// the receiver cannot tune there, the policy forbids it, or the dongle stops delivering.
+/// Tunes to RF `center_hz` and captures `ms` of IQ after discarding a settle block. `None`, with
+/// the reason logged, when the receiver cannot tune there, the policy forbids it, or the dongle
+/// stops delivering.
 fn reference_capture<S: SdrIo>(
     sdr: &mut S,
     caps: &pb::ReceiverCapabilities,
@@ -301,19 +313,29 @@ fn reference_capture<S: SdrIo>(
     policy: &BandPolicy,
     (center_hz, gain_db, ms): (u64, f32, usize),
 ) -> Option<Vec<u8>> {
+    let receiver_id = caps.receiver_id.as_str();
+    let center_mhz = format_args!("{:.3}", center_hz as f64 / 1e6);
     let rate = survey_rate(caps);
-    if !(caps.freq_min_hz..=caps.freq_max_hz).contains(&center_hz)
-        || policy.check_span(center_hz, rate).is_err()
-    {
+    if !(caps.freq_min_hz..=caps.freq_max_hz).contains(&center_hz) {
+        info!(%receiver_id, %center_mhz, "clock reference outside the tuning range; skipped");
         return None;
     }
-    let (hw_freq, _, mode) = resolve_hf_tuning(
+    if let Err(err) = policy.check_span(center_hz, rate) {
+        info!(%receiver_id, %center_mhz, "clock reference blocked by band policy: {err}");
+        return None;
+    }
+    let (hw_freq, _, mode) = match resolve_hf_tuning(
         center_hz,
         board,
         settings.direct_sampling_mode,
         settings.upconverter_offset_hz,
-    )
-    .ok()?;
+    ) {
+        Ok(tuning) => tuning,
+        Err(err) => {
+            warn!(%receiver_id, %center_mhz, "clock reference cannot be tuned: {err:#}");
+            return None;
+        }
+    };
     let _ = sdr.reset_buffer();
     if settings.direct_sampling_mode != 0 {
         let ds = match mode {
@@ -321,17 +343,36 @@ fn reference_capture<S: SdrIo>(
             HF_FRONTEND_DIRECT_SAMPLING_Q => 2,
             _ => 0,
         };
-        sdr.set_direct_sampling(ds).ok()?;
+        if let Err(err) = sdr.set_direct_sampling(ds) {
+            warn!(%receiver_id, %center_mhz, "clock reference direct sampling failed: {err:#}");
+            return None;
+        }
     }
-    sdr.set_center_freq(u32::try_from(hw_freq).ok()?).ok()?;
+    let tuned = u32::try_from(hw_freq)
+        .map_err(anyhow::Error::from)
+        .and_then(|hz| sdr.set_center_freq(hz));
+    if let Err(err) = tuned {
+        warn!(%receiver_id, %center_mhz, "clock reference retune failed: {err:#}");
+        return None;
+    }
     let _ = sdr.set_gain_manual((gain_db * 10.0).round() as i32);
     let _ = sdr.reset_buffer();
-    let mut settle = vec![0u8; (rate as usize * 2 / 8) & !1];
-    let mut capture = vec![0u8; (rate as usize * 2 * ms / 1000) & !1];
-    (read_full(sdr, &mut settle) && read_full(sdr, &mut capture)).then_some(capture)
+    let mut settle = vec![0u8; usb_read_len(rate as usize * 2 / 8)];
+    let mut capture = vec![0u8; usb_read_len(rate as usize * 2 * ms / 1000)];
+    let read = read_full(sdr, &mut settle)
+        .context("settle")
+        .and_then(|()| read_full(sdr, &mut capture).context("capture"));
+    match read {
+        Ok(()) => Some(capture),
+        Err(err) => {
+            warn!(%receiver_id, %center_mhz, "clock reference capture lost: {err:#}");
+            None
+        }
+    }
 }
 
-/// Reads the clock error against every NOAA channel and up to [`PILOTS_WANTED`] FM pilots.
+/// Reads the clock error against every NOAA channel and up to [`PILOTS_WANTED`] FM pilots,
+/// logging each capture that yields nothing.
 fn reference_estimates<S: SdrIo>(
     sdr: &mut S,
     caps: &pb::ReceiverCapabilities,
@@ -340,6 +381,7 @@ fn reference_estimates<S: SdrIo>(
     policy: &BandPolicy,
     report: &SurveyReport,
 ) -> Vec<PpmEstimate> {
+    let receiver_id = caps.receiver_id.as_str();
     let rate = survey_rate(caps);
     let mut estimates = Vec::new();
     let gain = reference_gain(report, NOAA_REFERENCE_CENTER_HZ);
@@ -351,7 +393,16 @@ fn reference_estimates<S: SdrIo>(
         policy,
         (NOAA_REFERENCE_CENTER_HZ, gain, NOAA_CAPTURE_MS),
     ) {
-        estimates.extend(noaa_ppm_estimates(&iq, rate, NOAA_REFERENCE_CENTER_HZ));
+        let noaa = noaa_ppm_estimates(&iq, rate, NOAA_REFERENCE_CENTER_HZ);
+        if noaa.is_empty() {
+            info!(
+                %receiver_id,
+                gain_db = gain,
+                min_snr_db = MIN_NOAA_SNR_DB,
+                "no NOAA carrier heard clearly enough to read the clock"
+            );
+        }
+        estimates.extend(noaa);
     }
     let mut pilots = 0;
     for center in FM_REFERENCE_CENTERS_HZ {
@@ -369,19 +420,28 @@ fn reference_estimates<S: SdrIo>(
         ) else {
             continue;
         };
-        for station in find_fm_stations(&iq, rate, center)
-            .into_iter()
-            .take(PILOTS_PER_CAPTURE)
-        {
-            if let Some(est) = estimate_ppm_from_pilot(&iq, rate, center, station) {
-                pilots += 1;
-                estimates.push(est);
+        let center_mhz = format_args!("{:.3}", center as f64 / 1e6);
+        let stations = find_fm_stations(&iq, rate, center);
+        if stations.is_empty() {
+            info!(%receiver_id, %center_mhz, gain_db = gain, "no FM station heard for a pilot");
+        }
+        for station in stations.into_iter().take(PILOTS_PER_CAPTURE) {
+            match estimate_ppm_from_pilot(&iq, rate, center, station) {
+                Some(est) => {
+                    pilots += 1;
+                    estimates.push(est);
+                }
+                None => info!(
+                    %receiver_id,
+                    station_mhz = format_args!("{:.1}", station as f64 / 1e6),
+                    "FM station has no usable stereo pilot"
+                ),
             }
         }
     }
     for est in &estimates {
         info!(
-            receiver_id = %caps.receiver_id,
+            %receiver_id,
             reference_mhz = format_args!("{:.3}", est.nominal_freq_hz as f64 / 1e6),
             measured_ppm = format_args!("{:+.2}", est.ppm),
             uncertainty_ppm = format_args!("{:.2}", est.uncertainty_ppm),
@@ -481,11 +541,14 @@ pub(crate) fn run_live_rtl_survey<S: SdrIo>(
                 0.0
             };
             let _ = sdr.reset_buffer();
-            if !read_full(sdr, &mut settle_buf) || !read_full(sdr, &mut meas_buf) {
+            let read = read_full(sdr, &mut settle_buf)
+                .context("settle")
+                .and_then(|()| read_full(sdr, &mut meas_buf).context("measure"));
+            if let Err(err) = read {
                 warn!(
                     receiver_id = %caps.receiver_id,
                     band = label,
-                    "dongle stopped delivering samples; survey abandoned"
+                    "dongle stopped delivering samples; survey abandoned: {err:#}"
                 );
                 return report;
             }
@@ -957,6 +1020,132 @@ mod tests {
                     .copied()
                     .fold(f32::MIN, f32::max)
         );
+    }
+
+    /// A dongle behind high-speed USB: every bulk read must hold whole 512-byte packets, or the
+    /// last packet overflows the transfer. It hears one NOAA carrier through a crystal
+    /// `clock_ppm` fast, and noise everywhere else.
+    struct UsbDongle {
+        rate: u32,
+        center_hz: u32,
+        clock_ppm: f64,
+        sample: u64,
+        seed: u64,
+        reads: usize,
+    }
+
+    const NOAA_CARRIER_HZ: u64 = 162_550_000;
+
+    impl UsbDongle {
+        fn new(clock_ppm: f64) -> Self {
+            Self {
+                rate: 0,
+                center_hz: 0,
+                clock_ppm,
+                sample: 0,
+                seed: 0x2545_F491_4F6C_DD1D,
+                reads: 0,
+            }
+        }
+
+        fn noise(&mut self) -> f64 {
+            self.seed ^= self.seed << 13;
+            self.seed ^= self.seed >> 7;
+            self.seed ^= self.seed << 17;
+            ((self.seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.02
+        }
+    }
+
+    impl SdrIo for UsbDongle {
+        fn nearest_gain(&self, tenths: i32) -> i32 {
+            tenths
+        }
+        fn set_sample_rate(&mut self, rate_hz: u32) -> anyhow::Result<()> {
+            self.rate = rate_hz;
+            Ok(())
+        }
+        fn set_direct_sampling(&mut self, _mode: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_center_freq(&mut self, freq_hz: u32) -> anyhow::Result<()> {
+            self.center_hz = freq_hz;
+            Ok(())
+        }
+        fn set_gain_manual(&mut self, gain_tenth_db: i32) -> anyhow::Result<i32> {
+            Ok(gain_tenth_db)
+        }
+        fn set_freq_correction(&mut self, _ppm: i32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_tuner_bandwidth(&mut self, _bw_hz: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_agc_mode(&mut self, _enabled: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_bias_tee(&mut self, _enabled: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn reset_buffer(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn read_sync(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
+            use std::f64::consts::TAU;
+            self.reads += 1;
+            if !buf.len().is_multiple_of(512) {
+                anyhow::bail!("USB bulk read failed with code -8");
+            }
+            let k = 1.0 + self.clock_ppm * 1e-6;
+            let fs = f64::from(self.rate) * k;
+            let lo = f64::from(self.center_hz) * k;
+            let offset = NOAA_CARRIER_HZ as f64 - lo;
+            let audible = offset.abs() < fs / 2.0;
+            let amplitude = 10f64.powf(-20.0 / 20.0);
+            for pair in buf.chunks_exact_mut(2) {
+                let (mut re, mut im) = (self.noise(), self.noise());
+                if audible {
+                    let ph = TAU * offset * (self.sample as f64 / fs);
+                    re += amplitude * ph.cos();
+                    im += amplitude * ph.sin();
+                }
+                self.sample += 1;
+                pair[0] = (re * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8;
+                pair[1] = (im * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8;
+            }
+            Ok(buf.len())
+        }
+    }
+
+    fn stock_rtl_caps() -> pb::ReceiverCapabilities {
+        PROFILE_GENERIC_R820T2.capabilities(&ReceiverIdentity {
+            receiver_id: "phx-rtl".into(),
+            node_id: "n".into(),
+            site_tag: "PHX".into(),
+            serial: "00000001".into(),
+            lat: 0.0,
+            lon: 0.0,
+            is_virtual: false,
+        })
+    }
+
+    #[test]
+    fn a_stock_dongle_reads_its_clock_error_off_a_noaa_carrier_over_usb() {
+        let caps = stock_rtl_caps();
+        assert_eq!(survey_rate(&caps), 2_400_000);
+        let mut dongle = UsbDongle::new(2.0);
+        let report = run_live_rtl_survey(
+            &mut dongle,
+            &caps,
+            &RtlSettings::default(),
+            BoardVariant::Generic,
+            &BandPolicy::default_rx_only(),
+        );
+        let est = report
+            .ppm_estimate
+            .expect("the NOAA carrier gave no clock reference");
+        assert_eq!(est.nominal_freq_hz, NOAA_CARRIER_HZ);
+        assert!((est.ppm + 2.0).abs() < 0.2, "{est:?}");
+        assert_eq!(report.ppm_correction, Some(2));
     }
 
     #[test]

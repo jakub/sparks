@@ -324,25 +324,25 @@ pub fn noaa_ppm_estimates(
 }
 
 /// One clock error from several references, or `None` when they do not agree. Transmitters are
-/// not perfect references: a NOAA transmitter or a stereo generator can sit a few ppm off. The
-/// estimates that lie within [`REFERENCE_AGREEMENT_PPM`] of each other form clusters; the largest
-/// must hold a strict majority, and its inverse-variance mean is the result. A lone reference is
-/// taken as it is.
+/// not perfect references: a NOAA transmitter or a stereo generator can sit a few ppm off. A
+/// cluster is a set of estimates spanning at most [`REFERENCE_AGREEMENT_PPM`] from lowest to
+/// highest; the largest must hold a strict majority, and its inverse-variance mean is the result.
+/// A lone reference is taken as it is.
 pub fn combine_ppm_estimates(estimates: &[PpmEstimate]) -> Option<PpmEstimate> {
-    let usable: Vec<&PpmEstimate> = estimates
+    let mut usable: Vec<&PpmEstimate> = estimates
         .iter()
         .filter(|e| e.ppm.is_finite() && e.uncertainty_ppm.is_finite())
         .collect();
-    let cluster = usable
-        .iter()
-        .map(|a| {
-            usable
+    usable.sort_by(|a, b| a.ppm.total_cmp(&b.ppm));
+    let cluster = (0..usable.len())
+        .map(|lo| {
+            let hi = usable[lo..]
                 .iter()
-                .filter(|b| (a.ppm - b.ppm).abs() <= REFERENCE_AGREEMENT_PPM)
-                .copied()
-                .collect::<Vec<_>>()
+                .take_while(|e| e.ppm - usable[lo].ppm <= REFERENCE_AGREEMENT_PPM)
+                .count();
+            &usable[lo..lo + hi]
         })
-        .max_by_key(Vec::len)?;
+        .max_by_key(|c| c.len())?;
     if cluster.len() * 2 <= usable.len() && usable.len() > 1 {
         return None;
     }
@@ -687,6 +687,18 @@ mod tests {
         .unwrap();
         assert!((1.1..=1.26).contains(&majority.ppm), "{majority:?}");
         assert!(combine_ppm_estimates(&[]).is_none());
+    }
+
+    #[test]
+    fn a_majority_must_agree_within_the_tolerance_end_to_end() {
+        let spread = [-0.9, 0.0, 0.9, 5.0, 9.0].map(|ppm| estimate(ppm, 0.05));
+        assert!(
+            combine_ppm_estimates(&spread).is_none(),
+            "no three of these agree within {REFERENCE_AGREEMENT_PPM} ppm"
+        );
+        let tight = [-0.4, 0.0, 0.5, 5.0, 9.0].map(|ppm| estimate(ppm, 0.05));
+        let agreed = combine_ppm_estimates(&tight).unwrap();
+        assert!((-0.4..=0.5).contains(&agreed.ppm), "{agreed:?}");
     }
 
     #[test]

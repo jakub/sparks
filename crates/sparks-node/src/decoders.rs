@@ -602,11 +602,14 @@ impl Rtl433Pipe {
 pub const TRIAL_PAD_MS: i64 = 150;
 /// The longest stretch of one burst a trial decode reads.
 pub const TRIAL_MAX_MS: i64 = 4_000;
+/// How far past its burst's edge `rtl_433`'s frequency estimate of the burst may land.
+const TRIAL_FREQ_SLACK_HZ: u64 = 5_000;
 const TRIAL_QUEUE_JOBS: usize = 8;
 const TRIAL_FINISH: Duration = Duration::from_secs(10);
 
-/// One burst and the IQ rewound around it, for a one-shot `rtl_433` trial decode.
+/// One hit and the IQ rewound around it, for a one-shot trial of `decoder`.
 pub struct TrialJob {
+    pub decoder: &'static DecoderContract,
     pub hit: pb::RfHitEvent,
     pub ctx: DecoderContext,
     pub cu8: Vec<u8>,
@@ -614,41 +617,114 @@ pub struct TrialJob {
     pub center_freq_hz: u64,
 }
 
-/// Runs one `rtl_433` per submitted burst on its own thread, off the producer's clock. A packet
-/// it decodes carries the burst's frequency, width and time, so core folds it into the emission
-/// the burst belongs to.
+/// The programs trial decodes run.
+#[derive(Debug, Clone)]
+pub struct TrialPrograms {
+    pub rtl433: String,
+    pub dsd_fme: String,
+}
+
+impl TrialPrograms {
+    /// The programs the environment names, else those on `PATH`.
+    pub fn from_env() -> Self {
+        Self {
+            rtl433: decoder_program(RTL433_BIN_ENV, "rtl_433"),
+            dsd_fme: decoder_program(DSDFME_BIN_ENV, "dsd-fme"),
+        }
+    }
+}
+
+impl TrialJob {
+    /// Runs the trial to its end on this thread, as an offline replay does.
+    pub fn run(self, programs: &TrialPrograms) -> Vec<pb::DecodedPacketEvent> {
+        if self.decoder.name == DSD_FME_CONTRACT.name {
+            run_dsd_trial(&programs.dsd_fme, self)
+        } else {
+            run_trial(&programs.rtl433, self)
+        }
+    }
+}
+
+/// How often one channel gets a `dsd-fme` trial: a steady or busy digital-voice channel hits on
+/// every PSD window.
+const DSD_TRIAL_EVERY_MS: i64 = 30_000;
+/// Channels closer than this share a `dsd-fme` trial cooldown.
+const DSD_TRIAL_CHANNEL_HZ: u64 = 12_500;
+
+/// The channels that had a `dsd-fme` trial within [`DSD_TRIAL_EVERY_MS`].
+#[derive(Debug, Default)]
+pub struct DsdTrialCooldown(VecDeque<(u64, i64)>);
+
+impl DsdTrialCooldown {
+    /// Whether `freq_hz` may have a trial at `now_ms`; one it may is recorded.
+    pub fn admit(&mut self, freq_hz: u64, now_ms: i64) -> bool {
+        self.0.retain(|&(_, at)| now_ms - at < DSD_TRIAL_EVERY_MS);
+        if self
+            .0
+            .iter()
+            .any(|&(f, _)| f.abs_diff(freq_hz) < DSD_TRIAL_CHANNEL_HZ)
+        {
+            return false;
+        }
+        self.0.push_back((freq_hz, now_ms));
+        true
+    }
+}
+
+/// Runs one decoder per submitted hit on a thread per decoder, off the producer's clock: an
+/// `rtl_433` per burst, and a `dsd-fme` per digital-voice channel at most every
+/// [`DSD_TRIAL_EVERY_MS`]. A packet decoded at the hit's frequency carries the hit's frequency,
+/// width and time, so core folds it into the emission the hit belongs to; a neighbour decoded in
+/// the same channel keeps its own frequency.
 pub struct TrialDecoder {
-    jobs: SyncSender<TrialJob>,
+    rtl433: SyncSender<TrialJob>,
+    dsd: SyncSender<TrialJob>,
+    dsd_recent: Mutex<DsdTrialCooldown>,
     packets: Mutex<Receiver<pb::DecodedPacketEvent>>,
 }
 
 impl TrialDecoder {
-    pub fn spawn(program: String) -> Self {
-        let (jobs, job_rx) = sync_channel::<TrialJob>(TRIAL_QUEUE_JOBS);
+    pub fn spawn(programs: TrialPrograms) -> Self {
         let (packet_tx, packets) = sync_channel(OUTPUT_QUEUE_LINES);
-        let worker = std::thread::Builder::new()
-            .name("sparks-rtl_433-trial".into())
-            .spawn(move || {
-                for job in job_rx {
-                    for packet in run_trial(&program, job) {
-                        if packet_tx.try_send(packet).is_err() {
-                            warn!(decoder = "rtl_433", "trial decode output dropped");
+        let worker = |name: &'static str, program: String, run: fn(&str, TrialJob) -> Vec<_>| {
+            let (jobs, job_rx) = sync_channel::<TrialJob>(TRIAL_QUEUE_JOBS);
+            let packet_tx = packet_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("sparks-{name}-trial"))
+                .spawn(move || {
+                    for job in job_rx {
+                        for packet in run(&program, job) {
+                            if packet_tx.try_send(packet).is_err() {
+                                warn!(decoder = name, "trial decode output dropped");
+                            }
                         }
                     }
-                }
-            });
-        if let Err(error) = worker {
-            warn!(decoder = "rtl_433", "trial decoder not started: {error}");
-        }
+                });
+            if let Err(error) = spawned {
+                warn!(decoder = name, "trial decoder not started: {error}");
+            }
+            jobs
+        };
         Self {
-            jobs,
+            rtl433: worker(RTL433_CONTRACT.name, programs.rtl433, run_trial),
+            dsd: worker(DSD_FME_CONTRACT.name, programs.dsd_fme, run_dsd_trial),
+            dsd_recent: Mutex::default(),
             packets: Mutex::new(packets),
         }
     }
 
-    /// Queues `job`; a full queue drops it.
+    /// Queues `job`; a full queue, or a `dsd-fme` channel tried within [`DSD_TRIAL_EVERY_MS`],
+    /// drops it.
     pub fn submit(&self, job: TrialJob) -> bool {
-        self.jobs.try_send(job).is_ok()
+        if job.decoder.name != DSD_FME_CONTRACT.name {
+            return self.rtl433.try_send(job).is_ok();
+        }
+        let admitted = self
+            .dsd_recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(job.hit.freq_hz, now_unix_ms());
+        admitted && self.dsd.try_send(job).is_ok()
     }
 
     pub fn drain(&self) -> Vec<pb::DecodedPacketEvent> {
@@ -668,7 +744,39 @@ fn run_trial(program: &str, job: TrialJob) -> Vec<pb::DecodedPacketEvent> {
     let mut pipe = pipe.lossless();
     pipe.feed(&job.cu8);
     let hit = job.hit;
+    let reach_hz = u64::from(hit.bw_hz / 2) + TRIAL_FREQ_SLACK_HZ;
     pipe.finish(TRIAL_FINISH, hit.ts_unix_ms)
+        .into_iter()
+        .map(|p| {
+            if p.freq_hz.abs_diff(hit.freq_hz) > reach_hz {
+                return p;
+            }
+            pb::DecodedPacketEvent {
+                freq_hz: hit.freq_hz,
+                bw_hz: hit.bw_hz,
+                ..p
+            }
+        })
+        .collect()
+}
+
+/// `dsd-fme` in auto-detect mode on the hit's channel; every call event it logs is the hit's.
+fn run_dsd_trial(program: &str, job: TrialJob) -> Vec<pb::DecodedPacketEvent> {
+    let hit = job.hit;
+    let tap = pb::TapSpec {
+        watch_id: hit.watch_id.clone(),
+        freq_hz: hit.freq_hz,
+        bw_hz: hit.bw_hz,
+        mode: pb::DemodMode::DigitalVoice as i32,
+        ..Default::default()
+    };
+    let offset_hz = hit.freq_hz as f64 - job.center_freq_hz as f64;
+    let Some(pipe) = DsdFmePipe::spawn_trial(program, job.sample_rate_hz, offset_hz, &tap, job.ctx)
+    else {
+        return Vec::new();
+    };
+    pipe.decode_all(&job.cu8, TRIAL_FINISH, hit.ts_unix_ms)
+        .packets
         .into_iter()
         .map(|p| pb::DecodedPacketEvent {
             freq_hz: hit.freq_hz,
@@ -694,8 +802,11 @@ pub fn modulation_hint(name: &str) -> sparks_dsp::ModulationHint {
     .unwrap_or(H::Unknown)
 }
 
-/// Whether the cascade tries `rtl_433` on `hit`.
-pub fn wants_rtl433_trial(hit: &pb::RfHitEvent, region: sparks_proto::ItuRegion) -> bool {
+/// The decoders the cascade recommends for `hit` that a one-shot trial can run.
+pub fn trial_decoders(
+    hit: &pb::RfHitEvent,
+    region: sparks_proto::ItuRegion,
+) -> Vec<&'static DecoderContract> {
     trial_decoders_for_emission(
         hit.freq_hz,
         hit.bw_hz,
@@ -703,8 +814,9 @@ pub fn wants_rtl433_trial(hit: &pb::RfHitEvent, region: sparks_proto::ItuRegion)
         hit.is_burst,
         region,
     )
-    .iter()
-    .any(|c| c.name == RTL433_CONTRACT.name)
+    .into_iter()
+    .filter(|c| [RTL433_CONTRACT.name, DSD_FME_CONTRACT.name].contains(&c.name))
+    .collect()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1064,6 +1176,7 @@ pub const DSDFME_BIN_ENV: &str = "SPARKS_DSDFME_BIN";
 const NARROW_FM_CUTOFF_HZ: f64 = 7_500.0;
 const NARROW_FM_BW_HZ: u32 = 12_500;
 const DSD_FEED_QUEUE_CHUNKS: usize = 32;
+const DSD_TRIAL_CHUNK_BYTES: usize = 9_600;
 const DSD_RECENT_EVENTS: usize = 256;
 const DSD_ENCRYPTED_CALLS: usize = 1_024;
 const DSD_ENCRYPTED_RETAIN_MS: i64 = 10 * 60 * 1_000;
@@ -1422,10 +1535,11 @@ impl DecoderContract {
                 }
             }
             None => {
-                if sample_rate_hz < self.sample_rate_hz
-                    || (self.input == DecoderInputFormat::BasebandCs16
-                        && rtl433_rate_hz(sample_rate_hz).is_none())
-                {
+                let served = match self.input {
+                    DecoderInputFormat::BasebandCs16 => rtl433_rate_hz(sample_rate_hz).is_some(),
+                    _ => sample_rate_hz >= self.sample_rate_hz,
+                };
+                if !served {
                     return Vec::new();
                 }
             }
@@ -1939,12 +2053,13 @@ pub struct DsdFmeOutput {
 }
 
 /// Serves bounded discriminator chunks to the `dsd-fme` TCP client. Never blocks the caller:
-/// [`DsdFmePipe::feed`] drops chunks when the queue is full, and the feeder discards input while
-/// no client is connected.
+/// [`DsdFmePipe::feed`] drops chunks when the queue is full. A live feeder discards input while no
+/// client is connected; a `hold` feeder keeps it queued until the client arrives.
 fn spawn_tcp_feeder(
     listener: TcpListener,
     chunks: Receiver<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    hold: bool,
 ) -> std::io::Result<JoinHandle<()>> {
     listener.set_nonblocking(true)?;
     std::thread::Builder::new()
@@ -1961,6 +2076,10 @@ fn spawn_tcp_feeder(
                             .is_ok();
                     let _ = stream.set_nodelay(true);
                     client = ready.then_some(stream);
+                }
+                if hold && client.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
                 match chunks.recv_timeout(Duration::from_millis(50)) {
                     Ok(chunk) => {
@@ -2019,6 +2138,27 @@ impl DsdFmePipe {
         tap: &pb::TapSpec,
         ctx: DecoderContext,
     ) -> Option<Self> {
+        Self::spawn_feeding(program, (sample_rate_hz, offset_hz), tap, ctx, false)
+    }
+
+    /// A one-shot pipe for [`Self::decode_all`]: its feeder holds input until `dsd-fme` connects.
+    pub fn spawn_trial(
+        program: &str,
+        sample_rate_hz: u32,
+        offset_hz: f64,
+        tap: &pb::TapSpec,
+        ctx: DecoderContext,
+    ) -> Option<Self> {
+        Self::spawn_feeding(program, (sample_rate_hz, offset_hz), tap, ctx, true)
+    }
+
+    fn spawn_feeding(
+        program: &str,
+        (sample_rate_hz, offset_hz): (u32, f64),
+        tap: &pb::TapSpec,
+        ctx: DecoderContext,
+        hold: bool,
+    ) -> Option<Self> {
         let flag = dsdfme_flag(tap.mode())?;
         let front = NarrowFmFrontEnd::new(&DSD_FME_CONTRACT, sample_rate_hz, offset_hz)?;
         let dir = unique_temp_path("sparks-dsdfme");
@@ -2044,7 +2184,7 @@ impl DsdFmePipe {
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         let stop = Arc::new(AtomicBool::new(false));
         let (chunks, chunk_rx) = sync_channel(DSD_FEED_QUEUE_CHUNKS);
-        let feeder = match spawn_tcp_feeder(listener, chunk_rx, stop.clone()) {
+        let feeder = match spawn_tcp_feeder(listener, chunk_rx, stop.clone(), hold) {
             Ok(handle) => handle,
             Err(error) => {
                 warn!("dsd-fme feeder failed: {error}");
@@ -2360,6 +2500,44 @@ impl DsdFmePipe {
             digital_slot: meta.slot,
             ..Default::default()
         })
+    }
+
+    /// The frequency this pipe's channel is centred on.
+    pub fn freq_hz(&self) -> u64 {
+        self.ctx.freq_hz
+    }
+
+    /// Feeds all of `cu8`, ends the input and collects what `dsd-fme` logged before it exits or
+    /// `timeout` passes.
+    pub fn decode_all(mut self, cu8: &[u8], timeout: Duration, now_ms: i64) -> DsdFmeOutput {
+        let deadline = Instant::now() + timeout;
+        let audio = self.front.s16le(cu8);
+        if let Some(chunks) = self.chunks.take() {
+            'feed: for piece in audio.chunks(DSD_TRIAL_CHUNK_BYTES) {
+                let mut piece = piece.to_vec();
+                loop {
+                    match chunks.try_send(piece) {
+                        Ok(()) => break,
+                        Err(TrySendError::Full(back)) if Instant::now() < deadline => {
+                            piece = back;
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break 'feed,
+                    }
+                }
+            }
+        }
+        let mut lines = self
+            .child
+            .finish_in_place(deadline.saturating_duration_since(Instant::now()));
+        self.stop.store(true, Ordering::Release);
+        if let Some(feeder) = self.feeder.take() {
+            let _ = feeder.join();
+        }
+        lines.extend(self.read_event_log().0);
+        let mut out = DsdFmeOutput::default();
+        self.accept_events(&lines, now_ms, &mut out);
+        out
     }
 
     pub fn drain(&mut self, now_ms: i64) -> DsdFmeOutput {
@@ -2703,6 +2881,56 @@ cat > /dev/null"#,
             "-r cs16:- -s 250000 -f 433920000 -F json -M level"
         );
         std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+    }
+
+    /// rtl_433 hears the whole channel around a burst, so a neighbour can decode beside it. Only
+    /// a packet at the burst's own frequency takes the burst's frequency, width and time.
+    #[test]
+    fn a_trial_labels_only_the_packet_at_its_burst_with_the_burst() {
+        let script = fake_decoder(
+            "rtl_433-neighbour",
+            r#"cat > /dev/null
+echo '{"model":"Acurite-Tower","id":2914,"freq":433.962}'
+echo '{"model":"Generic-Remote","id":23100,"freq":433.921}'
+echo '{"model":"Bare-Sensor","id":7}'"#,
+        );
+        let hit = pb::RfHitEvent {
+            freq_hz: 433_920_000,
+            bw_hz: 12_000,
+            ts_unix_ms: 1_800_000_000_000,
+            duration_ms: 80,
+            is_burst: true,
+            ..Default::default()
+        };
+        let packets = run_trial(
+            script.to_str().unwrap(),
+            TrialJob {
+                decoder: &RTL433_CONTRACT,
+                ctx: ctx("ism433", hit.freq_hz),
+                hit: hit.clone(),
+                cu8: vec![127u8; 4_096],
+                sample_rate_hz: 2_400_000,
+                center_freq_hz: 433_920_000,
+            },
+        );
+        std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+        let by_model = |model: &str| {
+            packets
+                .iter()
+                .find(|p| p.payload_json.contains(model))
+                .unwrap_or_else(|| panic!("{model} missing: {packets:?}"))
+        };
+        let neighbour = by_model("Acurite-Tower");
+        assert_eq!(neighbour.freq_hz, 433_962_000);
+        assert_ne!(neighbour.bw_hz, hit.bw_hz);
+        for own in [by_model("Generic-Remote"), by_model("Bare-Sensor")] {
+            assert_eq!(
+                (own.freq_hz, own.bw_hz),
+                (hit.freq_hz, hit.bw_hz),
+                "{own:?}"
+            );
+            assert_eq!(own.ts_unix_ms, hit.ts_unix_ms);
+        }
     }
 
     fn cs16_samples(bytes: &[u8]) -> Vec<(f64, f64)> {
@@ -3629,6 +3857,26 @@ cat > /dev/null"#,
             .is_none()
         );
         assert!(DirewolfAprsPipe::spawn("/bin/cat", 999_999, 0.0, ctx("2m", 0)).is_none());
+    }
+
+    /// `rtl_433` streams from any rate its front end serves, including a 240 kS/s receiver below
+    /// the contract's preferred 250 kS/s, whether the ISM range or a raw-IQ tap asks for it.
+    #[test]
+    fn rtl433_streams_on_a_240_ks_receiver() {
+        assert_eq!(rtl433_rate_hz(240_000), Some(240_000));
+        let ism = RTL433_CONTRACT.targets(433_920_000, 240_000, &[]);
+        assert_eq!(ism.len(), 1, "{ism:?}");
+        let raw = tap("raw", 433_950_000, pb::DemodMode::RawIq);
+        let tapped = RTL433_CONTRACT.targets(433_920_000, 240_000, std::slice::from_ref(&raw));
+        assert!(
+            tapped.iter().any(|t| t.freq_hz == raw.freq_hz),
+            "{tapped:?}"
+        );
+        assert!(
+            RTL433_CONTRACT
+                .targets(433_920_000, 230_000, &[])
+                .is_empty()
+        );
     }
 
     #[test]

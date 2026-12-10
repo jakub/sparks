@@ -11,8 +11,9 @@ use tracing::{info, warn};
 
 use crate::control::{band_for_freq, normalize_band};
 use crate::decoders::{
-    ADSB_CONTRACT, AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
-    RTL433_CONTRACT, RdsPipe, Rtl433Pipe, decoder_program,
+    ADSB_CONTRACT, AdsbPipeline, DecoderContext, DsdTrialCooldown, REDSEA_BIN_ENV, REDSEA_CONTRACT,
+    RTL433_BIN_ENV, RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TRIAL_MAX_MS, TRIAL_PAD_MS, TrialJob,
+    TrialPrograms, decoder_program, rtl433_half_channel_hz, trial_decoders,
 };
 use crate::hardware::{RfHitSource, rf_hit_events};
 use crate::tap::{VoiceTaps, channel_wav};
@@ -83,6 +84,7 @@ pub struct ReplayContext {
     pub site_tag: String,
     pub lat: f64,
     pub lon: f64,
+    pub trial_programs: TrialPrograms,
 }
 
 fn voice_mode(band: &str) -> Option<pb::DemodMode> {
@@ -333,6 +335,18 @@ pub fn replay_capture(
         Vec::new()
     };
 
+    let streams_ism = ADSB_CONTRACT.targets(center, rate, &[]).is_empty()
+        && REDSEA_CONTRACT.targets(center, rate, &fm_taps).is_empty()
+        && !RTL433_CONTRACT.targets(center, rate, &[]).is_empty();
+    let trials = trial_packets(
+        &out,
+        (iq, rate, center, t0),
+        streams_ism.then_some(center),
+        &decoder_ctx,
+        &ctx.trial_programs,
+    );
+    out.extend(trials);
+
     if !ADSB_CONTRACT.targets(center, rate, &[]).is_empty() {
         let mut adsb = AdsbPipeline::new(lat, lon, &ctx.receiver_id, &ctx.site_tag);
         for (k, chunk) in chunks.iter().enumerate() {
@@ -453,6 +467,67 @@ pub fn replay_capture(
     out
 }
 
+/// The trial decodes a live receiver runs on each hit, run here to completion on the IQ around
+/// it: `rtl_433` on a burst whose channel the streaming `rtl_433` at `streamed_ism` does not hear,
+/// and `dsd-fme` on a digital-voice channel once per [`DsdTrialCooldown`] period.
+fn trial_packets(
+    items: &[pb::telemetry_item::Item],
+    (iq, rate, center, t0): (&[u8], u32, u64, i64),
+    streamed_ism: Option<u64>,
+    ctx: &DecoderContext,
+    programs: &TrialPrograms,
+) -> Vec<pb::telemetry_item::Item> {
+    let region = sparks_proto::ItuRegion::from_env();
+    let half_channel = rtl433_half_channel_hz(rate);
+    let byte_at = |ms: i64| {
+        let samples = (ms - t0).max(0) as u64 * u64::from(rate) / 1_000;
+        usize::try_from(samples * 2).map_or(iq.len(), |b| b.min(iq.len()))
+    };
+    let mut cooldown = DsdTrialCooldown::default();
+    let mut out = Vec::new();
+    for item in items {
+        let pb::telemetry_item::Item::RfHit(hit) = item else {
+            continue;
+        };
+        let (from, to) = (
+            byte_at(hit.ts_unix_ms - TRIAL_PAD_MS),
+            byte_at(hit.ts_unix_ms + i64::from(hit.duration_ms).min(TRIAL_MAX_MS) + TRIAL_PAD_MS),
+        );
+        if from >= to {
+            continue;
+        }
+        for decoder in trial_decoders(hit, region) {
+            let wanted = if decoder.name == RTL433_CONTRACT.name {
+                !streamed_ism.is_some_and(|f| f.abs_diff(hit.freq_hz) <= half_channel)
+            } else {
+                cooldown.admit(hit.freq_hz, hit.ts_unix_ms)
+            };
+            if !wanted {
+                continue;
+            }
+            let job = TrialJob {
+                decoder,
+                hit: hit.clone(),
+                ctx: DecoderContext {
+                    freq_hz: hit.freq_hz,
+                    watch_id: hit.watch_id.clone(),
+                    ..ctx.clone()
+                },
+                cu8: iq[from..to].to_vec(),
+                sample_rate_hz: rate,
+                center_freq_hz: center,
+            };
+            out.extend(
+                job.run(programs)
+                    .into_iter()
+                    .map(tag_replay_packet)
+                    .map(pb::telemetry_item::Item::DecodedPacket),
+            );
+        }
+    }
+    out
+}
+
 fn load_manifest(path: &Path) -> anyhow::Result<Manifest> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read manifest {}", path.display()))?;
@@ -564,6 +639,7 @@ pub async fn run(options: ReplayOptions) -> anyhow::Result<()> {
         site_tag: options.site_tag.clone(),
         lat: options.lat,
         lon: options.lon,
+        trial_programs: TrialPrograms::from_env(),
     };
     let mut client = NodeControlClient::connect(options.core_url.clone())
         .await
@@ -670,6 +746,10 @@ mod tests {
             site_tag: "PHX".into(),
             lat: 52.258,
             lon: 3.918,
+            trial_programs: TrialPrograms {
+                rtl433: "/nonexistent/sparks-test-rtl_433".into(),
+                dsd_fme: "/nonexistent/sparks-test-dsd-fme".into(),
+            },
         }
     }
 
@@ -860,6 +940,69 @@ mod tests {
         assert!((start - 4_900).abs() <= 60, "starts at {start} ms");
         assert!(hits[0].duration_ms.abs_diff(5_200) <= 60, "{hits:?}");
         assert!(!hits[0].is_burst, "a 5.2 s transmission is not a burst");
+    }
+
+    /// Replay runs the trial a live node runs on each burst: an OOK burst outside the ISM ranges
+    /// gets a one-shot rtl_433 on its own channel, and the packet names the burst.
+    #[test]
+    fn replay_runs_the_live_trial_decode_on_each_burst() {
+        let dir = std::env::temp_dir().join(format!(
+            "sparks-replay-trial-{}-{}",
+            std::process::id(),
+            sparks_proto::new_uuid_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("rtl_433");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"$@\" > \"$(dirname \"$0\")/args\"\ncat > /dev/null\necho '{\"model\":\"Generic-Remote\",\"id\":23100,\"cmd\":129,\"freq\":345.01}'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (center, burst) = (344_750_000u64, 345_000_000u64);
+        let cu8 = crate::hardware::trial_tests::ev1527_cu8(
+            (burst - center) as f64,
+            0x5A_3C81,
+            6,
+            1_000.0,
+            5_200.0,
+        );
+        let replay = ReplayContext {
+            trial_programs: TrialPrograms {
+                rtl433: script.to_str().unwrap().into(),
+                dsd_fme: "/nonexistent/sparks-test-dsd-fme".into(),
+            },
+            ..ctx()
+        };
+        let items = replay_capture(&entry(center, "remote.cu8"), &cu8, &replay);
+        let hit = rf_hits(&items)
+            .into_iter()
+            .find(|h| h.freq_hz.abs_diff(burst) <= 5_000)
+            .cloned()
+            .unwrap_or_else(|| panic!("the burst is a hit: {items:?}"));
+        let packets: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                pb::telemetry_item::Item::DecodedPacket(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(packets.len(), 1, "{packets:?}");
+        let packet = packets[0];
+        assert_eq!(packet.decoder, "rtl_433");
+        assert_eq!(
+            (packet.freq_hz, packet.bw_hz, packet.ts_unix_ms),
+            (hit.freq_hz, hit.bw_hz, hit.ts_unix_ms)
+        );
+        assert!(packet.payload_json.contains("corpus_replay"), "{packet:?}");
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert_eq!(
+            args.trim(),
+            format!("-r cs16:- -s 250000 -f {} -F json -M level", hit.freq_hz)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

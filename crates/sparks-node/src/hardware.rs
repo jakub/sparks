@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use sparks_dsp::{
     CtcssDetection, DrainWindow, EpochQualityStats, IqChunk, PsdSummary, PsdTileBuilder,
-    TuneEpochRing, TuneParams, compute_adc_quality,
+    TuneEpochHeader, TuneEpochRing, TuneParams, compute_adc_quality,
 };
 use sparks_proto::{BandPolicy, pb};
 use tokio::sync::Notify;
@@ -25,7 +25,8 @@ use crate::decoders::{
     ADSB_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
     DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
     RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TRIAL_MAX_MS, TRIAL_PAD_MS, TrialDecoder, TrialJob,
-    aprs_contract_for_region, decoder_program, rtl433_half_channel_hz, wants_rtl433_trial,
+    TrialPrograms, aprs_contract_for_region, decoder_program, rtl433_half_channel_hz,
+    trial_decoders,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -181,6 +182,9 @@ impl SdrIo for RtlSdr {
 struct Live {
     settled: AtomicBool,
     epoch_id: AtomicU64,
+    /// The gain, in tenths of a dB, the reader was last asked for and realized: a requested gain
+    /// the tuner rounds to its nearest step still names the epoch it produced.
+    asked_gain_tenths: AtomicI32,
     dropped_samples: AtomicU64,
     failed: AtomicBool,
     settle_ms: AtomicU32,
@@ -369,6 +373,9 @@ struct TapSupervisor {
     hold: Option<pb::HoldStateChange>,
     hold_timed_out: bool,
     periodic: Vec<PeriodicTap>,
+    /// When each periodic tap last cut a clip, by tap id, kept across epochs so a hop cell's
+    /// revisit knows its clip is not yet due.
+    clip_times: std::collections::HashMap<String, i64>,
     voice: Option<VoiceTaps>,
     adsb: Option<AdsbPipeline>,
     ism: Option<Rtl433Pipe>,
@@ -453,6 +460,8 @@ struct LocalSweepState {
     deadline: Option<Instant>,
     cycle_started: Option<Instant>,
     cycle_cells: u32,
+    /// The current cell has had a PSD of its own on this visit.
+    cell_psd: bool,
 }
 
 impl LocalSweepState {
@@ -475,6 +484,7 @@ impl LocalSweepState {
                 deadline: None,
                 cycle_started: Some(now),
                 cycle_cells: 0,
+                cell_psd: false,
             };
         }
         if self.deadline.is_none() && state.settled {
@@ -527,10 +537,18 @@ impl LocalSweepState {
     }
 }
 
+/// A dongle's physical identity, shared by its pool entry and its reader thread so hot-plug can
+/// revise it while the reader reopens by it.
+type SharedIdentity = Arc<Mutex<PhysicalId>>;
+
+fn shared_identity(identity: PhysicalId) -> SharedIdentity {
+    Arc::new(Mutex::new(identity))
+}
+
 /// One physical RTL-SDR: its reader thread, IQ ring and tap/decoder supervisor.
 struct Dongle {
     receiver_id: String,
-    identity: PhysicalId,
+    identity: SharedIdentity,
     site_tag: String,
     lat: f64,
     lon: f64,
@@ -869,7 +887,17 @@ impl HardwareNode {
     pub fn attach_hotplug_devices(&self, devices: Vec<DeviceDescriptor>, uplink: &Uplink) -> usize {
         let claimed: Vec<PhysicalId> = lock(&self.dongles)
             .iter()
-            .map(|d| d.identity.clone())
+            .map(|d| {
+                let mut identity = lock(&d.identity);
+                if identity.note_attached(&devices) {
+                    info!(
+                        receiver_id = d.receiver_id,
+                        serial = identity.serial,
+                        "another stick shares this serial; reopening by USB port only"
+                    );
+                }
+                identity.clone()
+            })
             .collect();
         let mut used_ids: std::collections::HashSet<String> = lock(&self.plane)
             .receivers()
@@ -1005,12 +1033,15 @@ impl Dongle {
         (lat, lon): (f64, f64),
         initial: Tuning,
     ) -> anyhow::Result<Arc<Self>> {
+        let identity = shared_identity(identity);
         let ring: SharedRing = Arc::new(Mutex::new(TuneEpochRing::new(
             BandPolicy::default_rx_only(),
             RING_SECONDS * SUPPORTED_SAMPLE_RATE_HZ as usize * 2,
         )));
         let live = Arc::new(Live::default());
         live.failed.store(sdr.is_none(), Ordering::Release);
+        live.asked_gain_tenths
+            .store(gain_tenth_db(initial.gain_db), Ordering::Release);
         let (commands, command_rx) = channel();
         let (stopped_tx, stopped_rx) = channel::<()>();
         std::thread::Builder::new()
@@ -1066,7 +1097,7 @@ impl Dongle {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
-            trial: TrialDecoder::spawn(decoder_program(RTL433_BIN_ENV, "rtl_433")),
+            trial: TrialDecoder::spawn(TrialPrograms::from_env()),
         }))
     }
 
@@ -1088,12 +1119,15 @@ impl Dongle {
     fn sync_live(&self, state: &mut ReceiverState) -> bool {
         let failed = self.live.failed.load(Ordering::Acquire);
         let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
+        let gain = gain_tenth_db(state.tuning.gain_db);
+        let asked_gain = self.live.asked_gain_tenths.load(Ordering::Acquire);
         let on_tuning = lock(&self.ring)
             .epochs()
             .find(|h| h.epoch_id == new_epoch)
             .is_some_and(|h| {
                 h.center_freq_hz == state.tuning.center_freq_hz
                     && h.sample_rate_hz == state.tuning.sample_rate_hz
+                    && (gain_tenth_db(h.gain_db) == gain || asked_gain == gain)
             });
         let settled = !failed && on_tuning && self.live.settled.load(Ordering::Acquire);
         let failed_edge = state.hardware_failed != failed;
@@ -1355,7 +1389,8 @@ impl Dongle {
 
     /// Ends the dwell on the current sweep cell: the cell's own PSD from the IQ it gathered, then
     /// the retune to the next cell. The receiver stays on its cell while a squelch hold is open,
-    /// until the cell has a PSD, and when the retune fails; only a cell it leaves counts.
+    /// while a periodic clip it is due is not yet cut, until the cell has a PSD, and when the
+    /// retune fails; only a cell it leaves counts.
     fn step(&self, plane: &Mutex<ControlPlane>) -> Vec<Emission> {
         let mut out = Vec::new();
         let now_at = Instant::now();
@@ -1392,22 +1427,29 @@ impl Dongle {
                 .max(MIN_CELL_DWELL_MS),
         );
         let window = self.take_psd_window(&state, dwell_ms);
-        if window.is_none() && !self.has_psd(state.tune_epoch_id) {
+        if window.is_none() && !sweep.cell_psd {
             lock(&self.sweep).deadline = Some(now_at + IQ_RECHECK);
             return out;
         }
+        sweep.cell_psd = true;
+        lock(&self.sweep).cell_psd = true;
         // A cell with taps needs its PSD before they run; a cell without builds it while the next
         // cell settles.
         let mut deferred = None;
         if alloc.taps.is_empty() {
             deferred = window;
         } else {
-            let psd = window.map(|window| self.cell_psd(&state, &window, now, &mut out));
+            let psd = window.map(|window| {
+                let (summary, _, emissions) = self.psd_emissions(&state, &window, now);
+                out.extend(emissions);
+                summary
+            });
             out.extend(self.run_taps(&state, now, psd.as_ref()));
-            if lock(&self.taps).hold.is_some() {
+            if lock(&self.taps).hold.is_some() || self.periodic_clip_pending(now) {
                 lock(&self.sweep).deadline = Some(now_at + HOLD_RECHECK);
                 return out;
             }
+            self.release_cell_hits(&state, &mut out);
         }
         let (index, tuning, view) = sweep.next_cell(alloc);
         if let Err(error) = self.realize(&tuning) {
@@ -1457,6 +1499,7 @@ impl Dongle {
         let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
         sweep.cell_index = index;
         sweep.deadline = None;
+        sweep.cell_psd = false;
         *lock(&self.sweep) = sweep;
         if let Some(window) = deferred {
             self.cell_psd(&state, &window, now, &mut out);
@@ -1477,9 +1520,12 @@ impl Dongle {
         out
     }
 
-    /// Whether a PSD has already been taken from epoch `epoch_id`.
-    fn has_psd(&self, epoch_id: u64) -> bool {
-        lock(&self.psd_cursor).is_some_and(|(epoch, _)| epoch == epoch_id)
+    /// Whether a periodic clip on the current window is due and not yet cut.
+    fn periodic_clip_pending(&self, now: i64) -> bool {
+        lock(&self.taps)
+            .periodic
+            .iter()
+            .any(|t| t.last_clip_ms.is_none_or(|c| now - c >= PERIODIC_EVERY_MS))
     }
 
     /// The PSD of a cell the node is leaving, with any hit it held for the cell released.
@@ -1489,13 +1535,18 @@ impl Dongle {
         window: &(DrainWindow, f32),
         now: i64,
         out: &mut Vec<Emission>,
-    ) -> PsdSummary {
-        let (summary, _, emissions) = self.psd_emissions(state, window, now);
+    ) {
+        let (_, _, emissions) = self.psd_emissions(state, window, now);
         out.extend(emissions);
+        self.release_cell_hits(state, out);
+    }
+
+    /// Releases the hits held at the edge of a cell the node is leaving; a squelch hold that keeps
+    /// it on the cell keeps them open for their continuation.
+    fn release_cell_hits(&self, state: &ReceiverState, out: &mut Vec<Emission>) {
         let held = lock(&self.bursts).flush();
         self.try_decoders_on(state, &held);
         out.extend(held.into_iter().map(rf_hit_emission));
-        summary
     }
 
     fn run_taps(&self, state: &ReceiverState, now: i64, psd: Option<&PsdSummary>) -> Vec<Emission> {
@@ -1506,7 +1557,13 @@ impl Dongle {
         if taps.key != Some(key) {
             self.finish_taps(&mut taps, now, &mut out);
             let cursor = taps.key.filter(|k| k.1 == key.1).and(taps.cursor_seq);
+            let mut clip_times = std::mem::take(&mut taps.clip_times);
+            clip_times.retain(|_, at| now - *at < PERIODIC_EVERY_MS);
             *taps = self.plan(state, now);
+            for tap in &mut taps.periodic {
+                tap.last_clip_ms = clip_times.get(&tap.spec.tap_id).copied();
+            }
+            taps.clip_times = clip_times;
             taps.key = Some(key);
             taps.state = Some(state.clone());
             taps.cursor_seq = cursor;
@@ -1574,6 +1631,7 @@ impl Dongle {
                 .map(|p| Emission::Telemetry(Box::new(pb::telemetry_item::Item::DecodedPacket(p)))),
         );
 
+        let mut cut = Vec::new();
         for tap in &mut taps.periodic {
             let due = now - tap.armed_at_ms >= PERIODIC_FIRST_DELAY_MS
                 && tap
@@ -1583,6 +1641,7 @@ impl Dongle {
                 continue;
             }
             tap.last_clip_ms = Some(now);
+            cut.push(tap.spec.tap_id.clone());
             let window = match lock(&self.ring).rewind(now - PERIODIC_CLIP_MS, now, center) {
                 Ok(window) if !window.samples_cu8.is_empty() => window,
                 _ => continue,
@@ -1604,6 +1663,9 @@ impl Dongle {
                 )),
                 Err(error) => warn!("periodic clip failed: {error:#}"),
             }
+        }
+        for tap_id in cut {
+            taps.clip_times.insert(tap_id, now);
         }
         out
     }
@@ -1915,16 +1977,30 @@ impl Dongle {
     }
 
     /// The trial-decode cascade on each hit: an OOK or FSK burst anywhere, or any burst on an
-    /// ISM range, gets a one-shot `rtl_433` on the IQ rewound around it, unless the streaming
-    /// `rtl_433` already hears its channel.
+    /// ISM range, gets a one-shot `rtl_433` on the IQ rewound around it, and a narrow FSK signal
+    /// on a voice band a one-shot `dsd-fme`, unless a streaming decoder already hears its channel.
     fn try_decoders_on(&self, state: &ReceiverState, hits: &[pb::RfHitEvent]) {
         let region = sparks_proto::ItuRegion::from_env();
-        let streamed = lock(&self.taps).ism.as_ref().map(Rtl433Pipe::freq_hz);
+        let (streamed_ism, streamed_voice) = {
+            let taps = lock(&self.taps);
+            let voice: Vec<u64> = taps.digital_voice.iter().map(DsdFmePipe::freq_hz).collect();
+            (taps.ism.as_ref().map(Rtl433Pipe::freq_hz), voice)
+        };
         let half_channel = rtl433_half_channel_hz(state.tuning.sample_rate_hz);
         for hit in hits {
-            if !wants_rtl433_trial(hit, region)
-                || streamed.is_some_and(|f| f.abs_diff(hit.freq_hz) <= half_channel)
-            {
+            let decoders: Vec<_> = trial_decoders(hit, region)
+                .into_iter()
+                .filter(|c| {
+                    if c.name == RTL433_CONTRACT.name {
+                        !streamed_ism.is_some_and(|f| f.abs_diff(hit.freq_hz) <= half_channel)
+                    } else {
+                        !streamed_voice
+                            .iter()
+                            .any(|f| f.abs_diff(hit.freq_hz) <= u64::from(hit.bw_hz.max(1) / 2))
+                    }
+                })
+                .collect();
+            if decoders.is_empty() {
                 continue;
             }
             let t0 = hit.ts_unix_ms - TRIAL_PAD_MS;
@@ -1935,25 +2011,29 @@ impl Dongle {
             if window.samples_cu8.is_empty() {
                 continue;
             }
-            let job = TrialJob {
-                ctx: Self::decoder_ctx(
-                    &self.receiver_id,
-                    &self.site_tag,
-                    state,
-                    hit.freq_hz,
-                    &hit.watch_id,
-                ),
-                hit: hit.clone(),
-                cu8: window.samples_cu8,
-                sample_rate_hz: window.sample_rate_hz,
-                center_freq_hz: window.center_freq_hz,
-            };
-            if !self.trial.submit(job) {
-                debug!(
-                    receiver_id = self.receiver_id,
-                    freq_hz = hit.freq_hz,
-                    "trial decode queue full"
-                );
+            for decoder in decoders {
+                let job = TrialJob {
+                    decoder,
+                    ctx: Self::decoder_ctx(
+                        &self.receiver_id,
+                        &self.site_tag,
+                        state,
+                        hit.freq_hz,
+                        &hit.watch_id,
+                    ),
+                    hit: hit.clone(),
+                    cu8: window.samples_cu8.clone(),
+                    sample_rate_hz: window.sample_rate_hz,
+                    center_freq_hz: window.center_freq_hz,
+                };
+                if !self.trial.submit(job) {
+                    debug!(
+                        receiver_id = self.receiver_id,
+                        freq_hz = hit.freq_hz,
+                        decoder = decoder.name,
+                        "trial decode skipped"
+                    );
+                }
             }
         }
     }
@@ -2177,9 +2257,20 @@ impl Dongle {
         } else {
             tuning.center_freq_hz
         };
-        let window = lock(&self.ring)
-            .rewind_covering(t0, t1, target_freq)
+        let ring = lock(&self.ring);
+        let (from, to, epoch_id) = if request.snippet {
+            let (from, to, epoch_id) = snippet_window(&ring, (t0, t1), target_freq)?;
+            (from, to, Some(epoch_id))
+        } else {
+            (t0, t1, None)
+        };
+        let window = ring
+            .rewind_covering(from, to, target_freq)
             .context("rewind IQ ring")?;
+        drop(ring);
+        if epoch_id.is_some_and(|id| id != window.epoch_id) {
+            bail!("ring rewound another epoch than the one that heard the snippet");
+        }
         if window.samples_cu8.is_empty() {
             bail!("ring holds no IQ for the requested window");
         }
@@ -2187,14 +2278,54 @@ impl Dongle {
             sample_rate_hz: window.sample_rate_hz,
             center_freq_hz: window.center_freq_hz,
             gain_db: window.gain_db,
-            start_unix_ms: window.start_unix_ms.map_or(t0, |t| t as i64),
+            start_unix_ms: window.start_unix_ms.map_or(from, |t| t as i64),
             partial_coverage: clipped
+                || (from, to) != (t0, t1)
                 || window.partial_coverage
                 || window.epoch_gap
                 || window.overrun,
             samples_cu8: window.samples_cu8,
         })
     }
+}
+
+/// The part of a snippet window `(t0, t1)` inside the epoch that heard its hit, with that
+/// epoch's id. Core pads a snippet around its hit, so the window's middle lies inside the hit: the
+/// epoch holding it is the hit's own, and it must cover `freq_hz`.
+fn snippet_window(
+    ring: &TuneEpochRing,
+    (t0, t1): (i64, i64),
+    freq_hz: u64,
+) -> anyhow::Result<(i64, i64, u64)> {
+    let middle = t0 + (t1 - t0) / 2;
+    let epochs: Vec<&TuneEpochHeader> = ring.epochs().collect();
+    let end_ms = |i: usize| {
+        epochs.get(i + 1).map_or_else(
+            || {
+                let h = epochs[i];
+                let samples = h.end_seq - h.start_seq;
+                h.start_unix_ms + (samples * 1_000 / u64::from(h.sample_rate_hz.max(1))) as i64
+            },
+            |next| next.start_unix_ms,
+        )
+    };
+    let (index, epoch) = epochs
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(i, h)| h.start_unix_ms <= middle && middle < end_ms(i))
+        .with_context(|| format!("ring holds no IQ from the snippet's hit at {middle}"))?;
+    if epoch.center_freq_hz.abs_diff(freq_hz) > u64::from(epoch.sample_rate_hz / 2) {
+        bail!(
+            "the epoch that heard the snippet's hit was tuned to {} Hz, away from {freq_hz} Hz",
+            epoch.center_freq_hz
+        );
+    }
+    Ok((
+        t0.max(epoch.start_unix_ms),
+        t1.min(end_ms(index)),
+        epoch.epoch_id,
+    ))
 }
 
 impl Drop for Dongle {
@@ -2432,7 +2563,7 @@ impl Watchdog {
 /// fresh samples arrive.
 struct Reader<S: SdrIo = RtlSdr> {
     sdr: Option<S>,
-    reopen: PhysicalId,
+    reopen: SharedIdentity,
     survey_caps: pb::ReceiverCapabilities,
     watchdog: Watchdog,
     settings: RtlSettings,
@@ -2576,8 +2707,10 @@ impl<S: SdrIo> Reader<S> {
                 tuning: mut next,
                 ack,
             } => {
+                let asked = gain_tenth_db(next.gain_db);
                 if self.sdr.is_none() {
                     self.tuning = next;
+                    self.live.asked_gain_tenths.store(asked, Ordering::Release);
                     self.live.set_settled(false);
                     let _ = ack.send(Ok(()));
                     return true;
@@ -2586,6 +2719,7 @@ impl<S: SdrIo> Reader<S> {
                 match self.apply_tuning_io(prev, &mut next, &mut Writes::default()) {
                     Ok(()) => {
                         self.tuning = next;
+                        self.live.asked_gain_tenths.store(asked, Ordering::Release);
                         self.live.set_settled(self.discard_bytes == 0);
                         let _ = ack.send(Ok(()));
                     }
@@ -2611,6 +2745,7 @@ impl<S: SdrIo> Reader<S> {
             return true;
         }
         let prev = self.tuning;
+        let asked = gain_tenth_db(next.gain_db);
         let mut writes = Writes::default();
         let result = self.apply_tuning_io(prev, &mut next, &mut writes);
         match result {
@@ -2632,6 +2767,7 @@ impl<S: SdrIo> Reader<S> {
                     return true;
                 }
                 self.tuning = next;
+                self.live.asked_gain_tenths.store(asked, Ordering::Release);
                 self.live.set_settled(self.discard_bytes == 0);
                 let _ = ack.send(Ok(()));
             }
@@ -2651,7 +2787,8 @@ impl<S: SdrIo> Reader<S> {
     /// Opens the dongle with `open`, surveys it and restores the reader's tuning. The receiver
     /// stays failed until the watchdog sees fresh samples from the new handle.
     fn reopen_with(&mut self, open: impl FnOnce(&PhysicalId) -> anyhow::Result<S>) {
-        let mut sdr = match open(&self.reopen) {
+        let identity = lock(&self.reopen).clone();
+        let mut sdr = match open(&identity) {
             Ok(sdr) => sdr,
             Err(error) => {
                 debug!(receiver_id = self.receiver_id, "reopen failed: {error:#}");
@@ -3009,6 +3146,41 @@ mod tests {
         );
     }
 
+    /// A stick that was alone with the factory serial at startup stops following that serial to
+    /// another port once a second stick with the same serial joins: with both unplugged and only
+    /// the newcomer back, the first stick's reopen must not take the newcomer's interface.
+    #[tokio::test]
+    async fn a_reopen_never_takes_a_hot_plugged_neighbour_sharing_its_factory_serial() {
+        let first = descriptor(0, "00000001", BoardVariant::Generic);
+        let mut rx = crate::control::tests::state();
+        rx.caps.receiver_id = "phx-rtl-00000001".into();
+        rx.caps.serial = "00000001".into();
+        let mut existing = test_dongle(&rx);
+        existing.identity = shared_identity(PhysicalId::of(&first, std::slice::from_ref(&first)));
+        let reopen = existing.identity.clone();
+        assert!(lock(&reopen).serial_unique);
+        let mut opts = options(0);
+        opts.no_hardware = true;
+        let node = HardwareNode::assemble(&opts, vec![rx], vec![Arc::new(existing)]);
+        let uplink = Uplink::new();
+
+        let second = descriptor(1, "00000001", BoardVariant::Generic);
+        assert_eq!(
+            node.attach_hotplug_devices(vec![first, second.clone()], &uplink),
+            1
+        );
+        let only_second = [DeviceDescriptor {
+            index: 0,
+            ..second.clone()
+        }];
+        assert_eq!(lock(&reopen).find(&only_second), None);
+        let added = lock(&node.dongles)[1].clone();
+        assert_eq!(
+            lock(&added.identity).find(&only_second),
+            Some(&only_second[0])
+        );
+    }
+
     /// A second stick with the factory serial, plugged into another port of a running node, joins
     /// as its own receiver; the stick already in the pool is not attached twice, and neither is
     /// the new one on the next poll. A survey its reader ran reaches the receiver's capabilities
@@ -3020,7 +3192,7 @@ mod tests {
         rx.caps.receiver_id = "phx-rtl-00000001".into();
         rx.caps.serial = "00000001".into();
         let mut existing = test_dongle(&rx);
-        existing.identity = PhysicalId::of(&first, std::slice::from_ref(&first));
+        existing.identity = shared_identity(PhysicalId::of(&first, std::slice::from_ref(&first)));
         let mut opts = options(0);
         opts.no_hardware = true;
         let node = HardwareNode::assemble(&opts, vec![rx], vec![Arc::new(existing)]);
@@ -3046,7 +3218,7 @@ mod tests {
 
         let added = lock(&node.dongles)[1].clone();
         assert_eq!(added.receiver_id, "phx-rtl-00000001-usb1-2");
-        assert_eq!(added.identity.usb_path, second.usb_path);
+        assert_eq!(lock(&added.identity).usb_path, second.usb_path);
         {
             let plane = lock(&node.plane);
             let joined = plane.receiver(&added.receiver_id).unwrap();
@@ -3464,7 +3636,10 @@ mod tests {
         live.settled.store(sdr.is_some(), Ordering::Release);
         Reader {
             sdr,
-            reopen: PhysicalId::of(&descriptor(0, "00000001", BoardVariant::Generic), &[]),
+            reopen: shared_identity(PhysicalId::of(
+                &descriptor(0, "00000001", BoardVariant::Generic),
+                &[],
+            )),
             survey_caps: pb::ReceiverCapabilities::default(),
             watchdog: Watchdog::new(true),
             settings: RtlSettings::default(),
@@ -3816,11 +3991,105 @@ mod tests {
         );
     }
 
+    /// A burst heard at 1060-1100 ms in one epoch, then a hop at 1110 ms to another window that
+    /// also covers its frequency. The padded snippet 960-1200 ms must come from the burst's own
+    /// epoch, not from the later one whose first sample follows the burst.
+    #[test]
+    fn a_snippet_comes_from_the_epoch_that_heard_its_burst() {
+        const RATE: u32 = 240_000;
+        const BASE: i64 = 1_800_000_000_000;
+        let rx = crate::control::tests::state();
+        let d = test_dongle(&rx);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        let fill = |ring: &mut TuneEpochRing, center_hz: u64, from_ms: i64, to_ms: i64| {
+            ring.begin_epoch(
+                TuneParams {
+                    center_freq_hz: center_hz,
+                    sample_rate_hz: RATE,
+                    gain_db: 30.0,
+                },
+                BASE + from_ms,
+                0,
+            )
+            .unwrap();
+            for t in (from_ms..to_ms).step_by(10) {
+                let chunk = vec![128u8; RATE as usize / 100 * 2];
+                ring.push_samples(&chunk, BASE + t).unwrap();
+            }
+        };
+        let snippet = |t0: i64, t1: i64| pb::CaptureRequest {
+            capture_id: "snip".into(),
+            receiver_id: d.receiver_id.clone(),
+            freq_hz: 146_500_000,
+            bw_hz: 12_500,
+            t0_unix_ms: BASE + t0,
+            t1_unix_ms: BASE + t1,
+            include_iq: true,
+            snippet: true,
+            ..Default::default()
+        };
+        {
+            let mut ring = lock(&d.ring);
+            fill(&mut ring, 146_400_000, 0, 1_110);
+            fill(&mut ring, 146_450_000, 1_110, 1_600);
+        }
+        let iq = d.capture(&plane, &snippet(960, 1_200)).unwrap();
+        assert_eq!(iq.center_freq_hz, 146_400_000, "IQ from after the burst");
+        assert_eq!(iq.start_unix_ms, BASE + 960);
+        assert!(iq.partial_coverage, "the window runs past its epoch");
+
+        {
+            let mut ring = lock(&d.ring);
+            fill(&mut ring, 146_400_000, 2_000, 3_070);
+            fill(&mut ring, 162_400_000, 3_070, 3_600);
+        }
+        assert!(
+            d.capture(&plane, &snippet(2_960, 3_200)).is_err(),
+            "the epoch holding the burst's middle does not cover it"
+        );
+    }
+
+    /// Control commits a gain-only allocation before the reader realizes it. A settle edge from
+    /// the old gain's epoch in that interval must not report the new allocation settled.
+    #[test]
+    fn a_gain_only_allocation_is_not_settled_on_the_old_gain_epoch() {
+        let mut rx = crate::control::tests::state();
+        rx.tuning.gain_db = 29.7;
+        let d = test_dongle(&rx);
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rx.tuning.sample_rate_hz,
+                    gain_db: 29.7,
+                },
+                now_unix_ms(),
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.asked_gain_tenths.store(300, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        d.sync_live(&mut rx);
+        assert!(rx.settled, "the old gain's own allocation is settled");
+        rx.tuning.gain_db = 30.0;
+        d.sync_live(&mut rx);
+        assert!(rx.settled, "30 dB asked is the 29.7 dB step the tuner took");
+
+        rx.tuning.gain_db = 0.0;
+        rx.settled = false;
+        d.sync_live(&mut rx);
+        assert!(!rx.settled, "settled at 0 dB on IQ taken at 29.7 dB");
+    }
+
     fn test_dongle(state: &ReceiverState) -> Dongle {
         let (tx, _) = channel();
         Dongle {
             receiver_id: state.caps.receiver_id.clone(),
-            identity: PhysicalId::of(&descriptor(0, "00000001", BoardVariant::Generic), &[]),
+            identity: shared_identity(PhysicalId::of(
+                &descriptor(0, "00000001", BoardVariant::Generic),
+                &[],
+            )),
             site_tag: "test".into(),
             lat: 0.0,
             lon: 0.0,
@@ -3838,7 +4107,10 @@ mod tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
-            trial: TrialDecoder::spawn("/nonexistent/sparks-test-rtl_433".into()),
+            trial: TrialDecoder::spawn(TrialPrograms {
+                rtl433: "/nonexistent/sparks-test-rtl_433".into(),
+                dsd_fme: "/nonexistent/sparks-test-dsd-fme".into(),
+            }),
         }
     }
 
@@ -5239,6 +5511,146 @@ mod tests {
         }
     }
 
+    fn hits_near(out: &[Emission], freq_hz: u64) -> Vec<pb::RfHitEvent> {
+        out.iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::RfHit(h) if h.freq_hz.abs_diff(freq_hz) <= 5_000 => {
+                        Some(h.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A transmission keyed across the dwell deadline holds the receiver on its window, and is
+    /// one hit once it ends, not a first part cut off at the deadline and a continuation.
+    #[test]
+    fn a_transmission_held_across_the_dwell_deadline_is_one_hit() {
+        let centers = [146_000_000u64, 148_000_000];
+        let mut cells = cells(&centers, SURVEY_CELL_MS);
+        for cell in &mut cells {
+            cell.band = "2m".into();
+            cell.taps[0].mode = pb::DemodMode::Nfm as i32;
+        }
+        let tone_hz = centers[0] + 100_000;
+        let keyed = |seed, secs: f64| {
+            VirtualIq::new(RIG_RATE, seed)
+                .noise_floor_dbfs(-45.0)
+                .tone(100_000.0, -25.0)
+                .next_cu8((f64::from(RIG_RATE) * secs) as usize)
+        };
+        let rig = step_rig(cells, &keyed(7, 0.5), &[]);
+        let t_end = {
+            let ring = lock(&rig.dongle.ring);
+            let epoch = ring.current_epoch().unwrap();
+            epoch.start_unix_ms + (epoch.end_seq - epoch.start_seq) as i64 * 1_000 / 960_000
+        };
+
+        let mut out = rig.dongle.step(&rig.plane);
+        assert!(lock(&rig.retunes).is_empty(), "the hold keeps the window");
+        let mut more = keyed(8, 0.3);
+        more.extend(noise(RIG_RATE as usize * 6 / 10));
+        lock(&rig.dongle.ring).push_samples(&more, t_end).unwrap();
+        for _ in 0..20 {
+            out.extend(rig.dongle.tick(&rig.plane));
+            out.extend(rig.step_due());
+            if !lock(&rig.retunes).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!lock(&rig.retunes).is_empty(), "the window was left");
+        let hits = hits_near(&out, tone_hz);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].duration_ms.abs_diff(800) <= 80, "{hits:?}");
+    }
+
+    /// A fast hop cell holding only a NOAA channel stays on its window until its periodic clip
+    /// is cut, then moves on; the clip's time carries to the cell's next visit, which leaves at
+    /// once until the next clip is due.
+    #[test]
+    fn a_fast_hop_cell_stays_for_its_noaa_clip_once_a_minute() {
+        let centers = [162_450_000u64, 146_000_000];
+        let mut cells = cells(&centers, 140);
+        cells[0].band = "noaa".into();
+        cells[0].taps[0] = pb::TapSpec {
+            tap_id: "noaa-162550".into(),
+            watch_id: "w".into(),
+            freq_hz: NOAA_CHANNEL_HZ,
+            bw_hz: 25_000,
+            mode: pb::DemodMode::Nfm as i32,
+            ..Default::default()
+        };
+        let rig = step_rig(cells, &noise(RIG_RATE as usize / 5), &[]);
+        let clips = |out: &[Emission]| {
+            out.iter()
+                .filter(|e| {
+                    matches!(e, Emission::Telemetry(item)
+                        if matches!(item.as_ref(), pb::telemetry_item::Item::VoiceClip(_)))
+                })
+                .count()
+        };
+
+        let first = rig.step_due();
+        let on_noaa = rig.rx();
+        assert!(lock(&rig.retunes).is_empty(), "left before its NOAA clip");
+        assert_eq!(clips(&first), 0);
+        for tap in &mut lock(&rig.dongle.taps).periodic {
+            tap.armed_at_ms -= PERIODIC_FIRST_DELAY_MS;
+        }
+        let cut = rig.step_due();
+        assert_eq!(clips(&cut), 1);
+        assert_eq!(lock(&rig.retunes).len(), 1, "left once the clip was cut");
+
+        let mut next_cell = rig.rx();
+        next_cell.tune_epoch_id += 1;
+        rig.dongle.run_taps(&next_cell, now_unix_ms(), None);
+        let mut revisit = on_noaa;
+        revisit.tune_epoch_id += 2;
+        rig.dongle.run_taps(&revisit, now_unix_ms(), None);
+        assert_eq!(lock(&rig.dongle.taps).periodic.len(), 1);
+        assert!(
+            !rig.dongle.periodic_clip_pending(now_unix_ms()),
+            "the next visit's clip is a minute away"
+        );
+    }
+
+    /// A sweep that starts on the tuning a continuous allocation left behind keeps its epoch, and
+    /// that allocation's PSD already consumed the epoch's IQ. The first cell waits for IQ of its
+    /// own before it is counted.
+    #[test]
+    fn a_new_sweep_counts_its_first_cell_only_with_its_own_psd() {
+        let centers = [118_000_000, 120_000_000];
+        let rig = step_rig(survey_cells(&centers), &noise(RIG_RATE as usize / 5), &[]);
+        {
+            let ring = lock(&rig.dongle.ring);
+            let epoch = ring.current_epoch().unwrap();
+            *lock(&rig.dongle.psd_cursor) = Some((epoch.epoch_id, epoch.end_seq));
+        }
+
+        let early = rig.step_due();
+        let rx = rig.rx();
+        assert!(psd_tiles_of(&early).is_empty());
+        assert!(
+            lock(&rig.retunes).is_empty(),
+            "left a cell with no PSD of its own"
+        );
+        assert_eq!(
+            (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+            (centers[0], 0)
+        );
+
+        lock(&rig.dongle.ring)
+            .push_samples(&noise(MIN_CELL_PSD_SAMPLES), now_unix_ms())
+            .unwrap();
+        let later = rig.step_due();
+        assert_eq!(psd_tiles_of(&later), vec![centers[0]]);
+        assert_eq!(rig.rx().sweep_cells_completed, 1);
+    }
+
     #[test]
     fn a_cell_asking_for_zero_gain_is_tuned_at_zero_gain() {
         let centers = [88_500_000, 98_500_000];
@@ -5504,7 +5916,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod trial_tests {
+pub(crate) mod trial_tests {
     use sparks_dsp::VirtualIq;
 
     use super::*;
@@ -5516,7 +5928,7 @@ mod trial_tests {
 
     /// Noise plus an EV1527 remote keying a carrier `offset_hz` from center, `lead_ms` in: its
     /// 24-bit `code` as PWM pulses (long is 1) and a short sync pulse, sent `repeats` times.
-    fn ev1527_cu8(
+    pub(crate) fn ev1527_cu8(
         offset_hz: f64,
         code: u32,
         repeats: usize,
@@ -5567,6 +5979,17 @@ mod trial_tests {
     /// A settled receiver at `center_hz` with no allocation whose ring already holds `iq`, and
     /// the plane that tracks it.
     fn tuned(center_hz: u64, iq: &[u8], trial_program: &str) -> (Dongle, Mutex<ControlPlane>) {
+        tuned_with(
+            center_hz,
+            iq,
+            TrialDecoder::spawn(TrialPrograms {
+                rtl433: trial_program.into(),
+                dsd_fme: "/nonexistent/sparks-test-dsd-fme".into(),
+            }),
+        )
+    }
+
+    fn tuned_with(center_hz: u64, iq: &[u8], trial: TrialDecoder) -> (Dongle, Mutex<ControlPlane>) {
         let mut rx = crate::control::tests::state();
         rx.tuning = Tuning {
             center_freq_hz: center_hz,
@@ -5577,10 +6000,10 @@ mod trial_tests {
         let (tx, _) = channel();
         let dongle = Dongle {
             receiver_id: rx.caps.receiver_id.clone(),
-            identity: PhysicalId::of(
+            identity: shared_identity(PhysicalId::of(
                 &super::tests::descriptor(0, "00000001", BoardVariant::Generic),
                 &[],
-            ),
+            )),
             site_tag: "test".into(),
             lat: 0.0,
             lon: 0.0,
@@ -5602,7 +6025,7 @@ mod trial_tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(now_unix_ms()),
-            trial: TrialDecoder::spawn(trial_program.into()),
+            trial,
         };
         let t0 = now_unix_ms() - (iq.len() / 2) as i64 * 1_000 / i64::from(RATE);
         let epoch = lock(&dongle.ring)
@@ -5706,6 +6129,94 @@ echo '{"model":"Generic-Remote","id":23100,"cmd":129,"freq":345.01}'
         assert!(
             (bytes - expected).abs() <= expected / 10,
             "{bytes} bytes of 250 kS/s cs16 for the {rewound_ms} ms around the burst"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A steady 12 kHz FSK signal at 446 MHz is a digital-voice candidate and nothing else: the
+    /// cascade runs `dsd-fme` on it once, without an explicit digital-voice tap.
+    #[test]
+    fn a_digital_voice_hit_gets_a_dsd_fme_trial_without_a_tap() {
+        let dir = std::env::temp_dir().join(format!("sparks-dsd-trial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("dsd-fme");
+        std::fs::write(
+            &script,
+            r#"#!/bin/bash
+here="$(dirname "$0")"
+echo "$@" >> "$here/args"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i) port="${2##*:}"; shift ;;
+    -J) log="$2"; shift ;;
+  esac
+  shift
+done
+exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+cat <&3 | wc -c > "$here/bytes"
+echo "2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 00004567; CC: 01; Group;  Slot 1; " >> "$log"
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let center = 445_900_000u64;
+        let iq = VirtualIq::new(RATE, 11)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(RATE as usize * 2);
+        let (dongle, plane) = tuned_with(
+            center,
+            &iq,
+            TrialDecoder::spawn(TrialPrograms {
+                rtl433: "/nonexistent/sparks-test-rtl_433".into(),
+                dsd_fme: script.to_str().unwrap().into(),
+            }),
+        );
+        let hit = pb::RfHitEvent {
+            ts_unix_ms: now_unix_ms() - 1_500,
+            receiver_id: dongle.receiver_id.clone(),
+            freq_hz: 446_000_000,
+            bw_hz: 12_000,
+            duration_ms: 1_000,
+            modulation_hint: sparks_dsp::ModulationHint::Fsk.as_str().into(),
+            is_burst: false,
+            ..Default::default()
+        };
+        let state = lock(&plane).receiver(&dongle.receiver_id).unwrap().clone();
+        dongle.try_decoders_on(&state, std::slice::from_ref(&hit));
+        dongle.try_decoders_on(&state, std::slice::from_ref(&hit));
+        let mut packets = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while packets.is_empty() && Instant::now() < deadline {
+            packets.extend(dongle.trial.drain());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        packets.extend(dongle.trial.drain());
+        assert_eq!(packets.len(), 1, "one trial per channel: {packets:?}");
+        let packet = &packets[0];
+        assert_eq!(
+            (packet.decoder.as_str(), packet.kind.as_str()),
+            ("dsd-fme", "digital_voice")
+        );
+        assert_eq!(
+            (packet.freq_hz, packet.bw_hz, packet.ts_unix_ms),
+            (hit.freq_hz, hit.bw_hz, hit.ts_unix_ms)
+        );
+        assert_eq!(packet.untrusted_text, "DMR TG 123 SRC 4567 CC 1 slot 1");
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(args.starts_with("-ft -i tcp:127.0.0.1:"), "{args}");
+        let bytes: usize = std::fs::read_to_string(dir.join("bytes"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let rewound_ms = 1_000 + 2 * TRIAL_PAD_MS as usize;
+        let expected = rewound_ms * 48 * 2;
+        assert!(
+            bytes.abs_diff(expected) <= expected / 10,
+            "{bytes} bytes of 48 kHz s16 audio for the {rewound_ms} ms around the hit"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
