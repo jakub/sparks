@@ -453,21 +453,76 @@ pub fn parse_rtl433_line(
     })
 }
 
-/// `rtl_433` reading raw `cu8` from stdin.
+/// Rates `rtl_433`'s pulse timings suit, best first. A receiver feeds the first one its own rate
+/// decimates to cleanly: 250 kS/s from 2.0 and 2.4 MS/s, 256 kS/s from 2.048 MS/s.
+const RTL433_RATES_HZ: [u32; 3] = [250_000, 256_000, 240_000];
+/// One-sided channel `rtl_433` hears around its target, as a share of its rate: room for the
+/// crystal error of a cheap ISM transmitter.
+const RTL433_CUTOFF_SHARE: f64 = 0.4;
+
+/// The baseband rate `rtl_433` gets from a receiver sampling at `input_rate_hz`.
+pub fn rtl433_rate_hz(input_rate_hz: u32) -> Option<u32> {
+    RTL433_RATES_HZ
+        .into_iter()
+        .find(|&rate| sparks_dsp::supports_decimation_rate(input_rate_hz, rate))
+}
+
+/// Raw receiver `cu8` channelized around one frequency down to [`rtl433_rate_hz`], as complex
+/// s16le: the input of every `rtl_433` child.
+struct Rtl433FrontEnd {
+    channelizer: NcoFirChannelizer,
+    rate_hz: u32,
+}
+
+impl Rtl433FrontEnd {
+    fn new(input_rate_hz: u32, offset_hz: f64) -> anyhow::Result<Self> {
+        let rate_hz = rtl433_rate_hz(input_rate_hz).ok_or_else(|| {
+            anyhow::anyhow!("no rtl_433 rate decimates cleanly from {input_rate_hz} S/s")
+        })?;
+        let channelizer = NcoFirChannelizer::new(ChannelizerConfig {
+            input_rate_hz,
+            offset_hz,
+            output_rate_hz: rate_hz,
+            cutoff_hz: f64::from(rate_hz) * RTL433_CUTOFF_SHARE,
+        })?;
+        Ok(Self {
+            channelizer,
+            rate_hz,
+        })
+    }
+
+    fn cs16(&mut self, cu8: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for block in cu8[..cu8.len() & !1].chunks(FRONT_END_BLOCK_BYTES) {
+            for s in self.channelizer.process_cu8(block) {
+                for v in [s.re, s.im] {
+                    let q = (v * f32::from(i16::MAX)).round();
+                    out.extend(
+                        (q.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16).to_le_bytes(),
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+/// `rtl_433` reading the decimated baseband around `ctx.freq_hz` from stdin.
 pub struct Rtl433Pipe {
+    front_end: Rtl433FrontEnd,
     child: SupervisedChild,
     ctx: DecoderContext,
 }
 
 impl Rtl433Pipe {
-    pub fn args(sample_rate_hz: u32, center_freq_hz: u64) -> Vec<String> {
+    pub fn args(rate_hz: u32, freq_hz: u64) -> Vec<String> {
         [
             "-r",
-            "cu8:-",
+            "cs16:-",
             "-s",
-            &sample_rate_hz.to_string(),
+            &rate_hz.to_string(),
             "-f",
-            &center_freq_hz.to_string(),
+            &freq_hz.to_string(),
             "-F",
             "json",
             "-M",
@@ -478,18 +533,28 @@ impl Rtl433Pipe {
         .collect()
     }
 
+    /// `rtl_433` on the channel around `ctx.freq_hz` of a receiver sampling `sample_rate_hz` at
+    /// `center_freq_hz`.
     pub fn spawn(
         program: &str,
         sample_rate_hz: u32,
         center_freq_hz: u64,
         ctx: DecoderContext,
     ) -> Option<Self> {
+        let offset_hz = ctx.freq_hz as f64 - center_freq_hz as f64;
+        let front_end = Rtl433FrontEnd::new(sample_rate_hz, offset_hz)
+            .inspect_err(|error| warn!(decoder = "rtl_433", "front end not built: {error:#}"))
+            .ok()?;
         let child = SupervisedChild::spawn(
             "rtl_433",
             program,
-            &Self::args(sample_rate_hz, center_freq_hz),
+            &Self::args(front_end.rate_hz, ctx.freq_hz),
         )?;
-        Some(Self { child, ctx })
+        Some(Self {
+            front_end,
+            child,
+            ctx,
+        })
     }
 
     /// Blocks the feeder instead of dropping input; for offline replay.
@@ -499,7 +564,10 @@ impl Rtl433Pipe {
     }
 
     pub fn feed(&mut self, cu8: &[u8]) {
-        self.child.feed(cu8[..cu8.len() & !1].to_vec());
+        let baseband = self.front_end.cs16(cu8);
+        if !baseband.is_empty() {
+            self.child.feed(baseband);
+        }
     }
 
     pub fn drain(&mut self, now_ms: i64) -> Vec<pb::DecodedPacketEvent> {
@@ -902,8 +970,10 @@ pub enum DecoderInputFormat {
     FmDiscriminatorS16le,
     /// Linear (no AGC) USB audio `200..3100 Hz` above the dial frequency, s16le mono.
     UsbAudioS16Le,
-    /// Raw wideband unsigned-8 IQ (`cu8`) straight from the receiver stream (e.g. `adsb`, `rtl_433`).
+    /// Raw wideband unsigned-8 IQ (`cu8`) straight from the receiver stream (e.g. `adsb`).
     RawCu8,
+    /// Complex s16le baseband channelized around the target at [`rtl433_rate_hz`] (`rtl_433`).
+    BasebandCs16,
     /// Wideband FM multiplex (`WFM_MPX_RATE_HZ`, 240 kHz s16le mono) for `redsea` RDS decoding.
     WfmMpx,
     /// Channelized complex baseband IQ (`BASEBAND_RATE_HZ`, 48 kHz complex f32).
@@ -919,7 +989,7 @@ impl DecoderInputFormat {
                 Some(BASEBAND_RATE_HZ)
             }
             Self::WfmMpx => Some(WFM_MPX_RATE_HZ),
-            Self::RawCu8 => None,
+            Self::RawCu8 | Self::BasebandCs16 => None,
         }
     }
 }
@@ -1091,11 +1161,13 @@ pub const RTL433_ISM_RANGES_HZ: &[(u64, u64)] = &[
     (902_000_000, 928_000_000),
 ];
 
-/// `rtl_433` ISM / OOK / FSK sensor decoder contract (wideband `RawCu8`, Hz-keyed across 315/433/868/915 MHz).
+/// `rtl_433` ISM / OOK / FSK sensor decoder contract: decimated baseband, streamed on the ISM
+/// ranges and on explicit raw-IQ taps, and tried on any OOK or FSK burst by
+/// [`trial_decoders_for_emission`].
 pub const RTL433_CONTRACT: DecoderContract = DecoderContract {
     name: "rtl_433",
-    input: DecoderInputFormat::RawCu8,
-    sample_rate_hz: 240_000,
+    input: DecoderInputFormat::BasebandCs16,
+    sample_rate_hz: RTL433_RATES_HZ[0],
     trigger: DecoderTrigger::AnyOf(&[
         DecoderTrigger::ExplicitModes(&[pb::DemodMode::RawIq]),
         DecoderTrigger::FreqRangesHz(RTL433_ISM_RANGES_HZ),
@@ -1236,7 +1308,10 @@ impl DecoderContract {
                 }
             }
             None => {
-                if sample_rate_hz < self.sample_rate_hz {
+                if sample_rate_hz < self.sample_rate_hz
+                    || (self.input == DecoderInputFormat::BasebandCs16
+                        && rtl433_rate_hz(sample_rate_hz).is_none())
+                {
                     return Vec::new();
                 }
             }
@@ -2511,8 +2586,63 @@ cat > /dev/null"#,
         let args = std::fs::read_to_string(script.with_file_name("args")).unwrap();
         assert_eq!(
             args.trim(),
-            "-r cu8:- -s 2400000 -f 433920000 -F json -M level"
+            "-r cs16:- -s 250000 -f 433920000 -F json -M level"
         );
+        std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+    }
+
+    fn cs16_samples(bytes: &[u8]) -> Vec<(f64, f64)> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| {
+                (
+                    f64::from(i16::from_le_bytes([c[0], c[1]])),
+                    f64::from(i16::from_le_bytes([c[2], c[3]])),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rtl433_hears_only_the_decimated_channel_around_its_target() {
+        let script = fake_decoder("rtl_433-baseband", r#"cat > "$(dirname "$0")/stdin""#);
+        let (rate, center, target) = (2_400_000u32, 433_920_000u64, 434_220_000u64);
+        let cu8 = sparks_dsp::VirtualIq::new(rate, 7)
+            .noise_floor_dbfs(-50.0)
+            .tone((target - center) as f64, -12.0)
+            .tone(-500_000.0, -6.0)
+            .next_cu8(rate as usize / 2);
+        let mut pipe = Rtl433Pipe::spawn(
+            script.to_str().unwrap(),
+            rate,
+            center,
+            ctx("ism433", target),
+        )
+        .unwrap()
+        .lossless();
+        pipe.feed(&cu8);
+        assert!(pipe.finish(Duration::from_secs(5), 0).is_empty());
+        let stdin = std::fs::read(script.with_file_name("stdin")).unwrap();
+        let samples = cs16_samples(&stdin);
+        let expected = (cu8.len() / 2) as f64 * 250_000.0 / f64::from(rate);
+        assert!(
+            (samples.len() as f64 - expected).abs() < expected * 0.02,
+            "{} samples at 250 kS/s from {expected}",
+            samples.len()
+        );
+        let settled = &samples[samples.len() / 4..];
+        let n = settled.len() as f64;
+        let (mean_i, mean_q) = settled
+            .iter()
+            .fold((0.0, 0.0), |(i, q), s| (i + s.0 / n, q + s.1 / n));
+        let rms = (settled.iter().map(|s| s.0 * s.0 + s.1 * s.1).sum::<f64>() / n).sqrt();
+        let dc = mean_i.hypot(mean_q);
+        assert!(
+            dc / rms > 0.95,
+            "the target tone sits at DC and the stronger tone 800 kHz away is filtered out: dc {dc:.0} rms {rms:.0}"
+        );
+        assert_eq!(rtl433_rate_hz(2_048_000), Some(256_000));
+        assert_eq!(rtl433_rate_hz(2_000_000), Some(250_000));
         std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
     }
 
@@ -2546,8 +2676,10 @@ cat > /dev/null"#,
     #[test]
     fn missing_binaries_degrade_to_none() {
         let missing = "/nonexistent/sparks-test-rtl_433";
-        assert!(Rtl433Pipe::spawn(missing, 2_400_000, 433_920_000, ctx("ism433", 0)).is_none());
-        assert!(Rtl433Pipe::spawn(missing, 2_400_000, 433_920_000, ctx("ism433", 0)).is_none());
+        assert!(
+            Rtl433Pipe::spawn(missing, 2_400_000, 433_920_000, ctx("ism433", 433_920_000))
+                .is_none()
+        );
         assert!(
             RdsPipe::spawn(
                 "/nonexistent/sparks-test-redsea",
