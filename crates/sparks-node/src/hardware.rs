@@ -25,7 +25,7 @@ use crate::decoders::{
     ADSB_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
     DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
     RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TRIAL_MAX_MS, TRIAL_PAD_MS, TrialDecoder, TrialJob,
-    aprs_contract_for_region, decoder_program, rtl433_half_channel_hz, wants_rtl433_trial,
+    aprs_contract_for_region, decoder_program, rtl433_half_channel_hz, trial_decoders,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -1085,7 +1085,10 @@ impl Dongle {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
-            trial: TrialDecoder::spawn(decoder_program(RTL433_BIN_ENV, "rtl_433")),
+            trial: TrialDecoder::spawn(
+                decoder_program(RTL433_BIN_ENV, "rtl_433"),
+                decoder_program(DSDFME_BIN_ENV, "dsd-fme"),
+            ),
         }))
     }
 
@@ -1934,16 +1937,30 @@ impl Dongle {
     }
 
     /// The trial-decode cascade on each hit: an OOK or FSK burst anywhere, or any burst on an
-    /// ISM range, gets a one-shot `rtl_433` on the IQ rewound around it, unless the streaming
-    /// `rtl_433` already hears its channel.
+    /// ISM range, gets a one-shot `rtl_433` on the IQ rewound around it, and a narrow FSK signal
+    /// on a voice band a one-shot `dsd-fme`, unless a streaming decoder already hears its channel.
     fn try_decoders_on(&self, state: &ReceiverState, hits: &[pb::RfHitEvent]) {
         let region = sparks_proto::ItuRegion::from_env();
-        let streamed = lock(&self.taps).ism.as_ref().map(Rtl433Pipe::freq_hz);
+        let (streamed_ism, streamed_voice) = {
+            let taps = lock(&self.taps);
+            let voice: Vec<u64> = taps.digital_voice.iter().map(DsdFmePipe::freq_hz).collect();
+            (taps.ism.as_ref().map(Rtl433Pipe::freq_hz), voice)
+        };
         let half_channel = rtl433_half_channel_hz(state.tuning.sample_rate_hz);
         for hit in hits {
-            if !wants_rtl433_trial(hit, region)
-                || streamed.is_some_and(|f| f.abs_diff(hit.freq_hz) <= half_channel)
-            {
+            let decoders: Vec<_> = trial_decoders(hit, region)
+                .into_iter()
+                .filter(|c| {
+                    if c.name == RTL433_CONTRACT.name {
+                        !streamed_ism.is_some_and(|f| f.abs_diff(hit.freq_hz) <= half_channel)
+                    } else {
+                        !streamed_voice
+                            .iter()
+                            .any(|f| f.abs_diff(hit.freq_hz) <= u64::from(hit.bw_hz.max(1) / 2))
+                    }
+                })
+                .collect();
+            if decoders.is_empty() {
                 continue;
             }
             let t0 = hit.ts_unix_ms - TRIAL_PAD_MS;
@@ -1954,25 +1971,29 @@ impl Dongle {
             if window.samples_cu8.is_empty() {
                 continue;
             }
-            let job = TrialJob {
-                ctx: Self::decoder_ctx(
-                    &self.receiver_id,
-                    &self.site_tag,
-                    state,
-                    hit.freq_hz,
-                    &hit.watch_id,
-                ),
-                hit: hit.clone(),
-                cu8: window.samples_cu8,
-                sample_rate_hz: window.sample_rate_hz,
-                center_freq_hz: window.center_freq_hz,
-            };
-            if !self.trial.submit(job) {
-                debug!(
-                    receiver_id = self.receiver_id,
-                    freq_hz = hit.freq_hz,
-                    "trial decode queue full"
-                );
+            for decoder in decoders {
+                let job = TrialJob {
+                    decoder,
+                    ctx: Self::decoder_ctx(
+                        &self.receiver_id,
+                        &self.site_tag,
+                        state,
+                        hit.freq_hz,
+                        &hit.watch_id,
+                    ),
+                    hit: hit.clone(),
+                    cu8: window.samples_cu8.clone(),
+                    sample_rate_hz: window.sample_rate_hz,
+                    center_freq_hz: window.center_freq_hz,
+                };
+                if !self.trial.submit(job) {
+                    debug!(
+                        receiver_id = self.receiver_id,
+                        freq_hz = hit.freq_hz,
+                        decoder = decoder.name,
+                        "trial decode skipped"
+                    );
+                }
             }
         }
     }
@@ -4008,7 +4029,10 @@ mod tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
-            trial: TrialDecoder::spawn("/nonexistent/sparks-test-rtl_433".into()),
+            trial: TrialDecoder::spawn(
+                "/nonexistent/sparks-test-rtl_433".into(),
+                "/nonexistent/sparks-test-dsd-fme".into(),
+            ),
         }
     }
 
@@ -5737,6 +5761,17 @@ mod trial_tests {
     /// A settled receiver at `center_hz` with no allocation whose ring already holds `iq`, and
     /// the plane that tracks it.
     fn tuned(center_hz: u64, iq: &[u8], trial_program: &str) -> (Dongle, Mutex<ControlPlane>) {
+        tuned_with(
+            center_hz,
+            iq,
+            TrialDecoder::spawn(
+                trial_program.into(),
+                "/nonexistent/sparks-test-dsd-fme".into(),
+            ),
+        )
+    }
+
+    fn tuned_with(center_hz: u64, iq: &[u8], trial: TrialDecoder) -> (Dongle, Mutex<ControlPlane>) {
         let mut rx = crate::control::tests::state();
         rx.tuning = Tuning {
             center_freq_hz: center_hz,
@@ -5772,7 +5807,7 @@ mod trial_tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(now_unix_ms()),
-            trial: TrialDecoder::spawn(trial_program.into()),
+            trial,
         };
         let t0 = now_unix_ms() - (iq.len() / 2) as i64 * 1_000 / i64::from(RATE);
         let epoch = lock(&dongle.ring)
@@ -5876,6 +5911,94 @@ echo '{"model":"Generic-Remote","id":23100,"cmd":129,"freq":345.01}'
         assert!(
             (bytes - expected).abs() <= expected / 10,
             "{bytes} bytes of 250 kS/s cs16 for the {rewound_ms} ms around the burst"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A steady 12 kHz FSK signal at 446 MHz is a digital-voice candidate and nothing else: the
+    /// cascade runs `dsd-fme` on it once, without an explicit digital-voice tap.
+    #[test]
+    fn a_digital_voice_hit_gets_a_dsd_fme_trial_without_a_tap() {
+        let dir = std::env::temp_dir().join(format!("sparks-dsd-trial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("dsd-fme");
+        std::fs::write(
+            &script,
+            r#"#!/bin/bash
+here="$(dirname "$0")"
+echo "$@" >> "$here/args"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i) port="${2##*:}"; shift ;;
+    -J) log="$2"; shift ;;
+  esac
+  shift
+done
+exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+cat <&3 | wc -c > "$here/bytes"
+echo "2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 00004567; CC: 01; Group;  Slot 1; " >> "$log"
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let center = 445_900_000u64;
+        let iq = VirtualIq::new(RATE, 11)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(RATE as usize * 2);
+        let (dongle, plane) = tuned_with(
+            center,
+            &iq,
+            TrialDecoder::spawn(
+                "/nonexistent/sparks-test-rtl_433".into(),
+                script.to_str().unwrap().into(),
+            ),
+        );
+        let hit = pb::RfHitEvent {
+            ts_unix_ms: now_unix_ms() - 1_500,
+            receiver_id: dongle.receiver_id.clone(),
+            freq_hz: 446_000_000,
+            bw_hz: 12_000,
+            duration_ms: 1_000,
+            modulation_hint: sparks_dsp::ModulationHint::Fsk.as_str().into(),
+            is_burst: false,
+            ..Default::default()
+        };
+        let state = lock(&plane).receiver(&dongle.receiver_id).unwrap().clone();
+        dongle.try_decoders_on(&state, std::slice::from_ref(&hit));
+        dongle.try_decoders_on(&state, std::slice::from_ref(&hit));
+        let mut packets = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while packets.is_empty() && Instant::now() < deadline {
+            packets.extend(dongle.trial.drain());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        packets.extend(dongle.trial.drain());
+        assert_eq!(packets.len(), 1, "one trial per channel: {packets:?}");
+        let packet = &packets[0];
+        assert_eq!(
+            (packet.decoder.as_str(), packet.kind.as_str()),
+            ("dsd-fme", "digital_voice")
+        );
+        assert_eq!(
+            (packet.freq_hz, packet.bw_hz, packet.ts_unix_ms),
+            (hit.freq_hz, hit.bw_hz, hit.ts_unix_ms)
+        );
+        assert_eq!(packet.untrusted_text, "DMR TG 123 SRC 4567 CC 1 slot 1");
+        let args = std::fs::read_to_string(dir.join("args")).unwrap();
+        assert!(args.starts_with("-ft -i tcp:127.0.0.1:"), "{args}");
+        let bytes: usize = std::fs::read_to_string(dir.join("bytes"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let rewound_ms = 1_000 + 2 * TRIAL_PAD_MS as usize;
+        let expected = rewound_ms * 48 * 2;
+        assert!(
+            bytes.abs_diff(expected) <= expected / 10,
+            "{bytes} bytes of 48 kHz s16 audio for the {rewound_ms} ms around the hit"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
