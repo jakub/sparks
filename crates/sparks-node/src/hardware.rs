@@ -435,8 +435,8 @@ struct LocalSweepState {
 
 impl LocalSweepState {
     /// Follows `state`: restarts on a new allocation at the cell it was applied on, and starts the
-    /// dwell once the current cell has settled.
-    fn arm(&mut self, state: &ReceiverState, now: Instant) {
+    /// dwell from when the current cell settled, `settled_for` ago.
+    fn arm(&mut self, state: &ReceiverState, now: Instant, settled_for: Duration) {
         let Some(alloc) = local_cells(state) else {
             *self = Self::default();
             return;
@@ -459,7 +459,8 @@ impl LocalSweepState {
             let dwell_ms = alloc.sweep_cells[self.cell_index]
                 .dwell_ms
                 .max(MIN_CELL_DWELL_MS);
-            self.deadline = Some(now + Duration::from_millis(u64::from(dwell_ms)));
+            let dwell = Duration::from_millis(u64::from(dwell_ms));
+            self.deadline = Some(now + dwell.saturating_sub(settled_for));
         }
     }
 
@@ -1056,7 +1057,16 @@ impl Dongle {
             Job::Step => self.step(plane),
         };
         if let Some(state) = lock(plane).receiver(&self.receiver_id) {
-            lock(&self.sweep).arm(state, Instant::now());
+            // The dwell runs from the first settled sample, not from when this job noticed it.
+            let settled_for = lock(&self.ring)
+                .epochs()
+                .find(|h| h.epoch_id == state.tune_epoch_id)
+                .map_or(0, |h| (now_unix_ms() - h.start_unix_ms).max(0));
+            lock(&self.sweep).arm(
+                state,
+                Instant::now(),
+                Duration::from_millis(settled_for as u64),
+            );
         }
         out
     }
@@ -1075,9 +1085,14 @@ impl Dongle {
     }
 
     /// The IQ gathered in the current epoch since the last PSD window, so consecutive windows abut,
-    /// capped at [`PSD_WINDOW_MS`]. `None` until it holds a full window, or with `cell` set, the
-    /// least a sweep cell's PSD needs. Returns the epoch's gain with it.
-    fn take_psd_window(&self, state: &ReceiverState, cell: bool) -> Option<(DrainWindow, f32)> {
+    /// capped at [`PSD_WINDOW_MS`]. `None` until it holds a full window. For a sweep cell, pass
+    /// its dwell: the window is the cell's latest dwell of IQ, and needs only the least a PSD
+    /// takes. Returns the epoch's gain with it.
+    fn take_psd_window(
+        &self,
+        state: &ReceiverState,
+        cell_dwell_ms: Option<u32>,
+    ) -> Option<(DrainWindow, f32)> {
         let ring = lock(&self.ring);
         let header = ring.epochs().find(|h| h.epoch_id == state.tune_epoch_id)?;
         if header.center_freq_hz != state.tuning.center_freq_hz
@@ -1085,13 +1100,14 @@ impl Dongle {
         {
             return None;
         }
-        let window_samples = u64::from(header.sample_rate_hz) * PSD_WINDOW_MS as u64 / 1000;
+        let window_ms = cell_dwell_ms.map_or(PSD_WINDOW_MS, |d| i64::from(d).min(PSD_WINDOW_MS));
+        let window_samples = u64::from(header.sample_rate_hz) * window_ms as u64 / 1000;
         let mut cursor = lock(&self.psd_cursor);
         let from = cursor
             .filter(|(epoch, _)| *epoch == header.epoch_id)
             .map_or(header.start_seq, |(_, seq)| seq)
             .max(header.end_seq.saturating_sub(window_samples));
-        let needed = if cell {
+        let needed = if cell_dwell_ms.is_some() {
             MIN_CELL_PSD_SAMPLES as u64
         } else {
             window_samples
@@ -1258,7 +1274,7 @@ impl Dongle {
         }
         let now = now_unix_ms();
         let mut psd = None;
-        if let Some(window) = self.take_psd_window(&state, false) {
+        if let Some(window) = self.take_psd_window(&state, None) {
             let (summary, quality, emissions) = self.psd_emissions(&state, &window, now);
             self.auto_gain(plane, &state, (&summary, quality), now, &mut out);
             out.extend(emissions);
@@ -1300,22 +1316,40 @@ impl Dongle {
             return out;
         }
         let now = now_unix_ms();
-        let psd = self.take_psd_window(&state, true).map(|window| {
-            let (summary, _, emissions) = self.psd_emissions(&state, &window, now);
-            out.extend(emissions);
-            summary
-        });
-        out.extend(lock(&self.bursts).flush().into_iter().map(rf_hit_emission));
-        out.extend(self.run_taps(&state, now, psd.as_ref()));
+        // The cell's IQ is taken before leaving it either way. A hop window's taps need its PSD
+        // first; a survey cell has no taps, so its PSD is built while the next cell settles.
+        let dwell_ms = Some(
+            alloc.sweep_cells[sweep.cell_index]
+                .dwell_ms
+                .max(MIN_CELL_DWELL_MS),
+        );
+        let mut survey_window = None;
+        if is_survey_sweep(alloc) {
+            survey_window = self.take_psd_window(&state, dwell_ms);
+            out.extend(self.run_taps(&state, now, None));
+        } else {
+            let psd = self
+                .take_psd_window(&state, dwell_ms)
+                .map(|window| self.cell_psd(&state, &window, now, &mut out));
+            out.extend(self.run_taps(&state, now, psd.as_ref()));
+        }
         let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
-        if let Some(rx) = lock(plane).receiver_mut(&self.receiver_id) {
+        let completed = |out: &mut Vec<Emission>| {
+            let mut plane = lock(plane);
+            let Some(rx) = plane.receiver_mut(&self.receiver_id).filter(|rx| {
+                rx.allocation
+                    .as_ref()
+                    .is_some_and(|a| a.allocation_id == alloc.allocation_id)
+            }) else {
+                return;
+            };
             rx.sweep_cells_completed += 1;
             if let Some(cycle) = cycle {
                 rx.sweep_cycle_ms = u32::try_from(cycle.as_millis()).unwrap_or(u32::MAX);
                 rx.sweep_cycle_cells = alloc.sweep_cells.len() as u32;
                 out.push(Emission::Status(rx.status()));
             }
-        }
+        };
         let (index, tuning, view) = sweep.next_cell(alloc);
         if let Err(error) = self.realize(&tuning) {
             warn!(
@@ -1324,6 +1358,10 @@ impl Dongle {
             );
             sweep.deadline = Some(now_at + RETUNE_RETRY);
             *lock(&self.sweep) = sweep;
+            if let Some(window) = survey_window {
+                self.cell_psd(&state, &window, now, &mut out);
+            }
+            completed(&mut out);
             return out;
         }
         let survey = is_survey_sweep(&view);
@@ -1362,7 +1400,25 @@ impl Dongle {
         sweep.cell_index = index;
         sweep.deadline = None;
         *lock(&self.sweep) = sweep;
+        if let Some(window) = survey_window {
+            self.cell_psd(&state, &window, now, &mut out);
+        }
+        completed(&mut out);
         out
+    }
+
+    /// The PSD of a cell the node is leaving, with any burst it held for the cell released.
+    fn cell_psd(
+        &self,
+        state: &ReceiverState,
+        window: &(DrainWindow, f32),
+        now: i64,
+        out: &mut Vec<Emission>,
+    ) -> PsdSummary {
+        let (summary, _, emissions) = self.psd_emissions(state, window, now);
+        out.extend(emissions);
+        out.extend(lock(&self.bursts).flush().into_iter().map(rf_hit_emission));
+        summary
     }
 
     fn run_taps(&self, state: &ReceiverState, now: i64, psd: Option<&PsdSummary>) -> Vec<Emission> {
@@ -4201,7 +4257,8 @@ mod tests {
         ];
         let n = centers.len() as u64;
         let rig = live_rig(cells(&centers, 120));
-        rig.run_until(|rx| rx.sweep_cells_completed >= 3 * n).await;
+        // One cell past three cycles, so the third cycle's emissions have all been forwarded.
+        rig.run_until(|rx| rx.sweep_cells_completed > 3 * n).await;
         rig.stop();
         let statuses = rig.statuses();
         let tiles = rig.psd_tiles();
@@ -4228,12 +4285,12 @@ mod tests {
                 "node reports {} ms, the cycle's tiles span {observed_ms} ms",
                 cycle.sweep_cycle_ms
             );
-            assert!(
-                u64::from(cycle.sweep_cycle_ms) < n * 1_000,
-                "a {} ms cycle of {n} cells is paced by a 1 s tick",
-                cycle.sweep_cycle_ms
-            );
         }
+        let fastest_cell_ms = tiles.windows(2).map(|w| w[1].1 - w[0].1).min().unwrap();
+        assert!(
+            fastest_cell_ms < 500,
+            "no cell took under {fastest_cell_ms} ms; a 1 s tick paces the sweep"
+        );
         assert!(
             statuses.len() as u64 <= 2 + 2 * rx.sweep_cells_completed / n,
             "a survey sweep reports per cycle, not per cell: {} statuses",
