@@ -3034,34 +3034,39 @@ impl FleetState {
 
     /// Replaces the fleet's birdie masks (`receiver_id -> masks`) and re-dispatches the current
     /// allocation, under a fresh allocation id, to every assigned receiver whose in-span mask
-    /// set changed.
+    /// set changed. A receiver that steps locally holds every window's masks at once.
     pub fn set_birdie_masks(&self, masks: HashMap<String, Vec<pb::BirdieMask>>) -> Vec<Outbound> {
         let mut inner = self.write();
         let now = Instant::now();
-        let span_of = |inner: &FleetInner, id: &str| -> Option<(u64, u32)> {
+        let masks_of = |inner: &FleetInner, id: &str| -> Option<Vec<Vec<pb::BirdieMask>>> {
             let r = inner.receivers.get(id)?;
             if !r.is_available() || r.cover.is_some() || r.hold_id.is_some() {
                 return None;
             }
             let a = r.assignment.as_ref()?;
-            let w = a.windows.get(a.current)?;
-            Some((w.center_freq_hz, w.sample_rate_hz))
+            let windows = if r.caps.steps_locally && a.windows.len() > 1 {
+                &a.windows[..]
+            } else {
+                std::slice::from_ref(a.windows.get(a.current)?)
+            };
+            Some(
+                windows
+                    .iter()
+                    .map(|w| {
+                        masks_in_span(&inner.birdie_masks, id, w.center_freq_hz, w.sample_rate_hz)
+                    })
+                    .collect(),
+            )
         };
         let ids: Vec<String> = inner.receivers.keys().cloned().collect();
-        let before: HashMap<String, Vec<pb::BirdieMask>> = ids
+        let before: HashMap<String, Vec<Vec<pb::BirdieMask>>> = ids
             .iter()
-            .filter_map(|id| {
-                let (c, r) = span_of(&inner, id)?;
-                Some((id.clone(), masks_in_span(&inner.birdie_masks, id, c, r)))
-            })
+            .filter_map(|id| Some((id.clone(), masks_of(&inner, id)?)))
             .collect();
         inner.birdie_masks = masks;
         let mut out = Vec::new();
         for (id, old) in before {
-            let Some((c, r)) = span_of(&inner, &id) else {
-                continue;
-            };
-            if masks_in_span(&inner.birdie_masks, &id, c, r) == old {
+            if masks_of(&inner, &id).is_none_or(|new| new == old) {
                 continue;
             }
             if let Some(a) = inner
@@ -7106,6 +7111,50 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_mask_inside_any_local_hop_window_reaches_the_node() {
+        let mut rx = caps("rx-hop", &["airband"], 24_000_000, 1_766_000_000, 0);
+        rx.steps_locally = true;
+        let (fleet, _commands) = connected_fleet(vec![rx]);
+        let w = watch(
+            vec![chan("A", 119.0), chan("B", 127.0)],
+            "airband",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let plan = fleet.plan_watch(&w);
+        let sent = applied(&fleet.activate_watch(w, plan));
+        assert_eq!(sent[0].sweep_cells.len(), 2, "{sent:?}");
+        let later = sent[0]
+            .sweep_cells
+            .iter()
+            .find(|c| c.center_freq_hz != sent[0].center_freq_hz)
+            .unwrap()
+            .center_freq_hz;
+        let mask = pb::BirdieMask {
+            freq_hz: later + 50_000,
+            half_bw_hz: 10_000,
+        };
+        let masks = HashMap::from([("rx-hop".to_string(), vec![mask])]);
+
+        let resent = applied(&fleet.set_birdie_masks(masks.clone()));
+        assert_eq!(
+            resent.len(),
+            1,
+            "a mask edit in a later window re-dispatches"
+        );
+        let cell = resent[0]
+            .sweep_cells
+            .iter()
+            .find(|c| c.center_freq_hz == later)
+            .unwrap();
+        assert_eq!(cell.birdie_masks, vec![mask]);
+        assert!(
+            fleet.set_birdie_masks(masks).is_empty(),
+            "an unchanged mask set is not resent"
+        );
     }
 
     #[test]

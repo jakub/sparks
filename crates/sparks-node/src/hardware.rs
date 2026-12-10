@@ -59,6 +59,8 @@ const MIN_CELL_DWELL_MS: u32 = 50;
 const MIN_CELL_PSD_SAMPLES: usize = sparks_dsp::PSD_FFT_LEN * 4;
 const HOLD_RECHECK: Duration = Duration::from_millis(250);
 const RETUNE_RETRY: Duration = Duration::from_secs(1);
+/// How soon a cell still short of IQ for its PSD looks again.
+const IQ_RECHECK: Duration = Duration::from_millis(20);
 const PERIODIC_FIRST_DELAY_MS: i64 = 4_000;
 const PERIODIC_EVERY_MS: i64 = 60_000;
 const PERIODIC_CLIP_MS: i64 = 8_000;
@@ -425,8 +427,8 @@ fn local_cells(state: &ReceiverState) -> Option<&pb::AllocationSpec> {
 #[derive(Default, Debug, Clone)]
 struct LocalSweepState {
     allocation_id: String,
-    /// Sample rate and gain of the allocation as applied, for cells that leave them unset.
-    base: (u32, f32),
+    /// Sample rate of the allocation as applied, for cells that leave it unset.
+    base_rate_hz: u32,
     cell_index: usize,
     deadline: Option<Instant>,
     cycle_started: Option<Instant>,
@@ -444,7 +446,7 @@ impl LocalSweepState {
         if self.allocation_id != alloc.allocation_id {
             *self = Self {
                 allocation_id: alloc.allocation_id.clone(),
-                base: (alloc.sample_rate_hz, alloc.fixed_gain_db),
+                base_rate_hz: alloc.sample_rate_hz,
                 cell_index: alloc
                     .sweep_cells
                     .iter()
@@ -482,15 +484,11 @@ impl LocalSweepState {
         let tuning = Tuning {
             center_freq_hz: cell.center_freq_hz,
             sample_rate_hz: if cell.sample_rate_hz == 0 {
-                self.base.0
+                self.base_rate_hz
             } else {
                 cell.sample_rate_hz
             },
-            gain_db: if cell.fixed_gain_db > 0.0 {
-                cell.fixed_gain_db
-            } else {
-                self.base.1
-            },
+            gain_db: cell.fixed_gain_db,
         };
         let view = pb::AllocationSpec {
             center_freq_hz: tuning.center_freq_hz,
@@ -1029,16 +1027,24 @@ impl Dongle {
         )
     }
 
-    /// Copies the reader's state into the plane; returns whether a status must go out now. A survey
-    /// sweep settles on every cell, so only its USB-fault edges go out at once.
+    /// Copies the reader's state into the plane; returns whether a status must go out now. The
+    /// receiver is settled only on IQ of the tuning the plane holds. A survey sweep settles on
+    /// every cell, so only its USB-fault edges go out at once.
     fn sync_live(&self, state: &mut ReceiverState) -> bool {
         let failed = self.live.failed.load(Ordering::Acquire);
-        let settled = !failed && self.live.settled.load(Ordering::Acquire);
+        let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
+        let on_tuning = lock(&self.ring)
+            .epochs()
+            .find(|h| h.epoch_id == new_epoch)
+            .is_some_and(|h| {
+                h.center_freq_hz == state.tuning.center_freq_hz
+                    && h.sample_rate_hz == state.tuning.sample_rate_hz
+            });
+        let settled = !failed && on_tuning && self.live.settled.load(Ordering::Acquire);
         let failed_edge = state.hardware_failed != failed;
         let settled_edge = state.settled != settled;
         state.hardware_failed = failed;
         state.settled = settled;
-        let new_epoch = self.live.epoch_id.load(Ordering::Acquire);
         let epoch_changed = state.tune_epoch_id != new_epoch;
         state.tune_epoch_id = new_epoch;
         state.dropped_samples = self.live.dropped_samples.load(Ordering::Acquire);
@@ -1084,8 +1090,8 @@ impl Dongle {
         }
     }
 
-    /// The IQ gathered in the current epoch since the last PSD window, so consecutive windows abut,
-    /// capped at [`PSD_WINDOW_MS`]. `None` until it holds a full window. For a sweep cell, pass
+    /// The next [`PSD_WINDOW_MS`] of IQ in the current epoch after the last PSD window, so
+    /// consecutive windows abut; `None` until a full window has arrived. For a sweep cell, pass
     /// its dwell: the window is the cell's latest dwell of IQ, and needs only the least a PSD
     /// takes. Returns the epoch's gain with it.
     fn take_psd_window(
@@ -1103,11 +1109,11 @@ impl Dongle {
         let window_ms = cell_dwell_ms.map_or(PSD_WINDOW_MS, |d| i64::from(d).min(PSD_WINDOW_MS));
         let window_samples = u64::from(header.sample_rate_hz) * window_ms as u64 / 1000;
         let mut cursor = lock(&self.psd_cursor);
-        let from = cursor
+        let mut from = cursor
             .filter(|(epoch, _)| *epoch == header.epoch_id)
-            .map_or(header.start_seq, |(_, seq)| seq)
-            .max(header.end_seq.saturating_sub(window_samples));
+            .map_or(header.start_seq, |(_, seq)| seq);
         let needed = if cell_dwell_ms.is_some() {
+            from = from.max(header.end_seq.saturating_sub(window_samples));
             MIN_CELL_PSD_SAMPLES as u64
         } else {
             window_samples
@@ -1115,9 +1121,16 @@ impl Dongle {
         if header.end_seq.saturating_sub(from) < needed {
             return None;
         }
-        let window = ring
+        let mut window = ring
             .drain_from(header.epoch_id, Some(from), header.center_freq_hz)
             .ok()?;
+        let drained = window.samples_cu8.len() as u64 / 2;
+        if drained > window_samples {
+            window.samples_cu8.truncate(window_samples as usize * 2);
+            window.next_seq -= drained - window_samples;
+            window.end_unix_ms = window.start_unix_ms
+                + window_samples as f64 * 1000.0 / f64::from(header.sample_rate_hz);
+        }
         *cursor = Some((header.epoch_id, window.next_seq));
         Some((window, header.gain_db))
     }
@@ -1285,7 +1298,8 @@ impl Dongle {
     }
 
     /// Ends the dwell on the current sweep cell: the cell's own PSD from the IQ it gathered, then
-    /// the retune to the next cell. A squelch hold keeps the receiver on its cell.
+    /// the retune to the next cell. The receiver stays on its cell while a squelch hold is open,
+    /// until the cell has a PSD, and when the retune fails; only a cell it leaves counts.
     fn step(&self, plane: &Mutex<ControlPlane>) -> Vec<Emission> {
         let mut out = Vec::new();
         let now_at = Instant::now();
@@ -1316,52 +1330,39 @@ impl Dongle {
             return out;
         }
         let now = now_unix_ms();
-        // The cell's IQ is taken before leaving it either way. A hop window's taps need its PSD
-        // first; a survey cell has no taps, so its PSD is built while the next cell settles.
         let dwell_ms = Some(
             alloc.sweep_cells[sweep.cell_index]
                 .dwell_ms
                 .max(MIN_CELL_DWELL_MS),
         );
-        let mut survey_window = None;
-        if is_survey_sweep(alloc) {
-            survey_window = self.take_psd_window(&state, dwell_ms);
-            out.extend(self.run_taps(&state, now, None));
-        } else {
-            let psd = self
-                .take_psd_window(&state, dwell_ms)
-                .map(|window| self.cell_psd(&state, &window, now, &mut out));
-            out.extend(self.run_taps(&state, now, psd.as_ref()));
+        let window = self.take_psd_window(&state, dwell_ms);
+        if window.is_none() && !self.has_psd(state.tune_epoch_id) {
+            lock(&self.sweep).deadline = Some(now_at + IQ_RECHECK);
+            return out;
         }
-        let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
-        let completed = |out: &mut Vec<Emission>| {
-            let mut plane = lock(plane);
-            let Some(rx) = plane.receiver_mut(&self.receiver_id).filter(|rx| {
-                rx.allocation
-                    .as_ref()
-                    .is_some_and(|a| a.allocation_id == alloc.allocation_id)
-            }) else {
-                return;
-            };
-            rx.sweep_cells_completed += 1;
-            if let Some(cycle) = cycle {
-                rx.sweep_cycle_ms = u32::try_from(cycle.as_millis()).unwrap_or(u32::MAX);
-                rx.sweep_cycle_cells = alloc.sweep_cells.len() as u32;
-                out.push(Emission::Status(rx.status()));
+        // A cell with taps needs its PSD before they run; a cell without builds it while the next
+        // cell settles.
+        let mut deferred = None;
+        if alloc.taps.is_empty() {
+            deferred = window;
+        } else {
+            let psd = window.map(|window| self.cell_psd(&state, &window, now, &mut out));
+            out.extend(self.run_taps(&state, now, psd.as_ref()));
+            if lock(&self.taps).hold.is_some() {
+                lock(&self.sweep).deadline = Some(now_at + HOLD_RECHECK);
+                return out;
             }
-        };
+        }
         let (index, tuning, view) = sweep.next_cell(alloc);
         if let Err(error) = self.realize(&tuning) {
             warn!(
                 receiver_id = self.receiver_id,
                 "sweep step failed: {error:#}"
             );
-            sweep.deadline = Some(now_at + RETUNE_RETRY);
-            *lock(&self.sweep) = sweep;
-            if let Some(window) = survey_window {
+            lock(&self.sweep).deadline = Some(now_at + RETUNE_RETRY);
+            if let Some(window) = deferred {
                 self.cell_psd(&state, &window, now, &mut out);
             }
-            completed(&mut out);
             return out;
         }
         let survey = is_survey_sweep(&view);
@@ -1397,17 +1398,35 @@ impl Dongle {
                 "restoring tuning after a sweep step failed: {error:#}"
             );
         }
+        let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
         sweep.cell_index = index;
         sweep.deadline = None;
         *lock(&self.sweep) = sweep;
-        if let Some(window) = survey_window {
+        if let Some(window) = deferred {
             self.cell_psd(&state, &window, now, &mut out);
         }
-        completed(&mut out);
+        let mut plane = lock(plane);
+        if let Some(rx) = plane.receiver_mut(&self.receiver_id).filter(|rx| {
+            rx.allocation
+                .as_ref()
+                .is_some_and(|a| a.allocation_id == alloc.allocation_id)
+        }) {
+            rx.sweep_cells_completed += 1;
+            if let Some(cycle) = cycle {
+                rx.sweep_cycle_ms = u32::try_from(cycle.as_millis()).unwrap_or(u32::MAX);
+                rx.sweep_cycle_cells = alloc.sweep_cells.len() as u32;
+                out.push(Emission::Status(rx.status()));
+            }
+        }
         out
     }
 
-    /// The PSD of a cell the node is leaving, with any burst it held for the cell released.
+    /// Whether a PSD has already been taken from epoch `epoch_id`.
+    fn has_psd(&self, epoch_id: u64) -> bool {
+        lock(&self.psd_cursor).is_some_and(|(epoch, _)| epoch == epoch_id)
+    }
+
+    /// The PSD of a cell the node is leaving, with any hit it held for the cell released.
     fn cell_psd(
         &self,
         state: &ReceiverState,
@@ -1727,7 +1746,7 @@ impl Dongle {
             self.attach_contract_decoders(&mut plan, state, &[]);
             return plan;
         };
-        if is_survey_sweep(allocation) {
+        if is_survey_sweep(allocation) && allocation.taps.is_empty() {
             return TapSupervisor::default();
         }
         let band = normalize_band(&infer_allocation_band(allocation, ""));
@@ -2149,9 +2168,13 @@ fn burst_end_ms(hit: &pb::RfHitEvent) -> i64 {
     hit.ts_unix_ms + i64::from(hit.duration_ms)
 }
 
-/// Holds a burst its PSD window cut off at the window's end until the next window of the same
-/// epoch shows whether it carried on, so a burst across a window boundary is one hit, as replay
-/// reports it.
+/// The longest a transmission still on at a window's end is held back to join its continuation;
+/// a carrier that stays on goes out once per this span instead of never.
+const MAX_HELD_HIT_MS: i64 = 60_000;
+
+/// Holds a hit its PSD window cut off at the window's end until the next window of the same
+/// epoch shows whether it carried on, so a transmission across window boundaries is one hit, as
+/// replay reports it.
 #[derive(Default)]
 struct BurstJoiner {
     epoch_id: u64,
@@ -2159,7 +2182,7 @@ struct BurstJoiner {
 }
 
 impl BurstJoiner {
-    /// The hits of one window ending at `window_end_ms` that are complete, with any held burst
+    /// The hits of one window ending at `window_end_ms` that are complete, with any held hit
     /// joined to its continuation.
     fn push(
         &mut self,
@@ -2182,7 +2205,9 @@ impl BurstJoiner {
             }
         }
         for hit in hits {
-            if hit.is_burst && burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= window_end_ms {
+            if burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= window_end_ms
+                && i64::from(hit.duration_ms) < MAX_HELD_HIT_MS
+            {
                 self.open.push(hit);
             } else {
                 out.push(hit);
@@ -2191,21 +2216,22 @@ impl BurstJoiner {
         out
     }
 
-    /// Releases every held burst; the epoch they belong to has ended.
+    /// Releases every held hit; the epoch they belong to has ended.
     fn flush(&mut self) -> Vec<pb::RfHitEvent> {
         std::mem::take(&mut self.open)
     }
 }
 
-/// Whether `next`, from the following window, carries on the burst `prev` cut off at its end.
+/// Whether `next`, from the following window, carries on the transmission `prev` cut off at its
+/// window's end.
 fn continues_burst(prev: &pb::RfHitEvent, next: &pb::RfHitEvent) -> bool {
     let reach = u64::from(prev.bw_hz.max(next.bw_hz) / 2).max(2_500);
-    next.is_burst
-        && next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
+    next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
         && prev.freq_hz.abs_diff(next.freq_hz) <= reach
 }
 
-/// One burst from its two halves on either side of a window boundary.
+/// One transmission from its parts on either side of a window boundary. It stays a burst only if
+/// every part was one.
 fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
     let end = burst_end_ms(&prev).max(burst_end_ms(&next));
     let (modulation_hint, confidence) = if next.confidence > prev.confidence {
@@ -2220,6 +2246,7 @@ fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
         snr_db: prev.snr_db.max(next.snr_db),
         modulation_hint,
         confidence,
+        is_burst: prev.is_burst && next.is_burst,
         ..prev
     }
 }
@@ -3422,7 +3449,11 @@ mod tests {
         rx.settled = true;
         rx.tune_epoch_id = epoch.epoch_id;
         let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
-        assert!(d.tick(&plane).is_empty());
+        assert!(
+            d.tick(&plane)
+                .iter()
+                .all(|e| matches!(e, Emission::Status(s) if !s.settled))
+        );
         assert!(
             lock(&d.taps).key.is_none(),
             "no taps planned on a stale-rate epoch"
@@ -3450,6 +3481,16 @@ mod tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
+        }
+    }
+
+    impl Dongle {
+        fn rx_center(&self, plane: &Mutex<ControlPlane>) -> u64 {
+            lock(plane)
+                .receiver(&self.receiver_id)
+                .unwrap()
+                .tuning
+                .center_freq_hz
         }
     }
 
@@ -4099,6 +4140,18 @@ mod tests {
     fn settle_edge_reports_status_without_a_tick() {
         let rx = crate::control::tests::state();
         let d = test_dongle(&rx);
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rx.tuning.sample_rate_hz,
+                    gain_db: rx.tuning.gain_db,
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
         d.live.settle_ms.store(17, Ordering::Release);
         d.live.set_settled(true);
         let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
@@ -4343,6 +4396,246 @@ mod tests {
         );
     }
 
+    /// A dongle whose dwell on cell 0 of a node-local allocation is over, with `iq` in that
+    /// cell's epoch, and a reader that fails the retunes `fails` marks and logs every tuning
+    /// asked of it.
+    struct StepRig {
+        dongle: Dongle,
+        plane: Mutex<ControlPlane>,
+        retunes: Arc<Mutex<Vec<Tuning>>>,
+    }
+
+    fn step_rig(sweep_cells: Vec<pb::SweepCellSpec>, iq: &[u8], fails: &[bool]) -> StepRig {
+        let first = sweep_cells[0].clone();
+        let mut rx = crate::control::tests::state();
+        rx.tuning = Tuning {
+            center_freq_hz: first.center_freq_hz,
+            sample_rate_hz: RIG_RATE,
+            gain_db: first.fixed_gain_db,
+        };
+        rx.band = first.band.clone();
+        rx.allocation = Some(pb::AllocationSpec {
+            allocation_id: "local-1".into(),
+            receiver_id: rx.caps.receiver_id.clone(),
+            center_freq_hz: first.center_freq_hz,
+            sample_rate_hz: RIG_RATE,
+            fixed_gain_db: first.fixed_gain_db,
+            band: first.band.clone(),
+            taps: first.taps.clone(),
+            sweep_cells,
+            ..Default::default()
+        });
+        let (tx, commands) = channel();
+        let mut dongle = test_dongle(&rx);
+        dongle.commands = Mutex::new(tx);
+        dongle.ring = Arc::new(Mutex::new(TuneEpochRing::new(
+            BandPolicy::default_rx_only(),
+            40_000_000,
+        )));
+        let retunes = Arc::new(Mutex::new(Vec::new()));
+        let log = retunes.clone();
+        let mut fails: std::collections::VecDeque<bool> = fails.iter().copied().collect();
+        let live = dongle.live.clone();
+        std::thread::spawn(move || {
+            while let Ok(command) = commands.recv() {
+                if let ReaderCommand::Retune { tuning, ack, .. } = command {
+                    lock(&log).push(tuning);
+                    let result = if fails.pop_front().unwrap_or(false) {
+                        // Rolled back: the old tuning keeps streaming.
+                        live.set_settled(true);
+                        Err(anyhow!("usb write failed"))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = ack.send(result);
+                }
+            }
+        });
+        let t0 = now_unix_ms() - (iq.len() / 2) as i64 * 1000 / i64::from(RIG_RATE);
+        let epoch = lock(&dongle.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: RIG_RATE,
+                    gain_db: rx.tuning.gain_db,
+                },
+                t0,
+                0,
+            )
+            .unwrap();
+        lock(&dongle.ring).push_samples(iq, t0).unwrap();
+        dongle
+            .live
+            .epoch_id
+            .store(epoch.epoch_id, Ordering::Release);
+        dongle.live.settled.store(true, Ordering::Release);
+        *lock(&dongle.last_autogain_ms) = now_unix_ms();
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        {
+            let mut guard = lock(&plane);
+            let rx = guard.receiver_mut(&dongle.receiver_id).unwrap();
+            dongle.sync_live(rx);
+            lock(&dongle.sweep).arm(rx, Instant::now(), Duration::from_secs(3_600));
+        }
+        StepRig {
+            dongle,
+            plane,
+            retunes,
+        }
+    }
+
+    impl StepRig {
+        fn rx(&self) -> ReceiverState {
+            lock(&self.plane)
+                .receiver(&self.dongle.receiver_id)
+                .cloned()
+                .unwrap()
+        }
+
+        /// Steps once the current dwell has ended, as the producer would.
+        fn step_due(&self) -> Vec<Emission> {
+            lock(&self.dongle.sweep).deadline = Some(Instant::now());
+            self.dongle.step(&self.plane)
+        }
+    }
+
+    fn psd_tiles_of(out: &[Emission]) -> Vec<u64> {
+        out.iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::PsdTile(t) => Some(t.center_freq_hz),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn survey_cells(centers: &[u64]) -> Vec<pb::SweepCellSpec> {
+        let mut cells = cells(centers, 140);
+        for cell in &mut cells {
+            cell.taps.clear();
+        }
+        cells
+    }
+
+    fn noise(samples: usize) -> Vec<u8> {
+        VirtualIq::new(RIG_RATE, 5)
+            .noise_floor_dbfs(-45.0)
+            .next_cu8(samples)
+    }
+
+    #[test]
+    fn a_failed_retune_neither_leaves_nor_counts_the_cell() {
+        let centers = [118_000_000, 120_000_000];
+        let rig = step_rig(
+            survey_cells(&centers),
+            &noise(RIG_RATE as usize / 5),
+            &[true, true],
+        );
+
+        let failed: Vec<_> = (0..2).flat_map(|_| rig.step_due()).collect();
+        let rx = rig.rx();
+        assert_eq!(lock(&rig.retunes).len(), 2);
+        assert_eq!(rx.tuning.center_freq_hz, centers[0]);
+        assert_eq!(
+            (rx.sweep_cells_completed, rx.sweep_cycle_cells),
+            (0, 0),
+            "no cell was left, so none was visited"
+        );
+        assert_eq!(lock(&rig.dongle.sweep).cell_index, 0);
+        assert!(
+            !psd_tiles_of(&failed).is_empty(),
+            "the cell's PSD still goes out"
+        );
+
+        rig.step_due();
+        let rx = rig.rx();
+        assert_eq!(rx.tuning.center_freq_hz, centers[1]);
+        assert_eq!(rx.sweep_cells_completed, 1);
+    }
+
+    #[test]
+    fn a_cell_without_enough_iq_for_its_psd_stays_until_it_has_one() {
+        let centers = [118_000_000, 120_000_000];
+        let short = MIN_CELL_PSD_SAMPLES / 4;
+        let rig = step_rig(survey_cells(&centers), &noise(short), &[]);
+
+        let early = rig.dongle.step(&rig.plane);
+        let rx = rig.rx();
+        assert!(psd_tiles_of(&early).is_empty());
+        assert!(lock(&rig.retunes).is_empty(), "left a cell with no PSD");
+        assert_eq!(
+            (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+            (centers[0], 0)
+        );
+        assert!(
+            lock(&rig.dongle.sweep)
+                .deadline
+                .is_some_and(|at| at > Instant::now()),
+            "the cell keeps dwelling"
+        );
+
+        lock(&rig.dongle.ring)
+            .push_samples(&noise(MIN_CELL_PSD_SAMPLES), now_unix_ms())
+            .unwrap();
+        let later = rig.step_due();
+        let rx = rig.rx();
+        assert_eq!(psd_tiles_of(&later), vec![centers[0]]);
+        assert_eq!(
+            (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+            (centers[1], 1)
+        );
+    }
+
+    #[test]
+    fn a_hold_opened_at_the_dwell_deadline_keeps_the_receiver_on_its_window() {
+        // Two full hop windows, and nine fast ones: every window runs its taps either way.
+        for (windows, dwell_ms) in [(2, SURVEY_CELL_MS), (9, 140)] {
+            let centers: Vec<u64> = (0..windows).map(|k| 146_000_000 + k * 2_000_000).collect();
+            let mut cells = cells(&centers, dwell_ms);
+            for cell in &mut cells {
+                cell.band = "2m".into();
+                cell.taps[0].mode = pb::DemodMode::Nfm as i32;
+            }
+            let keyed = VirtualIq::new(RIG_RATE, 7)
+                .tone(100_000.0, -25.0)
+                .next_cu8(RIG_RATE as usize / 2);
+            let rig = step_rig(cells, &keyed, &[]);
+
+            let out = rig.dongle.step(&rig.plane);
+            let holds: Vec<_> = out
+                .iter()
+                .filter_map(|e| match e {
+                    Emission::HoldChange(h) if h.active => Some(h.center_freq_hz),
+                    _ => None,
+                })
+                .collect();
+            let rx = rig.rx();
+            assert_eq!(holds, vec![centers[0]], "{windows} windows");
+            assert!(lock(&rig.retunes).is_empty(), "{windows} windows");
+            assert_eq!(
+                (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+                (centers[0], 0),
+                "{windows} windows"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_asking_for_zero_gain_is_tuned_at_zero_gain() {
+        let centers = [88_500_000, 98_500_000];
+        let mut cells = survey_cells(&centers);
+        cells[1].fixed_gain_db = 0.0;
+        let rig = step_rig(cells, &noise(RIG_RATE as usize / 5), &[]);
+        rig.step_due();
+        let retunes = lock(&rig.retunes).clone();
+        assert_eq!(retunes.len(), 1);
+        assert_eq!(retunes[0].center_freq_hz, centers[1]);
+        assert_eq!(retunes[0].gain_db, 0.0);
+        assert_eq!(rig.rx().tuning.gain_db, 0.0);
+    }
+
     #[test]
     fn a_burst_across_a_live_psd_window_boundary_is_one_hit() {
         let rate = 960_000u32;
@@ -4404,6 +4697,155 @@ mod tests {
         let start = hits[0].ts_unix_ms - t0;
         assert!((start - 4_900).abs() <= 60, "starts at {start} ms");
         assert!(hits[0].duration_ms.abs_diff(200) <= 60, "{hits:?}");
+    }
+
+    /// A settled live receiver on one epoch that started `secs_ago`, its ring fed by the caller.
+    fn live_tick_rig(secs_ago: i64) -> (Dongle, Mutex<ControlPlane>, i64) {
+        let mut rx = crate::control::tests::state();
+        rx.tuning.sample_rate_hz = RIG_RATE;
+        let d = test_dongle(&rx);
+        *lock(&d.ring) = TuneEpochRing::new(BandPolicy::default_rx_only(), 40_000_000);
+        let t0 = now_unix_ms() - secs_ago * 1_000;
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: RIG_RATE,
+                    gain_db: rx.tuning.gain_db,
+                },
+                t0,
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        *lock(&d.last_autogain_ms) = now_unix_ms();
+        (
+            d,
+            Mutex::new(ControlPlane::new("node", "test", vec![rx])),
+            t0,
+        )
+    }
+
+    fn quiet_iq(seed: u64, secs: f64) -> Vec<u8> {
+        VirtualIq::new(RIG_RATE, seed)
+            .noise_floor_dbfs(-50.0)
+            .next_cu8((f64::from(RIG_RATE) * secs) as usize)
+    }
+
+    fn keyed_iq(seed: u64, secs: f64) -> Vec<u8> {
+        VirtualIq::new(RIG_RATE, seed)
+            .noise_floor_dbfs(-50.0)
+            .tone(244_500.0, -28.0)
+            .next_cu8((f64::from(RIG_RATE) * secs) as usize)
+    }
+
+    fn tone_hits(out: &[Emission], center: u64) -> Vec<pb::RfHitEvent> {
+        out.iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::RfHit(h)
+                        if h.freq_hz.abs_diff(center + 244_500) <= 2_000 =>
+                    {
+                        Some(h.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_late_tick_keeps_the_iq_between_live_psd_windows() {
+        let (d, plane, t0) = live_tick_rig(11);
+        let center = d.rx_center(&plane);
+        lock(&d.ring).push_samples(&quiet_iq(1, 5.0), t0).unwrap();
+        let mut out = d.tick(&plane);
+        let mut gap = quiet_iq(2, 0.3);
+        gap.extend(keyed_iq(3, 0.2));
+        gap.extend(quiet_iq(4, 4.4));
+        lock(&d.ring).push_samples(&gap, t0 + 5_000).unwrap();
+        out.extend(d.tick(&plane));
+        lock(&d.ring)
+            .push_samples(&quiet_iq(5, 1.0), t0 + 9_900)
+            .unwrap();
+        out.extend(d.tick(&plane));
+
+        let hits = tone_hits(&out, center);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let start = hits[0].ts_unix_ms - t0;
+        assert!((start - 5_300).abs() <= 60, "starts at {start} ms");
+    }
+
+    #[test]
+    fn a_transmission_filling_a_live_psd_window_is_one_hit() {
+        let (d, plane, t0) = live_tick_rig(16);
+        let center = d.rx_center(&plane);
+        let mut iq = quiet_iq(1, 4.5);
+        iq.extend(keyed_iq(2, 6.0));
+        iq.extend(quiet_iq(3, 4.5));
+        let window = RIG_RATE as usize * 2 * 5;
+        let mut out = Vec::new();
+        for (k, chunk) in iq.chunks(window).enumerate() {
+            lock(&d.ring)
+                .push_samples(chunk, t0 + k as i64 * 5_000)
+                .unwrap();
+            out.extend(d.tick(&plane));
+        }
+
+        let hits = tone_hits(&out, center);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let start = hits[0].ts_unix_ms - t0;
+        assert!((start - 4_500).abs() <= 60, "starts at {start} ms");
+        assert!(hits[0].duration_ms.abs_diff(6_000) <= 60, "{hits:?}");
+        assert!(!hits[0].is_burst, "a 6 s transmission is not a burst");
+    }
+
+    #[test]
+    fn a_carrier_that_stays_on_still_goes_out() {
+        let mut joiner = BurstJoiner::default();
+        let window = |k: i64| pb::RfHitEvent {
+            ts_unix_ms: k * 5_000,
+            duration_ms: 5_000,
+            freq_hz: 162_550_000,
+            bw_hz: 12_500,
+            ..Default::default()
+        };
+        let released: Vec<_> = (0..20)
+            .flat_map(|k| joiner.push(1, (k + 1) * 5_000, vec![window(k)]))
+            .collect();
+        assert!(!released.is_empty(), "a steady carrier was held for 100 s");
+        assert!(
+            released
+                .iter()
+                .all(|h| i64::from(h.duration_ms) <= MAX_HELD_HIT_MS + 5_000),
+            "{released:?}"
+        );
+        assert!(released[0].duration_ms > 5_000, "{released:?}");
+    }
+
+    #[test]
+    fn a_settle_edge_from_the_old_tuning_does_not_settle_the_new_one() {
+        let (d, plane, _) = live_tick_rig(1);
+        let old = d.rx_center(&plane);
+        {
+            let mut guard = lock(&plane);
+            let rx = guard.receiver_mut(&d.receiver_id).unwrap();
+            rx.tuning.center_freq_hz = 162_400_000;
+            rx.settled = false;
+        }
+        let out = d.on_edge(&plane);
+        let rx = lock(&plane).receiver(&d.receiver_id).cloned().unwrap();
+        assert!(
+            !rx.settled,
+            "settled on {old} Hz IQ while tuned to 162.4 MHz"
+        );
+        assert!(
+            out.iter()
+                .all(|e| !matches!(e, Emission::Status(s) if s.settled)),
+            "a settled status went out for the wrong epoch"
+        );
     }
 
     #[test]
