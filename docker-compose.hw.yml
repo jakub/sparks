@@ -46,8 +46,8 @@ services:
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
       SPARKS_VIRTUAL_STUBS: "${SPARKS_LOCAL_STUBS:-0}"
       SPARKS_RECEIVER_CONFIG: /etc/sparks/receivers.json
-      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"
-      SPARKS_SITE_LON: "${SPARKS_SITE_LON:--112.0740}"
+      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-}"
+      SPARKS_SITE_LON: "${SPARKS_SITE_LON:-}"
     volumes:
       - /dev/bus/usb:/dev/bus/usb
       - ./config/receivers.example.json:/etc/sparks/receivers.json:ro
@@ -75,8 +75,8 @@ services:
       RUST_LOG: "${RUST_LOG:-info}"
       SPARKS_NODE_TOKEN: "${SPARKS_NODE_TOKEN:-}"
       SPARKS_VIRTUAL_STUBS: "1"
-      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-33.4484}"
-      SPARKS_SITE_LON: "${SPARKS_SITE_LON:--112.0740}"
+      SPARKS_SITE_LAT: "${SPARKS_SITE_LAT:-}"
+      SPARKS_SITE_LON: "${SPARKS_SITE_LON:-}"
       SPARKS_RECEIVER_CONFIG: '{"SIM-01":{"receiver_id":"phx-roof-sim-01","antenna_desc":"Virtual Pi stub · Roof 1090 Collinear + SAW","filters":["saw_1090"],"supported_bands":["adsb"],"antenna_band_gain_db":{"adsb":8.0},"fixed_gain_table":{"adsb":42.1}}}'
     command:
       - run

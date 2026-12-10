@@ -111,12 +111,34 @@ enum Command {
     },
 }
 
+/// The site's coordinates. Left unset, or set empty as the compose files pass them, the node
+/// claims no site: ADS-B decodes positions anywhere and Core locates the site from them.
 #[derive(clap::Args, Clone, Copy)]
 struct SiteArgs {
-    #[arg(long, default_value_t = DEFAULT_SITE_LAT, env = "SPARKS_SITE_LAT", allow_hyphen_values = true)]
+    #[arg(long, default_value = "", env = "SPARKS_SITE_LAT", allow_hyphen_values = true, value_parser = latitude)]
     lat: f64,
-    #[arg(long, default_value_t = DEFAULT_SITE_LON, env = "SPARKS_SITE_LON", allow_hyphen_values = true)]
+    #[arg(long, default_value = "", env = "SPARKS_SITE_LON", allow_hyphen_values = true, value_parser = longitude)]
     lon: f64,
+}
+
+fn coordinate(raw: &str, unset: f64, limit: f64) -> Result<f64, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(unset);
+    }
+    let value: f64 = raw.parse().map_err(|e| format!("{e}"))?;
+    if !value.is_finite() || value.abs() > limit {
+        return Err(format!("{value} is outside ±{limit}"));
+    }
+    Ok(value)
+}
+
+fn latitude(raw: &str) -> Result<f64, String> {
+    coordinate(raw, DEFAULT_SITE_LAT, 90.0)
+}
+
+fn longitude(raw: &str) -> Result<f64, String> {
+    coordinate(raw, DEFAULT_SITE_LON, 180.0)
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -235,5 +257,35 @@ async fn serve<D: Driver>(node: Arc<D>, config: LinkConfig) -> anyhow::Result<()
             tracing::info!("shutdown signal received, stopping edge node");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site(args: &[&str]) -> Result<(f64, f64), clap::Error> {
+        let argv = ["sparks-node", "replay-corpus", "--manifest", "m.json"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Command::ReplayCorpus { site, .. } => Ok((site.lat, site.lon)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn an_empty_or_absent_site_is_no_site() {
+        assert_eq!(site(&[]).unwrap(), (DEFAULT_SITE_LAT, DEFAULT_SITE_LON));
+        assert_eq!(
+            site(&["--lat", "", "--lon", " "]).unwrap(),
+            (DEFAULT_SITE_LAT, DEFAULT_SITE_LON)
+        );
+        assert_eq!(
+            site(&["--lat", "51.5", "--lon", "-0.12"]).unwrap(),
+            (51.5, -0.12)
+        );
+        assert!(site(&["--lat", "91"]).is_err());
+        assert!(site(&["--lon", "east"]).is_err());
     }
 }
