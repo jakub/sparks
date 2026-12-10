@@ -7,7 +7,7 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::emissions::{EmissionRecord, EmissionStatus, IDENTITY_SOURCE_JUDGMENT};
+use crate::emissions::{EmissionRecord, EmissionStatus, IDENTITY_SOURCE_JUDGMENT, SaveState};
 use crate::storage::{Result, SourceClass, Storage, StorageError};
 
 const RESTORED_OBSERVATION_IDS: usize = 128;
@@ -360,7 +360,8 @@ impl Storage {
                     observation_ids,
                     observation_ts,
                     unsaved: Vec::new(),
-                    saved: Default::default(),
+                    saved: SaveState::committed(r.revision.max(0) as u64),
+                    linked: VecDeque::new(),
                     hit_count: r.hit_count.max(0) as u64,
                     first_seen_at: r.first_seen_at,
                     last_seen_at: r.last_seen_at,
