@@ -10587,3 +10587,53 @@ async fn startup_restores_each_source_class_up_to_its_own_cap() {
     );
     env.close().await;
 }
+
+async fn send_rf(
+    ingest: &sparks_core::ingest::Ingestor,
+    seq: u64,
+    items: Vec<pb::TelemetryItem>,
+) -> pb::TelemetryAck {
+    ingest
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-fix3".into(),
+            batch_seq: seq,
+            items,
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redelivering_a_judged_hit_keeps_the_newest_judgment() {
+    use sparks_core::emissions::IDENTITY_SOURCE_JUDGMENT;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (a_obs, a) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0, true);
+    let (b_obs, b) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + 1_000, true);
+    let ack = send_rf(&ingest, 1, vec![a.clone(), b]).await;
+    assert_eq!(ack.committed_event_ids.len(), 2, "{ack:?}");
+    for (obs, name) in [(a_obs, "Alpha"), (b_obs, "Beta")] {
+        let judged = tool(
+            &env.state,
+            "record_judgment",
+            json!({"observation_ids": [obs], "new_emitter": {"name": name, "kind": "rfi"},
+                   "confidence": 0.9, "rationale": "operator review"}),
+        )
+        .await;
+        assert_eq!(judged["judgments"].as_array().unwrap().len(), 1, "{judged}");
+    }
+
+    let redelivered = send_rf(&ingest, 2, vec![a]).await;
+    assert_eq!(redelivered.committed_event_ids.len(), 1, "{redelivered:?}");
+    let live = env.state.fleet.emissions(1).remove(0);
+    assert_eq!(
+        (live.identity_label.as_str(), live.identity_source.as_str()),
+        ("Beta", IDENTITY_SOURCE_JUDGMENT)
+    );
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].identity_label, "Beta");
+    env.close().await;
+}

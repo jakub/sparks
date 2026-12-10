@@ -50,23 +50,31 @@ pub async fn judge_linked_emissions(
         .emissions_for_observations(observation_ids)
         .await?;
     for &emission_id in &emission_ids {
-        let snapshot = state
-            .fleet
-            .judge_emission(emission_id, label)
-            .then(|| {
-                state
-                    .fleet
-                    .emissions(RECENT_EMISSION_LOOKUP)
-                    .into_iter()
-                    .find(|e| e.id == emission_id)
-            })
-            .flatten();
-        match snapshot {
-            Some(e) => state.storage.save_emission(&e, None).await?,
-            None => state.storage.judge_emission_row(emission_id, label).await?,
-        }
+        judge_emission(state, emission_id, label).await?;
     }
     Ok(emission_ids)
+}
+
+async fn judge_emission(
+    state: &AppState,
+    emission_id: Uuid,
+    label: &str,
+) -> Result<(), StorageError> {
+    let snapshot = state
+        .fleet
+        .judge_emission(emission_id, label)
+        .then(|| {
+            state
+                .fleet
+                .emissions(RECENT_EMISSION_LOOKUP)
+                .into_iter()
+                .find(|e| e.id == emission_id)
+        })
+        .flatten();
+    match snapshot {
+        Some(e) => state.storage.save_emission(&e, None).await,
+        None => state.storage.judge_emission_row(emission_id, label).await,
+    }
 }
 
 fn is_corpus_replay_receiver(receiver_id: Option<&str>) -> bool {
@@ -1360,11 +1368,20 @@ impl Ingestor {
 
     /// A judgment can be recorded while its observation still waits for the emission link that
     /// `record_judgment` looks for. Reading judgments after the link commits means either this
-    /// read or the tool's link lookup sees the other's write.
+    /// read or the tool's link lookup sees the other's write. A later judgment made through
+    /// another observation of the same emission wins over this one's.
     async fn apply_recorded_judgment(&self, observation_id: Uuid) -> Result<(), IngestError> {
         let judgments = self.state.storage.judgments_for(&[observation_id]).await?;
-        if let Some(latest) = judgments.get(&observation_id).and_then(|j| j.first()) {
-            judge_linked_emissions(&self.state, &[observation_id], &latest.emitter_name).await?;
+        if !judgments.contains_key(&observation_id) {
+            return Ok(());
+        }
+        let newest = self
+            .state
+            .storage
+            .newest_judgments_sharing_emission(observation_id)
+            .await?;
+        for (emission_id, label) in newest {
+            judge_emission(&self.state, emission_id, &label).await?;
         }
         Ok(())
     }

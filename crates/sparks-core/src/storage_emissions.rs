@@ -226,6 +226,26 @@ impl Storage {
         Ok(())
     }
 
+    /// For each emission `observation_id` is linked to, the label of the newest judgment on any
+    /// observation linked to that emission.
+    pub async fn newest_judgments_sharing_emission(
+        &self,
+        observation_id: Uuid,
+    ) -> Result<Vec<(Uuid, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT DISTINCT ON (l.emission_id) l.emission_id, m.name \
+             FROM emission_observations own \
+             JOIN emission_observations l ON l.emission_id = own.emission_id \
+             JOIN identity_judgments j ON j.observation_id = l.observation_id \
+             JOIN emitters m ON m.id = j.emitter_id \
+             WHERE own.observation_id = $1 \
+             ORDER BY l.emission_id, j.created_at DESC, j.id DESC",
+        )
+        .bind(observation_id)
+        .fetch_all(self.pool())
+        .await?)
+    }
+
     /// Whether `observation_id` is linked to an emission, which ingest writes last.
     pub async fn emission_link_exists(&self, observation_id: Uuid) -> Result<bool> {
         let (exists,): (bool,) = sqlx::query_as(
