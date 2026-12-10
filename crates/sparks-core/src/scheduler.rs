@@ -1389,9 +1389,8 @@ impl<'a> Planner<'a> {
             .receivers
             .iter()
             .enumerate()
-            .filter(|(ri, r)| {
+            .filter(|(ri, _)| {
                 self.geoms[*ri].is_some()
-                    && dedicated_passbands(&r.caps).is_empty()
                     && (self.is_free(*ri)
                         || (self.req.on_contention == ContentionPolicy::PreemptLower
                             && self.is_preemptible(*ri)))
@@ -1430,6 +1429,9 @@ impl<'a> Planner<'a> {
             let chosen = (0..eligible.len()).find_map(|offset| {
                 let ri = eligible[(rr + offset) % eligible.len()];
                 let g = self.geoms[ri]?;
+                if !routing_allows_freq(&self.receivers[ri].caps, t.freq_hz) {
+                    return None;
+                }
                 let left = t
                     .lo()
                     .clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2);
@@ -1464,7 +1466,7 @@ impl<'a> Planner<'a> {
             while idx < indices.len() {
                 let nti = indices[idx];
                 let nt = &self.req.targets[nti];
-                if g.covers(left, nt) {
+                if g.covers(left, nt) && routing_allows_freq(&self.receivers[ri].caps, nt.freq_hz) {
                     win_targets.push(nti);
                     win_labels.push(nt.label.clone());
                     idx += 1;
@@ -6611,6 +6613,46 @@ mod tests {
         );
         let plan = fleet.plan_watch(&adsb);
         assert_eq!(plan.windows[0].receiver_id, "phx-pi-fa-01");
+    }
+
+    #[test]
+    fn a_dedicated_receiver_covers_more_than_max_targets_inside_its_passband() {
+        let mut fa = caps("phx-pi-fa-01", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        fa.filters = vec!["saw_1090".into()];
+        let rx = vec![view(fa, None)];
+        let targets: Vec<Target> = (0..=MAX_TARGETS)
+            .map(|i| nfm(&format!("t{i}"), 1089.25 + i as f64 * 0.01))
+            .collect();
+        let plan = plan_coverage(
+            &req(&targets, None, Priority::P2, ContentionPolicy::Fail),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Ok, "{:?}", plan.report);
+        let covered: HashSet<usize> = plan
+            .windows
+            .iter()
+            .flat_map(|w| w.targets.iter().copied())
+            .collect();
+        assert_eq!(covered.len(), targets.len());
+
+        // Targets outside the passband stay uncovered on that receiver.
+        let mut mixed = targets.clone();
+        mixed.push(nfm("2m", 146.52));
+        let plan = plan_coverage(
+            &req(&mixed, None, Priority::P2, ContentionPolicy::Fail),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Degraded, "{:?}", plan.report);
+        assert_eq!(
+            plan.report
+                .uncovered_targets
+                .iter()
+                .map(|t| t.label.as_str())
+                .collect::<Vec<_>>(),
+            ["2m"]
+        );
     }
 
     #[test]
