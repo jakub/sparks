@@ -948,26 +948,26 @@ fn span_ok(policy: &BandPolicy, caps: &pb::ReceiverCapabilities, g: &Geometry, l
         && dedicated_allows_center(caps, center as u64)
 }
 
-/// True when `view` can tune at least one of `spec`'s targets.
-fn serves(view: &ReceiverView, spec: &WatchSpec, policy: &BandPolicy) -> bool {
-    if !view.connected
-        || !routing_allows_band(&view.caps, spec.band.as_deref())
-        || spec
+/// Which of `spec`'s targets `view` can tune, one flag per target.
+fn reaches(view: &ReceiverView, spec: &WatchSpec, policy: &BandPolicy) -> Vec<bool> {
+    let usable = view.connected
+        && routing_allows_band(&view.caps, spec.band.as_deref())
+        && spec
             .site_tag
             .as_deref()
-            .is_some_and(|s| !view.caps.site_tag.eq_ignore_ascii_case(s))
-    {
-        return false;
-    }
-    let Some(g) = Geometry::from_caps(&view.caps) else {
-        return false;
-    };
-    spec.targets.iter().any(|t| {
-        routing_allows_freq(&view.caps, t.freq_hz)
-            && g.candidate_lefts(t)
-                .into_iter()
-                .any(|left| g.covers(left, t) && span_ok(policy, &view.caps, &g, left))
-    })
+            .is_none_or(|s| view.caps.site_tag.eq_ignore_ascii_case(s));
+    let geometry = Geometry::from_caps(&view.caps).filter(|_| usable);
+    spec.targets
+        .iter()
+        .map(|t| {
+            geometry.is_some_and(|g| {
+                routing_allows_freq(&view.caps, t.freq_hz)
+                    && g.candidate_lefts(t)
+                        .into_iter()
+                        .any(|left| g.covers(left, t) && span_ok(policy, &view.caps, &g, left))
+            })
+        })
+        .collect()
 }
 
 fn spec_bands(spec: &WatchSpec) -> Vec<&str> {
@@ -989,79 +989,180 @@ fn spec_bands(spec: &WatchSpec) -> Vec<&str> {
 const FAIR_SHARE_VIRTUAL_PENALTY_DB: f64 = 100.0;
 /// Bias toward a receiver the watch already holds, so equal merit never moves work.
 const FAIR_SHARE_HOLD_BONUS_DB: f64 = 0.5;
-/// Bound on the spread of one pair's merit term: clamped merit, virtual penalty and hold bonus.
-const FAIR_SHARE_MERIT_SPAN: f64 = 250.0;
+/// Lowest merit term a pair can score: clamped merit less the virtual penalty.
+const FAIR_SHARE_MERIT_FLOOR_DB: f64 = -50.0 - FAIR_SHARE_VIRTUAL_PENALTY_DB;
+/// Highest merit term, in centi-dB above the floor.
+const FAIR_SHARE_MERIT_SPAN_CDB: i128 =
+    ((50.0 + FAIR_SHARE_HOLD_BONUS_DB - FAIR_SHARE_MERIT_FLOOR_DB) * 100.0) as i128;
 
-/// Each watch's fair-share receiver: per priority level, highest first, a one-to-one match of
-/// active watches to receivers that maximizes matched watches, then matched incumbents (watches
-/// that already hold a receiver), then measured merit for each watch's frequencies. A receiver
-/// held by a lower-priority watch is never matched. One a higher-priority watch holds beyond its
-/// own match is, unless it is on hold, because continuity never outranks coverage. Every watch at
-/// a level gets its match before any watch there may take a second receiver, and a newcomer never
-/// leaves an equal-priority incumbent without a receiver.
+/// True when `w`'s fair share may include `v`. A receiver held by a lower-priority watch is never
+/// included, and one a higher-priority watch holds only when that watch is not on hold on it.
+fn may_share(v: &ReceiverView, w: &Watch) -> bool {
+    v.busy.as_ref().is_none_or(|b| {
+        (b.priority == w.priority && b.top_priority == w.priority)
+            || (b.priority > w.priority && !v.on_hold)
+    }) && (!v.on_hold || v.busy.as_ref().is_some_and(|b| b.watch_id == w.id))
+}
+
+/// Each watch's fair share: per priority level, highest first, one receiver matched to each
+/// watch, then the receivers it needs to reach targets its match cannot. The match maximizes,
+/// in order, matched watches and matched incumbents (watches that already hold a receiver) at
+/// that level, then the same at each lower level, then measured merit. A lower-priority watch's
+/// coverage therefore outranks a higher one's merit, and a newcomer never leaves an
+/// equal-priority incumbent without a receiver. A watch on hold is matched to its held receiver.
+/// A receiver nobody's fair share includes is free for continuity.
 fn fair_share(
     views: &[ReceiverView],
     watches: &[&Watch],
     policy: &BandPolicy,
 ) -> HashMap<String, (Uuid, Priority)> {
     let mut reserved: HashMap<String, (Uuid, Priority)> = HashMap::new();
+    let mut watches: Vec<&Watch> = watches.to_vec();
+    watches.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then(a.created_at.cmp(&b.created_at))
+            .then(a.id.cmp(&b.id))
+    });
     let mut levels: Vec<Priority> = watches.iter().map(|w| w.priority).collect();
-    levels.sort_unstable_by(|a, b| b.cmp(a));
     levels.dedup();
-    for level in levels {
-        let mut group: Vec<&Watch> = watches
-            .iter()
-            .copied()
-            .filter(|w| w.priority == level)
+    let reach: Vec<Vec<Vec<bool>>> = watches
+        .iter()
+        .map(|w| views.iter().map(|v| reaches(v, &w.spec, policy)).collect())
+        .collect();
+    let serves = |wi: usize, vi: usize| reach[wi][vi].iter().any(|&r| r);
+    let incumbent: Vec<bool> = watches
+        .iter()
+        .map(|w| {
+            views
+                .iter()
+                .any(|v| v.busy.as_ref().is_some_and(|b| b.watch_id == w.id))
+        })
+        .collect();
+    for (li, &level) in levels.iter().enumerate() {
+        let pool: Vec<usize> = (0..views.len())
+            .filter(|&vi| !reserved.contains_key(&views[vi].caps.receiver_id))
             .collect();
-        group.sort_by_key(|w| (w.created_at, w.id));
-        let pool: Vec<&ReceiverView> = views
-            .iter()
-            .filter(|v| {
-                !reserved.contains_key(&v.caps.receiver_id)
-                    && v.busy.as_ref().is_none_or(|b| {
-                        (b.priority == level && b.top_priority == level)
-                            || (b.priority > level && !v.on_hold)
-                    })
-            })
+        let rows: Vec<usize> = (0..watches.len())
+            .filter(|&wi| watches[wi].priority <= level)
             .collect();
-        let rows = group.len() as f64 + 1.0;
-        let incumbent_weight = FAIR_SHARE_MERIT_SPAN * rows;
-        let match_weight = (incumbent_weight + FAIR_SHARE_MERIT_SPAN) * rows;
-        let weights: Vec<Vec<Option<f64>>> = group
+        let eligible = |wi: usize, vi: usize| {
+            let w = watches[wi];
+            let holding = pool.iter().any(|&p| {
+                views[p].on_hold && views[p].busy.as_ref().is_some_and(|b| b.watch_id == w.id)
+            });
+            may_share(&views[vi], w) && (views[vi].on_hold || !holding) && serves(wi, vi)
+        };
+        // Mixed-radix weight: most significant first, matched watches then matched incumbents
+        // at each level from this one down, then this level's merit.
+        let lower = &levels[li..];
+        let at = |p: Priority| rows.iter().filter(|&&wi| watches[wi].priority == p).count();
+        let merit_radix = at(level) as i128 * FAIR_SHARE_MERIT_SPAN_CDB + 1;
+        let mut place = merit_radix;
+        let mut places: Vec<(Priority, i128, i128)> = Vec::new();
+        for &p in lower.iter().rev() {
+            let radix = at(p) as i128 + 1;
+            let incumbent_place = place;
+            place *= radix;
+            places.push((p, place, incumbent_place));
+            place *= radix;
+        }
+        let weights: Vec<Vec<Option<i128>>> = rows
             .iter()
-            .map(|w| {
+            .map(|&wi| {
+                let w = watches[wi];
+                let (_, count_place, incumbent_place) = places
+                    .iter()
+                    .copied()
+                    .find(|(p, _, _)| *p == w.priority)
+                    .expect("every row's level has a place");
                 let freqs: Vec<u64> = w.spec.targets.iter().map(|t| t.freq_hz).collect();
                 let bands = spec_bands(&w.spec);
-                let incumbent = views
-                    .iter()
-                    .any(|v| v.busy.as_ref().is_some_and(|b| b.watch_id == w.id));
-                let holding = pool
-                    .iter()
-                    .any(|v| v.on_hold && v.busy.as_ref().is_some_and(|b| b.watch_id == w.id));
                 pool.iter()
-                    .map(|v| {
-                        let mine = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
-                        let pinned = if v.on_hold { !mine } else { holding };
-                        (!pinned && serves(v, &w.spec, policy)).then(|| {
-                            let merit = f64::from(antenna_merit_for_freqs(&v.caps, &freqs, &bands));
-                            match_weight
-                                + if incumbent { incumbent_weight } else { 0.0 }
-                                + merit.clamp(-50.0, 50.0)
-                                - if v.caps.is_virtual {
-                                    FAIR_SHARE_VIRTUAL_PENALTY_DB
-                                } else {
-                                    0.0
-                                }
-                                + if mine { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 }
+                    .map(|&vi| {
+                        eligible(wi, vi).then(|| {
+                            let v = &views[vi];
+                            let merit = if w.priority == level {
+                                let mine = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
+                                let db =
+                                    f64::from(antenna_merit_for_freqs(&v.caps, &freqs, &bands))
+                                        .clamp(-50.0, 50.0)
+                                        - if v.caps.is_virtual {
+                                            FAIR_SHARE_VIRTUAL_PENALTY_DB
+                                        } else {
+                                            0.0
+                                        }
+                                        + if mine { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 };
+                                ((db - FAIR_SHARE_MERIT_FLOOR_DB) * 100.0).round() as i128
+                            } else {
+                                0
+                            };
+                            count_place + if incumbent[wi] { incumbent_place } else { 0 } + merit
                         })
                     })
                     .collect()
             })
             .collect();
-        for (wi, col) in max_weight_assignment(&weights).into_iter().enumerate() {
-            if let Some(ri) = col {
-                reserved.insert(pool[ri].caps.receiver_id.clone(), (group[wi].id, level));
+        for (ri, col) in max_weight_assignment(&weights).into_iter().enumerate() {
+            let wi = rows[ri];
+            if let Some(c) = col
+                && watches[wi].priority == level
+            {
+                reserved.insert(
+                    views[pool[c]].caps.receiver_id.clone(),
+                    (watches[wi].id, level),
+                );
+            }
+        }
+        // Reach: the fewest more receivers that tune the targets a watch's share cannot,
+        // preferring ones fewer lower-priority watches could use.
+        for &wi in rows.iter().filter(|&&wi| watches[wi].priority == level) {
+            let w = watches[wi];
+            let own: Vec<usize> = (0..views.len())
+                .filter(|&vi| {
+                    reserved
+                        .get(&views[vi].caps.receiver_id)
+                        .is_some_and(|&(owner, _)| owner == w.id)
+                })
+                .collect();
+            if own.is_empty() {
+                continue;
+            }
+            let mut missing: Vec<bool> = (0..w.spec.targets.len())
+                .map(|t| !own.iter().any(|&vi| reach[wi][vi][t]))
+                .collect();
+            while missing.iter().any(|&m| m) {
+                let best = (0..views.len())
+                    .filter(|&vi| {
+                        !reserved.contains_key(&views[vi].caps.receiver_id)
+                            && may_share(&views[vi], w)
+                    })
+                    .map(|vi| {
+                        let gain = (0..missing.len())
+                            .filter(|&t| missing[t] && reach[wi][vi][t])
+                            .count();
+                        let demand = rows
+                            .iter()
+                            .filter(|&&lw| watches[lw].priority < level && eligible(lw, vi))
+                            .count();
+                        (vi, gain, demand)
+                    })
+                    .filter(|&(_, gain, _)| gain > 0)
+                    .max_by(|a, b| {
+                        a.1.cmp(&b.1).then(b.2.cmp(&a.2)).then(
+                            views[b.0]
+                                .caps
+                                .receiver_id
+                                .cmp(&views[a.0].caps.receiver_id),
+                        )
+                    });
+                let Some((vi, _, _)) = best else {
+                    break;
+                };
+                for (t, m) in missing.iter_mut().enumerate() {
+                    *m &= !reach[wi][vi][t];
+                }
+                reserved.insert(views[vi].caps.receiver_id.clone(), (w.id, level));
             }
         }
     }
@@ -1070,32 +1171,32 @@ fn fair_share(
 
 /// Maximum-weight one-to-one assignment of rows to columns (Hungarian method). `None` marks a
 /// forbidden pair; a row may stay unassigned.
-fn max_weight_assignment(weights: &[Vec<Option<f64>>]) -> Vec<Option<usize>> {
+fn max_weight_assignment(weights: &[Vec<Option<i128>>]) -> Vec<Option<usize>> {
     let rows = weights.len();
     let cols = weights.first().map_or(0, Vec::len);
     let n = rows.max(cols);
     if rows == 0 || cols == 0 {
         return vec![None; rows];
     }
-    let cost = |i: usize, j: usize| -> f64 {
+    let cost = |i: usize, j: usize| -> i128 {
         weights
             .get(i)
             .and_then(|r| r.get(j))
             .copied()
             .flatten()
-            .map_or(0.0, |w| -w)
+            .map_or(0, |w| -w)
     };
-    let (mut u, mut v) = (vec![0.0f64; n + 1], vec![0.0f64; n + 1]);
+    let (mut u, mut v) = (vec![0i128; n + 1], vec![0i128; n + 1]);
     let (mut p, mut way) = (vec![0usize; n + 1], vec![0usize; n + 1]);
     for i in 1..=n {
         p[0] = i;
         let mut j0 = 0usize;
-        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut minv = vec![i128::MAX; n + 1];
         let mut used = vec![false; n + 1];
         loop {
             used[j0] = true;
             let i0 = p[j0];
-            let mut delta = f64::INFINITY;
+            let mut delta = i128::MAX;
             let mut j1 = 0usize;
             for j in 1..=n {
                 if !used[j] {
@@ -1642,21 +1743,71 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// The window `ri` tunes to cover `t` in a wide sweep, as `(geometry, left, center)`.
+    fn wide_window(&self, ri: usize, t: &Target) -> Option<(Geometry, i64, u64)> {
+        let g = self.geoms[ri]?;
+        if !routing_allows_freq(&self.receivers[ri].caps, t.freq_hz) {
+            return None;
+        }
+        [t.lo(), t.freq_hz as i64 - g.width / 2]
+            .into_iter()
+            .map(|left| left.clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2))
+            .find(|&left| g.covers(left, t) && self.span_allowed(ri, &g, left))
+            .map(|left| (g, left, (left + g.width / 2) as u64))
+    }
+
     /// Greedy wideband sweep planner for spans with more than `MAX_TARGETS` slices (such as
     /// full-spectrum 24..1766 MHz surveys), ensuring no in-range span ever returns `Unsatisfiable`.
+    /// Unless it preempts, it uses its free receivers and claims others only for reach.
     fn wide_sweep_plan(&self) -> CoveragePlan {
-        let mut eligible: Vec<usize> = self
-            .receivers
-            .iter()
-            .enumerate()
-            .filter(|(ri, _)| {
-                self.geoms[*ri].is_some()
-                    && (self.is_open(*ri)
-                        || (self.req.on_contention == ContentionPolicy::PreemptLower
-                            && self.is_preemptible(*ri)))
+        let preempt = self.req.on_contention == ContentionPolicy::PreemptLower;
+        let mut eligible: Vec<usize> = (0..self.receivers.len())
+            .filter(|&ri| {
+                self.geoms[ri].is_some()
+                    && (self.is_free(ri)
+                        || (preempt && (self.is_claimable(ri) || self.is_preemptible(ri))))
             })
-            .map(|(ri, _)| ri)
             .collect();
+        if !preempt {
+            let mut missing: Vec<bool> = self
+                .req
+                .targets
+                .iter()
+                .map(|t| !eligible.iter().any(|&ri| self.wide_window(ri, t).is_some()))
+                .collect();
+            let mut claimable: Vec<usize> = (0..self.receivers.len())
+                .filter(|&ri| self.geoms[ri].is_some() && self.is_claimable(ri))
+                .collect();
+            while missing.iter().any(|&m| m) {
+                let gains: Vec<(usize, usize)> = claimable
+                    .iter()
+                    .map(|&ri| {
+                        let gain = self
+                            .req
+                            .targets
+                            .iter()
+                            .zip(&missing)
+                            .filter(|(t, m)| **m && self.wide_window(ri, t).is_some())
+                            .count();
+                        (ri, gain)
+                    })
+                    .collect();
+                let Some(&(ri, gain)) = gains
+                    .iter()
+                    .max_by_key(|(ri, gain)| (*gain, std::cmp::Reverse(*ri)))
+                else {
+                    break;
+                };
+                if gain == 0 {
+                    break;
+                }
+                for (t, m) in self.req.targets.iter().zip(missing.iter_mut()) {
+                    *m &= self.wide_window(ri, t).is_none();
+                }
+                claimable.retain(|&c| c != ri);
+                eligible.push(ri);
+            }
+        }
         if eligible.is_empty() {
             let mut plan = CoveragePlan::empty(PlanStatus::Contention);
             plan.report = self.report(&[], false, Vec::new());
@@ -1688,27 +1839,8 @@ impl<'a> Planner<'a> {
             // Pick a receiver that can legally cover target `ti`.
             let chosen = (0..eligible.len()).find_map(|offset| {
                 let ri = eligible[(rr + offset) % eligible.len()];
-                let g = self.geoms[ri]?;
-                if !routing_allows_freq(&self.receivers[ri].caps, t.freq_hz) {
-                    return None;
-                }
-                let left = t
-                    .lo()
-                    .clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2);
-                let center = (left + g.width / 2) as u64;
-                if g.covers(left, t) && self.span_allowed(ri, &g, left) {
-                    Some((ri, g, left, center))
-                } else {
-                    // Try centering right on target.
-                    let left2 = (t.freq_hz as i64 - g.width / 2)
-                        .clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2);
-                    let center2 = (left2 + g.width / 2) as u64;
-                    if g.covers(left2, t) && self.span_allowed(ri, &g, left2) {
-                        Some((ri, g, left2, center2))
-                    } else {
-                        None
-                    }
-                }
+                self.wide_window(ri, t)
+                    .map(|(g, left, center)| (ri, g, left, center))
             });
             let Some((ri, g, left, center)) = chosen else {
                 uncovered.push(UncoveredTarget {
@@ -8438,6 +8570,9 @@ mod tests {
             ContentionPolicy::Hop,
         ));
         let ham_id = ham.id;
+        let dry_run = fleet.plan_watch(&ham);
+        assert!(dry_run.windows.is_empty(), "{dry_run:?}");
+        assert_eq!(dry_run.report.continuous_pct, 0.0);
         let (_, out) = activate(&fleet, ham);
         assert!(
             applied(&out)
@@ -8451,5 +8586,112 @@ mod tests {
         fleet.rebalance();
         assert_acquired(&fleet, ham_id);
         assert_eq!(continuous_pct(&fleet, mixed_id), 100.0);
+    }
+
+    #[test]
+    fn a_hop_watch_leaves_a_lower_watch_the_only_receiver_that_reaches_it() {
+        let fleet = zero_cooldown_fleet();
+        let mut rx_a = caps("rx-a", &[], 24_000_000, 1_766_000_000, 0);
+        rx_a.survey_revision = 1;
+        rx_a.freq_merit_table = vec![cell(118.0, 137.0, 3.0)];
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![rx_a, caps("rx-b", &[], 24_000_000, 150_000_000, 0)],
+        );
+        let airband = watch(
+            vec![chan("A", 119.0), chan("B", 127.0)],
+            "airband",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        );
+        let airband_id = airband.id;
+        activate(&fleet, airband);
+        assert_eq!(receivers_of(&fleet, airband_id).len(), 2);
+
+        let wx = any_band(watch(
+            vec![nfm("wx", 162.55)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        ));
+        let wx_id = wx.id;
+        activate(&fleet, wx);
+        assert_eq!(receivers_of(&fleet, wx_id), ["rx-a"]);
+        assert_eq!(continuous_pct(&fleet, wx_id), 100.0);
+        assert_eq!(receivers_of(&fleet, airband_id), ["rx-b"]);
+        assert!(
+            fleet
+                .watch(airband_id)
+                .unwrap()
+                .plan
+                .report
+                .uncovered_targets
+                .is_empty()
+        );
+        assert_acquired(&fleet, wx_id);
+        assert_acquired(&fleet, airband_id);
+    }
+
+    fn airband_profile(priority: Priority) -> Watch {
+        let targets: Vec<Target> = (0..=MAX_TARGETS)
+            .map(|i| chan(&format!("ch{i}"), 118.0 + i as f64 * 0.1))
+            .collect();
+        watch(targets, "airband", priority, ContentionPolicy::Hop)
+    }
+
+    #[test]
+    fn a_wide_hop_watch_never_keeps_a_receiver_a_lower_watch_needs() {
+        let pair = || {
+            vec![
+                caps("rx-1", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-2", &[], 24_000_000, 1_766_000_000, 0),
+            ]
+        };
+        let wx = || {
+            any_band(watch(
+                vec![nfm("wx", 162.55)],
+                "*",
+                Priority::P2,
+                ContentionPolicy::Hop,
+            ))
+        };
+        let check = |fleet: &FleetState, profile_id: Uuid, wx_id: Uuid| {
+            assert_eq!(receivers_of(fleet, wx_id).len(), 1);
+            assert_eq!(continuous_pct(fleet, wx_id), 100.0);
+            assert_eq!(receivers_of(fleet, profile_id).len(), 1, "P3 hops on one");
+            assert!(
+                fleet
+                    .watch(profile_id)
+                    .unwrap()
+                    .plan
+                    .report
+                    .uncovered_targets
+                    .is_empty()
+            );
+            assert_acquired(fleet, wx_id);
+            assert_acquired(fleet, profile_id);
+        };
+
+        let fleet = zero_cooldown_fleet();
+        connect_as(&fleet, "node-a", pair());
+        let profile = airband_profile(Priority::P3);
+        let profile_id = profile.id;
+        activate(&fleet, profile);
+        assert_eq!(receivers_of(&fleet, profile_id).len(), 2);
+        let wx_watch = wx();
+        let wx_id = wx_watch.id;
+        activate(&fleet, wx_watch);
+        check(&fleet, profile_id, wx_id);
+
+        let restored = zero_cooldown_fleet();
+        let profile = airband_profile(Priority::P3);
+        let profile_id = profile.id;
+        let wx_watch = wx();
+        let wx_id = wx_watch.id;
+        restored.restore_watch(profile);
+        restored.restore_watch(wx_watch);
+        connect_as(&restored, "node-a", pair());
+        check(&restored, profile_id, wx_id);
     }
 }
