@@ -25,7 +25,8 @@ use crate::decoders::{
     ADSB_CONTRACT, AdsbPipeline, DIREWOLF_BIN_ENV, DSD_FME_CONTRACT, DSDFME_BIN_ENV,
     DecoderContext, DirewolfAprsPipe, DsdFmePipe, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
     RTL433_CONTRACT, RdsPipe, Rtl433Pipe, TRIAL_MAX_MS, TRIAL_PAD_MS, TrialDecoder, TrialJob,
-    aprs_contract_for_region, decoder_program, rtl433_half_channel_hz, trial_decoders,
+    TrialPrograms, aprs_contract_for_region, decoder_program, rtl433_half_channel_hz,
+    trial_decoders,
 };
 use crate::live::{Health, LiveIqSource, RingSource, SynthSource};
 use crate::rtlsdr::{
@@ -1096,10 +1097,7 @@ impl Dongle {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
-            trial: TrialDecoder::spawn(
-                decoder_program(RTL433_BIN_ENV, "rtl_433"),
-                decoder_program(DSDFME_BIN_ENV, "dsd-fme"),
-            ),
+            trial: TrialDecoder::spawn(TrialPrograms::from_env()),
         }))
     }
 
@@ -4109,10 +4107,10 @@ mod tests {
             psd_cursor: Mutex::new(None),
             bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
-            trial: TrialDecoder::spawn(
-                "/nonexistent/sparks-test-rtl_433".into(),
-                "/nonexistent/sparks-test-dsd-fme".into(),
-            ),
+            trial: TrialDecoder::spawn(TrialPrograms {
+                rtl433: "/nonexistent/sparks-test-rtl_433".into(),
+                dsd_fme: "/nonexistent/sparks-test-dsd-fme".into(),
+            }),
         }
     }
 
@@ -5918,7 +5916,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod trial_tests {
+pub(crate) mod trial_tests {
     use sparks_dsp::VirtualIq;
 
     use super::*;
@@ -5930,7 +5928,7 @@ mod trial_tests {
 
     /// Noise plus an EV1527 remote keying a carrier `offset_hz` from center, `lead_ms` in: its
     /// 24-bit `code` as PWM pulses (long is 1) and a short sync pulse, sent `repeats` times.
-    fn ev1527_cu8(
+    pub(crate) fn ev1527_cu8(
         offset_hz: f64,
         code: u32,
         repeats: usize,
@@ -5984,10 +5982,10 @@ mod trial_tests {
         tuned_with(
             center_hz,
             iq,
-            TrialDecoder::spawn(
-                trial_program.into(),
-                "/nonexistent/sparks-test-dsd-fme".into(),
-            ),
+            TrialDecoder::spawn(TrialPrograms {
+                rtl433: trial_program.into(),
+                dsd_fme: "/nonexistent/sparks-test-dsd-fme".into(),
+            }),
         )
     }
 
@@ -6170,10 +6168,10 @@ echo "2026-12-07 10:00:00 DMR TGT: 00000123; SRC: 00004567; CC: 01; Group;  Slot
         let (dongle, plane) = tuned_with(
             center,
             &iq,
-            TrialDecoder::spawn(
-                "/nonexistent/sparks-test-rtl_433".into(),
-                script.to_str().unwrap().into(),
-            ),
+            TrialDecoder::spawn(TrialPrograms {
+                rtl433: "/nonexistent/sparks-test-rtl_433".into(),
+                dsd_fme: script.to_str().unwrap().into(),
+            }),
         );
         let hit = pb::RfHitEvent {
             ts_unix_ms: now_unix_ms() - 1_500,

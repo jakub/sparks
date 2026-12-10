@@ -617,26 +617,74 @@ pub struct TrialJob {
     pub center_freq_hz: u64,
 }
 
+/// The programs trial decodes run.
+#[derive(Debug, Clone)]
+pub struct TrialPrograms {
+    pub rtl433: String,
+    pub dsd_fme: String,
+}
+
+impl TrialPrograms {
+    /// The programs the environment names, else those on `PATH`.
+    pub fn from_env() -> Self {
+        Self {
+            rtl433: decoder_program(RTL433_BIN_ENV, "rtl_433"),
+            dsd_fme: decoder_program(DSDFME_BIN_ENV, "dsd-fme"),
+        }
+    }
+}
+
+impl TrialJob {
+    /// Runs the trial to its end on this thread, as an offline replay does.
+    pub fn run(self, programs: &TrialPrograms) -> Vec<pb::DecodedPacketEvent> {
+        if self.decoder.name == DSD_FME_CONTRACT.name {
+            run_dsd_trial(&programs.dsd_fme, self)
+        } else {
+            run_trial(&programs.rtl433, self)
+        }
+    }
+}
+
 /// How often one channel gets a `dsd-fme` trial: a steady or busy digital-voice channel hits on
 /// every PSD window.
-const DSD_TRIAL_EVERY: Duration = Duration::from_secs(30);
+const DSD_TRIAL_EVERY_MS: i64 = 30_000;
 /// Channels closer than this share a `dsd-fme` trial cooldown.
 const DSD_TRIAL_CHANNEL_HZ: u64 = 12_500;
 
+/// The channels that had a `dsd-fme` trial within [`DSD_TRIAL_EVERY_MS`].
+#[derive(Debug, Default)]
+pub struct DsdTrialCooldown(VecDeque<(u64, i64)>);
+
+impl DsdTrialCooldown {
+    /// Whether `freq_hz` may have a trial at `now_ms`; one it may is recorded.
+    pub fn admit(&mut self, freq_hz: u64, now_ms: i64) -> bool {
+        self.0.retain(|&(_, at)| now_ms - at < DSD_TRIAL_EVERY_MS);
+        if self
+            .0
+            .iter()
+            .any(|&(f, _)| f.abs_diff(freq_hz) < DSD_TRIAL_CHANNEL_HZ)
+        {
+            return false;
+        }
+        self.0.push_back((freq_hz, now_ms));
+        true
+    }
+}
+
 /// Runs one decoder per submitted hit on a thread per decoder, off the producer's clock: an
 /// `rtl_433` per burst, and a `dsd-fme` per digital-voice channel at most every
-/// [`DSD_TRIAL_EVERY`]. A packet decoded at the hit's frequency carries the hit's frequency,
+/// [`DSD_TRIAL_EVERY_MS`]. A packet decoded at the hit's frequency carries the hit's frequency,
 /// width and time, so core folds it into the emission the hit belongs to; a neighbour decoded in
 /// the same channel keeps its own frequency.
 pub struct TrialDecoder {
     rtl433: SyncSender<TrialJob>,
     dsd: SyncSender<TrialJob>,
-    dsd_recent: Mutex<VecDeque<(u64, Instant)>>,
+    dsd_recent: Mutex<DsdTrialCooldown>,
     packets: Mutex<Receiver<pb::DecodedPacketEvent>>,
 }
 
 impl TrialDecoder {
-    pub fn spawn(rtl433_program: String, dsd_program: String) -> Self {
+    pub fn spawn(programs: TrialPrograms) -> Self {
         let (packet_tx, packets) = sync_channel(OUTPUT_QUEUE_LINES);
         let worker = |name: &'static str, program: String, run: fn(&str, TrialJob) -> Vec<_>| {
             let (jobs, job_rx) = sync_channel::<TrialJob>(TRIAL_QUEUE_JOBS);
@@ -658,33 +706,25 @@ impl TrialDecoder {
             jobs
         };
         Self {
-            rtl433: worker(RTL433_CONTRACT.name, rtl433_program, run_trial),
-            dsd: worker(DSD_FME_CONTRACT.name, dsd_program, run_dsd_trial),
-            dsd_recent: Mutex::new(VecDeque::new()),
+            rtl433: worker(RTL433_CONTRACT.name, programs.rtl433, run_trial),
+            dsd: worker(DSD_FME_CONTRACT.name, programs.dsd_fme, run_dsd_trial),
+            dsd_recent: Mutex::default(),
             packets: Mutex::new(packets),
         }
     }
 
-    /// Queues `job`; a full queue, or a `dsd-fme` channel tried within [`DSD_TRIAL_EVERY`],
+    /// Queues `job`; a full queue, or a `dsd-fme` channel tried within [`DSD_TRIAL_EVERY_MS`],
     /// drops it.
     pub fn submit(&self, job: TrialJob) -> bool {
         if job.decoder.name != DSD_FME_CONTRACT.name {
             return self.rtl433.try_send(job).is_ok();
         }
-        let freq_hz = job.hit.freq_hz;
-        let mut recent = self.dsd_recent.lock().unwrap_or_else(|e| e.into_inner());
-        recent.retain(|(_, at)| at.elapsed() < DSD_TRIAL_EVERY);
-        if recent
-            .iter()
-            .any(|(f, _)| f.abs_diff(freq_hz) < DSD_TRIAL_CHANNEL_HZ)
-        {
-            return false;
-        }
-        let queued = self.dsd.try_send(job).is_ok();
-        if queued {
-            recent.push_back((freq_hz, Instant::now()));
-        }
-        queued
+        let admitted = self
+            .dsd_recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .admit(job.hit.freq_hz, now_unix_ms());
+        admitted && self.dsd.try_send(job).is_ok()
     }
 
     pub fn drain(&self) -> Vec<pb::DecodedPacketEvent> {
