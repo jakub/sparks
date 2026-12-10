@@ -1418,7 +1418,7 @@ impl Dongle {
         lock(&self.psd_cursor).is_some_and(|(epoch, _)| epoch == epoch_id)
     }
 
-    /// The PSD of a cell the node is leaving, with any burst it held for the cell released.
+    /// The PSD of a cell the node is leaving, with any hit it held for the cell released.
     fn cell_psd(
         &self,
         state: &ReceiverState,
@@ -2160,9 +2160,13 @@ fn burst_end_ms(hit: &pb::RfHitEvent) -> i64 {
     hit.ts_unix_ms + i64::from(hit.duration_ms)
 }
 
-/// Holds a burst its PSD window cut off at the window's end until the next window of the same
-/// epoch shows whether it carried on, so a burst across a window boundary is one hit, as replay
-/// reports it.
+/// The longest a transmission still on at a window's end is held back to join its continuation;
+/// a carrier that stays on goes out once per this span instead of never.
+const MAX_HELD_HIT_MS: i64 = 60_000;
+
+/// Holds a hit its PSD window cut off at the window's end until the next window of the same
+/// epoch shows whether it carried on, so a transmission across window boundaries is one hit, as
+/// replay reports it.
 #[derive(Default)]
 struct BurstJoiner {
     epoch_id: u64,
@@ -2170,7 +2174,7 @@ struct BurstJoiner {
 }
 
 impl BurstJoiner {
-    /// The hits of one window ending at `window_end_ms` that are complete, with any held burst
+    /// The hits of one window ending at `window_end_ms` that are complete, with any held hit
     /// joined to its continuation.
     fn push(
         &mut self,
@@ -2193,7 +2197,9 @@ impl BurstJoiner {
             }
         }
         for hit in hits {
-            if hit.is_burst && burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= window_end_ms {
+            if burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= window_end_ms
+                && i64::from(hit.duration_ms) < MAX_HELD_HIT_MS
+            {
                 self.open.push(hit);
             } else {
                 out.push(hit);
@@ -2202,21 +2208,22 @@ impl BurstJoiner {
         out
     }
 
-    /// Releases every held burst; the epoch they belong to has ended.
+    /// Releases every held hit; the epoch they belong to has ended.
     fn flush(&mut self) -> Vec<pb::RfHitEvent> {
         std::mem::take(&mut self.open)
     }
 }
 
-/// Whether `next`, from the following window, carries on the burst `prev` cut off at its end.
+/// Whether `next`, from the following window, carries on the transmission `prev` cut off at its
+/// window's end.
 fn continues_burst(prev: &pb::RfHitEvent, next: &pb::RfHitEvent) -> bool {
     let reach = u64::from(prev.bw_hz.max(next.bw_hz) / 2).max(2_500);
-    next.is_burst
-        && next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
+    next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
         && prev.freq_hz.abs_diff(next.freq_hz) <= reach
 }
 
-/// One burst from its two halves on either side of a window boundary.
+/// One transmission from its parts on either side of a window boundary. It stays a burst only if
+/// every part was one.
 fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
     let end = burst_end_ms(&prev).max(burst_end_ms(&next));
     let (modulation_hint, confidence) = if next.confidence > prev.confidence {
@@ -2231,6 +2238,7 @@ fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
         snr_db: prev.snr_db.max(next.snr_db),
         modulation_hint,
         confidence,
+        is_burst: prev.is_burst && next.is_burst,
         ..prev
     }
 }
@@ -4744,6 +4752,53 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         let start = hits[0].ts_unix_ms - t0;
         assert!((start - 5_300).abs() <= 60, "starts at {start} ms");
+    }
+
+    #[test]
+    fn a_transmission_filling_a_live_psd_window_is_one_hit() {
+        let (d, plane, t0) = live_tick_rig(16);
+        let center = d.rx_center(&plane);
+        let mut iq = quiet_iq(1, 4.5);
+        iq.extend(keyed_iq(2, 6.0));
+        iq.extend(quiet_iq(3, 4.5));
+        let window = RIG_RATE as usize * 2 * 5;
+        let mut out = Vec::new();
+        for (k, chunk) in iq.chunks(window).enumerate() {
+            lock(&d.ring)
+                .push_samples(chunk, t0 + k as i64 * 5_000)
+                .unwrap();
+            out.extend(d.tick(&plane));
+        }
+
+        let hits = tone_hits(&out, center);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let start = hits[0].ts_unix_ms - t0;
+        assert!((start - 4_500).abs() <= 60, "starts at {start} ms");
+        assert!(hits[0].duration_ms.abs_diff(6_000) <= 60, "{hits:?}");
+        assert!(!hits[0].is_burst, "a 6 s transmission is not a burst");
+    }
+
+    #[test]
+    fn a_carrier_that_stays_on_still_goes_out() {
+        let mut joiner = BurstJoiner::default();
+        let window = |k: i64| pb::RfHitEvent {
+            ts_unix_ms: k * 5_000,
+            duration_ms: 5_000,
+            freq_hz: 162_550_000,
+            bw_hz: 12_500,
+            ..Default::default()
+        };
+        let released: Vec<_> = (0..20)
+            .flat_map(|k| joiner.push(1, (k + 1) * 5_000, vec![window(k)]))
+            .collect();
+        assert!(!released.is_empty(), "a steady carrier was held for 100 s");
+        assert!(
+            released
+                .iter()
+                .all(|h| i64::from(h.duration_ms) <= MAX_HELD_HIT_MS + 5_000),
+            "{released:?}"
+        );
+        assert!(released[0].duration_ms > 5_000, "{released:?}");
     }
 
     #[test]
