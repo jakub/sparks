@@ -863,6 +863,40 @@ async fn a_hit_retried_after_a_snippet_failure_still_asks_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cue_sent_into_a_closed_control_stream_starts_no_cooldown() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    drop(connect(
+        &state.fleet,
+        &["rx-search", "rx-free"],
+        162_500_000,
+    ));
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 9_000;
+    for k in 0..2 {
+        ingest
+            .process_item(rf_hit(
+                "rx-search",
+                162_719_000,
+                t0 + k * 1_000,
+                "CW/Carrier",
+            ))
+            .await
+            .unwrap();
+    }
+
+    let mut commands = connect(&state.fleet, &["rx-search", "rx-free"], 162_500_000);
+    ingest
+        .process_item(rf_hit("rx-search", 162_719_000, t0 + 2_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    let cued = cues(&mut commands).await;
+    assert_eq!(cued.len(), 1, "the undelivered cue started the cooldown");
+
+    db.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cue_no_receiver_could_take_starts_no_cooldown() {
     let Some(db) = fresh_db().await else { return };
     let state = app_state(&db.storage);

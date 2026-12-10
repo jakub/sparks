@@ -454,7 +454,10 @@ fn evidence_audio(obs: &ObservationRow) -> Option<(String, &'static str, &'stati
 
 type VerifyCache = Arc<Mutex<HashMap<(i64, Option<String>), Instant>>>;
 type FlightTriggerCache = Arc<Mutex<HashMap<FlightTriggerKey, Instant>>>;
+/// Emission id to the instant it may be cued again.
 type CueCache = Arc<Mutex<HashMap<Uuid, Instant>>>;
+/// How often a cue's dwell timer checks whether the node reported holding the cue.
+const CUE_ACCEPT_POLL: StdDuration = StdDuration::from_secs(1);
 /// `(source, lowercased site, icao, callsign)`: one source class or site never throttles another.
 type FlightTriggerKey = (SourceClass, String, String, String);
 
@@ -1498,9 +1501,11 @@ impl Ingestor {
     }
 
     /// Cues the best free receiver onto `h`'s emission when the detection matches the cue rule
-    /// and the emission was not cued within [`crate::cascade::CUE_COOLDOWN`]. Only a cue that
-    /// started counts toward the cooldown. A timer ends the cue after its dwell, since spectrum
-    /// tiles, which also end overdue cues, can stop arriving while the node stays connected.
+    /// and the emission is not in a cue's dwell or [`crate::cascade::CUE_COOLDOWN`]. The cooldown
+    /// starts only once the node reports it holds the cue: an undelivered cue frees the emission
+    /// at once and a rejected one when its dwell ends. A timer ends the cue after its dwell, since
+    /// spectrum tiles, which also end overdue cues, can stop arriving while the node stays
+    /// connected.
     async fn cue_on_rule_match(&self, h: &pb::RfHitEvent, emission_id: Uuid) {
         let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
         let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
@@ -1511,11 +1516,11 @@ impl Ingestor {
         }
         let site = (!h.site_tag.is_empty()).then_some(h.site_tag.as_str());
         let started = Utc::now();
+        let now = Instant::now();
         let cued = {
-            let now = Instant::now();
-            let mut last = self.cue_last.lock().unwrap_or_else(|e| e.into_inner());
-            last.retain(|_, at| now.duration_since(*at) < crate::cascade::CUE_COOLDOWN);
-            if last.contains_key(&emission_id) {
+            let mut blocked = self.cue_last.lock().unwrap_or_else(|e| e.into_inner());
+            blocked.retain(|_, until| now < *until);
+            if blocked.contains_key(&emission_id) {
                 return;
             }
             let cued = self.state.fleet.cue_rule_match(
@@ -1526,20 +1531,48 @@ impl Ingestor {
                 started,
             );
             if cued.is_some() {
-                last.insert(emission_id, now);
+                blocked.insert(emission_id, now + self.cue_dwell);
             }
             cued
         };
         let Some((receiver_id, outbound)) = cued else {
             return;
         };
+        let hold_id = cue_hold_id(&outbound.command);
         tracing::info!(%receiver_id, %emission_id, freq_hz = record.freq_hz, "cued a free receiver onto an unknown emission");
         self.state.notify_fleet_changed("cue");
-        dispatch(vec![outbound]).await;
+        let delivered = match outbound.tx.try_send(outbound.command) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(node_id = %outbound.node_id, %receiver_id, error = %err, "cue command not delivered");
+                self.cue_last
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&emission_id);
+                false
+            }
+        };
         let fleet = self.state.fleet.clone();
+        let cues = self.cue_last.clone();
         let dwell = self.cue_dwell;
         tokio::spawn(async move {
-            tokio::time::sleep(dwell).await;
+            let ends = tokio::time::Instant::now() + dwell;
+            if delivered {
+                loop {
+                    if node_holds(&fleet, &receiver_id, &hold_id) {
+                        cues.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(emission_id, now + crate::cascade::CUE_COOLDOWN);
+                        break;
+                    }
+                    let left = ends.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(left.min(CUE_ACCEPT_POLL)).await;
+                }
+            }
+            tokio::time::sleep_until(ends).await;
             let ended = chrono::Duration::from_std(dwell).map_or(started, |d| started + d);
             dispatch(fleet.expire_cues(ended.max(Utc::now()))).await;
         });
@@ -1793,6 +1826,27 @@ pub fn spawn_asr_backfill(state: &AppState, every: StdDuration) -> tokio::task::
     })
 }
 
+/// The hold a cue's allocation puts on its receiver.
+fn cue_hold_id(command: &pb::ControlCommand) -> String {
+    match &command.payload {
+        Some(pb::control_command::Payload::ApplyAllocation(a)) => a
+            .allocation
+            .as_ref()
+            .map(|a| a.hold_id.clone())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Whether the node's last status for `receiver_id` reports it holding `hold_id`. A node reports
+/// a hold only after it applied the allocation that set it.
+fn node_holds(fleet: &FleetState, receiver_id: &str, hold_id: &str) -> bool {
+    !hold_id.is_empty()
+        && fleet.snapshot().1.iter().any(|r| {
+            r.receiver_id == receiver_id && r.status.as_ref().is_some_and(|s| s.hold_id == hold_id)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2025,8 +2079,14 @@ mod tests {
     }
 
     fn cue_state() -> (AppState, tokio::sync::mpsc::Receiver<pb::ControlCommand>) {
+        cue_state_with_queue(64)
+    }
+
+    fn cue_state_with_queue(
+        capacity: usize,
+    ) -> (AppState, tokio::sync::mpsc::Receiver<pb::ControlCommand>) {
         let state = crate::mcp::tests::test_state(None);
-        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity);
         let receivers = ["rx-search", "rx-free"];
         state.fleet.connect_node(
             &pb::ReceiverSnapshot {
@@ -2083,12 +2143,8 @@ mod tests {
         (cued, revoked)
     }
 
-    #[tokio::test]
-    async fn a_cue_ends_after_its_dwell_when_no_spectrum_arrives() {
-        let (state, mut commands) = cue_state();
-        let mut ingestor = Ingestor::new(state.clone());
-        ingestor.cue_dwell = StdDuration::from_millis(300);
-        let hit = pb::RfHitEvent {
+    fn cue_hit() -> pb::RfHitEvent {
+        pb::RfHitEvent {
             receiver_id: "rx-search".into(),
             site_tag: "phx".into(),
             freq_hz: 162_719_000,
@@ -2100,19 +2156,140 @@ mod tests {
             confidence: 0.6,
             is_burst: true,
             ..Default::default()
-        };
+        }
+    }
+
+    /// An unknown emission heard often enough to match the cue rule.
+    fn cue_emission(state: &AppState, hit: &pb::RfHitEvent) -> Uuid {
         let mut emission = Uuid::nil();
-        for _ in 0..2 {
+        for _ in 0..crate::cascade::CUE_MIN_HITS {
             emission = state
                 .fleet
                 .record_emission(crate::emissions::EmissionInput::from_rf_hit(
-                    &hit,
+                    hit,
                     Uuid::now_v7(),
                     SourceClass::Physical,
                     String::new(),
                     Utc::now(),
                 ));
         }
+        emission
+    }
+
+    /// The receiver and hold of each cue sent so far.
+    fn cue_holds(
+        rx: &mut tokio::sync::mpsc::Receiver<pb::ControlCommand>,
+    ) -> Vec<(String, String)> {
+        let mut holds = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let Some(pb::control_command::Payload::ApplyAllocation(a)) = cmd.payload
+                && let Some(a) = a.allocation
+                && a.hold_id.starts_with("cue-")
+            {
+                holds.push((a.receiver_id, a.hold_id));
+            }
+        }
+        holds
+    }
+
+    /// The status a node reports once it holds `hold_id` on `receiver_id`.
+    fn report_hold(state: &AppState, receiver_id: &str, hold_id: &str) {
+        state.fleet.apply_status(
+            "node-1",
+            pb::ReceiverStatus {
+                receiver_id: receiver_id.into(),
+                receiver_generation: 1,
+                center_freq_hz: 162_500_000,
+                sample_rate_hz: 2_400_000,
+                settled: true,
+                hold_id: hold_id.into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_cue_leaves_the_emission_free_to_cue_again() {
+        let (state, mut commands) = cue_state_with_queue(1);
+        let ingestor = Ingestor::new(state.clone());
+        let hit = cue_hit();
+        let emission = cue_emission(&state, &hit);
+        let tx = state
+            .fleet
+            .command_tx("node-1", None)
+            .expect("node connected");
+        tx.try_send(pb::ControlCommand::default())
+            .expect("the queue has room for one command");
+
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        assert_eq!(cue_commands(&mut commands), (0, 0), "the queue was full");
+
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        assert_eq!(
+            cue_commands(&mut commands),
+            (1, 0),
+            "an undelivered cue started the cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cue_the_node_never_applied_leaves_the_emission_free_to_cue_again() {
+        let (state, mut commands) = cue_state();
+        let mut ingestor = Ingestor::new(state.clone());
+        ingestor.cue_dwell = StdDuration::from_millis(300);
+        let hit = cue_hit();
+        let emission = cue_emission(&state, &hit);
+
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        let [(receiver_id, _)] = &cue_holds(&mut commands)[..] else {
+            panic!("one cue was sent");
+        };
+        report_hold(&state, receiver_id, "");
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        assert!(
+            cue_holds(&mut commands).is_empty(),
+            "a cue still in its dwell was sent again"
+        );
+
+        tokio::time::sleep(StdDuration::from_millis(1_000)).await;
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        assert_eq!(
+            cue_holds(&mut commands).len(),
+            1,
+            "a rejected cue started the cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cue_the_node_applied_starts_the_cooldown() {
+        let (state, mut commands) = cue_state();
+        let mut ingestor = Ingestor::new(state.clone());
+        ingestor.cue_dwell = StdDuration::from_millis(300);
+        let hit = cue_hit();
+        let emission = cue_emission(&state, &hit);
+
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        let [(receiver_id, hold_id)] = &cue_holds(&mut commands)[..] else {
+            panic!("one cue was sent");
+        };
+        report_hold(&state, receiver_id, hold_id);
+
+        tokio::time::sleep(StdDuration::from_millis(1_000)).await;
+        assert_eq!(cue_commands(&mut commands), (0, 1));
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        assert!(
+            cue_holds(&mut commands).is_empty(),
+            "an applied cue was sent again inside its cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cue_ends_after_its_dwell_when_no_spectrum_arrives() {
+        let (state, mut commands) = cue_state();
+        let mut ingestor = Ingestor::new(state.clone());
+        ingestor.cue_dwell = StdDuration::from_millis(300);
+        let hit = cue_hit();
+        let emission = cue_emission(&state, &hit);
         ingestor.cue_on_rule_match(&hit, emission).await;
         assert_eq!(cue_commands(&mut commands), (1, 0));
 
