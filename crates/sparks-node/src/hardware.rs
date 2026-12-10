@@ -456,6 +456,8 @@ struct LocalSweepState {
     deadline: Option<Instant>,
     cycle_started: Option<Instant>,
     cycle_cells: u32,
+    /// The current cell has had a PSD of its own on this visit.
+    cell_psd: bool,
 }
 
 impl LocalSweepState {
@@ -478,6 +480,7 @@ impl LocalSweepState {
                 deadline: None,
                 cycle_started: Some(now),
                 cycle_cells: 0,
+                cell_psd: false,
             };
         }
         if self.deadline.is_none() && state.settled {
@@ -1418,10 +1421,12 @@ impl Dongle {
                 .max(MIN_CELL_DWELL_MS),
         );
         let window = self.take_psd_window(&state, dwell_ms);
-        if window.is_none() && !self.has_psd(state.tune_epoch_id) {
+        if window.is_none() && !sweep.cell_psd {
             lock(&self.sweep).deadline = Some(now_at + IQ_RECHECK);
             return out;
         }
+        sweep.cell_psd = true;
+        lock(&self.sweep).cell_psd = true;
         // A cell with taps needs its PSD before they run; a cell without builds it while the next
         // cell settles.
         let mut deferred = None;
@@ -1488,6 +1493,7 @@ impl Dongle {
         let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
         sweep.cell_index = index;
         sweep.deadline = None;
+        sweep.cell_psd = false;
         *lock(&self.sweep) = sweep;
         if let Some(window) = deferred {
             self.cell_psd(&state, &window, now, &mut out);
@@ -1514,11 +1520,6 @@ impl Dongle {
             .periodic
             .iter()
             .any(|t| t.last_clip_ms.is_none_or(|c| now - c >= PERIODIC_EVERY_MS))
-    }
-
-    /// Whether a PSD has already been taken from epoch `epoch_id`.
-    fn has_psd(&self, epoch_id: u64) -> bool {
-        lock(&self.psd_cursor).is_some_and(|(epoch, _)| epoch == epoch_id)
     }
 
     /// The PSD of a cell the node is leaving, with any hit it held for the cell released.
@@ -5571,6 +5572,39 @@ mod tests {
             !rig.dongle.periodic_clip_pending(now_unix_ms()),
             "the next visit's clip is a minute away"
         );
+    }
+
+    /// A sweep that starts on the tuning a continuous allocation left behind keeps its epoch, and
+    /// that allocation's PSD already consumed the epoch's IQ. The first cell waits for IQ of its
+    /// own before it is counted.
+    #[test]
+    fn a_new_sweep_counts_its_first_cell_only_with_its_own_psd() {
+        let centers = [118_000_000, 120_000_000];
+        let rig = step_rig(survey_cells(&centers), &noise(RIG_RATE as usize / 5), &[]);
+        {
+            let ring = lock(&rig.dongle.ring);
+            let epoch = ring.current_epoch().unwrap();
+            *lock(&rig.dongle.psd_cursor) = Some((epoch.epoch_id, epoch.end_seq));
+        }
+
+        let early = rig.step_due();
+        let rx = rig.rx();
+        assert!(psd_tiles_of(&early).is_empty());
+        assert!(
+            lock(&rig.retunes).is_empty(),
+            "left a cell with no PSD of its own"
+        );
+        assert_eq!(
+            (rx.tuning.center_freq_hz, rx.sweep_cells_completed),
+            (centers[0], 0)
+        );
+
+        lock(&rig.dongle.ring)
+            .push_samples(&noise(MIN_CELL_PSD_SAMPLES), now_unix_ms())
+            .unwrap();
+        let later = rig.step_due();
+        assert_eq!(psd_tiles_of(&later), vec![centers[0]]);
+        assert_eq!(rig.rx().sweep_cells_completed, 1);
     }
 
     #[test]
