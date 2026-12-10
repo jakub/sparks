@@ -70,3 +70,21 @@
 .sr-budget.hot { fill: var(--wire-active); fill-opacity: 0.9; }
 .sr-budget-num { fill: var(--canvas-ink); font-size: 10.5px; }
 .sr-scale-mission { fill: var(--canvas-dim); fill-opacity: 0.45; }
+
+.sr-seg.ctx { fill: var(--canvas-3); }
+.sr-ctxname { fill: var(--canvas-dim); font: italic 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
+.sr-st { fill: var(--canvas-ink); fill-opacity: 0.75; stroke: var(--canvas-ink); stroke-opacity: 0.75; stroke-width: 1; pointer-events: none; }
+.sr-st.open { fill: none; stroke-opacity: 0.55; }
+.sr-st.lit { fill: var(--wire-active); fill-opacity: 1; stroke: var(--wire-active); stroke-opacity: 1; }
+.sr-st.open.lit { fill: none; }
+.sr-ov-st { stroke: var(--canvas-dim); stroke-width: 1; }
+.sr-ov-st.lit { stroke: var(--wire-active); stroke-width: 1.4; }
+.sr-cov-gap.ctx { opacity: 0.4; }
+.sr-tip-st + .sr-tip-st { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--canvas-rule); }
+.sr-key.st { width: 8px; height: 8px; border-radius: 50%; background: var(--canvas-ink); border: 1px solid var(--canvas-ink); }
+.sr-key.st.open { background: none; }
+.sr-key.st.lit { background: var(--wire-active); border-color: var(--wire-active); }
+.sr-key.gap-ctx { background: repeating-linear-gradient(45deg, rgba(240, 138, 122, 0.3) 0 2px, transparent 2px 5px); }
+.sr-tip:has(.sr-tip-st) { max-width: 400px; }
+.sr-tip-st span { color: var(--canvas-dim); }
+.sr-tip-st.lit b { color: var(--wire-active); }

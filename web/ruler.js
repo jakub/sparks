@@ -37,6 +37,7 @@ let observer = null;
 let layout = null;
 let tips = new Map();
 let tipKey = null;
+let tipSvgX = 0;
 let scrollX = 0;
 let heardTimer = null;
 
@@ -71,17 +72,27 @@ function receiverWindows(r) {
   };
 }
 
+const BAND_SLACK_HZ = 50_000;
+const inBand = (b, s) => s.lo >= b.lo - BAND_SLACK_HZ && s.hi <= b.hi + BAND_SLACK_HZ;
+const sameBand = (a, s) =>
+  BANDPLAN.some(b => b.kind === 'band' && inBand(b, a) && inBand(b, s) && s.lo - a.hi <= 0.2 * (b.hi - b.lo));
+
 function buildSegments(spans) {
-  const sorted = spans.filter(Boolean).map(s => ({ lo: s.lo, hi: s.hi })).sort((a, b) => a.lo - b.lo);
+  const sorted = spans.filter(Boolean).sort((a, b) => a.lo - b.lo);
   const merged = [];
   for (const s of sorted) {
     const cur = merged[merged.length - 1];
-    if (cur && s.lo - cur.hi <= Math.max(1e6, 0.15 * (Math.max(cur.hi, s.hi) - cur.lo))) cur.hi = Math.max(cur.hi, s.hi);
-    else merged.push({ ...s });
+    if (cur && (s.lo - cur.hi <= Math.max(1e6, 0.15 * (Math.max(cur.hi, s.hi) - cur.lo)) || sameBand(cur, s))) {
+      cur.hi = Math.max(cur.hi, s.hi);
+      cur.mission ||= !!s.mission;
+      if (s.name) cur.names.add(s.name);
+    } else {
+      merged.push({ lo: s.lo, hi: s.hi, mission: !!s.mission, names: new Set(s.name ? [s.name] : []) });
+    }
   }
   return merged.map(s => {
     const pad = Math.max(50_000, 0.04 * (s.hi - s.lo));
-    return { lo: s.lo - pad, hi: s.hi + pad };
+    return { lo: s.lo - pad, hi: s.hi + pad, mission: s.mission, names: [...s.names] };
   });
 }
 
@@ -152,7 +163,7 @@ function meritCells(receivers) {
   return out;
 }
 
-function timeAveraged(missionUnion, receivers) {
+function hearingModel(receivers) {
   const hops = receivers
     .filter(r => r.connected && r.state !== 'faulted' && r.assignment && r.usable_bw_hz)
     .map(r => ({
@@ -161,20 +172,52 @@ function timeAveraged(missionUnion, receivers) {
       dwell: Number(r.assignment.dwell_fraction) || 0,
       centers: r.assignment.window_centers_hz || [],
     }));
+  return f => {
+    let miss = 1;
+    for (const h of hops) {
+      const p = h.centers.filter(c => Math.abs(f - c) <= h.half && Math.abs(f - c) > h.notch).length * h.dwell;
+      miss *= 1 - Math.min(1, p);
+    }
+    return 1 - miss;
+  };
+}
+
+function timeAveraged(spans, pHeard) {
   let heard = 0;
-  for (const span of missionUnion) {
+  for (const span of spans) {
     for (let f = span.lo; f < span.hi; f += STEP_HZ) {
       const step = Math.min(STEP_HZ, span.hi - f);
-      const mid = f + step / 2;
-      let miss = 1;
-      for (const h of hops) {
-        const p = h.centers.filter(c => Math.abs(mid - c) <= h.half && Math.abs(mid - c) > h.notch).length * h.dwell;
-        miss *= 1 - Math.min(1, p);
-      }
-      heard += (1 - miss) * step;
+      heard += pHeard(f + step / 2) * step;
     }
   }
   return heard;
+}
+
+function directoryStations(directory) {
+  return (directory || [])
+    .flatMap(p => (p.channels || []).map(c => ({ ...c, profile: p.name })))
+    .filter(c => c.freq_hz > 0)
+    .map(c => ({ ...c, lo: c.freq_hz - (c.bw_hz || 0) / 2, hi: c.freq_hz + (c.bw_hz || 0) / 2 }));
+}
+
+function stationTones(c) {
+  const t = [];
+  if (c.tx_ctcss_hz) t.push(`TX ${c.tx_ctcss_hz} Hz`);
+  if (c.rx_ctcss_hz && c.rx_ctcss_hz !== c.tx_ctcss_hz) t.push(`RX ${c.rx_ctcss_hz} Hz`);
+  if (c.dcs_code) t.push(`DCS ${c.dcs_code}`);
+  return t.join(' / ');
+}
+
+function stationTipHtml(list) {
+  const shown = list.slice(0, 10).map(({ c, lit }) => {
+    const snr = c.last_heard_snr_db != null ? `SNR ${Number(c.last_heard_snr_db).toFixed(1)} dB` : 'never heard';
+    const meta = [c.mode || '—', stationTones(c), c.verified_at ? 'verified' : 'unverified', snr].filter(Boolean).join(' · ');
+    return (
+      `<div class="sr-tip-st${lit ? ' lit' : ''}"><b>${mhz(c.freq_hz, 4)}</b> ${esc(c.label || c.profile)}${c.callsign ? ` · ${esc(c.callsign)}` : ''}` +
+        `<br><span>${esc(meta)}</span></div>`
+    );
+  });
+  return shown.join('') + (list.length > 10 ? `<div class="sr-tip-st">+${list.length - 10} more</div>` : '');
 }
 
 function fmtBudget(hz) {
@@ -199,7 +242,11 @@ export function rulerBlockHtml() {
           `<span class="leg-item"><i class="sr-key heard"></i>Heard (20 s)</span>` +
           `<span class="leg-item"><i class="sr-key on"></i>Parked</span>` +
           `<span class="leg-item"><i class="sr-key shared"></i>Time-shared</span>` +
-          `<span class="leg-item"><i class="sr-key gap"></i>No window</span>` +
+          `<span class="leg-item"><i class="sr-key gap"></i>Mission, no window</span>` +
+          `<span class="leg-item"><i class="sr-key gap-ctx"></i>Station, no window</span>` +
+          `<span class="leg-item"><i class="sr-key st"></i>Verified station</span>` +
+          `<span class="leg-item"><i class="sr-key st open"></i>Unverified</span>` +
+          `<span class="leg-item"><i class="sr-key st lit"></i>In a window now</span>` +
         `</div></div>` +
       `</div>` +
     `</section>`
@@ -214,11 +261,11 @@ export function teardownRuler() {
   host = null;
 }
 
-export function mountRuler(el, receivers, watches) {
+export function mountRuler(el, receivers, watches, directory) {
   teardownRuler();
   if (!el) return;
   host = el;
-  lastArgs = { receivers, watches };
+  lastArgs = { receivers, watches, directory };
   lastWidth = el.clientWidth;
   render();
   if (typeof ResizeObserver !== 'undefined') {
@@ -233,7 +280,8 @@ export function mountRuler(el, receivers, watches) {
 }
 
 function render() {
-  const { receivers, watches } = lastArgs;
+  const { receivers, watches, directory } = lastArgs;
+  const stations = directoryStations(directory);
   tips = new Map();
   const missions = watches
     .filter(ws => ws.watch.status === 'active')
@@ -242,7 +290,8 @@ function render() {
   const rx = receivers.map(r => ({ r, ...receiverWindows(r), ws: watchOf(r, watches) }));
 
   const segs = buildSegments([
-    ...missions.map(m => m.span),
+    ...missions.map(m => ({ ...m.span, mission: true })),
+    ...stations.map(c => ({ lo: c.lo, hi: c.hi, name: c.profile })),
     ...rx.flatMap(x => [x.current, ...x.ghosts]),
   ]);
   if (!segs.length) {
@@ -268,6 +317,11 @@ function render() {
   const segOf = f => segs.find(s => f >= s.lo && f <= s.hi) || null;
   const pxIn = (s, f) => s.x + ((Math.min(s.hi, Math.max(s.lo, f)) - s.lo) / (s.hi - s.lo)) * s.w;
 
+  const live = rx.filter(x => x.current);
+  const inWindow = f => live.some(x => Math.abs(f - x.current.center) <= (x.current.hi - x.current.lo) / 2 && Math.abs(f - x.current.center) > (Number(x.r.dc_notch_hz) || 0) / 2);
+  const pHeard = hearingModel(receivers);
+  const stationPts = stations.map(c => ({ c, lit: inWindow(c.freq_hz), seg: segOf(c.freq_hz) })).filter(p => p.seg);
+  stationPts.forEach(p => { p.x = pxIn(p.seg, p.c.freq_hz); });
   const parked = rx.filter(x => x.parked && x.current).map(x => x.current);
   const timeShared = rx.flatMap(x => (x.parked ? [] : [x.current, ...x.ghosts]).filter(Boolean));
   const gaps = missions.map(m => subtract(m.span, [...parked, ...timeShared]));
@@ -275,7 +329,8 @@ function render() {
   if (summary) {
     const hopping = rx.filter(x => x.ghosts.length > 1).length;
     const gapped = gaps.filter(g => g.length).length;
-    summary.textContent = `${rx.length} receivers · ${hopping} hopping · ${parked.length} parked · ${missions.length} missions · ${gapped} with gaps`;
+    const litCount = stationPts.filter(p => p.lit).length;
+    summary.textContent = `${rx.length} receivers · ${hopping} hopping · ${parked.length} parked · ${missions.length} missions · ${gapped} with gaps · ${litCount}/${stations.length} known stations in a window`;
   }
 
   const placed = [];
@@ -291,14 +346,16 @@ function render() {
     placed.push({ m, s, a, b, label, cx, half, row });
   }
   const rows = Math.max(1, ...placed.map(p => p.row + 1));
-  const namesTop = hasDial ? OV_Y + OV_H + 30 + CONE_H + 2 : 10;
+  const namesTop = hasDial ? OV_Y + OV_H + 40 + CONE_H + 2 : 10;
   const bracketY = namesTop + rows * NAME_ROW + 4;
-  const lanesTop = bracketY + 14;
+  const stationY = bracketY + 12;
+  const lanesTop = stationY + 16;
   const lanesBottom = lanesTop + rx.length * LANE_H;
   const covY = lanesBottom + 8;
   const axisY = covY + 22;
   const budgetY = axisY + 60;
-  const scaleY = budgetY + 6 * BUDGET_ROW + 22;
+  const stationBudgetY = budgetY + 6 * BUDGET_ROW + 10;
+  const scaleY = stationBudgetY + 2 * BUDGET_ROW + 22;
   const H = hasDial ? scaleY + 34 : axisY + 44;
 
   const parts = [];
@@ -313,14 +370,13 @@ function render() {
     const dialUnion = union(receivers.map(r => ({ lo: r.freq_min_hz, hi: r.freq_max_hz })));
     const cells = meritCells(receivers);
     const missionUnion = union(missions.map(m => m.span));
-    const live = rx.filter(x => x.current);
     const nowWindows = union(live.map(x => x.current));
     const tunable = total(dialUnion);
     const knownGood = total(union(cells.filter(c => c.v >= 0)));
     const missionHz = total(missionUnion);
     const nowHz = live.reduce((t, x) => t + x.r.usable_bw_hz - (Number(x.r.dc_notch_hz) || 0), 0);
     const insideHz = overlap(nowWindows, missionUnion);
-    const avgHz = timeAveraged(missionUnion, receivers);
+    const avgHz = timeAveraged(missionUnion, pHeard);
     const ovB = OV_Y + OV_H;
 
     parts.push(`<text class="sr-gutter-head" x="8" y="${OV_Y + 9}">Whole dial</text>`);
@@ -340,17 +396,21 @@ function render() {
       const w = Math.max(2, logX(x.current.hi) - logX(x.current.lo));
       parts.push(`<rect class="sr-now" x="${c - w / 2}" y="${OV_Y - 1}" width="${w}" height="${OV_H + 2}"/>`);
     }
+    for (const p of stationPts) {
+      const sx = logX(p.c.freq_hz);
+      parts.push(`<line class="sr-ov-st${p.lit ? ' lit' : ''}" x1="${sx}" x2="${sx}" y1="${ovB + 2}" y2="${ovB + 8}"/>`);
+    }
     for (const f of LOG_TICKS) {
       const hz = f * 1e6;
       if (hz < dialLo || hz > dialHi) continue;
-      parts.push(`<line class="sr-axis" x1="${logX(hz)}" x2="${logX(hz)}" y1="${ovB}" y2="${ovB + 4}"/>`);
-      parts.push(`<text class="sr-freq" x="${logX(hz)}" y="${ovB + 13}" text-anchor="middle">${f}</text>`);
+      parts.push(`<line class="sr-axis" x1="${logX(hz)}" x2="${logX(hz)}" y1="${ovB + 10}" y2="${ovB + 14}"/>`);
+      parts.push(`<text class="sr-freq" x="${logX(hz)}" y="${ovB + 23}" text-anchor="middle">${f}</text>`);
     }
     for (const [name, lo, hi] of DIAL_BANDS) {
       if (hi <= dialLo || lo >= dialHi) continue;
-      parts.push(`<text class="sr-band-name" x="${(logX(lo) + logX(hi)) / 2}" y="${ovB + 25}" text-anchor="middle">${name}</text>`);
+      parts.push(`<text class="sr-band-name" x="${(logX(lo) + logX(hi)) / 2}" y="${ovB + 35}" text-anchor="middle">${name}</text>`);
     }
-    const coneTop = ovB + 30;
+    const coneTop = ovB + 40;
     const coneBottom = coneTop + CONE_H;
     for (const s of segs) {
       parts.push(`<path class="sr-cone" d="M${logX(s.lo)},${coneTop}L${logX(s.hi)},${coneTop}L${s.x + s.w},${coneBottom}L${s.x},${coneBottom}Z"/>`);
@@ -379,6 +439,21 @@ function render() {
       parts.push(`<text class="sr-budget-num" x="${GUTTER + lb(v) + 6}" y="${y + 11}">${fmtBudget(v)} MHz</text>`);
       parts.push(`<text class="sr-freq" x="${W - PAD_R}" y="${y + 11}" text-anchor="end">${esc(note)}</text>`);
     });
+    const litNow = stationPts.filter(p => p.lit).length;
+    const expected = stations.reduce((t, c) => t + pHeard(c.freq_hz), 0);
+    const nStations = stations.length;
+    const sb = v => (nStations ? Math.max(v > 0 ? 2 : 0, (v / nStations) * barMax) : 0);
+    parts.push(`<line class="sr-lane-rule" x1="8" x2="${W - PAD_R}" y1="${stationBudgetY - 5}" y2="${stationBudgetY - 5}"/>`);
+    [
+      ['stations now', litNow, `${litNow} of ${nStations}`, `${pct(litNow, nStations)}% of known stations in a window`, true],
+      ['…time-avg', expected, `${expected.toFixed(1)} of ${nStations}`, `${pct(expected, nStations)}% expected over the hop cycle`, false],
+    ].forEach(([name, v, num, note, hot], i) => {
+      const y = stationBudgetY + i * BUDGET_ROW;
+      parts.push(`<text class="sr-lane-sub" x="8" y="${y + 11}">${name}</text>`);
+      parts.push(`<rect class="sr-budget${hot ? ' hot' : ''}" x="${GUTTER}" y="${y + 2}" width="${sb(v)}" height="11"/>`);
+      parts.push(`<text class="sr-budget-num" x="${GUTTER + sb(v) + 6}" y="${y + 11}">${num}</text>`);
+      parts.push(`<text class="sr-freq" x="${W - PAD_R}" y="${y + 11}" text-anchor="end">${esc(note)}</text>`);
+    });
 
     const linX = f => GUTTER + (f / dialHi) * plotW;
     parts.push(`<text class="sr-gutter-head" x="8" y="${scaleY + 10}">To scale</text>`);
@@ -391,10 +466,14 @@ function render() {
   }
 
   segs.forEach((s, i) => {
-    parts.push(`<rect class="sr-seg" x="${s.x}" y="${lanesTop - 4}" width="${s.w}" height="${lanesBottom - lanesTop + 8}"/>`);
+    parts.push(`<rect class="sr-seg${s.mission ? '' : ' ctx'}" x="${s.x}" y="${stationY - 4}" width="${s.w}" height="${lanesBottom - stationY + 8}"/>`);
+    if (!s.mission && s.names.length) {
+      const label = fit(s.names.join(' · '), s.w - 4, 6);
+      if (label) parts.push(`<text class="sr-ctxname" x="${s.x + s.w / 2}" y="${bracketY + 3}" text-anchor="middle">${esc(label)}</text>`);
+    }
     if (i) {
       const bx = s.x - BREAK / 2;
-      for (const y of [lanesTop - 4, axisY]) {
+      for (const y of [stationY - 4, axisY]) {
         parts.push(`<path class="sr-break" d="M${bx - 4},${y + 4}l4,-8M${bx},${y + 4}l4,-8"/>`);
       }
     }
@@ -423,6 +502,21 @@ function render() {
       parts.push(`<line class="sr-target${miss ? ' miss' : ''}" x1="${tx}" x2="${tx}" y1="${bracketY + 1}" y2="${bracketY + (miss ? 10 : 6)}"/>`);
     });
     parts.push(`</g>`);
+  });
+
+  parts.push(`<text class="sr-gutter-head" x="8" y="${stationY + 8}">Stations</text>`);
+  for (const s of segs) {
+    if (stationPts.some(p => p.seg === s)) parts.push(`<rect class="sr-hit" data-tip="st" x="${s.x}" y="${stationY - 3}" width="${s.w}" height="14"/>`);
+  }
+  for (const p of stationPts) {
+    const snr = p.c.last_heard_snr_db;
+    const r = snr != null ? 2 + Math.min(1, Math.max(0, snr / 30)) * 2 : 2;
+    const cls = `sr-st${p.c.verified_at ? '' : ' open'}${p.lit ? ' lit' : ''}`;
+    parts.push(`<circle class="${cls}" cx="${p.x}" cy="${stationY + 4}" r="${r.toFixed(2)}"/>`);
+  }
+  tips.set('st', sx => {
+    const near = stationPts.filter(p => Math.abs(p.x - sx) <= 3).sort((a, b) => a.c.freq_hz - b.c.freq_hz);
+    return near.length ? stationTipHtml(near) : '';
   });
 
   const laneY = new Map();
@@ -475,6 +569,20 @@ function render() {
   parts.push(`<g id="sr-heard"></g>`);
 
   parts.push(`<text class="sr-gutter-head" x="8" y="${covY + 10}">Coverage</text>`);
+  for (const span of union(stations)) {
+    const s = segOf((span.lo + span.hi) / 2);
+    const a = pxIn(s, span.lo);
+    const b = Math.max(pxIn(s, span.hi), a + 1);
+    parts.push(`<rect class="sr-cov-gap ctx" x="${a}" y="${covY}" width="${b - a}" height="12"/>`);
+    for (const [list, cls] of [[timeShared, 'sr-cov-hop'], [parked, 'sr-cov-on']]) {
+      for (const w of list) {
+        if (w.hi <= span.lo || w.lo >= span.hi) continue;
+        const wa = pxIn(s, Math.max(w.lo, span.lo));
+        const wb = pxIn(s, Math.min(w.hi, span.hi));
+        parts.push(`<rect class="${cls}" x="${wa}" y="${covY}" width="${wb - wa}" height="12"/>`);
+      }
+    }
+  }
   missions.forEach(m => {
     const s = segOf((m.span.lo + m.span.hi) / 2);
     const a = pxIn(s, m.span.lo);
@@ -524,32 +632,37 @@ function render() {
   scroller.addEventListener('scroll', () => { scrollX = scroller.scrollLeft; });
   const svg = host.querySelector('svg');
   const tip = host.querySelector('.sr-tip');
+  const hide = () => {
+    tip.hidden = true;
+    tipKey = null;
+  };
   const show = (key, ev) => {
+    const entry = tips.get(key);
+    const sx = ev.clientX - svg.getBoundingClientRect().left;
+    const html = typeof entry === 'function' ? entry(sx) : entry;
+    if (!html) return hide();
     tipKey = key;
-    tip.innerHTML = tips.get(key);
+    tipSvgX = sx;
+    tip.innerHTML = html;
     tip.hidden = false;
     const hr = host.getBoundingClientRect();
     const tx = Math.min(ev.clientX - hr.left + 12, hr.width - tip.offsetWidth - 4);
     tip.style.left = `${Math.max(4, tx)}px`;
-    tip.style.top = `${ev.clientY - hr.top + 14}px`;
+    tip.style.top = `${Math.max(4, Math.min(ev.clientY - hr.top + 14, hr.height - tip.offsetHeight - 4))}px`;
   };
   svg.addEventListener('pointermove', ev => {
     const t = ev.target.closest('[data-tip]');
     if (t) show(t.dataset.tip, ev);
-    else {
-      tip.hidden = true;
-      tipKey = null;
-    }
+    else hide();
   });
   svg.addEventListener('pointerleave', ev => {
-    if (ev.pointerType !== 'mouse') return;
-    tip.hidden = true;
-    tipKey = null;
+    if (ev.pointerType === 'mouse') hide();
   });
   if (tipKey && tips.has(tipKey)) {
-    const t = svg.querySelector(`[data-tip="${CSS.escape(tipKey)}"]`);
-    const tr = t?.getBoundingClientRect();
-    if (tr) show(tipKey, { clientX: tr.left + tr.width / 2, clientY: tr.bottom - 6 });
+    const t = [...svg.querySelectorAll(`[data-tip="${CSS.escape(tipKey)}"]`)].map(e => e.getBoundingClientRect());
+    const left = svg.getBoundingClientRect().left;
+    const tr = t.find(r => tipSvgX >= r.left - left && tipSvgX <= r.right - left) || t[0];
+    if (tr) show(tipKey, { clientX: left + tipSvgX, clientY: tr.bottom - 6 });
   }
   paintHeard();
 }

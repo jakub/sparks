@@ -614,7 +614,7 @@ export function renderFleet() {
       ) +
     `</div>`;
 
-  mountRuler($('#spectrum-ruler'), receivers, watches);
+  mountRuler($('#spectrum-ruler'), receivers, watches, state.directory);
 
   $$('[data-fview]').forEach(b => {
     b.onclick = () => {
