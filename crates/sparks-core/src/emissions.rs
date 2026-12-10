@@ -84,6 +84,14 @@ pub struct EmissionRecord {
     pub burst_interval_s: Option<f32>,
     pub snr_db: f32,
     pub peak_power_dbfs: f32,
+    /// Hits that measured the peak power, SNR and burst duration their means average. A decoded
+    /// packet carries none of them.
+    #[serde(skip)]
+    pub(crate) power_samples: u64,
+    #[serde(skip)]
+    pub(crate) snr_samples: u64,
+    #[serde(skip)]
+    pub(crate) duration_samples: u64,
     pub status: EmissionStatus,
     pub identity_label: String,
     pub identity_source: String,
@@ -476,14 +484,17 @@ fn sigmf_for(e: &EmissionRecord) -> Value {
     )
 }
 
-/// `mean` of `n` samples with `sample` folded in. A decoded packet carries no level, so either
-/// side may be missing.
-fn running_mean(mean: f32, n: f32, sample: f32) -> f32 {
-    match (mean.is_finite(), sample.is_finite()) {
-        (true, true) => (mean * n + sample) / (n + 1.0),
-        (false, true) => sample,
-        _ => mean,
+/// Folds `sample` into `mean` of `n` measured samples. A missing sample leaves both alone.
+fn running_mean(mean: &mut f32, n: &mut u64, sample: f32) {
+    if !sample.is_finite() {
+        return;
     }
+    *mean = if mean.is_finite() && *n > 0 {
+        (*mean * *n as f32 + sample) / (*n + 1) as f32
+    } else {
+        sample
+    };
+    *n += 1;
 }
 
 fn push_capped(times: &mut VecDeque<i64>, ts_ms: i64) {
@@ -695,21 +706,24 @@ impl EmissionStore {
 
     fn merge_into(&mut self, idx: usize, input: &EmissionInput, ts_ms: i64) {
         let existing = &mut self.emissions[idx];
-        let n = existing.hit_count as f32;
         existing.hit_count += 1;
         existing.last_seen_at = existing.last_seen_at.max(input.ts);
         existing.first_seen_at = existing.first_seen_at.min(input.ts);
         existing.count_observation(input.observation_id, input.ts);
-        existing.snr_db = running_mean(existing.snr_db, n, input.snr_db);
-        existing.peak_power_dbfs = running_mean(existing.peak_power_dbfs, n, input.peak_power_dbfs);
-        if let Some(dur) = input
-            .burst_duration_ms
-            .filter(|d| d.is_finite() && *d > 0.0)
-        {
-            existing.burst_duration_ms = Some(match existing.burst_duration_ms {
-                Some(prev) => (prev * n + dur) / (n + 1.0),
-                None => dur,
-            });
+        running_mean(
+            &mut existing.snr_db,
+            &mut existing.snr_samples,
+            input.snr_db,
+        );
+        running_mean(
+            &mut existing.peak_power_dbfs,
+            &mut existing.power_samples,
+            input.peak_power_dbfs,
+        );
+        if let Some(dur) = input.burst_duration_ms.filter(|d| *d > 0.0) {
+            let mut mean = existing.burst_duration_ms.unwrap_or(f32::NAN);
+            running_mean(&mut mean, &mut existing.duration_samples, dur);
+            existing.burst_duration_ms = mean.is_finite().then_some(mean);
         }
         if let Some(ctcss) = input.ctcss_hz {
             existing.ctcss_hz = Some(ctcss);
@@ -755,10 +769,19 @@ impl EmissionStore {
             symbol_rate_sps: input.symbol_rate_sps,
             deviation_hz: input.deviation_hz,
             ctcss_hz: input.ctcss_hz,
-            burst_duration_ms: input.burst_duration_ms,
+            burst_duration_ms: input
+                .burst_duration_ms
+                .filter(|d| d.is_finite() && *d > 0.0),
             burst_interval_s: None,
             snr_db: input.snr_db,
             peak_power_dbfs: input.peak_power_dbfs,
+            power_samples: u64::from(input.peak_power_dbfs.is_finite()),
+            snr_samples: u64::from(input.snr_db.is_finite()),
+            duration_samples: u64::from(
+                input
+                    .burst_duration_ms
+                    .is_some_and(|d| d.is_finite() && d > 0.0),
+            ),
             status: EmissionStatus::Unknown,
             identity_label: String::new(),
             identity_source: String::new(),
@@ -1644,6 +1667,31 @@ mod tests {
         let held = store.list(usize::MAX);
         assert_eq!(held.len(), MAX_EMISSIONS);
         assert!(family.iter().all(|id| held.iter().any(|e| e.id == *id)));
+    }
+
+    #[test]
+    fn unmeasured_decoder_packets_never_dilute_measured_power() {
+        let mut store = EmissionStore::default();
+        store.record(hit(433_920_000, "rx-1", -60.0, base()));
+        for k in 1..=3 {
+            let mut packet = hit(433_920_000, "rx-1", f32::NAN, at(base(), k * 100));
+            packet.snr_db = f32::NAN;
+            packet.burst_duration_ms = None;
+            store.record(packet);
+        }
+        let mut loud = hit(433_920_000, "rx-1", -20.0, at(base(), 1_000));
+        loud.snr_db = 36.5;
+        loud.burst_duration_ms = Some(360.0);
+        store.record(loud);
+        let e = store.list(1).remove(0);
+        assert_eq!(e.hit_count, 5);
+        assert!(
+            (e.peak_power_dbfs + 40.0).abs() < 1e-3,
+            "{}",
+            e.peak_power_dbfs
+        );
+        assert!((e.snr_db - 26.5).abs() < 1e-3, "{}", e.snr_db);
+        assert_eq!(e.burst_duration_ms, Some(240.0));
     }
 
     #[test]
