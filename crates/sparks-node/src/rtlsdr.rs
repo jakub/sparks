@@ -204,6 +204,15 @@ impl PhysicalId {
         }
     }
 
+    /// Stops following the serial once two attached sticks share it, for good: either could be
+    /// the one that comes back alone.
+    pub fn note_attached(&mut self, attached: &[DeviceDescriptor]) -> bool {
+        let shared = attached.iter().filter(|d| d.serial == self.serial).count() > 1;
+        let demoted = self.serial_unique && shared;
+        self.serial_unique &= !shared;
+        demoted
+    }
+
     pub fn find<'a>(&self, devices: &'a [DeviceDescriptor]) -> Option<&'a DeviceDescriptor> {
         if !self.usb_path.is_empty()
             && let Some(d) = devices.iter().find(|d| {

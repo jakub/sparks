@@ -527,10 +527,18 @@ impl LocalSweepState {
     }
 }
 
+/// A dongle's physical identity, shared by its pool entry and its reader thread so hot-plug can
+/// revise it while the reader reopens by it.
+type SharedIdentity = Arc<Mutex<PhysicalId>>;
+
+fn shared_identity(identity: PhysicalId) -> SharedIdentity {
+    Arc::new(Mutex::new(identity))
+}
+
 /// One physical RTL-SDR: its reader thread, IQ ring and tap/decoder supervisor.
 struct Dongle {
     receiver_id: String,
-    identity: PhysicalId,
+    identity: SharedIdentity,
     site_tag: String,
     lat: f64,
     lon: f64,
@@ -869,7 +877,17 @@ impl HardwareNode {
     pub fn attach_hotplug_devices(&self, devices: Vec<DeviceDescriptor>, uplink: &Uplink) -> usize {
         let claimed: Vec<PhysicalId> = lock(&self.dongles)
             .iter()
-            .map(|d| d.identity.clone())
+            .map(|d| {
+                let mut identity = lock(&d.identity);
+                if identity.note_attached(&devices) {
+                    info!(
+                        receiver_id = d.receiver_id,
+                        serial = identity.serial,
+                        "another stick shares this serial; reopening by USB port only"
+                    );
+                }
+                identity.clone()
+            })
             .collect();
         let mut used_ids: std::collections::HashSet<String> = lock(&self.plane)
             .receivers()
@@ -1005,6 +1023,7 @@ impl Dongle {
         (lat, lon): (f64, f64),
         initial: Tuning,
     ) -> anyhow::Result<Arc<Self>> {
+        let identity = shared_identity(identity);
         let ring: SharedRing = Arc::new(Mutex::new(TuneEpochRing::new(
             BandPolicy::default_rx_only(),
             RING_SECONDS * SUPPORTED_SAMPLE_RATE_HZ as usize * 2,
@@ -2432,7 +2451,7 @@ impl Watchdog {
 /// fresh samples arrive.
 struct Reader<S: SdrIo = RtlSdr> {
     sdr: Option<S>,
-    reopen: PhysicalId,
+    reopen: SharedIdentity,
     survey_caps: pb::ReceiverCapabilities,
     watchdog: Watchdog,
     settings: RtlSettings,
@@ -2651,7 +2670,8 @@ impl<S: SdrIo> Reader<S> {
     /// Opens the dongle with `open`, surveys it and restores the reader's tuning. The receiver
     /// stays failed until the watchdog sees fresh samples from the new handle.
     fn reopen_with(&mut self, open: impl FnOnce(&PhysicalId) -> anyhow::Result<S>) {
-        let mut sdr = match open(&self.reopen) {
+        let identity = lock(&self.reopen).clone();
+        let mut sdr = match open(&identity) {
             Ok(sdr) => sdr,
             Err(error) => {
                 debug!(receiver_id = self.receiver_id, "reopen failed: {error:#}");
@@ -3009,6 +3029,41 @@ mod tests {
         );
     }
 
+    /// A stick that was alone with the factory serial at startup stops following that serial to
+    /// another port once a second stick with the same serial joins: with both unplugged and only
+    /// the newcomer back, the first stick's reopen must not take the newcomer's interface.
+    #[tokio::test]
+    async fn a_reopen_never_takes_a_hot_plugged_neighbour_sharing_its_factory_serial() {
+        let first = descriptor(0, "00000001", BoardVariant::Generic);
+        let mut rx = crate::control::tests::state();
+        rx.caps.receiver_id = "phx-rtl-00000001".into();
+        rx.caps.serial = "00000001".into();
+        let mut existing = test_dongle(&rx);
+        existing.identity = shared_identity(PhysicalId::of(&first, std::slice::from_ref(&first)));
+        let reopen = existing.identity.clone();
+        assert!(lock(&reopen).serial_unique);
+        let mut opts = options(0);
+        opts.no_hardware = true;
+        let node = HardwareNode::assemble(&opts, vec![rx], vec![Arc::new(existing)]);
+        let uplink = Uplink::new();
+
+        let second = descriptor(1, "00000001", BoardVariant::Generic);
+        assert_eq!(
+            node.attach_hotplug_devices(vec![first, second.clone()], &uplink),
+            1
+        );
+        let only_second = [DeviceDescriptor {
+            index: 0,
+            ..second.clone()
+        }];
+        assert_eq!(lock(&reopen).find(&only_second), None);
+        let added = lock(&node.dongles)[1].clone();
+        assert_eq!(
+            lock(&added.identity).find(&only_second),
+            Some(&only_second[0])
+        );
+    }
+
     /// A second stick with the factory serial, plugged into another port of a running node, joins
     /// as its own receiver; the stick already in the pool is not attached twice, and neither is
     /// the new one on the next poll. A survey its reader ran reaches the receiver's capabilities
@@ -3020,7 +3075,7 @@ mod tests {
         rx.caps.receiver_id = "phx-rtl-00000001".into();
         rx.caps.serial = "00000001".into();
         let mut existing = test_dongle(&rx);
-        existing.identity = PhysicalId::of(&first, std::slice::from_ref(&first));
+        existing.identity = shared_identity(PhysicalId::of(&first, std::slice::from_ref(&first)));
         let mut opts = options(0);
         opts.no_hardware = true;
         let node = HardwareNode::assemble(&opts, vec![rx], vec![Arc::new(existing)]);
@@ -3046,7 +3101,7 @@ mod tests {
 
         let added = lock(&node.dongles)[1].clone();
         assert_eq!(added.receiver_id, "phx-rtl-00000001-usb1-2");
-        assert_eq!(added.identity.usb_path, second.usb_path);
+        assert_eq!(lock(&added.identity).usb_path, second.usb_path);
         {
             let plane = lock(&node.plane);
             let joined = plane.receiver(&added.receiver_id).unwrap();
@@ -3464,7 +3519,10 @@ mod tests {
         live.settled.store(sdr.is_some(), Ordering::Release);
         Reader {
             sdr,
-            reopen: PhysicalId::of(&descriptor(0, "00000001", BoardVariant::Generic), &[]),
+            reopen: shared_identity(PhysicalId::of(
+                &descriptor(0, "00000001", BoardVariant::Generic),
+                &[],
+            )),
             survey_caps: pb::ReceiverCapabilities::default(),
             watchdog: Watchdog::new(true),
             settings: RtlSettings::default(),
@@ -3820,7 +3878,10 @@ mod tests {
         let (tx, _) = channel();
         Dongle {
             receiver_id: state.caps.receiver_id.clone(),
-            identity: PhysicalId::of(&descriptor(0, "00000001", BoardVariant::Generic), &[]),
+            identity: shared_identity(PhysicalId::of(
+                &descriptor(0, "00000001", BoardVariant::Generic),
+                &[],
+            )),
             site_tag: "test".into(),
             lat: 0.0,
             lon: 0.0,
@@ -5577,10 +5638,10 @@ mod trial_tests {
         let (tx, _) = channel();
         let dongle = Dongle {
             receiver_id: rx.caps.receiver_id.clone(),
-            identity: PhysicalId::of(
+            identity: shared_identity(PhysicalId::of(
                 &super::tests::descriptor(0, "00000001", BoardVariant::Generic),
                 &[],
-            ),
+            )),
             site_tag: "test".into(),
             lat: 0.0,
             lon: 0.0,
