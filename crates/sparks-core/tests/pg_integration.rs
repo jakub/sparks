@@ -10477,6 +10477,61 @@ async fn the_upgrade_classes_emissions_with_only_replayed_evidence_as_replay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_keeps_the_weight_of_averages_measured_before_sample_counts() {
+    let Some(env) = database_before_migration(17).await else {
+        return;
+    };
+    PartitionMaintainer::new(&env.storage, RetentionPolicy::default())
+        .ensure_partitions(Utc::now())
+        .await
+        .unwrap();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let hit =
+        |k: i64, power: f32| rf_hit_item(162_719_900, "noaa", 1_758, power, t0 + k * 1_000, true).1;
+    let ingest = sparks_core::ingest::Ingestor::new(env.state.clone());
+    let ack = send_rf(&ingest, 1, (0..9).map(|k| hit(k, -60.0)).collect()).await;
+    assert_eq!(ack.committed_event_ids.len(), 9, "{ack:?}");
+    let legacy = sqlx::query(
+        "UPDATE emissions SET power_samples = 0, snr_samples = 0, duration_samples = 0 \
+         WHERE hit_count = 9",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy.rows_affected(), 1);
+
+    env.storage.migrate().await.unwrap();
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted
+        .fleet
+        .restore_emissions(env.storage.load_emissions(10).await.unwrap());
+    let ack = send_rf(
+        &sparks_core::ingest::Ingestor::new(restarted),
+        2,
+        vec![hit(9, -20.0)],
+    )
+    .await;
+    assert_eq!(ack.committed_event_ids.len(), 1, "{ack:?}");
+
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let e = &rows[0];
+    assert_eq!(e.hit_count, 10);
+    assert!(
+        (e.peak_power_dbfs - -56.0).abs() < 1e-3,
+        "nine -60 dBFS hits and one -20 dBFS hit averaged to {}",
+        e.peak_power_dbfs
+    );
+    assert!((e.snr_db - 16.6).abs() < 1e-3, "{}", e.snr_db);
+    assert_eq!(e.burst_duration_ms, Some(100.0));
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_judgment_made_while_a_hit_awaits_its_link_reaches_the_emission() {
     use sparks_core::emissions::{EmissionStatus, IDENTITY_SOURCE_JUDGMENT};
     let Some(env) = EmissionDb::open().await else {
