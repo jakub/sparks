@@ -1299,26 +1299,9 @@ impl Ingestor {
                 .state
                 .fleet
                 .record_emission(crate::emissions::EmissionInput {
-                    observation_id: id,
-                    site_tag: h.site_tag.clone(),
-                    receiver_id: h.receiver_id.clone(),
-                    freq_hz: h.freq_hz,
-                    bw_hz: h.bw_hz,
-                    band: obs.band.clone(),
-                    modulation_hint: h.modulation_hint.clone(),
-                    confidence: h.confidence,
-                    symbol_rate_sps: None,
-                    deviation_hz: None,
-                    ctcss_hz: None,
-                    burst_duration_ms: (h.duration_ms > 0).then_some(h.duration_ms as f32),
-                    is_burst: h.is_burst,
-                    snr_db: h.snr_db,
-                    peak_power_dbfs: h.peak_power_dbfs,
-                    gain_db: None,
-                    receiver_settled: true,
                     identity_label: dir_prior,
                     identity_source: Some("ham_directory".into()),
-                    ts: obs.ts,
+                    ..crate::emissions::EmissionInput::from_rf_hit(&h, id, obs.band.clone(), obs.ts)
                 });
             self.persist_emission(emission_id, id, obs.ts).await;
         }

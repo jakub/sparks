@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sparks_proto::{BandPlan, ItuRegion};
+use sparks_proto::{BandPlan, ItuRegion, pb};
 use uuid::Uuid;
 
 use crate::merit::HealthFinding;
@@ -30,7 +30,7 @@ const FAMILY_MAX_BW_RATIO: f32 = 2.5;
 const FAMILY_MAX_POWER_SPREAD_DB: f32 = 15.0;
 /// Teeth of one source switch together: this share of each tooth's hits must land within
 /// [`FAMILY_COTIME_MS`] of another tooth's hit.
-const FAMILY_MIN_COTIMED: f32 = 0.6;
+const FAMILY_MIN_COTIMED: f32 = 0.5;
 const FAMILY_COTIME_MS: i64 = 100;
 
 const MAX_EMISSIONS: usize = 2_048;
@@ -95,6 +95,10 @@ pub struct EmissionRecord {
     pub(crate) hit_times_ms: VecDeque<i64>,
     #[serde(skip)]
     pub(crate) burst_times_ms: VecDeque<i64>,
+    /// Per modulation hint: summed confidence and hit count. The hint with the most summed
+    /// confidence wins, so one confident outlier cannot relabel an emission.
+    #[serde(skip)]
+    pub(crate) hint_votes: Vec<(String, f32, u32)>,
 }
 
 impl EmissionRecord {
@@ -104,6 +108,28 @@ impl EmissionRecord {
 
     fn judged(&self) -> bool {
         self.identity_source == IDENTITY_SOURCE_JUDGMENT
+    }
+
+    fn vote_hint(&mut self, hint: &str, confidence: f32) {
+        if hint.is_empty() || !confidence.is_finite() {
+            return;
+        }
+        if self.hint_votes.is_empty() && self.modulation_hint != "unknown" {
+            self.hint_votes
+                .push((self.modulation_hint.clone(), self.confidence, 1));
+        }
+        match self.hint_votes.iter_mut().find(|v| v.0 == hint) {
+            Some(v) => {
+                v.1 += confidence;
+                v.2 += 1;
+            }
+            None => self.hint_votes.push((hint.to_owned(), confidence, 1)),
+        }
+        if let Some((hint, sum, count)) = self.hint_votes.iter().max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            self.modulation_hint = hint.clone();
+            self.confidence = sum / *count as f32;
+        }
     }
 
     fn footprint_half_hz(&self) -> u64 {
@@ -138,6 +164,39 @@ pub struct EmissionInput {
     pub identity_label: Option<String>,
     pub identity_source: Option<String>,
     pub ts: DateTime<Utc>,
+}
+
+impl EmissionInput {
+    /// The ledger input for one node RF hit, before any identity prior is attached.
+    pub fn from_rf_hit(
+        h: &pb::RfHitEvent,
+        observation_id: Uuid,
+        band: String,
+        ts: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            observation_id,
+            site_tag: h.site_tag.clone(),
+            receiver_id: h.receiver_id.clone(),
+            freq_hz: h.freq_hz,
+            bw_hz: h.bw_hz,
+            band,
+            modulation_hint: h.modulation_hint.clone(),
+            confidence: h.confidence,
+            symbol_rate_sps: None,
+            deviation_hz: None,
+            ctcss_hz: None,
+            burst_duration_ms: (h.duration_ms > 0).then_some(h.duration_ms as f32),
+            is_burst: h.is_burst,
+            snr_db: h.snr_db,
+            peak_power_dbfs: h.peak_power_dbfs,
+            gain_db: None,
+            receiver_settled: true,
+            identity_label: None,
+            identity_source: None,
+            ts,
+        }
+    }
 }
 
 /// A recurring unknown emitter cluster surfaced in the unknowns triage queue.
@@ -488,10 +547,7 @@ impl EmissionStore {
         if let Some(dev) = input.deviation_hz {
             existing.deviation_hz = Some(dev);
         }
-        if input.confidence > existing.confidence && !input.modulation_hint.is_empty() {
-            existing.modulation_hint = input.modulation_hint.clone();
-            existing.confidence = input.confidence;
-        }
+        existing.vote_hint(&input.modulation_hint, input.confidence);
         if input.bw_hz > existing.bw_hz {
             existing.bw_hz = input.bw_hz;
         }
@@ -546,6 +602,7 @@ impl EmissionStore {
             absorbed_ids: Vec::new(),
             hit_times_ms,
             burst_times_ms,
+            hint_votes: Vec::new(),
         });
         self.emissions.len() - 1
     }
@@ -1250,5 +1307,27 @@ mod tests {
         assert_eq!(kupd.absorbed_ids, vec![side]);
         assert!(rows.iter().any(|e| e.freq_hz == 98_319_100));
         assert!(rows.iter().all(|e| e.burst_interval_s.is_none()));
+    }
+
+    #[test]
+    fn the_emission_hint_follows_the_bulk_of_its_hits() {
+        let mut store = EmissionStore::default();
+        for (k, (hint, conf)) in [
+            ("OOK/ASK", 0.4),
+            ("CW/Carrier", 0.45),
+            ("OOK/ASK", 0.4),
+            ("OOK/ASK", 0.4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut h = hit(433_892_000, "rx-1", -40.0, at(base(), k as i64 * 1_000));
+            h.modulation_hint = hint.into();
+            h.confidence = conf;
+            store.record(h);
+        }
+        let e = store.list(1).remove(0);
+        assert_eq!(e.modulation_hint, "OOK/ASK");
+        assert!((e.confidence - 0.4).abs() < 1e-6);
     }
 }

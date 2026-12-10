@@ -237,6 +237,7 @@ impl Storage {
                     absorbed_ids: Vec::new(),
                     hit_times_ms,
                     burst_times_ms: VecDeque::new(),
+                    hint_votes: Vec::new(),
                 }
             })
             .collect())
