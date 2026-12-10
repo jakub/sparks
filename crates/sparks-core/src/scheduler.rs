@@ -4166,9 +4166,7 @@ impl FleetState {
                         && f.hold_id.is_none()
                         && !used.contains(&f.caps.receiver_id)
                         && routing_allows_band(&f.caps, band.as_deref())
-                        && f.assignment
-                            .as_ref()
-                            .is_none_or(|fa| fa.priority < a.priority)
+                        && f.top_priority().is_none_or(|top| top < a.priority)
                         && (a.priority == Priority::P4
                             || f.last_change.is_none_or(|t| {
                                 now.duration_since(t) >= self.timing.preempt_cooldown
@@ -4207,7 +4205,7 @@ impl FleetState {
                 .collect();
             floats.sort_by_key(|f| {
                 (
-                    f.assignment.as_ref().map(|fa| fa.priority),
+                    f.top_priority(),
                     merit_sort_key(antenna_merit_for_freqs(&f.caps, &cover_freqs, &cover_bands)),
                     f.caps.receiver_id.clone(),
                 )
@@ -8024,6 +8022,59 @@ mod tests {
         fleet.rebalance();
         assert_eq!(receivers_of(&fleet, id), ["rx-2m", "rx-a"]);
         assert_eq!(continuous_pct(&fleet, id), 100.0);
+    }
+
+    #[test]
+    fn a_hold_cover_never_retunes_a_receiver_shared_with_a_higher_priority_watch() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![
+                caps("rx-1", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-2", &[], 24_000_000, 1_766_000_000, 0),
+            ]),
+            tx,
+        );
+        let wx = |priority| {
+            let mut w = watch(
+                vec![nfm("wx", 162.475)],
+                "*",
+                priority,
+                ContentionPolicy::Fail,
+            );
+            w.spec.band = None;
+            w
+        };
+        let primary = wx(Priority::P2);
+        let primary_id = primary.id;
+        activate(&fleet, primary);
+        let shared_rx = receivers_of(&fleet, primary_id).remove(0);
+        let mut hop = watch(
+            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        );
+        hop.spec.band = None;
+        let hop_id = hop.id;
+        activate(&fleet, hop);
+        let hop_rx = receivers_of(&fleet, hop_id).remove(0);
+        assert_ne!(hop_rx, shared_rx);
+        let (plan, _) = activate(&fleet, wx(Priority::P4));
+        assert_eq!(plan.windows[0].shared_with_watch_id, Some(primary_id));
+
+        let out = fleet.handle_hold_change("node-a", &hold_on(&hop_rx, hop_id, 146_520_000));
+        assert!(
+            applied(&out).iter().all(|a| a.receiver_id != shared_rx),
+            "{:?}",
+            payloads(&out)
+        );
+        let (_, receivers) = fleet.snapshot();
+        let shared = receivers
+            .iter()
+            .find(|r| r.receiver_id == shared_rx)
+            .unwrap();
+        assert!(shared.cover.is_none());
     }
 
     #[test]
