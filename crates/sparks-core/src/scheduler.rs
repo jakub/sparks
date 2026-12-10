@@ -9672,4 +9672,57 @@ mod tests {
             .expect("the physical receiver is cued");
         assert_eq!(chosen, "rx-1");
     }
+
+    #[test]
+    fn receivers_with_no_site_tag_never_share_a_location() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let untagged = |id: &str, node: &str| {
+            let mut c = caps(id, &[], 24_000_000, 1_766_000_000, 0);
+            c.site_tag = String::new();
+            let mut snap = snapshot(vec![c]);
+            snap.node_id = node.into();
+            snap.site_tag = String::new();
+            snap
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        fleet.connect_node(&untagged("rx-here", "node-here"), tx);
+        let (tx, _rx) = mpsc::channel(8);
+        fleet.connect_node(&untagged("rx-there", "node-there"), tx);
+        for (icao, lat, lon) in &aircraft_around((52.52, 13.40), 30) {
+            fleet.observe_adsb_position("rx-there", icao, *lat, *lon);
+        }
+        assert!(fleet.receiver_location("rx-there").is_some());
+        assert_eq!(fleet.receiver_location("rx-here"), None);
+    }
+
+    #[test]
+    fn compose_files_never_default_a_site_tag() {
+        for (name, compose) in [
+            (
+                "docker-compose.yml",
+                include_str!("../../../docker-compose.yml"),
+            ),
+            (
+                "docker-compose.hw.yml",
+                include_str!("../../../docker-compose.hw.yml"),
+            ),
+            (
+                "deploy/pi-node/docker-compose.pi.yml",
+                include_str!("../../../deploy/pi-node/docker-compose.pi.yml"),
+            ),
+        ] {
+            for line in compose.lines().map(str::trim) {
+                assert!(
+                    !line.starts_with("- --site-tag="),
+                    "{name} pins a site tag: {line}"
+                );
+                if line.starts_with("SPARKS_SITE_TAG:") {
+                    assert_eq!(
+                        line, "SPARKS_SITE_TAG: \"${SPARKS_SITE_TAG:-}\"",
+                        "{name} defaults the site tag"
+                    );
+                }
+            }
+        }
+    }
 }
