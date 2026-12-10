@@ -17,4 +17,5 @@ pub mod sightings;
 pub mod spectrogram;
 pub mod state;
 pub mod storage;
+pub mod storage_emissions;
 pub mod views;
