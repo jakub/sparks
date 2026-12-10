@@ -363,6 +363,10 @@ enum Job {
     Tick,
 }
 
+fn rf_hit_emission(hit: pb::RfHitEvent) -> Emission {
+    Emission::Telemetry(Box::new(pb::telemetry_item::Item::RfHit(hit)))
+}
+
 async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -521,6 +525,7 @@ struct Dongle {
     sweep: Mutex<LocalSweepState>,
     /// `(epoch_id, next sample seq)` the next PSD window starts at, so windows abut.
     psd_cursor: Mutex<Option<(u64, u64)>>,
+    bursts: Mutex<BurstJoiner>,
     last_autogain_ms: Mutex<i64>,
 }
 
@@ -1006,6 +1011,7 @@ impl Dongle {
             rds_history: Default::default(),
             sweep: Mutex::new(LocalSweepState::default()),
             psd_cursor: Mutex::new(None),
+            bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
         }))
     }
@@ -1145,11 +1151,10 @@ impl Dongle {
                 .as_ref()
                 .map_or(&[][..], |a| a.birdie_masks.as_slice()),
         };
-        out.extend(
-            rf_hit_events(&summary, &window.samples_cu8, &source)
-                .into_iter()
-                .map(|hit| Emission::Telemetry(Box::new(pb::telemetry_item::Item::RfHit(hit)))),
-        );
+        let hits = rf_hit_events(&summary, &window.samples_cu8, &source);
+        let hits =
+            lock(&self.bursts).push(window.epoch_id, window.end_unix_ms.round() as i64, hits);
+        out.extend(hits.into_iter().map(rf_hit_emission));
         (summary, quality, out)
     }
 
@@ -1300,6 +1305,7 @@ impl Dongle {
             out.extend(emissions);
             summary
         });
+        out.extend(lock(&self.bursts).flush().into_iter().map(rf_hit_emission));
         out.extend(self.run_taps(&state, now, psd.as_ref()));
         let cycle = sweep.complete_cell(alloc.sweep_cells.len(), now_at);
         if let Some(rx) = lock(plane).receiver_mut(&self.receiver_id) {
@@ -2077,6 +2083,88 @@ pub(crate) fn rf_hit_events(
             is_burst: hit.is_burst,
         })
         .collect()
+}
+
+/// The detector's own rule: bursts separated by less than this much silence are one event.
+const BURST_JOIN_GAP_MS: i64 = sparks_dsp::psd::EVENT_MIN_OFF_MS as i64;
+
+fn burst_end_ms(hit: &pb::RfHitEvent) -> i64 {
+    hit.ts_unix_ms + i64::from(hit.duration_ms)
+}
+
+/// Holds a burst its PSD window cut off at the window's end until the next window of the same
+/// epoch shows whether it carried on, so a burst across a window boundary is one hit, as replay
+/// reports it.
+#[derive(Default)]
+struct BurstJoiner {
+    epoch_id: u64,
+    open: Vec<pb::RfHitEvent>,
+}
+
+impl BurstJoiner {
+    /// The hits of one window ending at `window_end_ms` that are complete, with any held burst
+    /// joined to its continuation.
+    fn push(
+        &mut self,
+        epoch_id: u64,
+        window_end_ms: i64,
+        mut hits: Vec<pb::RfHitEvent>,
+    ) -> Vec<pb::RfHitEvent> {
+        let mut out = Vec::new();
+        if epoch_id != self.epoch_id {
+            out.append(&mut self.open);
+            self.epoch_id = epoch_id;
+        }
+        for prev in std::mem::take(&mut self.open) {
+            match hits.iter().position(|h| continues_burst(&prev, h)) {
+                Some(pos) => {
+                    let next = hits.remove(pos);
+                    hits.push(join_bursts(prev, next));
+                }
+                None => out.push(prev),
+            }
+        }
+        for hit in hits {
+            if hit.is_burst && burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= window_end_ms {
+                self.open.push(hit);
+            } else {
+                out.push(hit);
+            }
+        }
+        out
+    }
+
+    /// Releases every held burst; the epoch they belong to has ended.
+    fn flush(&mut self) -> Vec<pb::RfHitEvent> {
+        std::mem::take(&mut self.open)
+    }
+}
+
+/// Whether `next`, from the following window, carries on the burst `prev` cut off at its end.
+fn continues_burst(prev: &pb::RfHitEvent, next: &pb::RfHitEvent) -> bool {
+    let reach = u64::from(prev.bw_hz.max(next.bw_hz) / 2).max(2_500);
+    next.is_burst
+        && next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
+        && prev.freq_hz.abs_diff(next.freq_hz) <= reach
+}
+
+/// One burst from its two halves on either side of a window boundary.
+fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
+    let end = burst_end_ms(&prev).max(burst_end_ms(&next));
+    let (modulation_hint, confidence) = if next.confidence > prev.confidence {
+        (next.modulation_hint, next.confidence)
+    } else {
+        (prev.modulation_hint.clone(), prev.confidence)
+    };
+    pb::RfHitEvent {
+        duration_ms: u32::try_from(end - prev.ts_unix_ms).unwrap_or(u32::MAX),
+        bw_hz: prev.bw_hz.max(next.bw_hz),
+        peak_power_dbfs: prev.peak_power_dbfs.max(next.peak_power_dbfs),
+        snr_db: prev.snr_db.max(next.snr_db),
+        modulation_hint,
+        confidence,
+        ..prev
+    }
 }
 
 fn clip_bw_hz(tap: &pb::TapSpec) -> u32 {
@@ -3303,6 +3391,7 @@ mod tests {
             rds_history: Default::default(),
             sweep: Mutex::new(LocalSweepState::default()),
             psd_cursor: Mutex::new(None),
+            bursts: Mutex::default(),
             last_autogain_ms: Mutex::new(0),
         }
     }
@@ -4194,6 +4283,69 @@ mod tests {
                 .all(|(_, gap)| *gap < Duration::from_millis(150)),
             "unsettled per hop once settle is measured: {measured:?}"
         );
+    }
+
+    #[test]
+    fn a_burst_across_a_live_psd_window_boundary_is_one_hit() {
+        let rate = 960_000u32;
+        let mut rx = crate::control::tests::state();
+        rx.tuning.sample_rate_hz = rate;
+        let center = rx.tuning.center_freq_hz;
+        let d = test_dongle(&rx);
+        *lock(&d.ring) = TuneEpochRing::new(BandPolicy::default_rx_only(), 40_000_000);
+        let quiet = |seed, secs: f64| {
+            VirtualIq::new(rate, seed)
+                .noise_floor_dbfs(-50.0)
+                .next_cu8((f64::from(rate) * secs) as usize)
+        };
+        let burst = |seed, secs: f64| {
+            VirtualIq::new(rate, seed)
+                .noise_floor_dbfs(-50.0)
+                .tone(244_500.0, -28.0)
+                .next_cu8((f64::from(rate) * secs) as usize)
+        };
+        let t0 = now_unix_ms() - 10_000;
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: center,
+                    sample_rate_hz: rate,
+                    gain_db: rx.tuning.gain_db,
+                },
+                t0,
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        *lock(&d.last_autogain_ms) = now_unix_ms();
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        let mut first = quiet(1, 4.9);
+        first.extend(burst(2, 0.1));
+        lock(&d.ring).push_samples(&first, t0).unwrap();
+        let mut out = d.tick(&plane);
+        let mut second = burst(3, 0.1);
+        second.extend(quiet(4, 4.9));
+        lock(&d.ring).push_samples(&second, t0 + 5_000).unwrap();
+        out.extend(d.tick(&plane));
+        let hits: Vec<_> = out
+            .iter()
+            .filter_map(|e| match e {
+                Emission::Telemetry(item) => match item.as_ref() {
+                    pb::telemetry_item::Item::RfHit(h)
+                        if h.freq_hz.abs_diff(center + 244_500) <= 2_000 =>
+                    {
+                        Some(h)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let start = hits[0].ts_unix_ms - t0;
+        assert!((start - 4_900).abs() <= 60, "starts at {start} ms");
+        assert!(hits[0].duration_ms.abs_diff(200) <= 60, "{hits:?}");
     }
 
     #[test]
