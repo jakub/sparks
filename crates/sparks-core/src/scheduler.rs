@@ -578,6 +578,23 @@ pub fn dedicated_passbands(caps: &pb::ReceiverCapabilities) -> Vec<(u64, u64)> {
     Vec::new()
 }
 
+/// True when the node accepts a tuner center on this receiver. Mirrors the node's
+/// `dedicated_refuses`: a SAW-filtered receiver tunes only inside its passband, and an
+/// ADS-B-only receiver only inside the ADS-B band.
+pub fn dedicated_allows_center(caps: &pb::ReceiverCapabilities, center_hz: u64) -> bool {
+    let saw = saw_passbands(&caps.filters);
+    if !saw.is_empty() && !saw.iter().any(|&(lo, hi)| (lo..=hi).contains(&center_hz)) {
+        return false;
+    }
+    let adsb_only = !caps.supported_bands.is_empty()
+        && caps
+            .supported_bands
+            .iter()
+            .all(|b| band_tag_covers(b, "adsb"));
+    !adsb_only
+        || named_band("adsb").is_some_and(|nb| (nb.start_hz..=nb.end_hz).contains(&center_hz))
+}
+
 /// Hard routing gate for one frequency. Tuning range is checked by the planner's geometry; only
 /// a dedicated filtered receiver refuses in-range work.
 pub fn routing_allows_freq(caps: &pb::ReceiverCapabilities, freq_hz: u64) -> bool {
@@ -924,9 +941,11 @@ fn min_cover(cands: &[Candidate], universe: u128, distinct: bool) -> Option<Cove
     })
 }
 
-fn span_ok(policy: &BandPolicy, g: &Geometry, left: i64) -> bool {
+fn span_ok(policy: &BandPolicy, caps: &pb::ReceiverCapabilities, g: &Geometry, left: i64) -> bool {
     let center = left + g.width / 2;
-    center > 0 && policy.check_span(center as u64, g.sample_rate_hz()).is_ok()
+    center > 0
+        && policy.check_span(center as u64, g.sample_rate_hz()).is_ok()
+        && dedicated_allows_center(caps, center as u64)
 }
 
 /// True when `view` can tune at least one of `spec`'s targets.
@@ -947,7 +966,7 @@ fn serves(view: &ReceiverView, spec: &WatchSpec, policy: &BandPolicy) -> bool {
         routing_allows_freq(&view.caps, t.freq_hz)
             && g.candidate_lefts(t)
                 .into_iter()
-                .any(|left| g.covers(left, t) && span_ok(policy, &g, left))
+                .any(|left| g.covers(left, t) && span_ok(policy, &view.caps, &g, left))
     })
 }
 
@@ -1185,8 +1204,8 @@ impl<'a> Planner<'a> {
         mask
     }
 
-    fn span_allowed(&self, g: &Geometry, left: i64) -> bool {
-        span_ok(self.policy, g, left)
+    fn span_allowed(&self, ri: usize, g: &Geometry, left: i64) -> bool {
+        span_ok(self.policy, &self.receivers[ri].caps, g, left)
     }
 
     fn req_bands(&self) -> Vec<&str> {
@@ -1259,7 +1278,7 @@ impl<'a> Planner<'a> {
             let Some(g) = &self.geoms[ri] else { continue };
             for bit in 0..self.order.len() {
                 for left in g.candidate_lefts(self.target(bit)) {
-                    if !self.span_allowed(g, left) {
+                    if !self.span_allowed(ri, g, left) {
                         continue;
                     }
                     let mask = self.mask_for(ri, g, left);
@@ -1368,7 +1387,7 @@ impl<'a> Planner<'a> {
             span_mid - g.width / 2 + nudge,
         ];
         for cand in candidates {
-            if self.span_allowed(g, cand) && (self.mask_for(ri, g, cand) & mask == mask) {
+            if self.span_allowed(ri, g, cand) && (self.mask_for(ri, g, cand) & mask == mask) {
                 return cand;
             }
         }
@@ -1406,7 +1425,8 @@ impl<'a> Planner<'a> {
     fn compatible_left(&self, ri: usize, center: i64, mask: u128) -> Option<i64> {
         let g = self.geoms[ri]?;
         let left = center - g.width / 2;
-        (self.mask_for(ri, &g, left) & mask == mask && self.span_allowed(&g, left)).then_some(left)
+        (self.mask_for(ri, &g, left) & mask == mask && self.span_allowed(ri, &g, left))
+            .then_some(left)
     }
 
     fn continuous_plan(
@@ -1662,14 +1682,14 @@ impl<'a> Planner<'a> {
                     .lo()
                     .clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2);
                 let center = (left + g.width / 2) as u64;
-                if g.covers(left, t) && self.span_allowed(&g, left) {
+                if g.covers(left, t) && self.span_allowed(ri, &g, left) {
                     Some((ri, g, left, center))
                 } else {
                     // Try centering right on target.
                     let left2 = (t.freq_hz as i64 - g.width / 2)
                         .clamp(g.freq_min - g.width / 2, g.freq_max - g.width / 2);
                     let center2 = (left2 + g.width / 2) as u64;
-                    if g.covers(left2, t) && self.span_allowed(&g, left2) {
+                    if g.covers(left2, t) && self.span_allowed(ri, &g, left2) {
                         Some((ri, g, left2, center2))
                     } else {
                         None
@@ -1778,7 +1798,7 @@ impl<'a> Planner<'a> {
             }
             let left = center as i64 - g.width / 2;
             let mask = self.mask_for(ri, &g, left) & remaining;
-            if mask == 0 || !self.span_allowed(&g, left) {
+            if mask == 0 || !self.span_allowed(ri, &g, left) {
                 continue;
             }
             let mut targets = Vec::new();
@@ -3913,6 +3933,7 @@ impl FleetState {
                         self.policy
                             .check_span(window.center_freq_hz, g.sample_rate_hz())
                             .is_ok()
+                            && dedicated_allows_center(&f.caps, window.center_freq_hz)
                             && window
                                 .targets
                                 .iter()
@@ -7449,5 +7470,29 @@ mod tests {
             ["rx-b"],
             "the upgrade waits for the hold to end"
         );
+    }
+
+    #[test]
+    fn a_wide_watch_on_a_dedicated_receiver_uses_only_centers_the_node_accepts() {
+        let mut fa = caps("phx-pi-fa-01", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        fa.filters = vec!["saw_1090".into()];
+        let adsb = named_band("adsb").unwrap();
+        let rx = vec![view(fa, None)];
+        let targets: Vec<Target> = (0..=MAX_TARGETS)
+            .map(|i| nfm(&format!("t{i}"), 1090.5 + i as f64 * 0.002))
+            .collect();
+        let plan = plan_coverage(
+            &req(&targets, None, Priority::P2, ContentionPolicy::Fail),
+            &rx,
+            &BandPolicy::default_rx_only(),
+        );
+        assert_eq!(plan.status, PlanStatus::Ok, "{:?}", plan.report);
+        for w in &plan.windows {
+            assert!(
+                (adsb.start_hz..=adsb.end_hz).contains(&w.center_freq_hz),
+                "center {} outside the adsb band the node accepts",
+                w.center_freq_hz
+            );
+        }
     }
 }
