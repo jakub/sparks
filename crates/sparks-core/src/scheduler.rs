@@ -2573,6 +2573,11 @@ impl FleetState {
                     last_reconcile: None,
                     last_error: None,
                 });
+            if caps.survey_revision < entry.caps.survey_revision {
+                caps.survey_revision = entry.caps.survey_revision;
+                caps.survey_overload_cells = entry.caps.survey_overload_cells.clone();
+                caps.freq_gain_table = entry.caps.freq_gain_table.clone();
+            }
             entry.caps = caps.clone();
             entry.node_id = snapshot.node_id.clone();
             entry.connected = true;
@@ -7494,5 +7499,27 @@ mod tests {
                 w.center_freq_hz
             );
         }
+    }
+
+    #[test]
+    fn an_older_survey_snapshot_never_replaces_the_current_survey() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let mut v41 = surveyed("phx-v4-01", vec![cell(88.0, 108.0, 2.0)]);
+        v41.survey_revision = 41;
+        let (conn, _) = fleet.connect_node(&snapshot(vec![v41.clone()]), tx);
+        let mut v42 = v41.clone();
+        v42.survey_revision = 42;
+        v42.survey_overload_cells = vec![cell(88.0, 108.0, 0.0)];
+        fleet.refresh_node(&snapshot(vec![v42]), conn);
+        let overloads = |fleet: &FleetState| fleet.snapshot().1[0].survey_overload_cells.len();
+        assert_eq!(overloads(&fleet), 1);
+
+        fleet.refresh_node(&snapshot(vec![v41]), conn);
+        assert_eq!(
+            overloads(&fleet),
+            1,
+            "a stale survey replaced the current one"
+        );
     }
 }
