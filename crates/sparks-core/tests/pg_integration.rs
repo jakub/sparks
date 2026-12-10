@@ -10475,3 +10475,64 @@ async fn the_upgrade_classes_emissions_with_only_replayed_evidence_as_replay() {
     assert_eq!(source(physical), SourceClass::Physical);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judgment_made_while_a_hit_awaits_its_link_reaches_the_emission() {
+    use sparks_core::emissions::{EmissionStatus, IDENTITY_SOURCE_JUDGMENT};
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (obs, hit) = rf_hit_item(146_768_000, "2m", 25_000, -38.0, t0, true);
+    let batch = |seq| pb::TelemetryBatch {
+        node_id: "node-judged".into(),
+        batch_seq: seq,
+        items: vec![hit.clone()],
+    };
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    let failed = ingest.process_batch(batch(1)).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+
+    let judged = tool(
+        &env.state,
+        "record_judgment",
+        json!({"observation_ids": [obs], "new_emitter": {"name": "Pi 5 SMPS comb", "kind": "rfi"},
+               "confidence": 0.9, "rationale": "the line moves with the Pi supply, not the repeater"}),
+    )
+    .await;
+    assert_eq!(judged["judgments"].as_array().unwrap().len(), 1);
+
+    let retried = ingest.process_batch(batch(2)).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    let is_judged = |e: &sparks_core::emissions::EmissionRecord| {
+        e.status == EmissionStatus::Identified
+            && e.identity_label == "Pi 5 SMPS comb"
+            && e.identity_source == IDENTITY_SOURCE_JUDGMENT
+    };
+    let live = env.state.fleet.emissions(1).remove(0);
+    assert!(is_judged(&live), "{live:?}");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(is_judged(&rows[0]), "{rows:?}");
+    env.close().await;
+}
