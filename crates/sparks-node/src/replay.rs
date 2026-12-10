@@ -14,6 +14,7 @@ use crate::decoders::{
     ADSB_CONTRACT, AdsbPipeline, DecoderContext, REDSEA_BIN_ENV, REDSEA_CONTRACT, RTL433_BIN_ENV,
     RTL433_CONTRACT, RdsPipe, Rtl433Pipe, decoder_program,
 };
+use crate::hardware::{RfHitSource, rf_hit_events};
 use crate::tap::{VoiceTaps, channel_wav};
 use crate::util::event_id;
 
@@ -222,18 +223,31 @@ pub fn replay_capture(
     let lat = entry.approx_lat.unwrap_or(ctx.lat);
     let lon = entry.approx_lon.unwrap_or(ctx.lon);
     let second = rate as usize * 2;
-    let chunks: Vec<&[u8]> = cu8[..cu8.len() & !1].chunks(second).collect();
+    let iq = &cu8[..cu8.len() & !1];
+    let chunks: Vec<&[u8]> = iq.chunks(second).collect();
     let wall = |k: usize| t0 + (k as i64) * 1_000;
     let mut out = Vec::new();
 
     let mut summaries = Vec::new();
-    for (tile_idx, group) in chunks.chunks(PSD_TILE_SECS).enumerate() {
+    for (tile_idx, tile_iq) in iq.chunks(second * PSD_TILE_SECS).enumerate() {
         let mut builder = PsdTileBuilder::new(rate, center, entry.gain_db);
-        for chunk in group {
-            builder.push_cu8(chunk);
-        }
+        builder.push_cu8(tile_iq);
         let summary = builder.finish();
-        let end_k = tile_idx * PSD_TILE_SECS + group.len();
+        let start_k = tile_idx * PSD_TILE_SECS;
+        let end_k = start_k + tile_iq.len().div_ceil(second);
+        let source = RfHitSource {
+            receiver_id: &ctx.receiver_id,
+            site_tag: &ctx.site_tag,
+            watch_id: "",
+            epoch_id: 0,
+            start_unix_ms: wall(start_k),
+            birdies: &[],
+        };
+        out.extend(
+            rf_hit_events(&summary, tile_iq, &source)
+                .into_iter()
+                .map(pb::telemetry_item::Item::RfHit),
+        );
         summaries.push(summary.clone());
         out.push(psd_item(summary, entry, ctx, &band, wall(end_k)));
     }
@@ -717,5 +731,70 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(non_obj.payload_json, "raw");
+    }
+
+    fn rf_hits(items: &[pb::telemetry_item::Item]) -> Vec<&pb::RfHitEvent> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                pb::telemetry_item::Item::RfHit(h) => Some(h),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn replay_emits_rf_hits_with_wall_times_and_modulation_hints() {
+        let rate = 2_400_000u32;
+        let center = 162_475_000u64;
+        let station = || {
+            VirtualIq::new(rate, 9).noise_floor_dbfs(-50.0).nfm(
+                75_000.0,
+                -25.0,
+                4_000.0,
+                AudioSource::VoiceLike,
+            )
+        };
+        let mut quiet = station();
+        let mut loud = station().tone(244_500.0, -28.0);
+        let mut cu8 = Vec::new();
+        for _ in 0..6 {
+            cu8.extend(quiet.next_cu8(rate as usize * 6 / 10));
+            cu8.extend(loud.next_cu8(rate as usize / 10));
+            cu8.extend(quiet.next_cu8(rate as usize * 3 / 10));
+        }
+        let e = entry(center, "noaa.cu8");
+        let items = replay_capture(&e, &cu8, &ctx());
+        let hits = rf_hits(&items);
+        assert!(hits.iter().all(|h| !h.modulation_hint.is_empty()
+            && h.receiver_id == "phx-corpus-01"
+            && h.site_tag == "PHX"));
+
+        let mut bursts: Vec<i64> = hits
+            .iter()
+            .filter(|h| h.is_burst && h.freq_hz.abs_diff(center + 244_500) <= 2_000)
+            .map(|h| h.ts_unix_ms - e.captured_unix_ms)
+            .collect();
+        bursts.sort_unstable();
+        assert_eq!(bursts.len(), 6, "{hits:?}");
+        for (k, offset) in bursts.iter().enumerate() {
+            let expected = k as i64 * 1_000 + 600;
+            assert!((offset - expected).abs() <= 40, "burst {k} at {offset} ms");
+        }
+
+        let station_hits: Vec<_> = hits
+            .iter()
+            .filter(|h| h.freq_hz.abs_diff(center + 75_000) <= 5_000)
+            .collect();
+        assert_eq!(
+            station_hits.len(),
+            2,
+            "one steady hit per 5 s tile: {station_hits:?}"
+        );
+        assert!(
+            station_hits
+                .iter()
+                .all(|h| !h.is_burst && h.modulation_hint == "FM")
+        );
     }
 }

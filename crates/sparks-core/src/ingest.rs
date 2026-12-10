@@ -25,6 +25,9 @@ const ADSB_FREQ_HZ: i64 = 1_090_000_000;
 const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
+/// The ledger lists most recently changed emissions first, so the one just recorded is near the
+/// top even when other ingest tasks record in between.
+const RECENT_EMISSION_LOOKUP: usize = 16;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;
 /// Waits between the 3 attempts an ASR worker makes on transient failures.
@@ -1269,8 +1272,8 @@ impl Ingestor {
             "confidence": h.confidence,
             "is_burst": h.is_burst,
         });
-        self.state.storage.insert_observation(&obs).await?;
-        if h.freq_hz > 0 {
+        let inserted = self.state.storage.insert_observation(&obs).await?;
+        if inserted && h.freq_hz > 0 {
             self.state.fleet.record_detection(
                 h.freq_hz,
                 h.snr_db,
@@ -1292,31 +1295,41 @@ impl Ingestor {
                         r.label
                     }
                 });
-            self.state
+            let emission_id = self
+                .state
                 .fleet
                 .record_emission(crate::emissions::EmissionInput {
-                    observation_id: id,
-                    site_tag: h.site_tag.clone(),
-                    receiver_id: h.receiver_id.clone(),
-                    freq_hz: h.freq_hz,
-                    bw_hz: h.bw_hz,
-                    band: obs.band.clone(),
-                    modulation_hint: h.modulation_hint.clone(),
-                    confidence: h.confidence,
-                    symbol_rate_sps: None,
-                    deviation_hz: None,
-                    ctcss_hz: None,
-                    burst_duration_ms: (h.duration_ms > 0).then_some(h.duration_ms as f32),
-                    snr_db: h.snr_db,
-                    peak_power_dbfs: h.peak_power_dbfs,
-                    gain_db: None,
-                    receiver_settled: true,
                     identity_label: dir_prior,
                     identity_source: Some("ham_directory".into()),
-                    ts: obs.ts,
+                    ..crate::emissions::EmissionInput::from_rf_hit(&h, id, obs.band.clone(), obs.ts)
                 });
+            self.persist_emission(emission_id, id, obs.ts).await;
         }
         Ok(())
+    }
+
+    /// Writes the emission an observation just landed in. A failure is logged, not returned:
+    /// the observation is already stored, and a retried batch would count the hit twice in the
+    /// in-memory ledger.
+    async fn persist_emission(&self, emission_id: Uuid, observation_id: Uuid, ts: DateTime<Utc>) {
+        let Some(record) = self
+            .state
+            .fleet
+            .emissions(RECENT_EMISSION_LOOKUP)
+            .into_iter()
+            .find(|e| e.id == emission_id)
+        else {
+            tracing::warn!(%emission_id, "emission changed again before it was persisted");
+            return;
+        };
+        if let Err(err) = self
+            .state
+            .storage
+            .save_emission(&record, Some((observation_id, ts)))
+            .await
+        {
+            tracing::warn!(%emission_id, "persist emission: {err}");
+        }
     }
 
     async fn load_clip_audio(&self, obs: &ObservationRow) -> Option<ClipAudio> {

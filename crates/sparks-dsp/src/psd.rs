@@ -19,6 +19,23 @@ pub const OS_CFAR_RANK: f64 = 0.35;
 /// Short-term max-hold window for burst detection (~30 ms at 2.4 MS/s).
 pub const BURST_WINDOW_MS: f64 = 30.0;
 pub const DEFAULT_BURST_THRESHOLD_DB: f32 = 10.0;
+/// Cells within this many dB below the seed threshold extend an event but never start one.
+const EVENT_EXTEND_BELOW_SEED_DB: f32 = 4.0;
+/// Occupied bins separated by at most this many empty bins belong to one run.
+const EVENT_RUN_GAP_BINS: usize = 2;
+/// The local floor used for events never sits more than this above the band-wide floor.
+const EVENT_FLOOR_CEILING_DB: f32 = 6.0;
+/// Runs in later slices join an event when they come within this many bins of its span.
+const EVENT_JOIN_TOLERANCE_BINS: usize = 2;
+/// Silences shorter than this stay inside one event.
+pub const EVENT_MIN_OFF_MS: f64 = 250.0;
+/// Events shorter than this are dropped.
+pub const EVENT_MIN_ON_MS: f64 = BURST_WINDOW_MS;
+/// An event on for at least this share of the window is steady, not a burst.
+const STEADY_MIN_DUTY: f32 = 0.8;
+const MAX_EVENTS_PER_WINDOW: usize = 64;
+/// A spur candidate's typical slice run is no wider than this.
+const SPUR_MAX_RUN_BINS: usize = 8;
 const POWER_FLOOR: f64 = 1e-20;
 
 /// Half-width around DC masked in peak detection, occupancy, and feature extraction.
@@ -42,6 +59,10 @@ pub fn is_dc_bin_freq(
 
 fn to_db(power: f64) -> f32 {
     (10.0 * (power + POWER_FLOOR).log10()) as f32
+}
+
+fn db_to_power(db: f32) -> f64 {
+    10f64.powf(f64::from(db) / 10.0)
 }
 
 fn percentile_sorted(sorted: &[f32], p: f64) -> f32 {
@@ -246,18 +267,146 @@ pub struct RfHit {
     pub duration_ms: u32,
     pub duty_cycle: f32,
     pub is_burst: bool,
-    /// True when the emitter is a razor-thin, 100%-duty, constant-amplitude unmodulated carrier
-    /// (typical USB-clock or LO birdie).
+    /// A razor-thin, steady, constant-amplitude carrier. Real CW beacons and idle carriers look
+    /// the same, so this alone never suppresses a hit.
+    pub spur_candidate: bool,
+    /// A spur candidate that also sits on a known clock harmonic.
     pub is_static_spur: bool,
 }
 
+/// One contiguous run of occupied bins in a single ~30 ms slice.
 #[derive(Debug, Clone)]
-struct BurstSlicePeak {
+struct SliceRun {
     slice_idx: usize,
-    bin: usize,
-    power_dbfs: f32,
-    snr_db: f32,
-    bw_bins: usize,
+    lo: usize,
+    hi: usize,
+    peak_bin: usize,
+    peak_dbfs: f32,
+    peak_snr_db: f32,
+    power: f64,
+    power_bin: f64,
+}
+
+/// A connected set of occupied time-frequency cells: one transmission.
+#[derive(Debug, Clone)]
+struct Event {
+    lo: usize,
+    hi: usize,
+    first_slice: usize,
+    last_slice: usize,
+    /// `(slice index, strongest bin power, widest run in bins)` for every slice the event is on.
+    on_slices: Vec<(usize, f32, usize)>,
+    peak_bin: usize,
+    peak_dbfs: f32,
+    peak_snr_db: f32,
+    power: f64,
+    power_bin: f64,
+    max_run_bins: usize,
+}
+
+impl Event {
+    fn new(run: &SliceRun) -> Self {
+        let mut e = Self {
+            lo: run.lo,
+            hi: run.hi,
+            first_slice: run.slice_idx,
+            last_slice: run.slice_idx,
+            on_slices: Vec::new(),
+            peak_bin: run.peak_bin,
+            peak_dbfs: run.peak_dbfs,
+            peak_snr_db: run.peak_snr_db,
+            power: 0.0,
+            power_bin: 0.0,
+            max_run_bins: 0,
+        };
+        e.add(run);
+        e
+    }
+
+    fn add(&mut self, run: &SliceRun) {
+        self.lo = self.lo.min(run.lo);
+        self.hi = self.hi.max(run.hi);
+        self.first_slice = self.first_slice.min(run.slice_idx);
+        self.last_slice = self.last_slice.max(run.slice_idx);
+        self.mark_on(run.slice_idx, run.peak_dbfs, run.hi - run.lo + 1);
+        if run.peak_snr_db > self.peak_snr_db {
+            self.peak_snr_db = run.peak_snr_db;
+            self.peak_dbfs = run.peak_dbfs;
+            self.peak_bin = run.peak_bin;
+        }
+        self.power += run.power;
+        self.power_bin += run.power_bin;
+        self.max_run_bins = self.max_run_bins.max(run.hi - run.lo + 1);
+    }
+
+    fn mark_on(&mut self, slice_idx: usize, peak_dbfs: f32, width_bins: usize) {
+        match self.on_slices.iter_mut().find(|(s, _, _)| *s == slice_idx) {
+            Some(slot) => {
+                slot.1 = slot.1.max(peak_dbfs);
+                slot.2 = slot.2.max(width_bins);
+            }
+            None => self.on_slices.push((slice_idx, peak_dbfs, width_bins)),
+        }
+    }
+
+    fn median_width_bins(&self) -> usize {
+        let mut widths: Vec<usize> = self.on_slices.iter().map(|s| s.2).collect();
+        let mid = widths.len() / 2;
+        *widths.select_nth_unstable(mid).1
+    }
+
+    fn absorb(&mut self, other: Event) {
+        self.lo = self.lo.min(other.lo);
+        self.hi = self.hi.max(other.hi);
+        self.first_slice = self.first_slice.min(other.first_slice);
+        self.last_slice = self.last_slice.max(other.last_slice);
+        for (slice, peak, width) in other.on_slices {
+            self.mark_on(slice, peak, width);
+        }
+        if other.peak_snr_db > self.peak_snr_db {
+            self.peak_snr_db = other.peak_snr_db;
+            self.peak_dbfs = other.peak_dbfs;
+            self.peak_bin = other.peak_bin;
+        }
+        self.power += other.power;
+        self.power_bin += other.power_bin;
+        self.max_run_bins = self.max_run_bins.max(other.max_run_bins);
+    }
+}
+
+/// Width in bins of the 6 dB-down span around `center` on the mean spectrum, kept inside `lo..=hi`.
+fn width_above(
+    spectrum_dbfs: &[f32],
+    floor_dbfs: &[f32],
+    center: usize,
+    lo: usize,
+    hi: usize,
+) -> usize {
+    let cut = (spectrum_dbfs[center] - 6.0).max(floor_dbfs[center] + 3.0);
+    let mut a = center;
+    while a > lo && spectrum_dbfs[a - 1] >= cut {
+        a -= 1;
+    }
+    let mut b = center;
+    while b < hi && spectrum_dbfs[b + 1] >= cut {
+        b += 1;
+    }
+    b - a + 1
+}
+
+/// Crystal and bus clocks found on SDR hosts: USB 2.0 (12/24/48/480 MHz), Raspberry Pi
+/// (19.2 and 54 MHz), Ethernet (25 MHz) and the RTL-SDR reference (28.8 MHz).
+pub const KNOWN_CLOCKS_HZ: [u64; 5] = [12_000_000, 19_200_000, 25_000_000, 28_800_000, 54_000_000];
+/// Crystal tolerance allowed when matching a carrier to a clock harmonic.
+const CLOCK_HARMONIC_PPM: f64 = 25.0;
+
+/// The clock in [`KNOWN_CLOCKS_HZ`] that has a harmonic within crystal tolerance of `freq_hz`.
+pub fn known_clock_harmonic(freq_hz: u64) -> Option<u64> {
+    let tolerance = (freq_hz as f64 * CLOCK_HARMONIC_PPM * 1e-6).max(500.0);
+    KNOWN_CLOCKS_HZ.into_iter().find(|&clock| {
+        let n = (freq_hz as f64 / clock as f64).round();
+        n >= 1.0 && (freq_hz as f64 - n * clock as f64).abs() <= tolerance
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,7 +449,7 @@ pub struct PsdTileBuilder {
     slice_target_frames: usize,
     slice_count: usize,
     max_hold_power: Vec<f64>,
-    slice_peaks: Vec<BurstSlicePeak>,
+    slice_runs: Vec<SliceRun>,
     tile_frames_db: Vec<f32>,
     frames: usize,
     samples: u64,
@@ -335,7 +484,7 @@ impl PsdTileBuilder {
             slice_target_frames: frames_per_slice,
             slice_count: 0,
             max_hold_power: vec![0.0; PSD_FFT_LEN],
-            slice_peaks: Vec::new(),
+            slice_runs: Vec::new(),
             tile_frames_db: Vec::new(),
             frames: 0,
             samples: 0,
@@ -405,15 +554,18 @@ impl PsdTileBuilder {
             *slot = to_db(p);
             self.slice_power[i] = 0.0;
         }
-        let floor = os_cfar_floor_dbfs(
+        // OS-CFAR alone rises inside a signal wider than its reference window and splits it in
+        // two, so cap it just above the band-wide floor.
+        let ceiling = noise_floor_dbfs(&slice_db) + EVENT_FLOOR_CEILING_DB;
+        let floor: Vec<f32> = os_cfar_floor_dbfs(
             &slice_db,
             OS_CFAR_GUARD_BINS,
             OS_CFAR_REF_BINS,
             OS_CFAR_RANK,
-        );
-        let slice_idx = self.slice_count;
-        let edge = PSD_FFT_LEN / 12;
-        let n = PSD_FFT_LEN;
+        )
+        .into_iter()
+        .map(|f| f.min(ceiling))
+        .collect();
         // Maintain constant false-alarm rate across sample rates: low-rate slices average fewer
         // Welch frames and therefore have heavier Rayleigh/Gamma tails above the OS-CFAR floor.
         let dof_margin_db = if self.slice_frames >= 24 {
@@ -421,48 +573,61 @@ impl PsdTileBuilder {
         } else {
             (18.0 / (self.slice_frames.max(1) as f32).sqrt() - 3.67).max(0.0)
         };
-        let eff_threshold_db = self.burst_threshold_db + dof_margin_db;
-        let mut candidates: Vec<(usize, f32, f32)> = Vec::new();
+        let seed_db = self.burst_threshold_db + dof_margin_db;
+        let extend_db = seed_db - EVENT_EXTEND_BELOW_SEED_DB;
+        let n = PSD_FFT_LEN;
+        let edge = n / 12;
+        let slice_idx = self.slice_count;
+        let mut run: Option<SliceRun> = None;
+        let mut gap = 0usize;
         for i in edge..(n - edge) {
+            // The DC notch neither adds to a run nor breaks it, so a signal centred on the tuned
+            // frequency stays one run.
+            if is_dc_bin_freq(
+                bin_freq_hz(self.center_freq_hz, i, n, self.sample_rate_hz),
+                self.center_freq_hz,
+                self.sample_rate_hz,
+                n,
+            ) {
+                continue;
+            }
             let snr = slice_db[i] - floor[i];
-            if snr >= eff_threshold_db
-                && slice_db[i] >= slice_db[i - 1]
-                && slice_db[i] > slice_db[i + 1]
-                && !is_dc_bin_freq(
-                    bin_freq_hz(self.center_freq_hz, i, n, self.sample_rate_hz),
-                    self.center_freq_hz,
-                    self.sample_rate_hz,
-                    n,
-                )
-            {
-                candidates.push((i, slice_db[i], snr));
+            if snr >= extend_db {
+                let excess = (db_to_power(slice_db[i]) - db_to_power(floor[i])).max(0.0);
+                let r = run.get_or_insert(SliceRun {
+                    slice_idx,
+                    lo: i,
+                    hi: i,
+                    peak_bin: i,
+                    peak_dbfs: slice_db[i],
+                    peak_snr_db: snr,
+                    power: 0.0,
+                    power_bin: 0.0,
+                });
+                r.hi = i;
+                r.power += excess;
+                r.power_bin += excess * i as f64;
+                if snr > r.peak_snr_db {
+                    r.peak_snr_db = snr;
+                    r.peak_dbfs = slice_db[i];
+                    r.peak_bin = i;
+                }
+                gap = 0;
+            } else if let Some(r) = run.as_ref() {
+                gap += 1;
+                if gap > EVENT_RUN_GAP_BINS {
+                    if r.peak_snr_db >= seed_db {
+                        self.slice_runs.push(r.clone());
+                    }
+                    run = None;
+                    gap = 0;
+                }
             }
         }
-        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let mut picked: Vec<usize> = Vec::new();
-        for (bin, power_dbfs, snr_db) in candidates {
-            if picked.iter().all(|&p| p.abs_diff(bin) >= 6) {
-                picked.push(bin);
-                let cut = (power_dbfs - 6.0).max(floor[bin] + 3.0);
-                let mut lo = bin;
-                while lo > 0 && slice_db[lo - 1] >= cut && bin - (lo - 1) <= 128 {
-                    lo -= 1;
-                }
-                let mut hi = bin;
-                while hi + 1 < n && slice_db[hi + 1] >= cut && (hi + 1) - bin <= 128 {
-                    hi += 1;
-                }
-                self.slice_peaks.push(BurstSlicePeak {
-                    slice_idx,
-                    bin,
-                    power_dbfs,
-                    snr_db,
-                    bw_bins: hi - lo + 1,
-                });
-                if picked.len() >= 16 {
-                    break;
-                }
-            }
+        if let Some(r) = run
+            && r.peak_snr_db >= seed_db
+        {
+            self.slice_runs.push(r);
         }
         self.slice_frames = 0;
         self.slice_count += 1;
@@ -491,186 +656,113 @@ impl PsdTileBuilder {
         self.frames += 1;
     }
 
+    fn slice_ms(&self) -> f64 {
+        (self.slice_target_frames as f64 * (PSD_FFT_LEN / 2) as f64 * 1000.0
+            / f64::from(self.sample_rate_hz))
+        .max(1.0)
+    }
+
+    /// Joins per-slice occupied runs into time-frequency events: runs that overlap in frequency
+    /// and are separated by less than [`EVENT_MIN_OFF_MS`] of silence form one event.
+    fn segment_events(&self) -> Vec<Event> {
+        let max_gap_slices = (EVENT_MIN_OFF_MS / self.slice_ms()).ceil() as usize;
+        let mut events: Vec<Event> = Vec::new();
+        for run in &self.slice_runs {
+            let (lo, hi) = (
+                run.lo.saturating_sub(EVENT_JOIN_TOLERANCE_BINS),
+                run.hi + EVENT_JOIN_TOLERANCE_BINS,
+            );
+            let mut joined: Option<usize> = None;
+            let mut idx = 0;
+            while idx < events.len() {
+                let e = &events[idx];
+                let live = e.last_slice + max_gap_slices >= run.slice_idx;
+                if !(live && e.lo <= hi && lo <= e.hi) {
+                    idx += 1;
+                    continue;
+                }
+                match joined {
+                    None => {
+                        joined = Some(idx);
+                        idx += 1;
+                    }
+                    Some(keep) => {
+                        let other = events.swap_remove(idx);
+                        events[keep].absorb(other);
+                    }
+                }
+            }
+            match joined {
+                Some(keep) => events[keep].add(run),
+                None => events.push(Event::new(run)),
+            }
+        }
+        events
+    }
+
     fn build_rf_hits(&self, spectrum_dbfs: &[f32], floor_dbfs: &[f32]) -> Vec<RfHit> {
-        if self.slice_count == 0 || self.slice_peaks.is_empty() || self.sample_rate_hz == 0 {
+        if self.slice_count == 0 || self.slice_runs.is_empty() || self.sample_rate_hz == 0 {
             return Vec::new();
         }
         let bin_hz = f64::from(self.sample_rate_hz) / PSD_FFT_LEN as f64;
-        let slice_ms = (self.slice_target_frames as f64 * (PSD_FFT_LEN / 2) as f64 * 1000.0
-            / f64::from(self.sample_rate_hz))
-        .max(1.0);
+        let slice_ms = self.slice_ms();
+        let total_slices = self.slice_count.max(1);
+        let min_on_slices = (EVENT_MIN_ON_MS / slice_ms).ceil().max(1.0) as usize;
 
-        // Cluster peaks by bin proximity (±4 bins) and split into contiguous time runs (gap <= 2 slices).
-        #[derive(Debug)]
-        struct Cluster {
-            bin_sum: f64,
-            count: usize,
-            first_slice: usize,
-            last_slice: usize,
-            slices: Vec<(usize, f32, f32, usize)>,
-        }
-        let mut freq_groups: Vec<Cluster> = Vec::new();
-        for p in &self.slice_peaks {
-            let matched = freq_groups
-                .iter_mut()
-                .find(|g| ((g.bin_sum / g.count as f64) - p.bin as f64).abs() <= 4.0);
-            if let Some(g) = matched {
-                g.bin_sum += p.bin as f64;
-                g.count += 1;
-                g.first_slice = g.first_slice.min(p.slice_idx);
-                g.last_slice = g.last_slice.max(p.slice_idx);
-                g.slices
-                    .push((p.slice_idx, p.power_dbfs, p.snr_db, p.bw_bins));
+        let ceiling = noise_floor_dbfs(spectrum_dbfs) + EVENT_FLOOR_CEILING_DB;
+        let floor_dbfs: Vec<f32> = floor_dbfs.iter().map(|f| f.min(ceiling)).collect();
+        let mut events = self.segment_events();
+        events.retain(|e| e.on_slices.len() >= min_on_slices);
+        events.sort_by(|a, b| b.peak_snr_db.total_cmp(&a.peak_snr_db));
+        events.truncate(MAX_EVENTS_PER_WINDOW);
+
+        let mut hits = Vec::with_capacity(events.len());
+        for e in events {
+            let center_bin = (e.power_bin / e.power.max(f64::MIN_POSITIVE))
+                .round()
+                .clamp(e.lo as f64, e.hi as f64) as usize;
+            let center_bin = if e.power > 0.0 {
+                center_bin
             } else {
-                freq_groups.push(Cluster {
-                    bin_sum: p.bin as f64,
-                    count: 1,
-                    first_slice: p.slice_idx,
-                    last_slice: p.slice_idx,
-                    slices: vec![(p.slice_idx, p.power_dbfs, p.snr_db, p.bw_bins)],
-                });
-            }
-        }
-
-        let mut hits = Vec::new();
-        for g in freq_groups {
-            let center_bin = (g.bin_sum / g.count as f64).round() as usize;
+                e.peak_bin
+            };
             let freq_hz = bin_freq_hz(
                 self.center_freq_hz,
                 center_bin,
                 PSD_FFT_LEN,
                 self.sample_rate_hz,
             );
-            if is_dc_bin_freq(
-                freq_hz,
-                self.center_freq_hz,
-                self.sample_rate_hz,
-                PSD_FFT_LEN,
-            ) {
-                continue;
-            }
-            let total_slices = self.slice_count.max(1);
-            let mut unique_slices: Vec<usize> = g.slices.iter().map(|s| s.0).collect();
-            unique_slices.sort_unstable();
-            unique_slices.dedup();
-            let duty_cycle = unique_slices.len() as f32 / total_slices as f32;
+            let on = e.on_slices.len();
+            let duty_cycle = on as f32 / total_slices as f32;
+            let steady = duty_cycle >= STEADY_MIN_DUTY;
 
-            let mean_power =
-                g.slices.iter().map(|s| f64::from(s.1)).sum::<f64>() / g.slices.len() as f64;
-            let var_power = g
-                .slices
-                .iter()
-                .map(|s| {
-                    let d = f64::from(s.1) - mean_power;
-                    d * d
-                })
-                .sum::<f64>()
-                / g.slices.len() as f64;
-            let power_std_db = var_power.sqrt();
+            let welch_bw_bins = width_above(spectrum_dbfs, &floor_dbfs, center_bin, e.lo, e.hi);
+            let bw_hz = ((e.median_width_bins() as f64) * bin_hz).round() as u32;
 
-            // Measure 6 dB bandwidth on the Welch mean spectrum around center_bin as well.
-            let local_peak = spectrum_dbfs[center_bin];
-            let local_floor = floor_dbfs[center_bin];
-            let cut = (local_peak - 6.0).max(local_floor + 3.0);
-            let mut lo = center_bin;
-            while lo > 0 && spectrum_dbfs[lo - 1] >= cut && center_bin - (lo - 1) <= 128 {
-                lo -= 1;
-            }
-            let mut hi = center_bin;
-            while hi + 1 < PSD_FFT_LEN
-                && spectrum_dbfs[hi + 1] >= cut
-                && (hi + 1) - center_bin <= 128
-            {
-                hi += 1;
-            }
-            let welch_bw_bins = hi - lo + 1;
-            let max_slice_bw_bins = g.slices.iter().map(|s| s.3).max().unwrap_or(1);
-            let bw_bins = if duty_cycle >= 0.8 {
-                welch_bw_bins
-            } else {
-                max_slice_bw_bins
-            };
-            let bw_hz = ((bw_bins as f64) * bin_hz).round() as u32;
-
-            // A razor-thin (<= 3 FFT bins / ~1.8 kHz), steady (>= 85% duty), constant-amplitude
-            // (< 1.5 dB std across slices) carrier with >= 4 slices is an unmodulated spur/birdie.
-            let is_static_spur = total_slices >= 4
-                && duty_cycle >= 0.85
+            let peaks: Vec<f64> = e.on_slices.iter().map(|s| f64::from(s.1)).collect();
+            let mean = peaks.iter().sum::<f64>() / peaks.len() as f64;
+            let power_std_db =
+                (peaks.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / peaks.len() as f64).sqrt();
+            let spur_candidate = steady
+                && total_slices >= 4
+                && e.median_width_bins() <= SPUR_MAX_RUN_BINS
                 && welch_bw_bins <= 3
-                && bw_hz <= 2_200
                 && power_std_db < 1.5;
+            let is_static_spur = spur_candidate && known_clock_harmonic(freq_hz).is_some();
 
-            if duty_cycle >= 0.80 {
-                let peak_power = g
-                    .slices
-                    .iter()
-                    .map(|s| s.1)
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let peak_snr = g
-                    .slices
-                    .iter()
-                    .map(|s| s.2)
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let duration_ms =
-                    (((g.last_slice - g.first_slice + 1) as f64) * slice_ms).round() as u32;
-                hits.push(RfHit {
-                    freq_hz,
-                    bw_hz,
-                    peak_power_dbfs: peak_power,
-                    snr_db: peak_snr,
-                    start_offset_ms: (g.first_slice as f64 * slice_ms).round() as u32,
-                    duration_ms,
-                    duty_cycle,
-                    is_burst: false,
-                    is_static_spur,
-                });
-            } else {
-                // Split into individual burst runs (allow 1-slice gap inside a burst).
-                let mut sorted = g.slices;
-                sorted.sort_by_key(|s| s.0);
-                let mut run_start = sorted[0].0;
-                let mut run_end = sorted[0].0;
-                let mut run_peak = sorted[0].1;
-                let mut run_snr = sorted[0].2;
-                let mut run_bw = sorted[0].3;
-                for &(idx, pow, snr, bw) in sorted.iter().skip(1) {
-                    if idx <= run_end + 2 {
-                        run_end = run_end.max(idx);
-                        run_peak = run_peak.max(pow);
-                        run_snr = run_snr.max(snr);
-                        run_bw = run_bw.max(bw);
-                    } else {
-                        hits.push(RfHit {
-                            freq_hz,
-                            bw_hz: ((run_bw as f64) * bin_hz).round() as u32,
-                            peak_power_dbfs: run_peak,
-                            snr_db: run_snr,
-                            start_offset_ms: (run_start as f64 * slice_ms).round() as u32,
-                            duration_ms: (((run_end - run_start + 1) as f64) * slice_ms).round()
-                                as u32,
-                            duty_cycle,
-                            is_burst: true,
-                            is_static_spur: false,
-                        });
-                        run_start = idx;
-                        run_end = idx;
-                        run_peak = pow;
-                        run_snr = snr;
-                        run_bw = bw;
-                    }
-                }
-                hits.push(RfHit {
-                    freq_hz,
-                    bw_hz: ((run_bw as f64) * bin_hz).round() as u32,
-                    peak_power_dbfs: run_peak,
-                    snr_db: run_snr,
-                    start_offset_ms: (run_start as f64 * slice_ms).round() as u32,
-                    duration_ms: (((run_end - run_start + 1) as f64) * slice_ms).round() as u32,
-                    duty_cycle,
-                    is_burst: true,
-                    is_static_spur: false,
-                });
-            }
+            hits.push(RfHit {
+                freq_hz,
+                bw_hz,
+                peak_power_dbfs: e.peak_dbfs,
+                snr_db: e.peak_snr_db,
+                start_offset_ms: (e.first_slice as f64 * slice_ms).round() as u32,
+                duration_ms: (((e.last_slice - e.first_slice + 1) as f64) * slice_ms).round()
+                    as u32,
+                duty_cycle,
+                is_burst: !steady,
+                spur_candidate,
+                is_static_spur,
+            });
         }
         hits.sort_by(|a, b| {
             a.freq_hz
@@ -1072,5 +1164,158 @@ mod tests {
             "50 ms burst must be detected in rf_hits: {:?}",
             summary.rf_hits
         );
+    }
+
+    /// Concatenates quiet noise with `on` stretches of a tone, as `(start_s, len_s)` pairs.
+    fn keyed_tone(rate: u32, secs: f64, offset_hz: f64, on: &[(f64, f64)]) -> Vec<u8> {
+        let total = (f64::from(rate) * secs) as usize;
+        let mut out = Vec::with_capacity(total * 2);
+        let mut quiet = VirtualIq::new(rate, 5).noise_floor_dbfs(-50.0);
+        let mut loud = VirtualIq::new(rate, 6)
+            .noise_floor_dbfs(-50.0)
+            .tone(offset_hz, -25.0);
+        let mut at = 0usize;
+        let mut spans: Vec<(usize, usize)> = on
+            .iter()
+            .map(|&(s, l)| {
+                (
+                    (s * f64::from(rate)) as usize,
+                    ((s + l) * f64::from(rate)) as usize,
+                )
+            })
+            .collect();
+        spans.push((total, total));
+        for (from, to) in spans {
+            out.extend(quiet.next_cu8(from - at));
+            out.extend(loud.next_cu8(to - from));
+            at = to;
+        }
+        out
+    }
+
+    #[test]
+    fn steady_carrier_is_one_event_not_hundreds_of_bursts() {
+        let rate = 2_400_000u32;
+        let cu8 = VirtualIq::new(rate, 21)
+            .noise_floor_dbfs(-50.0)
+            .tone(310_000.0, -30.0)
+            .next_cu8(rate as usize * 3);
+        let hits = compute_psd_tile(&cu8, rate, 146_000_000, 0.0).rf_hits;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let h = &hits[0];
+        assert!(!h.is_burst && h.duty_cycle >= 0.95, "{h:?}");
+        assert!(h.duration_ms >= 2_900, "{h:?}");
+    }
+
+    #[test]
+    fn steady_narrow_carrier_off_any_clock_harmonic_stays_a_candidate() {
+        let rate = 2_400_000u32;
+        let center = 146_000_000u64;
+        let cu8 = VirtualIq::new(rate, 22)
+            .noise_floor_dbfs(-50.0)
+            .tone(310_000.0, -30.0)
+            .next_cu8(rate as usize * 2);
+        let h = &compute_psd_tile(&cu8, rate, center, 0.0).rf_hits[0];
+        assert!(h.spur_candidate, "{h:?}");
+        assert!(
+            !h.is_static_spur,
+            "a steady carrier is not a spur on shape alone: {h:?}"
+        );
+    }
+
+    #[test]
+    fn steady_narrow_carrier_on_a_usb_clock_harmonic_is_a_spur() {
+        let rate = 2_400_000u32;
+        let cu8 = VirtualIq::new(rate, 23)
+            .noise_floor_dbfs(-50.0)
+            .tone(200_000.0, -30.0)
+            .next_cu8(rate as usize * 2);
+        let hits = compute_psd_tile(&cu8, rate, 119_800_000, 0.0).rf_hits;
+        let h = hits
+            .iter()
+            .find(|h| h.freq_hz.abs_diff(120_000_000) <= 1_000)
+            .expect("carrier at 120 MHz");
+        assert!(h.spur_candidate && h.is_static_spur, "{h:?}");
+    }
+
+    #[test]
+    fn modulated_steady_signal_is_never_a_spur_candidate() {
+        let rate = 2_400_000u32;
+        let cu8 = VirtualIq::new(rate, 24)
+            .noise_floor_dbfs(-50.0)
+            .nfm(
+                -300_000.0,
+                -25.0,
+                4_000.0,
+                crate::virtual_iq::AudioSource::VoiceLike,
+            )
+            .next_cu8(rate as usize * 2);
+        let hits = compute_psd_tile(&cu8, rate, 144_000_000, 0.0).rf_hits;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(
+            !hits[0].spur_candidate && !hits[0].is_burst,
+            "{:?}",
+            hits[0]
+        );
+    }
+
+    #[test]
+    fn periodic_bursts_are_one_event_each_at_their_own_start() {
+        let rate = 2_400_000u32;
+        let starts = [0.6, 1.6, 2.6, 3.6, 4.6];
+        let on: Vec<(f64, f64)> = starts.iter().map(|&s| (s, 0.1)).collect();
+        let cu8 = keyed_tone(rate, 5.0, 245_000.0, &on);
+        let hits = compute_psd_tile(&cu8, rate, 162_475_000, 0.0).rf_hits;
+        assert_eq!(hits.len(), starts.len(), "{hits:?}");
+        for (h, s) in hits.iter().zip(starts) {
+            assert!(h.is_burst && !h.spur_candidate, "{h:?}");
+            assert!(
+                (f64::from(h.start_offset_ms) - s * 1000.0).abs() <= 40.0,
+                "burst at {s}s reported at {} ms",
+                h.start_offset_ms
+            );
+            assert!((60..=180).contains(&h.duration_ms), "{h:?}");
+        }
+    }
+
+    #[test]
+    fn gaps_shorter_than_the_minimum_off_time_stay_inside_one_event() {
+        let rate = 2_400_000u32;
+        let on = [(0.5, 0.2), (0.8, 0.2), (1.1, 0.2), (2.5, 0.2)];
+        let cu8 = keyed_tone(rate, 3.0, 245_000.0, &on);
+        let hits = compute_psd_tile(&cu8, rate, 162_475_000, 0.0).rf_hits;
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!((750..=900).contains(&hits[0].duration_ms), "{:?}", hits[0]);
+        assert!(
+            (2_450..=2_560).contains(&hits[1].start_offset_ms),
+            "{:?}",
+            hits[1]
+        );
+    }
+
+    #[test]
+    fn clock_harmonics_match_within_crystal_tolerance() {
+        assert_eq!(known_clock_harmonic(120_000_400), Some(12_000_000));
+        assert_eq!(known_clock_harmonic(161_997_500), Some(54_000_000));
+        assert_eq!(known_clock_harmonic(162_550_000), None);
+        assert_eq!(known_clock_harmonic(146_520_000), None);
+    }
+
+    #[test]
+    fn a_signal_centred_on_the_dc_notch_is_one_event() {
+        let rate = 2_400_000u32;
+        let center = 98_700_000u64;
+        let cu8 = VirtualIq::new(rate, 25)
+            .noise_floor_dbfs(-50.0)
+            .nfm(
+                0.0,
+                -25.0,
+                40_000.0,
+                crate::virtual_iq::AudioSource::VoiceLike,
+            )
+            .next_cu8(rate as usize * 2);
+        let hits = compute_psd_tile(&cu8, rate, center, 0.0).rf_hits;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].bw_hz >= 40_000, "{:?}", hits[0]);
     }
 }

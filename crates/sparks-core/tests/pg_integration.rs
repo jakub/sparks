@@ -9398,3 +9398,140 @@ async fn merit_findings_and_power_offsets_survive_a_core_restart() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&blob_dir);
 }
+
+fn rf_hit_item(
+    freq_hz: u64,
+    band: &str,
+    bw_hz: u32,
+    power: f32,
+    ts_unix_ms: i64,
+    is_burst: bool,
+) -> (Uuid, pb::TelemetryItem) {
+    let id = Uuid::now_v7();
+    let item = pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::RfHit(pb::RfHitEvent {
+            event_id: id.to_string(),
+            ts_unix_ms,
+            receiver_id: "phx-pi-vhf-01".into(),
+            site_tag: "PHX".into(),
+            band: band.into(),
+            freq_hz,
+            bw_hz,
+            peak_power_dbfs: power,
+            snr_db: 16.6,
+            duration_ms: if is_burst { 100 } else { 5_000 },
+            modulation_hint: if is_burst { "CW/Carrier" } else { "FM" }.into(),
+            confidence: 0.48,
+            is_burst,
+            ..Default::default()
+        })),
+    };
+    (id, item)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn emissions_persist_through_ingest_and_restore_into_a_fresh_store() {
+    use sparks_core::emissions::{EmissionStatus, EmissionStore};
+    use sparks_core::ingest::Ingestor;
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    storage.migrate().await.unwrap();
+    let now = Utc::now();
+    PartitionMaintainer::new(&storage, RetentionPolicy::default())
+        .run_once(now)
+        .await
+        .unwrap();
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    let ingest = Ingestor::new(state.clone());
+    let t0 = now.timestamp_millis() - 60_000;
+
+    let mut items = Vec::new();
+    for k in 0..6 {
+        items.push(
+            rf_hit_item(
+                162_719_900,
+                "noaa",
+                1_758,
+                -52.0,
+                t0 + 597 + k * 1_000,
+                true,
+            )
+            .1,
+        );
+    }
+    let (sideband_obs, sideband) = rf_hit_item(97_720_900, "fm", 27_000, -55.0, t0, false);
+    let (_, station) = rf_hit_item(97_902_500, "fm", 160_000, -35.0, t0, false);
+    items.push(sideband);
+    items.push(station);
+    let duplicate = items[0].clone();
+    let ack = ingest
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-emissions".into(),
+            batch_seq: 1,
+            items,
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 8, "{ack:?}");
+    let replayed = ingest
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-emissions".into(),
+            batch_seq: 2,
+            items: vec![duplicate],
+        })
+        .await;
+    assert!(replayed.rejected_event_ids.is_empty(), "{replayed:?}");
+
+    let rows = storage.load_emissions(100).await.unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "one burst emitter and one FM station: {rows:?}"
+    );
+    let burst = rows.iter().find(|e| e.freq_hz == 162_719_900).unwrap();
+    assert_eq!(burst.hit_count, 6, "a replayed event is not counted twice");
+    assert_eq!(burst.observation_ids.len(), 6);
+    let interval = burst.burst_interval_s.expect("interval persisted");
+    assert!((interval - 1.0).abs() <= 0.05, "{interval}");
+    let fm = rows.iter().find(|e| e.freq_hz < 100_000_000).unwrap();
+    assert_eq!(fm.freq_hz, 97_902_500);
+    assert_eq!(fm.hit_count, 2);
+    assert!(
+        fm.observation_ids.contains(&sideband_obs),
+        "the absorbed sideband's observation moves to the station"
+    );
+
+    let mut fresh = EmissionStore::default();
+    fresh.restore(rows);
+    let clusters = fresh.unknown_clusters(10);
+    let cluster = clusters
+        .iter()
+        .find(|c| c.center_freq_hz == 162_719_900)
+        .expect("burst emitter cluster survives restore");
+    assert_eq!(cluster.hit_count, 6);
+    assert_eq!(cluster.median_interval_s, Some(interval));
+
+    let live = state.fleet.emissions(10);
+    let live_burst = live.iter().find(|e| e.freq_hz == 162_719_900).unwrap();
+    let restored = fresh
+        .list(10)
+        .into_iter()
+        .find(|e| e.id == live_burst.id)
+        .expect("same emission id after restore");
+    assert_eq!(restored.status, EmissionStatus::Unknown);
+    assert_eq!(restored.modulation_hint, "CW/Carrier");
+    assert_eq!(restored.cluster_id, live_burst.cluster_id);
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
+}

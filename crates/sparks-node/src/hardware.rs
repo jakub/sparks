@@ -965,35 +965,26 @@ impl Dongle {
                         .and_then(|a| a.taps.first())
                         .map(|t| t.watch_id.clone())
                         .unwrap_or_default();
-                    for hit in &summary.rf_hits {
-                        if hit.is_static_spur {
-                            continue;
-                        }
-                        let hit_band = band_for_freq(hit.freq_hz)
-                            .unwrap_or_default()
-                            .to_string();
-                        out.push(Emission::Telemetry(Box::new(
-                            pb::telemetry_item::Item::RfHit(pb::RfHitEvent {
-                                event_id: event_id(),
-                                ts_unix_ms: now
-                                    .saturating_sub(PSD_WINDOW_MS)
-                                    .saturating_add(i64::from(hit.start_offset_ms)),
-                                receiver_id: self.receiver_id.clone(),
-                                site_tag: self.site_tag.clone(),
-                                watch_id: watch_id.clone(),
-                                band: hit_band,
-                                freq_hz: hit.freq_hz,
-                                bw_hz: hit.bw_hz,
-                                peak_power_dbfs: hit.peak_power_dbfs,
-                                snr_db: hit.snr_db,
-                                duration_ms: hit.duration_ms,
-                                tune_epoch_id: window.epoch_id,
-                                modulation_hint: String::new(),
-                                confidence: 0.0,
-                                is_burst: hit.is_burst,
+                    let source = RfHitSource {
+                        receiver_id: &self.receiver_id,
+                        site_tag: &self.site_tag,
+                        watch_id: &watch_id,
+                        epoch_id: window.epoch_id,
+                        start_unix_ms: window
+                            .start_unix_ms
+                            .map_or(now - PSD_WINDOW_MS, |t| t.round() as i64),
+                        birdies: state
+                            .allocation
+                            .as_ref()
+                            .map_or(&[][..], |a| a.birdie_masks.as_slice()),
+                    };
+                    out.extend(
+                        rf_hit_events(&summary, &window.samples_cu8, &source)
+                            .into_iter()
+                            .map(|hit| {
+                                Emission::Telemetry(Box::new(pb::telemetry_item::Item::RfHit(hit)))
                             }),
-                        )));
-                    }
+                    );
                     psd = Some(summary);
                 }
                 Ok(_) => {}
@@ -1685,6 +1676,53 @@ impl Drop for Dongle {
 
 /// Bandwidth a clip's tap was demodulated with: the SSB/CW product detector's passband, else the
 /// tap's own channel width (12.5 kHz when unset).
+/// Where one PSD window's RF hits came from.
+pub(crate) struct RfHitSource<'a> {
+    pub receiver_id: &'a str,
+    pub site_tag: &'a str,
+    pub watch_id: &'a str,
+    pub epoch_id: u64,
+    /// Wall time of the first sample the PSD window was built from.
+    pub start_unix_ms: i64,
+    pub birdies: &'a [pb::BirdieMask],
+}
+
+/// Turns a PSD window's detected events into RF hit telemetry, each with the modulation hint of
+/// its own channel. `cu8` is the IQ the summary was built from. Confirmed spurs and hits inside a
+/// birdie mask are dropped; unconfirmed spur candidates are kept.
+pub(crate) fn rf_hit_events(
+    summary: &PsdSummary,
+    cu8: &[u8],
+    source: &RfHitSource<'_>,
+) -> Vec<pb::RfHitEvent> {
+    sparks_dsp::demod::classified_rf_hits(summary, cu8)
+        .into_iter()
+        .filter(|(hit, _, _)| {
+            !source
+                .birdies
+                .iter()
+                .any(|m| hit.freq_hz.abs_diff(m.freq_hz) <= u64::from(m.half_bw_hz))
+        })
+        .map(|(hit, hint, confidence)| pb::RfHitEvent {
+            event_id: event_id(),
+            ts_unix_ms: source.start_unix_ms + i64::from(hit.start_offset_ms),
+            receiver_id: source.receiver_id.to_owned(),
+            site_tag: source.site_tag.to_owned(),
+            watch_id: source.watch_id.to_owned(),
+            band: band_for_freq(hit.freq_hz).unwrap_or_default().to_string(),
+            freq_hz: hit.freq_hz,
+            bw_hz: hit.bw_hz,
+            peak_power_dbfs: hit.peak_power_dbfs,
+            snr_db: hit.snr_db,
+            duration_ms: hit.duration_ms,
+            tune_epoch_id: source.epoch_id,
+            modulation_hint: hint.as_str().to_owned(),
+            confidence,
+            is_burst: hit.is_burst,
+        })
+        .collect()
+}
+
 fn clip_bw_hz(tap: &pb::TapSpec) -> u32 {
     match ssb_mode(tap.mode()) {
         Some(mode) => sparks_dsp::ssb_bw_hz(mode, tap.bw_hz),
@@ -3417,5 +3455,42 @@ mod tests {
         // Wraps cleanly back to cell 0.
         let (t0, _) = sweep.maybe_next(&alloc, 1_600, false).unwrap();
         assert_eq!(t0.center_freq_hz, 118_000_000);
+    }
+
+    #[test]
+    fn rf_hit_events_keep_candidates_and_drop_confirmed_spurs_and_masked_hits() {
+        let rate = 2_400_000u32;
+        let center = 119_800_000u64;
+        let cu8 = VirtualIq::new(rate, 61)
+            .noise_floor_dbfs(-50.0)
+            .tone(200_000.0, -30.0)
+            .tone(-310_000.0, -30.0)
+            .tone(-150_000.0, -30.0)
+            .next_cu8(rate as usize * 2);
+        let summary = sparks_dsp::compute_psd_tile(&cu8, rate, center, 0.0);
+        let source = |birdies| RfHitSource {
+            receiver_id: "rx-1",
+            site_tag: "PHX",
+            watch_id: "",
+            epoch_id: 7,
+            start_unix_ms: 1_000_000,
+            birdies,
+        };
+        let mask = [pb::BirdieMask {
+            freq_hz: center - 150_000,
+            half_bw_hz: 2_000,
+        }];
+        let mut freqs: Vec<u64> = rf_hit_events(&summary, &cu8, &source(&mask))
+            .iter()
+            .map(|h| {
+                assert_eq!(h.modulation_hint, "CW/Carrier");
+                assert!(h.confidence > 0.0 && h.tune_epoch_id == 7);
+                h.freq_hz
+            })
+            .collect();
+        freqs.sort_unstable();
+        assert_eq!(freqs.len(), 1, "{freqs:?}");
+        assert!(freqs[0].abs_diff(center - 310_000) <= 600);
+        assert_eq!(rf_hit_events(&summary, &cu8, &source(&[])).len(), 2);
     }
 }

@@ -1,0 +1,257 @@
+//! Persistence for the emissions ledger: `emissions` and `emission_observations`.
+
+use std::collections::{HashMap, VecDeque};
+
+use chrono::{DateTime, Utc};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::emissions::{EmissionRecord, EmissionStatus};
+use crate::storage::{Result, Storage};
+
+const RESTORED_OBSERVATION_IDS: usize = 128;
+const RESTORED_HIT_TIMES: usize = 64;
+
+#[derive(FromRow)]
+struct EmissionRow {
+    id: Uuid,
+    site_tag: String,
+    receiver_id: String,
+    freq_hz: i64,
+    bw_hz: i32,
+    band: String,
+    modulation_hint: String,
+    confidence: f32,
+    symbol_rate_sps: Option<f32>,
+    deviation_hz: Option<f32>,
+    ctcss_hz: Option<f32>,
+    burst_duration_ms: Option<f32>,
+    burst_interval_s: Option<f32>,
+    snr_db: Option<f32>,
+    peak_power_dbfs: Option<f32>,
+    status: String,
+    identity_label: String,
+    identity_source: String,
+    cluster_id: Option<Uuid>,
+    hit_count: i64,
+    first_seen_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+}
+
+#[derive(FromRow)]
+struct LinkRow {
+    emission_id: Uuid,
+    observation_id: Uuid,
+    observation_ts: DateTime<Utc>,
+}
+
+fn status_str(status: EmissionStatus) -> &'static str {
+    match status {
+        EmissionStatus::Identified => "identified",
+        EmissionStatus::Unknown => "unknown",
+    }
+}
+
+/// Tooth spacing of a restored family: the smallest gap between its members.
+fn family_spacing(freqs: &mut [u64]) -> Option<u64> {
+    freqs.sort_unstable();
+    freqs
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .filter(|&gap| gap > 0)
+        .min()
+}
+
+impl Storage {
+    /// Upserts one emission, links `observation` to it, and folds any emissions it absorbed
+    /// into it: their observation links move over and their rows are deleted.
+    pub async fn save_emission(
+        &self,
+        e: &EmissionRecord,
+        observation: Option<(Uuid, DateTime<Utc>)>,
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query(
+            "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
+             confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
+             snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
+             first_seen_at, last_seen_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+             $19, $20, $21, $22) \
+             ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
+             receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
+             band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
+             confidence = EXCLUDED.confidence, symbol_rate_sps = EXCLUDED.symbol_rate_sps, \
+             deviation_hz = EXCLUDED.deviation_hz, ctcss_hz = EXCLUDED.ctcss_hz, \
+             burst_duration_ms = EXCLUDED.burst_duration_ms, \
+             burst_interval_s = EXCLUDED.burst_interval_s, snr_db = EXCLUDED.snr_db, \
+             peak_power_dbfs = EXCLUDED.peak_power_dbfs, status = EXCLUDED.status, \
+             identity_label = EXCLUDED.identity_label, identity_source = EXCLUDED.identity_source, \
+             cluster_id = EXCLUDED.cluster_id, hit_count = EXCLUDED.hit_count, \
+             first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at",
+        )
+        .bind(e.id)
+        .bind(&e.site_tag)
+        .bind(&e.receiver_id)
+        .bind(e.freq_hz as i64)
+        .bind(e.bw_hz as i32)
+        .bind(&e.band)
+        .bind(&e.modulation_hint)
+        .bind(e.confidence)
+        .bind(e.symbol_rate_sps)
+        .bind(e.deviation_hz)
+        .bind(e.ctcss_hz)
+        .bind(e.burst_duration_ms)
+        .bind(e.burst_interval_s)
+        .bind(e.snr_db.is_finite().then_some(e.snr_db))
+        .bind(e.peak_power_dbfs.is_finite().then_some(e.peak_power_dbfs))
+        .bind(status_str(e.status))
+        .bind(&e.identity_label)
+        .bind(&e.identity_source)
+        .bind(e.cluster_id)
+        .bind(e.hit_count as i64)
+        .bind(e.first_seen_at)
+        .bind(e.last_seen_at)
+        .execute(&mut *tx)
+        .await?;
+        if !e.absorbed_ids.is_empty() {
+            sqlx::query(
+                "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
+                 SELECT $1, observation_id, observation_ts FROM emission_observations \
+                 WHERE emission_id = ANY($2) ON CONFLICT DO NOTHING",
+            )
+            .bind(e.id)
+            .bind(&e.absorbed_ids)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM emissions WHERE id = ANY($1)")
+                .bind(&e.absorbed_ids)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some((observation_id, ts)) = observation {
+            sqlx::query(
+                "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(e.id)
+            .bind(observation_id)
+            .bind(ts)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The `limit` most recently seen emissions with their latest observation links, ready for
+    /// [`crate::emissions::EmissionStore::restore`].
+    pub async fn load_emissions(&self, limit: i64) -> Result<Vec<EmissionRecord>> {
+        let rows: Vec<EmissionRow> = sqlx::query_as(
+            "SELECT id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
+             symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
+             peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
+             first_seen_at, last_seen_at \
+             FROM emissions ORDER BY last_seen_at DESC LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let links: Vec<LinkRow> = sqlx::query_as(
+            "SELECT emission_id, observation_id, observation_ts FROM emission_observations \
+             WHERE emission_id = ANY($1) ORDER BY observation_ts, observation_id",
+        )
+        .bind(&ids)
+        .fetch_all(self.pool())
+        .await?;
+        let mut by_emission: HashMap<Uuid, Vec<LinkRow>> = HashMap::new();
+        for link in links {
+            by_emission.entry(link.emission_id).or_default().push(link);
+        }
+
+        let mut family_freqs: HashMap<Uuid, Vec<u64>> = HashMap::new();
+        for r in &rows {
+            if let Some(cluster) = r.cluster_id {
+                family_freqs
+                    .entry(cluster)
+                    .or_default()
+                    .push(r.freq_hz.max(0) as u64);
+            }
+        }
+        let spacings: HashMap<Uuid, u64> = family_freqs
+            .into_iter()
+            .filter(|(_, freqs)| freqs.len() > 1)
+            .filter_map(|(cluster, mut freqs)| family_spacing(&mut freqs).map(|s| (cluster, s)))
+            .collect();
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let links = by_emission.remove(&r.id).unwrap_or_default();
+                let observation_ids = links
+                    .iter()
+                    .rev()
+                    .take(RESTORED_OBSERVATION_IDS)
+                    .rev()
+                    .map(|l| l.observation_id)
+                    .collect();
+                let hit_times_ms: VecDeque<i64> = links
+                    .iter()
+                    .rev()
+                    .take(RESTORED_HIT_TIMES)
+                    .rev()
+                    .map(|l| l.observation_ts.timestamp_millis())
+                    .collect();
+                EmissionRecord {
+                    id: r.id,
+                    site_tag: r.site_tag,
+                    receiver_id: r.receiver_id,
+                    freq_hz: r.freq_hz.max(0) as u64,
+                    bw_hz: r.bw_hz.max(0) as u32,
+                    band: r.band,
+                    modulation_hint: r.modulation_hint,
+                    confidence: r.confidence,
+                    symbol_rate_sps: r.symbol_rate_sps,
+                    deviation_hz: r.deviation_hz,
+                    ctcss_hz: r.ctcss_hz,
+                    burst_duration_ms: r.burst_duration_ms,
+                    burst_interval_s: r.burst_interval_s,
+                    snr_db: r.snr_db.unwrap_or(f32::NAN),
+                    peak_power_dbfs: r.peak_power_dbfs.unwrap_or(f32::NAN),
+                    status: if r.status == "identified" {
+                        EmissionStatus::Identified
+                    } else {
+                        EmissionStatus::Unknown
+                    },
+                    identity_label: r.identity_label,
+                    identity_source: r.identity_source,
+                    family_spacing_hz: r.cluster_id.and_then(|c| spacings.get(&c).copied()),
+                    cluster_id: r.cluster_id,
+                    sigmf_meta: None,
+                    observation_ids,
+                    hit_count: r.hit_count.max(0) as u64,
+                    first_seen_at: r.first_seen_at,
+                    last_seen_at: r.last_seen_at,
+                    revision: 0,
+                    absorbed_ids: Vec::new(),
+                    hit_times_ms,
+                    burst_times_ms: VecDeque::new(),
+                    hint_votes: Vec::new(),
+                }
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_family_spacing_is_the_smallest_tooth_gap() {
+        let mut freqs = vec![146_305_000, 145_385_000, 147_226_000, 145_847_000];
+        assert_eq!(family_spacing(&mut freqs), Some(458_000));
+        assert_eq!(family_spacing(&mut [146_520_000]), None);
+    }
+}

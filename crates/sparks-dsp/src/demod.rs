@@ -1768,10 +1768,225 @@ pub fn extract_channel_rf_features(
     }
 }
 
+/// Longest stretch of a steady event, and of a burst, that [`classify_rf_hit`] analyses.
+const RF_HIT_STEADY_ANALYSIS_SECS: f64 = 0.1;
+const RF_HIT_BURST_ANALYSIS_SECS: f64 = 0.2;
+const RF_HIT_MIN_FILTER_HZ: f64 = 2_000.0;
+const RF_HIT_MIN_IN_CHANNEL_SNR_DB: f32 = 6.0;
+/// Noise and OFDM have a Rayleigh envelope (CV 0.52, 15% of samples below the off level); a keyed
+/// burst trimmed to its own span swings harder and sits off more often.
+const RF_HIT_OOK_MIN_ENVELOPE_CV: f64 = 0.6;
+const RF_HIT_OOK_MIN_OFF_FRACTION: f64 = 0.2;
+/// No continuous modulation reaches this envelope CV; only pulses do.
+const RF_HIT_PULSED_ENVELOPE_CV: f64 = 1.0;
+const RF_HIT_MAX_FILTER_HZ: f64 = 250_000.0;
+
+/// Trims leading and trailing silence so a burst's own on-off keying is all that remains.
+fn trim_to_active(baseband: &[Complex32]) -> &[Complex32] {
+    if baseband.len() < FEATURE_MIN_BASEBAND_SAMPLES {
+        return baseband;
+    }
+    let env: Vec<f32> = baseband.iter().map(|s| s.norm()).collect();
+    let gate = ACTIVE_LEVEL * percentile(&env, 0.98);
+    let first = env.iter().position(|&e| e > gate).unwrap_or(0);
+    let last = env.iter().rposition(|&e| e > gate).unwrap_or(env.len() - 1);
+    if last <= first || last + 1 - first < FEATURE_MIN_BASEBAND_SAMPLES {
+        return baseband;
+    }
+    &baseband[first..=last]
+}
+
+/// Modulation hint and confidence for one detected event. Works in the event's own channel and
+/// time span: `cu8` is the IQ the event was detected in, `center_freq_hz` its tuning.
+pub fn classify_rf_hit(
+    cu8: &[u8],
+    sample_rate_hz: u32,
+    center_freq_hz: u64,
+    hit: &crate::psd::RfHit,
+) -> (ModulationHint, f32) {
+    let rate = f64::from(sample_rate_hz);
+    let total = cu8.len() / 2;
+    if sample_rate_hz == 0 || total < FEATURE_MIN_SAMPLES {
+        return (ModulationHint::Unknown, 0.0);
+    }
+    let offset_hz = hit.freq_hz as f64 - center_freq_hz as f64;
+    if offset_hz.abs() >= rate / 2.0 {
+        return (ModulationHint::Unknown, 0.0);
+    }
+    let start = (f64::from(hit.start_offset_ms) / 1000.0 * rate) as usize;
+    let duration = (f64::from(hit.duration_ms) / 1000.0 * rate) as usize;
+    let (from, len) = if hit.is_burst {
+        let len = duration.min((RF_HIT_BURST_ANALYSIS_SECS * rate) as usize);
+        (start, len)
+    } else {
+        let len = duration.min((RF_HIT_STEADY_ANALYSIS_SECS * rate) as usize);
+        (start + duration.saturating_sub(len) / 2, len)
+    };
+    let margin = ((FEATURE_SETTLE_SECS + 0.002) * rate) as usize;
+    let from = from.saturating_sub(margin).min(total);
+    let to = (from + len + 2 * margin).min(total);
+    let mut samples = cu8_to_complex(&cu8[from * 2..to * 2]);
+    crate::remove_dc(&mut samples);
+
+    let filter_bw = (f64::from(hit.bw_hz) * FEATURE_FILTER_MARGIN)
+        .clamp(RF_HIT_MIN_FILTER_HZ, RF_HIT_MAX_FILTER_HZ);
+    let Some((baseband, fs_bb)) =
+        channelize_for_features(&samples, sample_rate_hz, offset_hz, filter_bw)
+    else {
+        return (ModulationHint::Unknown, 0.0);
+    };
+    let active = trim_to_active(&baseband);
+    let stats = baseband_stats(active, fs_bb);
+
+    let fft_len = feature_fft_len(fs_bb as u32, active.len());
+    let spectrum = welch_psd_dbfs(active, fft_len);
+    let bin_hz = fs_bb / fft_len as f64;
+    let wideband_bin_hz = rate / crate::psd::PSD_FFT_LEN as f64;
+    let floor_db =
+        hit.peak_power_dbfs - hit.snr_db + (10.0 * (bin_hz / wideband_bin_hz).log10()) as f32;
+    let half = ((filter_bw / 2.0 / bin_hz) as usize).min(fft_len / 2 - 1);
+    let dc = fft_len / 2;
+    let peak = (dc - half..=dc + half)
+        .max_by(|&a, &b| spectrum[a].total_cmp(&spectrum[b]))
+        .unwrap_or(dc);
+    let span = power_span(&spectrum, peak, floor_db, bin_hz, FEATURE_SPAN_GAP_HZ);
+    let floor = db_to_lin(floor_db);
+    let signal: f64 = spectrum[dc - half..=dc + half]
+        .iter()
+        .map(|&db| (db_to_lin(db) - floor).max(0.0))
+        .sum();
+    let in_channel_snr_db = (10.0 * (signal / (floor * (2 * half + 1) as f64)).log10()) as f32;
+    classify_event(&stats, &span, bin_hz, hit.snr_db, in_channel_snr_db)
+}
+
+/// The events of one PSD window that leave the node as RF hits, each with its modulation hint
+/// and confidence. Confirmed spurs are dropped; `cu8` is the IQ the summary was built from.
+pub fn classified_rf_hits<'a>(
+    summary: &'a crate::psd::PsdSummary,
+    cu8: &[u8],
+) -> Vec<(&'a crate::psd::RfHit, ModulationHint, f32)> {
+    summary
+        .rf_hits
+        .iter()
+        .filter(|hit| !hit.is_static_spur)
+        .map(|hit| {
+            let (hint, confidence) =
+                classify_rf_hit(cu8, summary.sample_rate_hz, summary.center_freq_hz, hit);
+            (hit, hint, confidence)
+        })
+        .collect()
+}
+
+/// [`classify`] for a detected event. Spectral shape decides a carrier first and envelope gaps
+/// decide keying next, because both survive low in-channel SNR; below
+/// [`RF_HIT_MIN_IN_CHANNEL_SNR_DB`] the discriminator statistics are mostly noise and the event
+/// stays unknown.
+fn classify_event(
+    stats: &BasebandStats,
+    span: &PowerSpan,
+    bin_hz: f64,
+    peak_snr_db: f32,
+    in_channel_snr_db: f32,
+) -> (ModulationHint, f32) {
+    let snr_factor = ((peak_snr_db - FEATURE_MIN_SNR_DB) / 20.0).clamp(0.25, 1.0);
+    if span.bw_hz <= CW_MAX_BW_HZ.max(CW_MIN_BINS * bin_hz)
+        && span.carrier_fraction >= AM_MIN_CARRIER_FRACTION
+    {
+        (
+            ModulationHint::CwCarrier,
+            (0.9 * snr_factor).clamp(0.45, 0.95),
+        )
+    } else if (stats.off_fraction >= RF_HIT_OOK_MIN_OFF_FRACTION
+        && stats.envelope_cv >= RF_HIT_OOK_MIN_ENVELOPE_CV)
+        || stats.envelope_cv >= RF_HIT_PULSED_ENVELOPE_CV
+    {
+        (ModulationHint::OokAsk, (0.85 * snr_factor).clamp(0.4, 0.95))
+    } else if in_channel_snr_db < RF_HIT_MIN_IN_CHANNEL_SNR_DB {
+        (ModulationHint::Unknown, (0.2 * snr_factor).clamp(0.05, 0.3))
+    } else {
+        classify(stats, span, bin_hz, peak_snr_db)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::virtual_iq::{AudioSource, VirtualIq};
+
+    fn hint_of_strongest_hit(cu8: &[u8], rate: u32, center: u64) -> (ModulationHint, f32) {
+        let summary = crate::psd::compute_psd_tile(cu8, rate, center, 0.0);
+        let hit = summary
+            .rf_hits
+            .iter()
+            .max_by(|a, b| a.snr_db.total_cmp(&b.snr_db))
+            .expect("the emitter is detected");
+        classify_rf_hit(cu8, rate, center, hit)
+    }
+
+    #[test]
+    fn rf_hits_get_the_modulation_of_their_own_channel() {
+        let rate = 2_400_000u32;
+        let center = 146_000_000u64;
+        let secs = rate as usize * 2;
+        let cases = [
+            (
+                VirtualIq::new(rate, 31).tone(-310_000.0, -30.0),
+                ModulationHint::CwCarrier,
+            ),
+            (
+                VirtualIq::new(rate, 32).nfm(-310_000.0, -25.0, 4_000.0, AudioSource::VoiceLike),
+                ModulationHint::Fm,
+            ),
+            (
+                VirtualIq::new(rate, 33).am(-310_000.0, -25.0, 0.8, AudioSource::VoiceLike),
+                ModulationHint::Am,
+            ),
+            (
+                VirtualIq::new(rate, 34).ook(-310_000.0, -25.0, 2_000.0, 0.5),
+                ModulationHint::OokAsk,
+            ),
+        ];
+        for (iq, expected) in cases {
+            let cu8 = iq.noise_floor_dbfs(-50.0).next_cu8(secs);
+            let (hint, confidence) = hint_of_strongest_hit(&cu8, rate, center);
+            assert_eq!(hint, expected);
+            assert!(confidence >= 0.4, "{expected}: confidence {confidence}");
+        }
+    }
+
+    #[test]
+    fn rf_hit_hint_uses_the_burst_span_not_the_whole_window() {
+        let rate = 2_400_000u32;
+        let center = 433_920_000u64;
+        let mut cu8 = VirtualIq::new(rate, 41)
+            .noise_floor_dbfs(-50.0)
+            .nfm(300_000.0, -25.0, 4_000.0, AudioSource::VoiceLike)
+            .next_cu8(rate as usize);
+        cu8.extend(
+            VirtualIq::new(rate, 42)
+                .noise_floor_dbfs(-50.0)
+                .nfm(300_000.0, -25.0, 4_000.0, AudioSource::VoiceLike)
+                .ook(-200_000.0, -22.0, 2_000.0, 0.5)
+                .next_cu8(rate as usize / 8),
+        );
+        cu8.extend(
+            VirtualIq::new(rate, 43)
+                .noise_floor_dbfs(-50.0)
+                .nfm(300_000.0, -25.0, 4_000.0, AudioSource::VoiceLike)
+                .next_cu8(rate as usize),
+        );
+        let summary = crate::psd::compute_psd_tile(&cu8, rate, center, 0.0);
+        let burst = summary
+            .rf_hits
+            .iter()
+            .find(|h| h.freq_hz.abs_diff(center - 200_000) <= 3_000)
+            .expect("burst detected");
+        assert!(burst.is_burst, "{burst:?}");
+        assert_eq!(
+            classify_rf_hit(&cu8, rate, center, burst).0,
+            ModulationHint::OokAsk
+        );
+    }
 
     const RATE: u32 = 960_000;
     const SIGNAL_OFFSET_HZ: f64 = 100_000.0;
