@@ -164,11 +164,13 @@ pub struct GainLadderPoint {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GainLadderResult {
     /// Slope `d(floor_dbfs) / d(gain_db)` across the linear gain region (~1.0 = external noise
-    /// dominates, good antenna; ~0.0 = tuner noise dominates, deaf antenna).
-    pub floor_slope: f32,
-    /// Estimated relative antenna merit in dB derived from the noise-figure transition.
-    pub merit_db: f32,
-    /// Uncertainty in dB (wide on direct-sampling or single-point sweeps).
+    /// dominates, good antenna; ~0.0 = tuner noise dominates, deaf antenna). `None` when no step
+    /// pair was linear: a single point, or every step overloaded.
+    pub floor_slope: Option<f32>,
+    /// Estimated relative antenna merit in dB derived from the noise-figure transition. `None`
+    /// means unknown, never deaf.
+    pub merit_db: Option<f32>,
+    /// Uncertainty in dB of `merit_db`.
     pub uncertainty_db: f32,
     /// Recommended operating gain at the knee of the curve (backed off from clipping/compression).
     pub recommended_gain_db: f32,
@@ -178,14 +180,15 @@ pub struct GainLadderResult {
 
 /// Analyzes a gain-ladder sweep for one frequency cell.
 ///
-/// If `points` has fewer than 2 entries (e.g., direct-sampling HF cells where the tuner is bypassed
-/// and no gain ladder exists), returns a neutral wide-uncertainty prior rather than failing.
+/// Fewer than 2 points (direct-sampling HF cells where the tuner is bypassed) or a ladder where
+/// every step pair overloads yields an unknown merit. An overloaded step pair is dropped, so the
+/// merit comes from the remaining linear pairs only.
 pub fn analyze_gain_ladder(points: &[GainLadderPoint]) -> GainLadderResult {
     if points.len() < 2 {
         let g = points.first().map_or(0.0, |p| p.gain_db);
         return GainLadderResult {
-            floor_slope: 0.0,
-            merit_db: 0.0,
+            floor_slope: None,
+            merit_db: None,
             uncertainty_db: 6.0,
             recommended_gain_db: g,
             overload_detected: points
@@ -221,14 +224,15 @@ pub fn analyze_gain_ladder(points: &[GainLadderPoint]) -> GainLadderResult {
         }
     }
 
-    let floor_slope = if linear_slopes.is_empty() {
-        0.0
-    } else {
-        linear_slopes.iter().sum::<f32>() / linear_slopes.len() as f32
-    };
+    let floor_slope = (!linear_slopes.is_empty())
+        .then(|| linear_slopes.iter().sum::<f32>() / linear_slopes.len() as f32);
     // Map floor slope [0.0 .. 1.0] to relative merit [-4.0 .. +6.0] dB.
-    let merit_db = (floor_slope.clamp(0.0, 1.0) * 10.0 - 4.0).clamp(-4.0, 6.0);
-    let uncertainty_db = if overload_detected { 3.5 } else { 2.0 };
+    let merit_db = floor_slope.map(|s| (s.clamp(0.0, 1.0) * 10.0 - 4.0).clamp(-4.0, 6.0));
+    let uncertainty_db = match (merit_db, overload_detected) {
+        (None, _) => 6.0,
+        (Some(_), true) => 3.5,
+        (Some(_), false) => 2.0,
+    };
     GainLadderResult {
         floor_slope,
         merit_db,
@@ -395,8 +399,8 @@ mod tests {
                 adc_clip_pct: 0.0,
             },
         ]);
-        assert!(good.floor_slope > 0.85, "{good:?}");
-        assert!(good.merit_db > 4.0, "{good:?}");
+        assert!(good.floor_slope.unwrap() > 0.85, "{good:?}");
+        assert!(good.merit_db.unwrap() > 4.0, "{good:?}");
         assert_eq!(good.recommended_gain_db, 30.0);
 
         // Flat floor -> deaf antenna.
@@ -420,8 +424,8 @@ mod tests {
                 adc_clip_pct: 0.0,
             },
         ]);
-        assert!(deaf.floor_slope < 0.15, "{deaf:?}");
-        assert!(deaf.merit_db < -2.0, "{deaf:?}");
+        assert!(deaf.floor_slope.unwrap() < 0.15, "{deaf:?}");
+        assert!(deaf.merit_db.unwrap() < -2.0, "{deaf:?}");
 
         // Direct sampling (single point, no tuner gain steps) completes cleanly with wide uncertainty.
         let ds = analyze_gain_ladder(&[GainLadderPoint {
@@ -430,8 +434,50 @@ mod tests {
             headroom_p999_db: 15.0,
             adc_clip_pct: 0.0,
         }]);
-        assert_eq!(ds.uncertainty_db, 6.0);
+        assert_eq!(ds.merit_db, None);
         assert!(!ds.overload_detected);
+    }
+
+    fn ladder_point(gain_db: f32, floor_dbfs: f32, headroom_p999_db: f32) -> GainLadderPoint {
+        GainLadderPoint {
+            gain_db,
+            floor_dbfs,
+            headroom_p999_db,
+            adc_clip_pct: 0.0,
+        }
+    }
+
+    #[test]
+    fn fully_overloaded_ladder_reports_overload_with_unknown_merit_not_deaf() {
+        // Strong local FM broadcast: headroom is already below 6 dB from the second step on.
+        let fm = analyze_gain_ladder(&[
+            ladder_point(12.5, -62.0, 9.0),
+            ladder_point(25.4, -50.5, 4.1),
+            ladder_point(38.6, -44.0, 1.2),
+        ]);
+        assert!(fm.overload_detected, "{fm:?}");
+        assert_eq!(fm.merit_db, None, "{fm:?}");
+        assert_eq!(fm.floor_slope, None, "{fm:?}");
+        assert_eq!(fm.recommended_gain_db, 12.5);
+    }
+
+    #[test]
+    fn overload_on_top_step_keeps_the_lower_linear_slope() {
+        let partial = analyze_gain_ladder(&[
+            ladder_point(12.5, -80.0, 30.0),
+            ladder_point(25.4, -68.4, 18.0),
+            ladder_point(38.6, -50.0, 2.0),
+        ]);
+        let lower_only = analyze_gain_ladder(&[
+            ladder_point(12.5, -80.0, 30.0),
+            ladder_point(25.4, -68.4, 18.0),
+        ]);
+        assert!(partial.overload_detected);
+        assert!(!lower_only.overload_detected);
+        assert_eq!(partial.floor_slope, lower_only.floor_slope);
+        assert_eq!(partial.merit_db, lower_only.merit_db);
+        assert!(partial.merit_db.unwrap() > 0.0, "{partial:?}");
+        assert!(partial.uncertainty_db > lower_only.uncertainty_db);
     }
 
     #[test]

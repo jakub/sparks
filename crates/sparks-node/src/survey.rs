@@ -49,6 +49,28 @@ pub struct SurveyReport {
 }
 
 impl SurveyReport {
+    /// Records one measured cell. A cell whose merit is unknown (overloaded at every step, or a
+    /// single direct-sampling point) gets a gain entry but no merit entry, so Core keeps its prior.
+    fn record_cell(&mut self, cell: &SurveyCell, result: &GainLadderResult, points: usize) {
+        self.cells_swept += 1;
+        self.freq_gain_table.push(pb::FreqRangeValue {
+            start_hz: cell.start_hz,
+            end_hz: cell.end_hz,
+            value_db: result.recommended_gain_db,
+            uncertainty_db: 0.0,
+            sample_count: points as u32,
+        });
+        if let Some(merit_db) = result.merit_db {
+            self.freq_merit_table.push(pb::FreqRangeValue {
+                start_hz: cell.start_hz,
+                end_hz: cell.end_hz,
+                value_db: merit_db,
+                uncertainty_db: result.uncertainty_db,
+                sample_count: points as u32,
+            });
+        }
+    }
+
     /// Merges measured gain, merit, and PPM estimates onto a receiver's capability descriptor
     /// without touching operator-authoritative fields (bias-T, pins, band policy).
     #[allow(dead_code)]
@@ -298,32 +320,29 @@ pub fn run_live_rtl_survey(
             continue;
         }
         let result = analyze_gain_ladder(&points);
-        info!(
-            receiver_id = %caps.receiver_id,
-            band = label,
-            center_mhz = format_args!("{:.3}", cell.center_hz as f64 / 1e6),
-            mode = %cell.hf_frontend_mode,
-            merit_db = format_args!("{:+.1}", result.merit_db),
-            uncertainty_db = format_args!("{:.1}", result.uncertainty_db),
-            slope = format_args!("{:.2}", result.floor_slope),
-            rec_gain_db = format_args!("{:.1}", result.recommended_gain_db),
-            "survey cell measured"
-        );
-        report.cells_swept += 1;
-        report.freq_gain_table.push(pb::FreqRangeValue {
-            start_hz: cell.start_hz,
-            end_hz: cell.end_hz,
-            value_db: result.recommended_gain_db,
-            uncertainty_db: 0.0,
-            sample_count: points.len() as u32,
-        });
-        report.freq_merit_table.push(pb::FreqRangeValue {
-            start_hz: cell.start_hz,
-            end_hz: cell.end_hz,
-            value_db: result.merit_db,
-            uncertainty_db: result.uncertainty_db,
-            sample_count: points.len() as u32,
-        });
+        if result.merit_db.is_none() && result.overload_detected {
+            warn!(
+                receiver_id = %caps.receiver_id,
+                band = label,
+                center_mhz = format_args!("{:.3}", cell.center_hz as f64 / 1e6),
+                rec_gain_db = format_args!("{:.1}", result.recommended_gain_db),
+                "survey cell overloaded at every gain step; merit unknown"
+            );
+        } else {
+            info!(
+                receiver_id = %caps.receiver_id,
+                band = label,
+                center_mhz = format_args!("{:.3}", cell.center_hz as f64 / 1e6),
+                mode = %cell.hf_frontend_mode,
+                merit_db = ?result.merit_db,
+                uncertainty_db = format_args!("{:.1}", result.uncertainty_db),
+                slope = ?result.floor_slope,
+                overload = result.overload_detected,
+                rec_gain_db = format_args!("{:.1}", result.recommended_gain_db),
+                "survey cell measured"
+            );
+        }
+        report.record_cell(cell, &result, points.len());
 
         // Attempt NOAA 162.550 MHz carrier PPM calibration while already tuned to 162.450 MHz (+100 kHz offset).
         if *label == "noaa" && report.ppm_estimate.is_none() {
@@ -420,22 +439,7 @@ where
         };
         let (points, spur_candidates) = probe_cell(cell, gains);
         let result: GainLadderResult = analyze_gain_ladder(&points);
-
-        report.cells_swept += 1;
-        report.freq_gain_table.push(pb::FreqRangeValue {
-            start_hz: cell.start_hz,
-            end_hz: cell.end_hz,
-            value_db: result.recommended_gain_db,
-            uncertainty_db: 0.0,
-            sample_count: points.len() as u32,
-        });
-        report.freq_merit_table.push(pb::FreqRangeValue {
-            start_hz: cell.start_hz,
-            end_hz: cell.end_hz,
-            value_db: result.merit_db,
-            uncertainty_db: result.uncertainty_db,
-            sample_count: points.len() as u32,
-        });
+        report.record_cell(cell, &result, points.len());
 
         let retune_delta_hz = 50_000i64;
         for cand in spur_candidates {
@@ -548,7 +552,49 @@ mod tests {
             |_, _, _| vec![],
         );
         assert_eq!(report.cells_swept, cells.len());
-        assert_eq!(report.freq_merit_table.len(), cells.len());
+        assert_eq!(report.freq_gain_table.len(), cells.len());
+        // A single direct-sampling point has no slope, so those cells carry no merit claim.
+        assert_eq!(report.freq_merit_table.len(), cells.len() - ds_cells);
+    }
+
+    #[test]
+    fn overloaded_fm_cell_reports_no_merit_instead_of_deaf() {
+        let cell = SurveyCell {
+            start_hz: 87_500_000,
+            end_hz: 108_000_000,
+            center_hz: 98_000_000,
+            tuner_freq_hz: 98_000_000,
+            hf_frontend_mode: HF_FRONTEND_DIRECT.into(),
+            has_tuner_gain: true,
+        };
+        let report = run_survey_with(
+            "phx-v4-01",
+            &[cell],
+            |_, gains| {
+                let pts = gains
+                    .iter()
+                    .map(|&g| GainLadderPoint {
+                        gain_db: g,
+                        floor_dbfs: -70.0 + 0.9 * g,
+                        headroom_p999_db: 14.0 - 0.4 * g,
+                        adc_clip_pct: if g > 30.0 { 0.2 } else { 0.0 },
+                    })
+                    .collect();
+                (pts, vec![])
+            },
+            |_, _, _| vec![],
+        );
+        assert_eq!(report.cells_swept, 1);
+        assert_eq!(report.freq_gain_table.len(), 1);
+        assert_eq!(
+            report.freq_gain_table[0].value_db,
+            DEFAULT_LADDER_GAINS_DB[0]
+        );
+        assert!(
+            report.freq_merit_table.is_empty(),
+            "overload must not become a -4 dB deaf cell: {:?}",
+            report.freq_merit_table
+        );
     }
 
     #[test]
