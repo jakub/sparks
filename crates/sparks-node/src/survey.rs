@@ -125,6 +125,28 @@ const COMMISSIONING_BANDS: &[(&str, u64, u64, u64)] = &[
     ("adsb", 1_089_000_000, 1_091_000_000, 1_090_000_000),
 ];
 
+/// Returns true when `caps.filters` declares a narrow bandpass SAW filter (e.g. `saw_1090` on a
+/// FlightAware Pro Stick Plus) whose stopband blocks `freq_hz`. An inline LNA behind a SAW filter
+/// still raises internal noise with tuner gain out-of-band, which would otherwise fool the
+/// gain-ladder slope into reporting positive merit on stopband frequencies.
+pub fn saw_filter_blocks_freq(filters: &[String], freq_hz: u64) -> bool {
+    let mut passbands: Vec<(u64, u64)> = Vec::new();
+    for raw in filters {
+        let f = raw.trim().to_ascii_lowercase();
+        if f.contains("saw_1090") || f == "adsb_saw" || f == "1090_saw" {
+            passbands.push((1_085_000_000, 1_095_000_000));
+        } else if f.contains("saw_978") || f == "uat_saw" || f == "978_saw" {
+            passbands.push((973_000_000, 983_000_000));
+        }
+    }
+    if passbands.is_empty() {
+        return false;
+    }
+    !passbands
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&freq_hz))
+}
+
 /// Plans fast commissioning band probes covering every legal band inside `caps`'s range.
 pub fn plan_commissioning_probes(
     caps: &pb::ReceiverCapabilities,
@@ -201,6 +223,24 @@ pub fn run_live_rtl_survey(
     let mut last_ds = u32::MAX;
 
     for (label, cell) in &probes {
+        if saw_filter_blocks_freq(&caps.filters, cell.center_hz) {
+            info!(
+                receiver_id = %caps.receiver_id,
+                band = label,
+                center_mhz = format_args!("{:.3}", cell.center_hz as f64 / 1e6),
+                filters = ?caps.filters,
+                "survey cell in narrow SAW filter stopband; clamping merit to -4.0 dB"
+            );
+            report.cells_swept += 1;
+            report.freq_merit_table.push(pb::FreqRangeValue {
+                start_hz: cell.start_hz,
+                end_hz: cell.end_hz,
+                value_db: -4.0,
+                uncertainty_db: 1.0,
+                sample_count: 1,
+            });
+            continue;
+        }
         let Ok((hw_freq, _, mode)) = resolve_hf_tuning(
             cell.center_hz,
             board,
@@ -599,5 +639,19 @@ mod tests {
         assert_eq!(caps.freq_merit_table.len(), 1);
         assert!(!caps.bias_t_allowed);
         assert!(!caps.bias_t_enabled);
+    }
+
+    #[test]
+    fn saw_filter_blocks_out_of_band_frequencies_only() {
+        let saw_1090 = vec!["saw_1090".to_string()];
+        assert!(!saw_filter_blocks_freq(&saw_1090, 1_090_000_000));
+        assert!(saw_filter_blocks_freq(&saw_1090, 146_500_000));
+        assert!(saw_filter_blocks_freq(&saw_1090, 446_000_000));
+        assert!(saw_filter_blocks_freq(&saw_1090, 978_000_000));
+
+        // Notch filters are not narrow bandpass SAW filters and must not block other bands.
+        let notches = vec!["am_notch".to_string(), "fm_notch".to_string()];
+        assert!(!saw_filter_blocks_freq(&notches, 146_500_000));
+        assert!(!saw_filter_blocks_freq(&[], 146_500_000));
     }
 }

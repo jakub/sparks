@@ -674,9 +674,17 @@ pub fn detect_rfi_spurs(
         width: i64,
     }
     #[derive(Default)]
+    struct BinEntry {
+        overall: Bin,
+        /// Per-tune-window stats (keyed by center_freq_hz rounded to 50 kHz) so a spur that sits
+        /// in the flat passband of one hopping window and on the attenuated skirt of another is
+        /// still caught without lowering the persistence threshold.
+        by_window: BTreeMap<i64, Bin>,
+    }
+    #[derive(Default)]
     struct Group {
         site_tag: String,
-        bins: BTreeMap<i64, Bin>,
+        bins: BTreeMap<i64, BinEntry>,
     }
     #[derive(Clone, Copy)]
     struct HotBin {
@@ -686,6 +694,17 @@ pub fn detect_rfi_spurs(
         tiles: usize,
         width: i64,
     }
+    let record_bin = |b: &mut Bin, tile_idx: usize, bw: i64, occ: i16, p95: i16, p50: i16| {
+        b.width = b.width.max(bw);
+        if b.last_tile != Some(tile_idx) {
+            b.last_tile = Some(tile_idx);
+            b.tiles += 1;
+        }
+        b.occ_sum += f64::from(occ);
+        b.p95_sum += f64::from(p95) / 10.0;
+        b.p50_sum += f64::from(p50) / 10.0;
+        b.samples += 1;
+    };
     let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
     for (tile_idx, t) in tiles.iter().enumerate() {
         let bw = i64::from(t.bin_width_hz);
@@ -704,27 +723,36 @@ pub fn detect_rfi_spurs(
         if g.site_tag.is_empty() {
             g.site_tag = t.site_tag.clone();
         }
+        let win_key = (t.center_freq_hz + 25_000).div_euclid(50_000) * 50_000;
         for i in 0..n {
             let key = (t.bin_freq_hz(i) + 500).div_euclid(1_000) * 1_000;
-            let b = g.bins.entry(key).or_default();
-            b.width = b.width.max(bw);
-            if b.last_tile != Some(tile_idx) {
-                b.last_tile = Some(tile_idx);
-                b.tiles += 1;
-            }
-            b.occ_sum += f64::from(t.occ_pct[i]);
-            b.p95_sum += f64::from(t.p95_db_x10[i]) / 10.0;
-            b.p50_sum += f64::from(t.p50_db_x10[i]) / 10.0;
-            b.samples += 1;
+            let entry = g.bins.entry(key).or_default();
+            record_bin(
+                &mut entry.overall,
+                tile_idx,
+                bw,
+                t.occ_pct[i],
+                t.p95_db_x10[i],
+                t.p50_db_x10[i],
+            );
+            record_bin(
+                entry.by_window.entry(win_key).or_default(),
+                tile_idx,
+                bw,
+                t.occ_pct[i],
+                t.p95_db_x10[i],
+                t.p50_db_x10[i],
+            );
         }
     }
     let mut out = Vec::new();
+    let min_tiles = params.min_tiles.max(1);
     for ((receiver_id, band), g) in groups {
         let mut floors: Vec<f64> = g
             .bins
             .values()
-            .filter(|b| b.samples > 0)
-            .map(|b| b.p50_sum / b.samples as f64)
+            .filter(|e| e.overall.samples > 0)
+            .map(|e| e.overall.p50_sum / e.overall.samples as f64)
             .collect();
         if floors.is_empty() {
             continue;
@@ -734,18 +762,36 @@ pub fn detect_rfi_spurs(
         let hot: Vec<HotBin> = g
             .bins
             .iter()
-            .filter(|(_, b)| b.samples > 0 && b.tiles >= params.min_tiles.max(1))
-            .map(|(&freq, b)| {
-                let n = b.samples as f64;
-                HotBin {
+            .filter_map(|(&freq, entry)| {
+                // Prefer the strongest qualifying tune window (catching spurs that sit in the flat
+                // passband of one hopping window and on the rolloff skirt of another); fall back
+                // to the overall bin aggregate when no single window meets `min_tiles`.
+                let best_win = entry
+                    .by_window
+                    .values()
+                    .filter(|b| b.samples > 0 && b.tiles >= min_tiles)
+                    .max_by(|a, b| {
+                        let oa = a.occ_sum / a.samples as f64;
+                        let ob = b.occ_sum / b.samples as f64;
+                        oa.total_cmp(&ob).then_with(|| a.tiles.cmp(&b.tiles))
+                    });
+                let chosen = match best_win {
+                    Some(w) => w,
+                    None if entry.overall.samples > 0 && entry.overall.tiles >= min_tiles => {
+                        &entry.overall
+                    }
+                    None => return None,
+                };
+                let n = chosen.samples as f64;
+                let hb = HotBin {
                     freq,
-                    occ: b.occ_sum / n,
-                    p95: b.p95_sum / n,
-                    tiles: b.tiles,
-                    width: b.width,
-                }
+                    occ: chosen.occ_sum / n,
+                    p95: chosen.p95_sum / n,
+                    tiles: chosen.tiles,
+                    width: chosen.width,
+                };
+                (hb.occ >= f64::from(params.min_occ_pct)).then_some(hb)
             })
-            .filter(|b| b.occ >= f64::from(params.min_occ_pct))
             .collect();
         let mut clusters: Vec<Vec<HotBin>> = Vec::new();
         for bin in hot {
@@ -1297,6 +1343,43 @@ mod tests {
             (140_000..=160_000).contains(&fm.est_bw_hz),
             "one cluster spanning the carrier: {fm:?}"
         );
+    }
+
+    #[test]
+    fn rfi_spurs_catch_birdie_strong_in_one_hopping_window_and_attenuated_in_another() {
+        // Window 1 (118.95 MHz): 120.000 MHz sits on the passband skirt -> 6% occupancy.
+        // Window 2 (120.675 MHz): 120.000 MHz sits in the flat passband -> 88% occupancy.
+        // Overall mean across both windows would be 47%, below default 80%, yet per-window
+        // persistence catches the 120.000 MHz birdie cleanly.
+        let mut tiles = Vec::new();
+        for m in 0..15 {
+            let mut w1 = spur_tile(m * 2, "phx-v4-01", &[]);
+            w1.band = "airband".into();
+            w1.center_freq_hz = 118_950_000;
+            w1.bin_width_hz = 25_000;
+            let idx1 = (0..w1.occ_pct.len())
+                .min_by_key(|&i| (w1.bin_freq_hz(i) - 120_000_000).abs())
+                .unwrap();
+            w1.occ_pct[idx1] = 6;
+            w1.p95_db_x10[idx1] = -760;
+            tiles.push(w1);
+
+            let mut w2 = spur_tile(m * 2 + 1, "phx-v4-01", &[]);
+            w2.band = "airband".into();
+            w2.center_freq_hz = 120_675_000;
+            w2.bin_width_hz = 25_000;
+            let idx2 = (0..w2.occ_pct.len())
+                .min_by_key(|&i| (w2.bin_freq_hz(i) - 120_000_000).abs())
+                .unwrap();
+            w2.occ_pct[idx2] = 88;
+            w2.p95_db_x10[idx2] = -380;
+            tiles.push(w2);
+        }
+        let spurs = detect_rfi_spurs(&tiles, &[], &[], SpurParams::default());
+        assert_eq!(spurs.len(), 1, "{spurs:?}");
+        assert!((spurs[0].freq_hz - 120_000_000).abs() <= 15_000);
+        assert_eq!(spurs[0].mean_occ_pct, 88.0);
+        assert_eq!(spurs[0].tiles_seen, 15);
     }
 
     #[test]
