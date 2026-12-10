@@ -531,7 +531,7 @@ impl EmissionStore {
         self.refresh_sigmf(idx);
         self.bump(idx);
         let id = self.emissions[idx].id;
-        self.evict();
+        self.evict(Some(id));
         id
     }
 
@@ -800,12 +800,15 @@ impl EmissionStore {
             .expect("carrier is still stored")
     }
 
-    fn evict(&mut self) {
+    /// Drops the least recently seen emissions beyond [`MAX_EMISSIONS`], never `keep`: ingest
+    /// persists the emission it just recorded after this returns.
+    fn evict(&mut self, keep: Option<Uuid>) {
         while self.emissions.len() > MAX_EMISSIONS {
             let oldest = self
                 .emissions
                 .iter()
                 .enumerate()
+                .filter(|(_, e)| Some(e.id) != keep)
                 .min_by_key(|(_, e)| e.last_seen_at)
                 .map(|(i, _)| i)
                 .expect("store is not empty");
@@ -830,7 +833,7 @@ impl EmissionStore {
     /// Replaces the ledger with persisted emissions, as on core start.
     pub fn restore(&mut self, records: Vec<EmissionRecord>) {
         self.emissions = records;
-        self.evict();
+        self.evict(None);
     }
 
     fn observe_shared_power(
@@ -1281,6 +1284,26 @@ mod tests {
         assert!(rows.iter().all(|e| !e.is_family_member()
             && e.status == EmissionStatus::Identified
             && e.identity_label.starts_with("station")));
+    }
+
+    #[test]
+    fn a_full_ledger_keeps_a_backfilled_hit_until_the_next_record() {
+        let mut store = EmissionStore::default();
+        for k in 0..MAX_EMISSIONS as u64 {
+            store.record(hit(
+                400_000_000 + k * 50_000,
+                "rx-1",
+                -40.0,
+                at(base(), 60_000),
+            ));
+        }
+        let backfilled = store.record(hit(300_000_000, "rx-1", -40.0, base()));
+        let newest = store.list(1).remove(0);
+        assert_eq!(newest.id, backfilled);
+        assert_eq!(store.list(usize::MAX).len(), MAX_EMISSIONS);
+
+        store.record(hit(301_000_000, "rx-1", -40.0, at(base(), 60_000)));
+        assert!(store.list(usize::MAX).iter().all(|e| e.id != backfilled));
     }
 
     #[test]
