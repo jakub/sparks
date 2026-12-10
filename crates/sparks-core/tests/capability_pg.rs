@@ -583,3 +583,32 @@ async fn a_redelivered_packet_counts_once_after_it_leaves_the_ledger_list() {
     db.drop_db().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judgment_recorded_before_a_packet_s_link_outranks_its_decoder() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let _commands = connect(&state.fleet, &["rx-ism"], 433_920_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 10_000;
+
+    let packet = rtl433_packet("rx-ism", 433_940_000, t0);
+    let id = event_id(&packet);
+    // The packet's first delivery stored its observation and then failed before linking it.
+    let mut obs = NewObservation::new(id, sparks_core::storage::ms_to_datetime(t0), "ism");
+    obs.freq_hz = Some(433_940_000);
+    obs.receiver_id = Some("rx-ism".into());
+    db.storage.insert_observation(&obs).await.unwrap();
+    judge(&state, &[id], "Neighbour's doorbell").await;
+
+    ingest.process_item(packet).await.unwrap();
+    let live = emission_at(&state, 433_940_000);
+    assert_eq!(
+        (live.identity_label.as_str(), live.identity_source.as_str()),
+        ("Neighbour's doorbell", "judgment")
+    );
+    let row = stored(&db.storage, live.id).await;
+    assert_eq!(row.identity_label, "Neighbour's doorbell");
+
+    db.drop_db().await;
+}
+

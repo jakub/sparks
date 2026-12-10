@@ -1331,6 +1331,7 @@ impl Ingestor {
                 return self.apply_recorded_judgment(id).await;
             }
             self.label_decoded_emission(&obs, source, label).await?;
+            self.apply_recorded_judgment(id).await?;
         }
         Ok(())
     }
