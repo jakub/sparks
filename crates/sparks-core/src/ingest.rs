@@ -420,6 +420,7 @@ fn evidence_audio(obs: &ObservationRow) -> Option<(String, &'static str, &'stati
 
 type VerifyCache = Arc<Mutex<HashMap<(i64, Option<String>), Instant>>>;
 type FlightTriggerCache = Arc<Mutex<HashMap<FlightTriggerKey, Instant>>>;
+type CueCache = Arc<Mutex<HashMap<Uuid, Instant>>>;
 /// `(source, lowercased site, icao, callsign)`: one source class or site never throttles another.
 type FlightTriggerKey = (SourceClass, String, String, String);
 
@@ -428,6 +429,7 @@ pub struct Ingestor {
     state: AppState,
     verify_last: VerifyCache,
     flight_trigger_last: FlightTriggerCache,
+    cue_last: CueCache,
 }
 
 impl Ingestor {
@@ -436,6 +438,7 @@ impl Ingestor {
             state,
             verify_last: Arc::new(Mutex::new(HashMap::new())),
             flight_trigger_last: Arc::new(Mutex::new(HashMap::new())),
+            cue_last: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -577,6 +580,7 @@ impl Ingestor {
         let src = self.source_of(Some(&tile.receiver_id));
         row.source = src.as_str().into();
         self.state.storage.insert_spectrum_tile(&row).await?;
+        dispatch(self.state.fleet.expire_cues(Utc::now())).await;
         if src == SourceClass::Physical {
             let floor_source = if !tile.floor_db_x10.is_empty() {
                 &tile.floor_db_x10
@@ -1431,7 +1435,41 @@ impl Ingestor {
         if source != SourceClass::Replay {
             self.keep_snippet(&h, emission_id, &obs.band).await?;
         }
+        self.cue_on_rule_match(&h, emission_id).await;
         Ok(())
+    }
+
+    /// Cues the best free receiver onto `h`'s emission when the detection matches the cue rule
+    /// and the emission was not cued within [`crate::cascade::CUE_COOLDOWN`].
+    async fn cue_on_rule_match(&self, h: &pb::RfHitEvent, emission_id: Uuid) {
+        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
+        let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
+            return;
+        };
+        if !crate::cascade::matches_cue_rule(record, h) {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut last = self.cue_last.lock().unwrap_or_else(|e| e.into_inner());
+            last.retain(|_, at| now.duration_since(*at) < crate::cascade::CUE_COOLDOWN);
+            if last.contains_key(&emission_id) {
+                return;
+            }
+            last.insert(emission_id, now);
+        }
+        let site = (!h.site_tag.is_empty()).then_some(h.site_tag.as_str());
+        if let Some((receiver_id, outbound)) = self.state.fleet.cue_rule_match(
+            record.freq_hz,
+            record.bw_hz,
+            site,
+            crate::cascade::CUE_DWELL,
+            Utc::now(),
+        ) {
+            tracing::info!(%receiver_id, %emission_id, freq_hz = record.freq_hz, "cued a free receiver onto an unknown emission");
+            self.state.notify_fleet_changed("cue");
+            dispatch(vec![outbound]).await;
+        }
     }
 
     /// Asks the receiver that heard `h` for a SigMF snippet of it when its emission is still

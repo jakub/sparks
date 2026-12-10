@@ -5,6 +5,9 @@
 use serde_json::Value;
 use sparks_proto::{BandPlan, pb};
 
+use crate::emissions::{EmissionRecord, EmissionStatus};
+use crate::storage::SourceClass;
+
 /// An emission whose band's service and measured modulation and width agree.
 pub const IDENTITY_SOURCE_BAND_PLAN: &str = "band_plan";
 /// An emission a decoder decoded.
@@ -16,6 +19,13 @@ const MAX_CHANNEL_MULTIPLE: f32 = 1.5;
 /// broadcast band is a sideband, a spur or something else.
 const WIDEBAND_MIN_CHANNEL_SHARE: f32 = 0.5;
 const MAX_MODEL_CHARS: usize = 40;
+/// Hits an unknown emission needs before a detection of it cues a receiver: a one-off is not
+/// worth a dwell.
+pub const CUE_MIN_HITS: u64 = 2;
+/// How long a cued receiver dwells on the emission.
+pub const CUE_DWELL: std::time::Duration = std::time::Duration::from_secs(60);
+/// The least time between two cues onto one emission.
+pub const CUE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The service the band plan assigns at `freq_hz`, when the emission's modulation `hint` is the
 /// band's own and its width `bw_hz` fits the band's channel. ISM bands and bands whose default
@@ -35,6 +45,18 @@ pub fn band_plan_identity(plan: &BandPlan, freq_hz: u64, hint: &str, bw_hz: u32)
     let bw = bw_hz as f32;
     (hint == expected && bw >= channel * min_share && bw <= channel * MAX_CHANNEL_MULTIPLE)
         .then(|| format!("{} {kind}", band.service))
+}
+
+/// The cue rule: a detection cues the best free receiver to dwell on its emission when the
+/// emission is live, still unknown, not a one-off and not an interference tooth, and the
+/// receiver found it while searching rather than while dwelling on a watch or an earlier cue.
+/// The dwell gives the emission's taps, its trial decodes and its snippet a steady receiver.
+pub fn matches_cue_rule(e: &EmissionRecord, hit: &pb::RfHitEvent) -> bool {
+    e.source == SourceClass::Physical
+        && e.status == EmissionStatus::Unknown
+        && !e.is_family_member()
+        && e.hit_count >= CUE_MIN_HITS
+        && hit.watch_id.is_empty()
 }
 
 /// What a decoded packet says its emitter is, from trusted parts only: the decoder, the kind and,

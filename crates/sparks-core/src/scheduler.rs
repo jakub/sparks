@@ -2077,6 +2077,9 @@ pub async fn dispatch(outbound: Vec<Outbound>) {
     }
 }
 
+/// Prefix of the hold id a cue puts on its receiver; the Unix ms the cue ends follows it.
+const CUE_HOLD_PREFIX: &str = "cue-";
+
 fn command_id() -> String {
     sparks_proto::new_uuid_v7().to_string()
 }
@@ -4606,6 +4609,79 @@ impl FleetState {
         };
         let outbound = self.apply_command(&mut inner, &rx_id, alloc)?;
         Some((rx_id, outbound))
+    }
+
+    /// Cues the best free receiver onto a detection that matched a cue rule, for `dwell`. The
+    /// hold id carries the cue's end, which [`Self::expire_cues`] reads.
+    pub fn cue_rule_match(
+        &self,
+        freq_hz: u64,
+        bw_hz: u32,
+        site_tag: Option<&str>,
+        dwell: Duration,
+        now: DateTime<Utc>,
+    ) -> Option<(String, Outbound)> {
+        let until = now + chrono::Duration::from_std(dwell).ok()?;
+        let hold_id = format!(
+            "{CUE_HOLD_PREFIX}{}-{}",
+            until.timestamp_millis(),
+            command_id()
+        );
+        self.cue_detection(freq_hz, bw_hz, site_tag, &hold_id)
+    }
+
+    /// Ends every cue whose dwell is over at `now`: its receiver drops the hold and goes back to
+    /// the planner.
+    pub fn expire_cues(&self, now: DateTime<Utc>) -> Vec<Outbound> {
+        let ended = |r: &ReceiverEntry| {
+            r.hold_id
+                .as_deref()
+                .and_then(|h| h.strip_prefix(CUE_HOLD_PREFIX))
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|ms| ms.parse::<i64>().ok())
+                .is_some_and(|until| until <= now.timestamp_millis())
+        };
+        if !self.read().receivers.values().any(ended) {
+            return Vec::new();
+        }
+        let mut inner = self.write();
+        let expired: Vec<String> = inner
+            .receivers
+            .iter()
+            .filter(|(_, r)| ended(r))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for receiver_id in expired {
+            let Some(r) = inner.receivers.get_mut(&receiver_id) else {
+                continue;
+            };
+            let Some(hold_id) = r.hold_id.take() else {
+                continue;
+            };
+            r.last_change = Some(Instant::now());
+            r.last_reconcile = None;
+            let node_id = r.node_id.clone();
+            let Some(tx) = Self::node_tx(&inner, &node_id) else {
+                continue;
+            };
+            let cmd_id = command_id();
+            inner.record_command(&cmd_id, &receiver_id, true);
+            out.push(Outbound {
+                node_id,
+                tx,
+                command: pb::ControlCommand {
+                    command_id: cmd_id,
+                    payload: Some(pb::control_command::Payload::RevokeHoldCover(
+                        pb::RevokeHoldCover {
+                            receiver_id,
+                            hold_id,
+                        },
+                    )),
+                },
+            });
+        }
+        out
     }
 
     pub fn snapshot(&self) -> (Vec<NodeInfo>, Vec<ReceiverInfo>) {
@@ -7287,6 +7363,53 @@ mod tests {
         assert_eq!(
             fleet.activity_summary(10).receivers[0].free_sweep_cells,
             None
+        );
+    }
+
+    #[test]
+    fn a_rule_cue_holds_its_receiver_for_the_dwell_and_then_lets_it_go() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![caps("rx-1", &["2m"], 24_000_000, 1_766_000_000, 0)]),
+            tx,
+        );
+        let now = Utc::now();
+        let (chosen, outbound) = fleet
+            .cue_rule_match(162_719_000, 1_758, None, Duration::from_secs(60), now)
+            .expect("the free receiver is cued");
+        assert_eq!(chosen, "rx-1");
+        let Some(pb::control_command::Payload::ApplyAllocation(apply)) = outbound.command.payload
+        else {
+            panic!("expected ApplyAllocation");
+        };
+        let hold_id = apply.allocation.unwrap().hold_id;
+        assert!(fleet.expire_cues(now).is_empty());
+        assert!(
+            fleet
+                .expire_cues(now + chrono::Duration::seconds(59))
+                .is_empty()
+        );
+        let ended = fleet.expire_cues(now + chrono::Duration::seconds(60));
+        assert_eq!(ended.len(), 1);
+        let Some(pb::control_command::Payload::RevokeHoldCover(revoke)) =
+            ended[0].command.payload.clone()
+        else {
+            panic!("expected RevokeHoldCover");
+        };
+        assert_eq!(revoke.receiver_id, "rx-1");
+        assert_eq!(revoke.hold_id, hold_id);
+        assert!(
+            fleet
+                .expire_cues(now + chrono::Duration::seconds(61))
+                .is_empty(),
+            "a cue ends once"
+        );
+        assert!(
+            fleet
+                .cue_rule_match(162_719_000, 1_758, None, Duration::from_secs(60), now)
+                .is_some(),
+            "the receiver is free again"
         );
     }
 

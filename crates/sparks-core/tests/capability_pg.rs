@@ -397,3 +397,71 @@ async fn an_unknown_emission_keeps_a_sigmf_snippet_readable_over_http_and_mcp() 
 
     db.drop_db().await;
 }
+
+/// The cues the node has been sent so far: each cued receiver and its hold.
+async fn cues(rx: &mut mpsc::Receiver<pb::ControlCommand>) -> Vec<(String, String, u64)> {
+    let mut out = Vec::new();
+    while let Ok(Some(cmd)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+        if let Some(pb::control_command::Payload::ApplyAllocation(apply)) = cmd.payload
+            && let Some(alloc) = apply.allocation
+            && alloc.hold_id.starts_with("cue-")
+        {
+            out.push((alloc.receiver_id, alloc.hold_id, alloc.center_freq_hz));
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recurring_unknown_found_while_searching_cues_a_free_receiver_once() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let mut commands = connect(&state.fleet, &["rx-search", "rx-free"], 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 9_000;
+
+    let mut watched = rf_hit("rx-search", 147_000_000, t0, "CW/Carrier");
+    if let Some(pb::telemetry_item::Item::RfHit(h)) = &mut watched.item {
+        h.watch_id = Uuid::now_v7().to_string();
+    }
+    for k in 0..3 {
+        let mut hit = watched.clone();
+        if let Some(pb::telemetry_item::Item::RfHit(h)) = &mut hit.item {
+            h.event_id = Uuid::now_v7().to_string();
+            h.ts_unix_ms = t0 + k * 1_000;
+        }
+        ingest.process_item(hit).await.unwrap();
+    }
+    assert!(
+        cues(&mut commands).await.is_empty(),
+        "a receiver already dwelling for a watch needs no cue"
+    );
+
+    ingest
+        .process_item(rf_hit("rx-search", 162_719_000, t0, "CW/Carrier"))
+        .await
+        .unwrap();
+    assert!(
+        cues(&mut commands).await.is_empty(),
+        "a one-off detection cues nothing"
+    );
+    ingest
+        .process_item(rf_hit("rx-search", 162_719_000, t0 + 1_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    let cued = cues(&mut commands).await;
+    assert_eq!(cued.len(), 1, "{cued:?}");
+    let emission = emission_at(&state, 162_719_000);
+    assert_eq!(cued[0].2, emission.freq_hz);
+
+    ingest
+        .process_item(rf_hit("rx-search", 162_719_000, t0 + 2_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    assert!(
+        cues(&mut commands).await.is_empty(),
+        "one cue per emission per cooldown"
+    );
+
+    db.drop_db().await;
+}
