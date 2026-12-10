@@ -312,6 +312,14 @@ pub fn band_filter_values(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// A node that configured no site tag is its own site.
+fn node_site_tag(snapshot: &pb::ReceiverSnapshot) -> String {
+    match snapshot.site_tag.trim() {
+        "" => snapshot.node_id.clone(),
+        tag => tag.to_string(),
+    }
+}
+
 fn site_matches(caps: &pb::ReceiverCapabilities, site_tag: Option<&str>) -> bool {
     site_tag.is_none_or(|s| caps.site_tag.trim().eq_ignore_ascii_case(s.trim()))
 }
@@ -3028,8 +3036,8 @@ impl FleetState {
             }
             let mut caps = caps.clone();
             caps.node_id = snapshot.node_id.clone();
-            if caps.site_tag.is_empty() {
-                caps.site_tag = snapshot.site_tag.clone();
+            if caps.site_tag.trim().is_empty() {
+                caps.site_tag = node_site_tag(snapshot);
             }
             let entry = inner
                 .receivers
@@ -3158,7 +3166,7 @@ impl FleetState {
             inner.nodes.insert(
                 snapshot.node_id.clone(),
                 NodeEntry {
-                    site_tag: snapshot.site_tag.clone(),
+                    site_tag: node_site_tag(snapshot),
                     conn_id,
                     tx: Some(tx),
                     connected_at: now,
@@ -3184,7 +3192,7 @@ impl FleetState {
             if node.conn_id != conn_id {
                 return out;
             }
-            node.site_tag = snapshot.site_tag.clone();
+            node.site_tag = node_site_tag(snapshot);
             node.last_seen = Utc::now();
             node.spool_evictions = snapshot.spool_evictions;
             self.apply_snapshot(&mut inner, snapshot, false, &mut out);
@@ -5675,11 +5683,7 @@ impl FleetState {
             .values()
             .filter(|r| r.is_available())
             .filter(|r| is_virtual.is_none_or(|v| r.caps.is_virtual == v))
-            .filter(|r| {
-                wanted_site.is_none_or(|site| {
-                    r.caps.site_tag.is_empty() || r.caps.site_tag.eq_ignore_ascii_case(site)
-                })
-            })
+            .filter(|r| wanted_site.is_none_or(|site| r.caps.site_tag.eq_ignore_ascii_case(site)))
             .filter_map(|r| {
                 let s = r.status.as_ref()?;
                 let matches = if s.center_freq_hz > 0
@@ -9892,6 +9896,95 @@ mod tests {
         }
         assert!(fleet.receiver_location("rx-there").is_some());
         assert_eq!(fleet.receiver_location("rx-here"), None);
+    }
+
+    fn untagged_node(fleet: &FleetState, node: &str, rx: pb::ReceiverCapabilities) {
+        let mut rx = rx;
+        rx.site_tag = String::new();
+        let mut snap = snapshot(vec![rx]);
+        snap.node_id = node.into();
+        snap.site_tag = String::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fleet.connect_node(&snap, tx);
+    }
+
+    #[test]
+    fn an_untagged_node_is_its_own_site_and_matches_no_other() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        untagged_node(
+            &fleet,
+            "node-west",
+            caps("rx-west", &[], 24_000_000, 1_766_000_000, 0),
+        );
+        let mut phx = snapshot(vec![caps("rx-phx", &[], 24_000_000, 1_766_000_000, 0)]);
+        phx.node_id = "node-phx".into();
+        let (tx, _rx) = mpsc::channel(8);
+        fleet.connect_node(&phx, tx);
+        for (node, rid) in [("node-west", "rx-west"), ("node-phx", "rx-phx")] {
+            fleet.apply_status(
+                node,
+                pb::ReceiverStatus {
+                    receiver_id: rid.into(),
+                    receiver_generation: 3,
+                    center_freq_hz: 146_000_000,
+                    sample_rate_hz: 2_400_000,
+                    ..Default::default()
+                },
+            );
+        }
+        let site_of = |rid: &str| {
+            fleet
+                .snapshot()
+                .1
+                .into_iter()
+                .find(|r| r.receiver_id == rid)
+                .map(|r| r.site_tag)
+        };
+        assert_eq!(site_of("rx-west").as_deref(), Some("node-west"));
+        let scoped = |site: &str| -> Vec<String> {
+            let mut ids: Vec<String> = fleet
+                .band_receivers_scoped("2m", Some(site), None)
+                .into_iter()
+                .map(|(rid, _, _)| rid)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(scoped("phx"), ["rx-phx"]);
+        assert_eq!(scoped("node-west"), ["rx-west"]);
+    }
+
+    #[test]
+    fn a_hold_on_an_untagged_node_never_recruits_another_untagged_node() {
+        let fleet = zero_cooldown_fleet();
+        untagged_node(
+            &fleet,
+            "node-a",
+            caps("noo1", &["2m"], 24_000_000, 1_700_000_000, 0),
+        );
+        untagged_node(
+            &fleet,
+            "node-b",
+            caps("noo2", &["wideband"], 24_000_000, 1_700_000_000, 0),
+        );
+        let survey = watch(
+            vec![chan("wx", 162.475)],
+            "noaa",
+            Priority::P1,
+            ContentionPolicy::Fail,
+        );
+        activate(&fleet, survey);
+        let w = watch(
+            span_targets("2m", 144_000_000, 148_000_000, TapMode::Nfm),
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let plan = fleet.plan_watch(&w);
+        assert!(plan.windows.iter().all(|w| w.receiver_id == "noo1"));
+        fleet.activate_watch(w.clone(), plan);
+        let out = fleet.handle_hold_change("node-a", &hold_on("noo1", w.id, 145_000_000));
+        assert!(applied(&out).is_empty(), "{:?}", payloads(&out));
     }
 
     #[test]
