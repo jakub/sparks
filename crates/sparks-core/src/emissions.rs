@@ -10,6 +10,7 @@ use sparks_proto::{BandPlan, ItuRegion, pb};
 use uuid::Uuid;
 
 use crate::merit::HealthFinding;
+use crate::storage::SourceClass;
 
 /// Frequency proximity within which detections are grouped into one emission/emitter cluster.
 /// Wider emissions merge within half their bandwidth.
@@ -64,6 +65,8 @@ pub enum EmissionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmissionRecord {
     pub id: Uuid,
+    /// Physical, simulated and replayed hits keep separate emissions.
+    pub source: SourceClass,
     pub site_tag: String,
     pub receiver_id: String,
     pub freq_hz: u64,
@@ -144,6 +147,7 @@ impl EmissionRecord {
 #[derive(Debug, Clone)]
 pub struct EmissionInput {
     pub observation_id: Uuid,
+    pub source: SourceClass,
     pub site_tag: String,
     pub receiver_id: String,
     pub freq_hz: u64,
@@ -174,11 +178,13 @@ impl EmissionInput {
     pub fn from_rf_hit(
         h: &pb::RfHitEvent,
         observation_id: Uuid,
+        source: SourceClass,
         band: String,
         ts: DateTime<Utc>,
     ) -> Self {
         Self {
             observation_id,
+            source,
             site_tag: h.site_tag.clone(),
             receiver_id: h.receiver_id.clone(),
             freq_hz: h.freq_hz,
@@ -206,6 +212,7 @@ impl EmissionInput {
 #[derive(Debug, Clone, Serialize)]
 pub struct UnknownCluster {
     pub cluster_id: Uuid,
+    pub source: SourceClass,
     pub site_tag: String,
     pub center_freq_hz: u64,
     pub bw_hz: u32,
@@ -423,7 +430,7 @@ impl EmissionStore {
         protocol: Option<(&str, u64)>,
         region: ItuRegion,
     ) -> Option<usize> {
-        let site = |e: &&EmissionRecord| e.site_tag == input.site_tag;
+        let site = |e: &&EmissionRecord| e.source == input.source && e.site_tag == input.site_tag;
         let footprint = self
             .emissions
             .iter()
@@ -469,7 +476,8 @@ impl EmissionStore {
     /// calibration when multiple receivers at one site hear the same emitter.
     pub fn record(&mut self, input: EmissionInput) -> Uuid {
         let ts_ms = input.ts.timestamp_millis();
-        if input.receiver_settled
+        if input.source == SourceClass::Physical
+            && input.receiver_settled
             && input.peak_power_dbfs.is_finite()
             && input.peak_power_dbfs > -140.0
             && input.peak_power_dbfs < 0.0
@@ -592,6 +600,7 @@ impl EmissionStore {
         };
         self.emissions.push(EmissionRecord {
             id: sparks_proto::new_uuid_v7(),
+            source: input.source,
             site_tag: input.site_tag,
             receiver_id: input.receiver_id,
             freq_hz: input.freq_hz,
@@ -654,7 +663,8 @@ impl EmissionStore {
 
     fn family_compatible(a: &EmissionRecord, b: &EmissionRecord) -> bool {
         let (lo, hi) = (a.bw_hz.min(b.bw_hz).max(1), a.bw_hz.max(b.bw_hz));
-        a.site_tag == b.site_tag
+        a.source == b.source
+            && a.site_tag == b.site_tag
             && !is_fm_broadcast(&b.band)
             && b.burst_times_ms.len() >= FAMILY_MIN_BURSTS
             && !b.judged()
@@ -764,6 +774,7 @@ impl EmissionStore {
             .iter()
             .filter(|e| {
                 e.id != id
+                    && e.source == carrier.source
                     && e.site_tag == carrier.site_tag
                     && is_fm_broadcast(&e.band)
                     && !e.judged()
@@ -959,6 +970,7 @@ impl EmissionStore {
             }
             out.push(UnknownCluster {
                 cluster_id,
+                source: e.source,
                 site_tag: e.site_tag.clone(),
                 center_freq_hz: e.freq_hz,
                 bw_hz: e.bw_hz,
@@ -1018,6 +1030,7 @@ mod tests {
     fn hit(freq_hz: u64, rx: &str, pwr: f32, ts: DateTime<Utc>) -> EmissionInput {
         EmissionInput {
             observation_id: sparks_proto::new_uuid_v7(),
+            source: SourceClass::Physical,
             site_tag: "PHX".into(),
             receiver_id: rx.into(),
             freq_hz,
@@ -1304,6 +1317,31 @@ mod tests {
 
         store.record(hit(301_000_000, "rx-1", -40.0, at(base(), 60_000)));
         assert!(store.list(usize::MAX).iter().all(|e| e.id != backfilled));
+    }
+
+    #[test]
+    fn replayed_and_simulated_hits_never_join_a_physical_emission() {
+        let mut store = EmissionStore::default();
+        let physical = store.record(hit(162_400_000, "phx-pi-vhf-01", -45.0, base()));
+        let mut replay = hit(162_400_000, "phx-corpus-01", -40.0, at(base(), 1_000));
+        replay.source = SourceClass::Replay;
+        let replayed = store.record(replay);
+        let mut sim = hit(162_400_000, "sim-rx-01", -40.0, at(base(), 2_000));
+        sim.source = SourceClass::Virtual;
+        let simulated = store.record(sim);
+        assert_ne!(physical, replayed);
+        assert_ne!(physical, simulated);
+        assert_ne!(replayed, simulated);
+        let rows = store.list(10);
+        let row = |id| rows.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(row(physical).hit_count, 1);
+        assert_eq!(row(physical).source, SourceClass::Physical);
+        assert_eq!(row(replayed).source, SourceClass::Replay);
+        assert_eq!(row(simulated).source, SourceClass::Virtual);
+        assert!(
+            store.calibrations().is_empty(),
+            "only physical receivers calibrate"
+        );
     }
 
     #[test]

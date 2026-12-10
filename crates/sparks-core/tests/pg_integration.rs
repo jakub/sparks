@@ -9535,3 +9535,101 @@ async fn emissions_persist_through_ingest_and_restore_into_a_fresh_store() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&blob_dir);
 }
+
+struct EmissionDb {
+    admin: PgPool,
+    pool: PgPool,
+    db: String,
+    blob_dir: std::path::PathBuf,
+    storage: Storage,
+    state: AppState,
+}
+
+impl EmissionDb {
+    async fn open() -> Option<Self> {
+        let (admin, pool, db) = fresh_database().await?;
+        let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+        let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+        storage.migrate().await.unwrap();
+        PartitionMaintainer::new(&storage, RetentionPolicy::default())
+            .run_once(Utc::now())
+            .await
+            .unwrap();
+        let state = test_state(
+            &storage,
+            WebhookDispatcher::from_json(None).unwrap(),
+            AsrClient::new(None),
+        );
+        Some(Self {
+            admin,
+            pool,
+            db,
+            blob_dir,
+            storage,
+            state,
+        })
+    }
+
+    fn ingest(&self) -> sparks_core::ingest::Ingestor {
+        sparks_core::ingest::Ingestor::new(self.state.clone())
+    }
+
+    async fn close(self) {
+        self.pool.close().await;
+        sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.db))
+            .execute(&self.admin)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&self.blob_dir);
+    }
+}
+
+fn rf_hit_from(receiver_id: &str, item: pb::TelemetryItem) -> pb::TelemetryItem {
+    let Some(pb::telemetry_item::Item::RfHit(mut h)) = item.item else {
+        unreachable!()
+    };
+    h.receiver_id = receiver_id.into();
+    pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::RfHit(h)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corpus_replay_hits_never_change_a_physical_emission() {
+    use sparks_core::storage::SourceClass;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (_, physical) = rf_hit_item(162_400_000, "noaa", 12_000, -45.0, t0, false);
+    let (_, replay) = rf_hit_item(162_400_000, "noaa", 12_000, -40.0, t0 + 1_000, false);
+    let ack = ingest
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-replay".into(),
+            batch_seq: 1,
+            items: vec![physical, rf_hit_from("phx-corpus-01", replay)],
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 2, "{ack:?}");
+
+    let rows = env.storage.load_emissions(100).await.unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let physical = rows
+        .iter()
+        .find(|e| e.source == SourceClass::Physical)
+        .unwrap();
+    assert_eq!(
+        (physical.receiver_id.as_str(), physical.hit_count),
+        ("phx-pi-vhf-01", 1)
+    );
+    let replayed = rows
+        .iter()
+        .find(|e| e.source == SourceClass::Replay)
+        .unwrap();
+    assert_eq!(
+        (replayed.receiver_id.as_str(), replayed.hit_count),
+        ("phx-corpus-01", 1)
+    );
+    env.close().await;
+}

@@ -7,13 +7,14 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::emissions::{EmissionRecord, EmissionStatus};
-use crate::storage::{Result, Storage};
+use crate::storage::{Result, SourceClass, Storage, StorageError};
 
 const RESTORED_OBSERVATION_IDS: usize = 128;
 
 #[derive(FromRow)]
 struct EmissionRow {
     id: Uuid,
+    source: String,
     site_tag: String,
     receiver_id: String,
     freq_hz: i64,
@@ -73,9 +74,9 @@ impl Storage {
             "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
              confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
              snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at) \
+             first_seen_at, last_seen_at, source) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20, $21, $22) \
+             $19, $20, $21, $22, $23) \
              ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
              receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
              band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
@@ -110,6 +111,7 @@ impl Storage {
         .bind(e.hit_count as i64)
         .bind(e.first_seen_at)
         .bind(e.last_seen_at)
+        .bind(e.source.as_str())
         .execute(&mut *tx)
         .await?;
         if !e.absorbed_ids.is_empty() {
@@ -146,7 +148,7 @@ impl Storage {
     /// [`crate::emissions::EmissionStore::restore`].
     pub async fn load_emissions(&self, limit: i64) -> Result<Vec<EmissionRecord>> {
         let rows: Vec<EmissionRow> = sqlx::query_as(
-            "SELECT id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
+            "SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
              symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
              peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
              first_seen_at, last_seen_at \
@@ -183,9 +185,11 @@ impl Storage {
             .filter_map(|(cluster, mut freqs)| family_spacing(&mut freqs).map(|s| (cluster, s)))
             .collect();
 
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|r| {
+                let source = SourceClass::parse(&r.source).ok_or_else(|| {
+                    StorageError::Invalid(format!("emission {} has source '{}'", r.id, r.source))
+                })?;
                 let links = by_emission.remove(&r.id).unwrap_or_default();
                 let observation_ids = links
                     .iter()
@@ -194,8 +198,9 @@ impl Storage {
                     .rev()
                     .map(|l| l.observation_id)
                     .collect();
-                EmissionRecord {
+                Ok(EmissionRecord {
                     id: r.id,
+                    source,
                     site_tag: r.site_tag,
                     receiver_id: r.receiver_id,
                     freq_hz: r.freq_hz.max(0) as u64,
@@ -228,9 +233,9 @@ impl Storage {
                     absorbed_ids: Vec::new(),
                     burst_times_ms: VecDeque::new(),
                     hint_votes: Vec::new(),
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

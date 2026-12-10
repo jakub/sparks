@@ -10,6 +10,7 @@ use sparks_dsp::{
 
 use chrono::{DateTime, Utc};
 use sparks_core::emissions::{EmissionInput, EmissionStore};
+use sparks_core::storage::SourceClass;
 use sparks_dsp::demod::classified_rf_hits;
 use sparks_proto::{BandPlan, ItuRegion, pb};
 
@@ -196,6 +197,7 @@ fn replay_through_ledger(cu8: &[u8], mc: &ManifestCapture) -> (Vec<pb::RfHitEven
             store.record(EmissionInput::from_rf_hit(
                 &event,
                 sparks_proto::new_uuid_v7(),
+                SourceClass::Replay,
                 band,
                 ts,
             ));
