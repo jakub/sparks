@@ -139,7 +139,9 @@ pub async fn latest_snippet(
 /// that emission is unknown and has no snippet delivered, pending or failed within
 /// [`SNIPPET_RETRY`]. The check, the capture request row and its link to the emission commit
 /// under one lock per emission, so simultaneous hits ask once. The request expires after
-/// [`SNIPPET_RETRY`]. Returns the capture and the command the caller must send.
+/// [`SNIPPET_RETRY`]. A replacement expires the requests it replaces and revokes their grants,
+/// so a late upload of one never outranks the newest request. Returns the capture and the
+/// command the caller must send.
 pub async fn claim_snippet(
     state: &AppState,
     emission_id: Uuid,
@@ -171,22 +173,53 @@ pub async fn claim_snippet(
     let Some((grant, outbound)) = state.fleet.request_capture(snippet_request(hit), band) else {
         return Ok(None);
     };
-    let recorded = record_claim(&mut tx, emission_id, &grant, now).await;
+    let recorded = match expire_replaced(&mut tx, emission_id, now).await {
+        Ok(replaced) => record_claim(&mut tx, emission_id, &grant, now)
+            .await
+            .map(|capture_id| (capture_id, replaced)),
+        Err(err) => Err(err),
+    };
     let committed = match recorded {
-        Ok(capture_id) => tx
+        Ok(claimed) => tx
             .commit()
             .await
-            .map(|()| capture_id)
+            .map(|()| claimed)
             .map_err(StorageError::from),
         Err(err) => Err(err),
     };
     match committed {
-        Ok(capture_id) => Ok(Some((capture_id, outbound))),
+        Ok((capture_id, replaced)) => {
+            for old in replaced {
+                state.fleet.cancel_capture(&old.to_string());
+            }
+            Ok(Some((capture_id, outbound)))
+        }
         Err(err) => {
             state.fleet.cancel_capture(&grant.capture_id);
             Err(err)
         }
     }
+}
+
+/// Expires every undelivered snippet request of `emission_id` at `now`, so the node's late upload
+/// for one finds no grant. Returns their capture ids.
+async fn expire_replaced(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    emission_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Vec<Uuid>, StorageError> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        "UPDATE capture_requests c SET expires_at = LEAST(c.expires_at, $2) \
+         FROM emission_observations l \
+         WHERE l.emission_id = $1 AND c.capture_id = l.observation_id AND c.include_iq \
+           AND c.status NOT IN ('complete', 'partial') \
+         RETURNING c.capture_id",
+    )
+    .bind(emission_id)
+    .bind(now)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
 async fn record_claim(

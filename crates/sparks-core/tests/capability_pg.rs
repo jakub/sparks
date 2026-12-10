@@ -727,6 +727,14 @@ async fn deliver_snippet(
     grpc: &mut NodeControlClient<tonic::transport::Channel>,
     req: &pb::CaptureRequest,
 ) {
+    let receipt = upload_snippet(grpc, req).await.unwrap();
+    assert!(receipt.error.is_empty(), "{receipt:?}");
+}
+
+async fn upload_snippet(
+    grpc: &mut NodeControlClient<tonic::transport::Channel>,
+    req: &pb::CaptureRequest,
+) -> Result<pb::ArtifactReceipt, tonic::Status> {
     let meta = json!({
         "partial_coverage": false,
         "sigmf_meta": {
@@ -735,22 +743,65 @@ async fn deliver_snippet(
             "annotations": [{"core:sample_start": 0, "core:sample_count": 16}],
         },
     });
-    let receipt = grpc
-        .upload_artifact(tokio_stream::iter(vec![pb::ArtifactChunk {
-            capture_id: req.capture_id.clone(),
-            receiver_id: req.receiver_id.clone(),
-            site_tag: "phx".into(),
-            artifact_name: "iq.cu8".into(),
-            content_type: "application/octet-stream".into(),
-            chunk_index: 0,
-            is_last: true,
-            data: vec![127; 32],
-            metadata_json: meta.to_string(),
-        }]))
+    grpc.upload_artifact(tokio_stream::iter(vec![pb::ArtifactChunk {
+        capture_id: req.capture_id.clone(),
+        receiver_id: req.receiver_id.clone(),
+        site_tag: "phx".into(),
+        artifact_name: "iq.cu8".into(),
+        content_type: "application/octet-stream".into(),
+        chunk_index: 0,
+        is_last: true,
+        data: vec![127; 32],
+        metadata_json: meta.to_string(),
+    }]))
+    .await
+    .map(tonic::Response::into_inner)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_snippet_request_never_completes_after_its_replacement() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let mut commands = connect(&state.fleet, &["rx-1"], 162_500_000);
+    let ingest = Ingestor::new(state.clone());
+    let (_http, mut grpc) = serve(&state).await;
+    let t0 = Utc::now().timestamp_millis() - 8_000;
+
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0, "CW/Carrier"))
+        .await
+        .unwrap();
+    let first = capture_requests(&mut commands).await;
+    assert_eq!(first.len(), 1);
+    age_captures(
+        &db.storage,
+        sparks_core::snippets::SNIPPET_RETRY + chrono::Duration::minutes(1),
+    )
+    .await;
+    ingest
+        .process_item(rf_hit("rx-1", 162_719_000, t0 + 1_000, "CW/Carrier"))
+        .await
+        .unwrap();
+    let again = capture_requests(&mut commands).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+
+    let late = upload_snippet(&mut grpc, &first[0]).await;
+    assert!(
+        late.as_ref().map_or(true, |r| !r.error.is_empty()),
+        "the replaced request still took its IQ: {late:?}"
+    );
+    let emission = emission_at(&state, 162_719_000);
+    let view = sparks_core::snippets::snippet_view(&state, emission.id)
         .await
         .unwrap()
-        .into_inner();
-    assert!(receipt.error.is_empty(), "{receipt:?}");
+        .unwrap();
+    assert_eq!(view["capture_id"], json!(again[0].capture_id), "{view}");
+    assert_eq!(view["status"], "pending", "{view}");
+
+    deliver_snippet(&mut grpc, &again[0]).await;
+    assert_eq!(snippet_status(&state, emission.id).await, "complete");
+
+    db.drop_db().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
