@@ -65,6 +65,7 @@ fn survey_revision_now() -> u64 {
 impl SurveyReport {
     /// Records one measured cell. A cell whose merit is unknown (overloaded at every step, or a
     /// single direct-sampling point) gets a gain entry but no merit entry, so Core keeps its prior.
+    /// Any overloaded gain step also reports the cell as overloaded with its fallback gain.
     fn record_cell(&mut self, cell: &SurveyCell, result: &GainLadderResult, points: usize) {
         self.cells_swept += 1;
         self.freq_gain_table.push(pb::FreqRangeValue {
@@ -80,6 +81,15 @@ impl SurveyReport {
                 end_hz: cell.end_hz,
                 value_db: merit_db,
                 uncertainty_db: result.uncertainty_db,
+                sample_count: points as u32,
+            });
+        }
+        if result.overload_detected {
+            self.overload_cells.push(pb::FreqRangeValue {
+                start_hz: cell.start_hz,
+                end_hz: cell.end_hz,
+                value_db: result.recommended_gain_db,
+                uncertainty_db: 0.0,
                 sample_count: points as u32,
             });
         }
@@ -351,13 +361,6 @@ pub fn run_live_rtl_survey(
                 rec_gain_db = format_args!("{:.1}", result.recommended_gain_db),
                 "survey cell overloaded at every gain step; merit unknown"
             );
-            report.overload_cells.push(pb::FreqRangeValue {
-                start_hz: cell.start_hz,
-                end_hz: cell.end_hz,
-                value_db: result.recommended_gain_db,
-                uncertainty_db: 0.0,
-                sample_count: points.len() as u32,
-            });
         } else {
             info!(
                 receiver_id = %caps.receiver_id,
@@ -782,6 +785,52 @@ mod tests {
         first.apply_to_caps(&mut caps);
         assert_eq!(caps.survey_revision, first.revision);
         assert_eq!(caps.freq_merit_table, first.freq_merit_table);
+    }
+
+    #[test]
+    fn a_partially_overloaded_ladder_reports_merit_and_overload() {
+        let cell = SurveyCell {
+            start_hz: 87_500_000,
+            end_hz: 108_000_000,
+            center_hz: 97_750_000,
+            tuner_freq_hz: 97_750_000,
+            hf_frontend_mode: HF_FRONTEND_DIRECT.into(),
+            has_tuner_gain: true,
+        };
+        let probe = |_: &SurveyCell, gains: &[f32]| {
+            let top = gains.iter().copied().fold(f32::MIN, f32::max);
+            let pts = gains
+                .iter()
+                .map(|&g| GainLadderPoint {
+                    gain_db: g,
+                    floor_dbfs: -80.0 + 0.9 * g,
+                    headroom_p999_db: if g >= top { 2.0 } else { 20.0 },
+                    adc_clip_pct: 0.0,
+                })
+                .collect();
+            (pts, vec![])
+        };
+        let report = run_survey_with(
+            "phx-v4-01",
+            std::slice::from_ref(&cell),
+            probe,
+            |_, _, _| vec![],
+        );
+        assert_eq!(report.freq_merit_table.len(), 1, "{report:?}");
+        assert_eq!(report.overload_cells.len(), 1, "{report:?}");
+        let overload = &report.overload_cells[0];
+        assert_eq!(
+            (overload.start_hz, overload.end_hz),
+            (cell.start_hz, cell.end_hz)
+        );
+        assert_eq!(overload.value_db, report.freq_gain_table[0].value_db);
+        assert!(
+            overload.value_db
+                < DEFAULT_LADDER_GAINS_DB
+                    .iter()
+                    .copied()
+                    .fold(f32::MIN, f32::max)
+        );
     }
 
     #[test]
