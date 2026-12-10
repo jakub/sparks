@@ -538,58 +538,130 @@ pub fn band_compatible(caps: &pb::ReceiverCapabilities, band: Option<&str>) -> b
     }
 }
 
+/// Merit prior for a band that a receiver's `supported_bands` list leaves out. The list is a
+/// prior, so the receiver stays eligible but ranks behind receivers that list or measured it.
+pub const UNLISTED_BAND_PRIOR_DB: f32 = -3.0;
+
+/// Passbands of narrow SAW filters declared in `filters` (e.g. `saw_1090` on a FlightAware stick).
+fn saw_passbands(filters: &[String]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for raw in filters {
+        let f = raw.trim().to_ascii_lowercase();
+        if f.contains("saw_1090") || f == "adsb_saw" || f == "1090_saw" {
+            out.push((1_085_000_000, 1_095_000_000));
+        } else if f.contains("saw_978") || f == "uat_saw" || f == "978_saw" {
+            out.push((973_000_000, 983_000_000));
+        }
+    }
+    out
+}
+
+/// Frequency ranges a dedicated receiver may serve: its SAW filter passbands, or the ADS-B band
+/// when its declared bands are ADS-B only. Empty for a general-purpose receiver.
+pub fn dedicated_passbands(caps: &pb::ReceiverCapabilities) -> Vec<(u64, u64)> {
+    let saw = saw_passbands(&caps.filters);
+    if !saw.is_empty() {
+        return saw;
+    }
+    let adsb_only = !caps.supported_bands.is_empty()
+        && caps
+            .supported_bands
+            .iter()
+            .all(|b| band_tag_covers(b, "adsb"));
+    if adsb_only && let Some(nb) = named_band("adsb") {
+        return vec![(nb.start_hz, nb.end_hz)];
+    }
+    Vec::new()
+}
+
+/// Hard routing gate for one frequency. Tuning range is checked by the planner's geometry; only
+/// a dedicated filtered receiver refuses in-range work.
+pub fn routing_allows_freq(caps: &pb::ReceiverCapabilities, freq_hz: u64) -> bool {
+    let pass = dedicated_passbands(caps);
+    pass.is_empty() || pass.iter().any(|&(lo, hi)| (lo..=hi).contains(&freq_hz))
+}
+
+/// Hard routing gate for a watch-level band: only a dedicated receiver refuses a band outside
+/// its passband. `supported_bands` never gates a general-purpose receiver.
+pub fn routing_allows_band(caps: &pb::ReceiverCapabilities, band: Option<&str>) -> bool {
+    let Some(band) = band.map(str::trim).filter(|b| !b.is_empty()) else {
+        return true;
+    };
+    let pass = dedicated_passbands(caps);
+    if pass.is_empty() {
+        return true;
+    }
+    named_band(band).is_some_and(|nb| {
+        pass.iter()
+            .any(|&(lo, hi)| nb.start_hz <= hi && nb.end_hz >= lo)
+    })
+}
+
+fn configured_band_gain(caps: &pb::ReceiverCapabilities, band: &str) -> Option<f32> {
+    let key = named_band(band).map_or(band, |nb| nb.tag);
+    caps.antenna_band_gain_db
+        .get(key)
+        .or_else(|| caps.antenna_band_gain_db.get(band))
+        .or_else(|| {
+            sparks_proto::is_hf_band_tag(key)
+                .then(|| caps.antenna_band_gain_db.get("hf"))
+                .flatten()
+        })
+        .copied()
+        .filter(|v| v.is_finite())
+}
+
+/// Prior (unmeasured) merit mean for `bands`: the configured `antenna_band_gain_db`, else 0 dB
+/// for a listed band and [`UNLISTED_BAND_PRIOR_DB`] for a band `supported_bands` leaves out.
 pub fn antenna_merit_db(caps: &pb::ReceiverCapabilities, bands: &[&str]) -> f32 {
-    if bands.is_empty() || caps.antenna_band_gain_db.is_empty() {
+    if bands.is_empty() {
         return 0.0;
     }
-    let mut sum = 0.0f32;
-    for b in bands {
-        let key = named_band(b).map_or(*b, |nb| nb.tag);
-        let gain = caps
-            .antenna_band_gain_db
-            .get(key)
-            .or_else(|| caps.antenna_band_gain_db.get(*b))
-            .or_else(|| {
-                sparks_proto::is_hf_band_tag(key)
-                    .then(|| caps.antenna_band_gain_db.get("hf"))
-                    .flatten()
+    let sum: f32 = bands
+        .iter()
+        .map(|b| {
+            configured_band_gain(caps, b).unwrap_or(if band_compatible(caps, Some(b)) {
+                0.0
+            } else {
+                UNLISTED_BAND_PRIOR_DB
             })
-            .copied()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        sum += gain;
-    }
+        })
+        .sum();
     sum / bands.len() as f32
 }
 
-/// Frequency-keyed merit (preferring measured `freq_merit_table` with uncertainty penalty
-/// `value_db - uncertainty_db`), falling back to band-keyed `antenna_band_gain_db`.
+/// Routing merit for `freqs`: each measured `freq_merit_table` cell scores `value_db -
+/// uncertainty_db`; a frequency with no cell scores its band prior minus the wide
+/// [`crate::merit::PRIOR_UNCERTAINTY_DB`], never a bare 0 dB.
 pub fn antenna_merit_for_freqs(
     caps: &pb::ReceiverCapabilities,
     freqs: &[u64],
     bands: &[&str],
 ) -> f32 {
-    if !caps.freq_merit_table.is_empty() && !freqs.is_empty() {
-        let mut sum = 0.0f32;
-        let mut matched = 0usize;
-        for &f in freqs {
-            if let Some(entry) =
-                sparks_proto::BandPlan::lookup_freq_range(&caps.freq_merit_table, f)
-            {
-                let penalty = if entry.uncertainty_db.is_finite() {
-                    entry.uncertainty_db.max(0.0)
-                } else {
-                    0.0
-                };
-                sum += entry.value_db - penalty;
-                matched += 1;
-            }
-        }
-        if matched > 0 {
-            return sum / matched as f32;
-        }
+    let prior = |bands: &[&str]| antenna_merit_db(caps, bands) - crate::merit::PRIOR_UNCERTAINTY_DB;
+    if freqs.is_empty() {
+        return prior(bands);
     }
-    antenna_merit_db(caps, bands)
+    let sum: f32 = freqs
+        .iter()
+        .map(
+            |&f| match sparks_proto::BandPlan::lookup_freq_range(&caps.freq_merit_table, f) {
+                Some(entry) if entry.value_db.is_finite() => {
+                    let penalty = if entry.uncertainty_db.is_finite() {
+                        entry.uncertainty_db.max(0.0)
+                    } else {
+                        crate::merit::PRIOR_UNCERTAINTY_DB
+                    };
+                    entry.value_db - penalty
+                }
+                _ => match band_for_freq(f) {
+                    Some(nb) => prior(&[nb.tag]),
+                    None => prior(bands),
+                },
+            },
+        )
+        .sum();
+    sum / freqs.len() as f32
 }
 
 fn merit_sort_key(gain_db: f32) -> i32 {
@@ -869,7 +941,7 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|r| {
                 let usable = r.connected
-                    && band_compatible(&r.caps, req.band)
+                    && routing_allows_band(&r.caps, req.band)
                     && req
                         .site_tag
                         .is_none_or(|s| r.caps.site_tag.eq_ignore_ascii_case(s));
@@ -898,24 +970,12 @@ impl<'a> Planner<'a> {
 
     fn mask_for(&self, ri: usize, g: &Geometry, left: i64) -> u128 {
         let caps = &self.receivers[ri].caps;
-        let adsb_only = !caps.supported_bands.is_empty()
-            && caps
-                .supported_bands
-                .iter()
-                .all(|b| band_tag_covers(b, "adsb"));
         let mut mask = 0u128;
         for bit in 0..self.order.len() {
             let t = self.target(bit);
-            if !g.covers(left, t) {
-                continue;
+            if g.covers(left, t) && routing_allows_freq(caps, t.freq_hz) {
+                mask |= 1 << bit;
             }
-            if self.req.band.is_none() {
-                let target_band = band_for_freq(t.freq_hz).map(|b| b.tag);
-                if !band_compatible(caps, target_band) || (target_band.is_none() && adsb_only) {
-                    continue;
-                }
-            }
-            mask |= 1 << bit;
         }
         mask
     }
@@ -1329,8 +1389,9 @@ impl<'a> Planner<'a> {
             .receivers
             .iter()
             .enumerate()
-            .filter(|(ri, _)| {
+            .filter(|(ri, r)| {
                 self.geoms[*ri].is_some()
+                    && dedicated_passbands(&r.caps).is_empty()
                     && (self.is_free(*ri)
                         || (self.req.on_contention == ContentionPolicy::PreemptLower
                             && self.is_preemptible(*ri)))
@@ -3501,7 +3562,7 @@ impl FleetState {
                         && f.cover.is_none()
                         && f.hold_id.is_none()
                         && !used.contains(&f.caps.receiver_id)
-                        && band_compatible(&f.caps, band.as_deref())
+                        && routing_allows_band(&f.caps, band.as_deref())
                         && f.assignment
                             .as_ref()
                             .is_none_or(|fa| fa.priority < a.priority)
@@ -3520,7 +3581,9 @@ impl FleetState {
                                 .targets
                                 .iter()
                                 .filter_map(|&t| targets.get(t))
-                                .all(|t| g.covers(left, t))
+                                .all(|t| {
+                                    g.covers(left, t) && routing_allows_freq(&f.caps, t.freq_hz)
+                                })
                     })
                 })
                 .collect();
@@ -3533,10 +3596,15 @@ impl FleetState {
                     .map(|b| b.tag)
             });
             let cover_bands: Vec<&str> = win_band.into_iter().collect();
+            let cover_freqs: Vec<u64> = window
+                .targets
+                .iter()
+                .filter_map(|&t| targets.get(t).map(|t| t.freq_hz))
+                .collect();
             floats.sort_by_key(|f| {
                 (
                     f.assignment.as_ref().map(|fa| fa.priority),
-                    merit_sort_key(antenna_merit_db(&f.caps, &cover_bands)),
+                    merit_sort_key(antenna_merit_for_freqs(&f.caps, &cover_freqs, &cover_bands)),
                     f.caps.receiver_id.clone(),
                 )
             });
@@ -3809,7 +3877,7 @@ impl FleetState {
                 {
                     return None;
                 }
-                if !site_matches(&r.caps, site_tag) || !band_compatible(&r.caps, band_opt) {
+                if !site_matches(&r.caps, site_tag) || !routing_allows_freq(&r.caps, freq_hz) {
                     return None;
                 }
                 if !(r.caps.freq_min_hz..=r.caps.freq_max_hz).contains(&freq_hz) {
@@ -6418,5 +6486,127 @@ mod tests {
         }
         assert_eq!(merit_rows(&fleet, "phx-pi-vhf-01"), rows_once);
         assert_eq!(fleet.health_findings(), findings_once);
+    }
+
+    fn nfm(label: &str, mhz: f64) -> Target {
+        Target {
+            label: label.into(),
+            freq_hz: (mhz * 1e6).round() as u64,
+            bw_hz: 12_500,
+            mode: TapMode::Nfm,
+            dynamic_energy: false,
+        }
+    }
+
+    #[test]
+    fn gmrs_targets_route_on_measured_merit_despite_an_unlisted_band() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let mut uhf = caps(
+            "phx-pi-uhf-01",
+            &["70cm", "ism915", "ism433"],
+            24_000_000,
+            1_766_000_000,
+            0,
+        );
+        uhf.survey_revision = 3;
+        uhf.freq_merit_table = vec![pb::FreqRangeValue {
+            start_hz: 462_500_000,
+            end_hz: 467_750_000,
+            value_db: 1.8,
+            uncertainty_db: 2.0,
+            sample_count: 3,
+        }];
+        let mut fa = caps("phx-pi-fa-01", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        fa.filters = vec!["saw_1090".into()];
+        fleet.connect_node(&snapshot(vec![uhf, fa]), tx);
+
+        let targets: Vec<Target> = [462.550, 462.575, 462.600, 462.650, 462.725]
+            .iter()
+            .enumerate()
+            .map(|(i, &mhz)| nfm(&format!("gmrs-{i}"), mhz))
+            .collect();
+        let mut w = watch(targets, "*", Priority::P2, ContentionPolicy::Hop);
+        w.spec.band = None;
+        let plan = fleet.plan_watch(&w);
+        assert!(
+            plan.report.uncovered_targets.is_empty(),
+            "{:?}",
+            plan.report.uncovered_targets
+        );
+        assert_ne!(plan.status, PlanStatus::Unsatisfiable);
+        assert!(
+            plan.windows
+                .iter()
+                .all(|win| win.receiver_id == "phx-pi-uhf-01"),
+            "{:?}",
+            plan.windows
+        );
+    }
+
+    #[test]
+    fn dedicated_saw_receiver_refuses_out_of_passband_work_even_when_alone() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(64);
+        let mut fa = caps("phx-pi-fa-01", &[], 24_000_000, 1_766_000_000, 0);
+        fa.filters = vec!["saw_1090".into()];
+        fleet.connect_node(&snapshot(vec![fa]), tx);
+
+        let mut gmrs = watch(
+            vec![nfm("gmrs-1", 462.5625)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        gmrs.spec.band = None;
+        let plan = fleet.plan_watch(&gmrs);
+        assert_eq!(plan.report.uncovered_targets.len(), 1);
+
+        let adsb = watch(
+            vec![chan("1090ES", 1090.0)],
+            "adsb",
+            Priority::P1,
+            ContentionPolicy::Hop,
+        );
+        let plan = fleet.plan_watch(&adsb);
+        assert_eq!(plan.windows[0].receiver_id, "phx-pi-fa-01");
+    }
+
+    #[test]
+    fn unmeasured_frequency_ranks_below_modest_measured_merit() {
+        let unmeasured = caps("rx-new", &[], 24_000_000, 1_766_000_000, 0);
+        let mut measured = caps("rx-surveyed", &[], 24_000_000, 1_766_000_000, 0);
+        measured.freq_merit_table = vec![pb::FreqRangeValue {
+            start_hz: 144_000_000,
+            end_hz: 148_000_000,
+            value_db: 1.0,
+            uncertainty_db: 2.0,
+            sample_count: 3,
+        }];
+        let f = [146_520_000];
+        let new_score = antenna_merit_for_freqs(&unmeasured, &f, &["2m"]);
+        let measured_score = antenna_merit_for_freqs(&measured, &f, &["2m"]);
+        assert!(
+            new_score < measured_score,
+            "{new_score} vs {measured_score}"
+        );
+        assert!(new_score < 0.0, "an unmeasured cell is not a 0 dB merit");
+
+        // A measured receiver's unmeasured frequency falls back to the same wide prior.
+        let other = [433_920_000];
+        assert_eq!(
+            antenna_merit_for_freqs(&measured, &other, &["ism433"]),
+            antenna_merit_for_freqs(&unmeasured, &other, &["ism433"])
+        );
+
+        // supported_bands is a soft prior: an unlisted band ranks lower but stays eligible.
+        let listed = caps("rx-listed", &["2m"], 24_000_000, 1_766_000_000, 0);
+        let unlisted = caps("rx-unlisted", &["70cm"], 24_000_000, 1_766_000_000, 0);
+        assert!(
+            antenna_merit_for_freqs(&unlisted, &f, &["2m"])
+                < antenna_merit_for_freqs(&listed, &f, &["2m"])
+        );
+        assert!(routing_allows_freq(&unlisted, f[0]));
+        assert!(routing_allows_band(&unlisted, Some("2m")));
     }
 }
