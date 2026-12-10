@@ -995,9 +995,10 @@ const FAIR_SHARE_MERIT_SPAN: f64 = 250.0;
 /// Each watch's fair-share receiver: per priority level, highest first, a one-to-one match of
 /// active watches to receivers that maximizes matched watches, then matched incumbents (watches
 /// that already hold a receiver), then measured merit for each watch's frequencies. A receiver
-/// held by a watch of another priority is never matched. Every watch at a level gets its match
-/// before any watch there may take a second receiver, and a newcomer never leaves an
-/// equal-priority incumbent without a receiver.
+/// held by a lower-priority watch is never matched. One a higher-priority watch holds beyond its
+/// own match is, unless it is on hold, because continuity never outranks coverage. Every watch at
+/// a level gets its match before any watch there may take a second receiver, and a newcomer never
+/// leaves an equal-priority incumbent without a receiver.
 fn fair_share(
     views: &[ReceiverView],
     watches: &[&Watch],
@@ -1018,9 +1019,10 @@ fn fair_share(
             .iter()
             .filter(|v| {
                 !reserved.contains_key(&v.caps.receiver_id)
-                    && v.busy
-                        .as_ref()
-                        .is_none_or(|b| b.priority == level && b.top_priority == level)
+                    && v.busy.as_ref().is_none_or(|b| {
+                        (b.priority == level && b.top_priority == level)
+                            || (b.priority > level && !v.on_hold)
+                    })
             })
             .collect();
         let rows = group.len() as f64 + 1.0;
@@ -1327,6 +1329,36 @@ impl<'a> Planner<'a> {
         self.is_free(ri) || self.is_claimable(ri)
     }
 
+    /// The fewest claimable receivers that reach the targets this watch's free receivers cannot.
+    /// A receiver a lower-priority watch needs is never claimed just to stop hopping.
+    fn claimed_for_reach(&self, free_universe: u128, universe: u128) -> HashSet<usize> {
+        let mut reach: Vec<(usize, u128)> = Vec::new();
+        for c in self
+            .candidates
+            .iter()
+            .filter(|c| self.is_claimable(c.receiver))
+        {
+            match reach.iter_mut().find(|(ri, _)| *ri == c.receiver) {
+                Some((_, mask)) => *mask |= c.mask,
+                None => reach.push((c.receiver, c.mask)),
+            }
+        }
+        let mut claimed = HashSet::new();
+        let mut missing = universe & !free_universe;
+        while missing != 0 {
+            let Some(&(ri, mask)) = reach
+                .iter()
+                .filter(|(ri, mask)| !claimed.contains(ri) && mask & missing != 0)
+                .min_by_key(|(_, mask)| std::cmp::Reverse(popcount(mask & missing)))
+            else {
+                break;
+            };
+            claimed.insert(ri);
+            missing &= !mask;
+        }
+        claimed
+    }
+
     fn is_preemptible(&self, ri: usize) -> bool {
         !self.receivers[ri].on_hold
             && self.receivers[ri].busy.as_ref().is_some_and(|b| {
@@ -1493,9 +1525,9 @@ impl<'a> Planner<'a> {
 
     fn hop_plan(&self, cands: &[Candidate], universe: u128) -> Option<(Vec<PlannedWindow>, bool)> {
         let found = min_cover(cands, universe, false)?;
-        let free: Vec<usize> = (0..self.receivers.len())
-            .filter(|&ri| self.geoms[ri].is_some() && self.is_open(ri))
-            .collect();
+        let mut free: Vec<usize> = cands.iter().map(|c| c.receiver).collect();
+        free.sort_unstable();
+        free.dedup();
         let mut groups: HashMap<usize, Vec<(i64, u128)>> = HashMap::new();
         let mut picked: Vec<&Candidate> = found.windows.iter().map(|&i| &cands[i]).collect();
         picked.sort_by_key(|c| {
@@ -1870,7 +1902,9 @@ impl<'a> Planner<'a> {
             };
         }
 
-        let (open_cands, open_universe) = self.subset(|ri| self.is_open(ri));
+        let claimed = self.claimed_for_reach(free_universe, universe);
+        let (open_cands, open_universe) =
+            self.subset(|ri| self.is_free(ri) || claimed.contains(&ri));
         if open_universe == universe
             && open_cands.len() > free_cands.len()
             && let Some((windows, exact)) = self.continuous_plan(&open_cands, universe, false)
@@ -7518,6 +7552,37 @@ mod tests {
     }
 
     #[test]
+    fn a_higher_priority_hop_watch_never_starves_a_lower_one_for_continuity() {
+        let fleet = live_phx_fleet();
+        let mut watches = live_phx_watches();
+        watches[3].priority = Priority::P2;
+        let ids: Vec<Uuid> = watches.iter().map(|w| w.id).collect();
+        for w in watches {
+            let plan = fleet.plan_watch(&w);
+            fleet.activate_watch(w, plan);
+        }
+        fleet.rebalance();
+        assert_eq!(
+            held_by(&fleet, &ids),
+            merit_best_phx(),
+            "the P2 70cm/gmrs watch keeps its receiver while P3 airband hops"
+        );
+        for id in [ids[1], ids[3]] {
+            let plan = fleet.watch(id).unwrap().plan;
+            assert!(
+                plan.report.uncovered_targets.is_empty(),
+                "{:?}",
+                plan.report
+            );
+        }
+        assert_eq!(
+            fleet.rebalance().len(),
+            0,
+            "a settled fleet resends nothing"
+        );
+    }
+
+    #[test]
     fn a_restarted_core_spreads_equal_priority_watches_by_merit() {
         let fleet = live_phx_fleet();
         let watches = live_phx_watches();
@@ -7723,35 +7788,51 @@ mod tests {
     }
 
     #[test]
-    fn a_lower_priority_reservation_never_cuts_higher_priority_coverage_on_restore() {
-        let fleet = zero_cooldown_fleet();
-        let mut hop = watch(
-            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
-            "*",
-            Priority::P3,
-            ContentionPolicy::Hop,
+    fn a_restored_higher_priority_hop_watch_claims_only_for_reach() {
+        let restored = |rx1_max_hz: u64| {
+            let fleet = zero_cooldown_fleet();
+            let mut hop = watch(
+                vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+                "*",
+                Priority::P3,
+                ContentionPolicy::Hop,
+            );
+            hop.spec.band = None;
+            let hop_id = hop.id;
+            let mut wx = watch(
+                vec![nfm("wx", 162.55)],
+                "*",
+                Priority::P2,
+                ContentionPolicy::Hop,
+            );
+            wx.spec.band = None;
+            let wx_id = wx.id;
+            fleet.restore_watch(hop);
+            fleet.restore_watch(wx);
+            let (tx, _rx) = mpsc::channel(64);
+            fleet.connect_node(
+                &snapshot(vec![
+                    caps("rx-1", &[], 24_000_000, rx1_max_hz, 0),
+                    caps("rx-2", &[], 24_000_000, 1_766_000_000, 0),
+                ]),
+                tx,
+            );
+            (fleet, hop_id, wx_id)
+        };
+        let uncovered =
+            |fleet: &FleetState, id: Uuid| fleet.watch(id).unwrap().plan.report.uncovered_targets;
+
+        let (fleet, hop_id, wx_id) = restored(1_766_000_000);
+        assert!(uncovered(&fleet, hop_id).is_empty());
+        assert_eq!(receivers_of(&fleet, hop_id).len(), 1, "P3 hops on one");
+        assert_eq!(receivers_of(&fleet, wx_id).len(), 1, "P2 keeps the other");
+        assert_eq!(continuous_pct(&fleet, wx_id), 100.0);
+
+        let (fleet, hop_id, _) = restored(300_000_000);
+        assert!(
+            uncovered(&fleet, hop_id).is_empty(),
+            "P3 claims the receiver that reaches gmrs"
         );
-        hop.spec.band = None;
-        let hop_id = hop.id;
-        let mut wx = watch(
-            vec![nfm("wx", 162.55)],
-            "*",
-            Priority::P2,
-            ContentionPolicy::Hop,
-        );
-        wx.spec.band = None;
-        fleet.restore_watch(hop);
-        fleet.restore_watch(wx);
-        let (tx, _rx) = mpsc::channel(64);
-        fleet.connect_node(
-            &snapshot(vec![
-                caps("rx-1", &[], 24_000_000, 1_766_000_000, 0),
-                caps("rx-2", &[], 24_000_000, 1_766_000_000, 0),
-            ]),
-            tx,
-        );
-        assert_eq!(continuous_pct(&fleet, hop_id), 100.0);
-        assert_eq!(receivers_of(&fleet, hop_id).len(), 2);
     }
 
     #[test]
