@@ -355,7 +355,25 @@ mod tests {
     use crate::merit::MeritObservation;
     use crate::storage::BlobStore;
 
-    async fn fresh_storage() -> Option<Storage> {
+    struct TestDb {
+        admin: PgPool,
+        name: String,
+        blobs: std::path::PathBuf,
+        storage: Storage,
+    }
+
+    impl TestDb {
+        async fn cleanup(self) {
+            self.storage.pool().close().await;
+            sqlx::raw_sql(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
+                .execute(&self.admin)
+                .await
+                .expect("drop db");
+            let _ = std::fs::remove_dir_all(&self.blobs);
+        }
+    }
+
+    async fn fresh_db() -> Option<TestDb> {
         let Ok(admin_url) = std::env::var("SPARKS_TEST_DATABASE_URL") else {
             eprintln!("SPARKS_TEST_DATABASE_URL unset; skipping Postgres test");
             return None;
@@ -375,7 +393,12 @@ mod tests {
         let blobs = std::env::temp_dir().join(format!("sparks-merit-{db}"));
         let storage = Storage::new(pool, BlobStore::new(&blobs));
         storage.migrate().await.expect("migrate");
-        Some(storage)
+        Some(TestDb {
+            admin,
+            name: db,
+            blobs,
+            storage,
+        })
     }
 
     fn fleet_with_cells(cells: u64, mean_db: f32) -> FleetState {
@@ -397,9 +420,10 @@ mod tests {
 
     #[tokio::test]
     async fn power_drift_findings_survive_a_core_restart() {
-        let Some(storage) = fresh_storage().await else {
+        let Some(db) = fresh_db().await else {
             return;
         };
+        let storage = db.storage.clone();
         let fleet = FleetState::new(sparks_proto::BandPolicy::default_rx_only());
         let finding = HealthFinding {
             receiver_id: "rx-1".into(),
@@ -421,13 +445,15 @@ mod tests {
         assert_eq!(restored[0].receiver_id, finding.receiver_id);
         assert_eq!(restored[0].delta_db, finding.delta_db);
         assert_eq!(restored[0].detected_at, finding.detected_at);
+        db.cleanup().await;
     }
 
     #[tokio::test]
     async fn concurrent_merit_saves_all_commit() {
-        let Some(storage) = fresh_storage().await else {
+        let Some(db) = fresh_db().await else {
             return;
         };
+        let storage = db.storage.clone();
         let fleet = Arc::new(fleet_with_cells(200, 1.0));
         persist_fleet_merit(&storage, &fleet).await.unwrap();
 
@@ -441,13 +467,15 @@ mod tests {
             save.await.unwrap().expect("a concurrent merit save failed");
         }
         assert_eq!(storage.load_merit().await.unwrap(), fleet.merit_snapshot());
+        db.cleanup().await;
     }
 
     #[tokio::test]
     async fn the_persister_stops_before_the_final_save() {
-        let Some(storage) = fresh_storage().await else {
+        let Some(db) = fresh_db().await else {
             return;
         };
+        let storage = db.storage.clone();
         let fleet = Arc::new(fleet_with_cells(200, 1.0));
         let (stop, shutdown) = tokio::sync::watch::channel(false);
         let persister = spawn_merit_persister(
@@ -476,5 +504,6 @@ mod tests {
         persist_fleet_merit(&storage, &fleet).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(storage.load_merit().await.unwrap(), fleet.merit_snapshot());
+        db.cleanup().await;
     }
 }
