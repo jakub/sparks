@@ -981,8 +981,8 @@ fn fair_share(
     views: &[ReceiverView],
     watches: &[&Watch],
     policy: &BandPolicy,
-) -> HashMap<String, Uuid> {
-    let mut reserved: HashMap<String, Uuid> = HashMap::new();
+) -> HashMap<String, (Uuid, Priority)> {
+    let mut reserved: HashMap<String, (Uuid, Priority)> = HashMap::new();
     let mut levels: Vec<Priority> = watches.iter().map(|w| w.priority).collect();
     levels.sort_unstable_by(|a, b| b.cmp(a));
     levels.dedup();
@@ -1034,7 +1034,7 @@ fn fair_share(
             .collect();
         for (wi, col) in max_weight_assignment(&weights).into_iter().enumerate() {
             if let Some(ri) = col {
-                reserved.insert(pool[ri].caps.receiver_id.clone(), group[wi].id);
+                reserved.insert(pool[ri].caps.receiver_id.clone(), (group[wi].id, level));
             }
         }
     }
@@ -1122,8 +1122,8 @@ struct Planner<'a> {
     geoms: Vec<Option<Geometry>>,
     candidates: Vec<Candidate>,
     policy: &'a BandPolicy,
-    /// Fair-share owner of each receiver, by index into `receivers`.
-    reserved: Vec<Option<Uuid>>,
+    /// Fair-share owner of each receiver and its priority, by index into `receivers`.
+    reserved: Vec<Option<(Uuid, Priority)>>,
 }
 
 impl<'a> Planner<'a> {
@@ -1131,7 +1131,7 @@ impl<'a> Planner<'a> {
         req: &'a PlanRequest<'a>,
         receivers: &'a [ReceiverView],
         policy: &'a BandPolicy,
-        reserved: Vec<Option<Uuid>>,
+        reserved: Vec<Option<(Uuid, Priority)>>,
     ) -> Self {
         let mut order: Vec<usize> = (0..req.targets.len().min(MAX_TARGETS)).collect();
         order.sort_by_key(|&i| (req.targets[i].lo(), req.targets[i].hi()));
@@ -1274,12 +1274,32 @@ impl<'a> Planner<'a> {
     /// an equal-priority holder), or an idle one no other watch has a fair share in.
     fn is_free(&self, ri: usize) -> bool {
         match self.reserved.get(ri).copied().flatten() {
-            Some(owner) => owner == self.req.watch_id,
-            None => self.receivers[ri]
-                .busy
-                .as_ref()
-                .is_none_or(|b| b.watch_id == self.req.watch_id),
+            Some((owner, _)) => owner == self.req.watch_id,
+            None => self.is_idle(ri),
         }
+    }
+
+    fn is_idle(&self, ri: usize) -> bool {
+        self.receivers[ri]
+            .busy
+            .as_ref()
+            .is_none_or(|b| b.watch_id == self.req.watch_id)
+    }
+
+    /// An idle receiver reserved for a strictly lower-priority watch. A higher-priority watch
+    /// may take it when its own free receivers fall short, so priority never inverts.
+    fn is_claimable(&self, ri: usize) -> bool {
+        self.reserved
+            .get(ri)
+            .copied()
+            .flatten()
+            .is_some_and(|(owner, p)| {
+                owner != self.req.watch_id && p < self.req.priority && self.is_idle(ri)
+            })
+    }
+
+    fn is_open(&self, ri: usize) -> bool {
+        self.is_free(ri) || self.is_claimable(ri)
     }
 
     fn is_preemptible(&self, ri: usize) -> bool {
@@ -1404,6 +1424,7 @@ impl<'a> Planner<'a> {
             rank.sort_by_key(|&ri| {
                 (
                     !self.is_free(ri),
+                    !self.is_claimable(ri),
                     self.receivers[ri].busy.as_ref().map(|b| b.top_priority),
                     self.rx_merit_key(ri, &req_freqs, &req_bands),
                     ri,
@@ -1416,7 +1437,7 @@ impl<'a> Planner<'a> {
                 let center = c.left + g.width / 2;
                 let mask = c.mask & universe;
                 let hit = rank.iter().find_map(|&ri| {
-                    if used.contains(&ri) || !(self.is_free(ri) || self.is_preemptible(ri)) {
+                    if used.contains(&ri) || !(self.is_open(ri) || self.is_preemptible(ri)) {
                         return None;
                     }
                     self.compatible_left(ri, center, mask)
@@ -1447,7 +1468,7 @@ impl<'a> Planner<'a> {
     fn hop_plan(&self, cands: &[Candidate], universe: u128) -> Option<(Vec<PlannedWindow>, bool)> {
         let found = min_cover(cands, universe, false)?;
         let free: Vec<usize> = (0..self.receivers.len())
-            .filter(|&ri| self.geoms[ri].is_some() && self.is_free(ri))
+            .filter(|&ri| self.geoms[ri].is_some() && self.is_open(ri))
             .collect();
         let mut groups: HashMap<usize, Vec<(i64, u128)>> = HashMap::new();
         let mut picked: Vec<&Candidate> = found.windows.iter().map(|&i| &cands[i]).collect();
@@ -1590,7 +1611,7 @@ impl<'a> Planner<'a> {
             .enumerate()
             .filter(|(ri, _)| {
                 self.geoms[*ri].is_some()
-                    && (self.is_free(*ri)
+                    && (self.is_open(*ri)
                         || (self.req.on_contention == ContentionPolicy::PreemptLower
                             && self.is_preemptible(*ri)))
             })
@@ -1823,21 +1844,34 @@ impl<'a> Planner<'a> {
             };
         }
 
+        let (open_cands, open_universe) = self.subset(|ri| self.is_open(ri));
+        if open_universe == universe
+            && open_cands.len() > free_cands.len()
+            && let Some((windows, exact)) = self.continuous_plan(&open_cands, universe, false)
+        {
+            return CoveragePlan {
+                status: degrade(&hw_uncovered),
+                report: self.report(&windows, exact, hw_uncovered.clone()),
+                windows,
+                contention: None,
+            };
+        }
+
         let busy_reason = "only coverable by receivers held by equal/higher-priority watches";
-        let hop = (free_universe != 0)
-            .then(|| self.hop_plan(&free_cands, free_universe))
+        let hop = (open_universe != 0)
+            .then(|| self.hop_plan(&open_cands, open_universe))
             .flatten()
             .map(|(windows, exact)| {
                 let mut uncovered = hw_uncovered.clone();
                 uncovered.extend(
-                    self.uncovered(free_universe | (!universe & self.all_bits()), busy_reason),
+                    self.uncovered(open_universe | (!universe & self.all_bits()), busy_reason),
                 );
                 let report = self.report(&windows, exact, uncovered);
                 (windows, report)
             });
 
         let (pre_cands, pre_universe) =
-            self.subset(|ri| self.is_free(ri) || self.is_preemptible(ri));
+            self.subset(|ri| self.is_open(ri) || self.is_preemptible(ri));
         let preempt = (pre_universe == universe)
             .then(|| self.continuous_plan(&pre_cands, universe, true))
             .flatten()
@@ -1850,7 +1884,7 @@ impl<'a> Planner<'a> {
             .receivers
             .iter()
             .enumerate()
-            .filter(|(ri, _)| self.geoms[*ri].is_some() && !self.is_free(*ri))
+            .filter(|(ri, _)| self.geoms[*ri].is_some() && !self.is_open(*ri))
             .filter_map(|(_, r)| {
                 r.busy.as_ref().map(|b| Blocker {
                     receiver_id: r.caps.receiver_id.clone(),
@@ -3212,7 +3246,7 @@ impl FleetState {
         views: &[ReceiverView],
         extra: Option<&Watch>,
         band_policy: &BandPolicy,
-    ) -> HashMap<String, Uuid> {
+    ) -> HashMap<String, (Uuid, Priority)> {
         let mut watches: Vec<&Watch> = inner
             .watches
             .values()
@@ -3327,7 +3361,8 @@ impl FleetState {
                     && inner.receivers.get(*rid).is_some_and(|r| {
                         r.assignment.as_ref().is_some_and(|a| {
                             let top = r.top_priority().unwrap_or(a.priority);
-                            let reclaim = top == priority && fair.get(*rid) == Some(&watch_id);
+                            let reclaim = top == priority
+                                && fair.get(*rid).is_some_and(|&(owner, _)| owner == watch_id);
                             a.watch_id != watch_id
                                 && !((top < priority || reclaim)
                                     && may_preempt
@@ -3638,7 +3673,7 @@ impl FleetState {
             // Misfit: the watch lacks its fair-share receiver or holds another watch's.
             let misfit = fair
                 .iter()
-                .any(|(rid, &owner)| (owner == id) != held.contains(rid.as_str()));
+                .any(|(rid, &(owner, _))| (owner == id) != held.contains(rid.as_str()));
             if current.status == PlanStatus::Ok && !lost && !misfit {
                 // Only migrate an already-satisfied watch onto a newly connected free receiver
                 // when no involved receiver is mid-HOLD, cooldown allows it, and the new receiver
@@ -7296,5 +7331,37 @@ mod tests {
             0,
             "a settled fleet resends nothing"
         );
+    }
+
+    #[test]
+    fn a_lower_priority_reservation_never_cuts_higher_priority_coverage_on_restore() {
+        let fleet = zero_cooldown_fleet();
+        let mut hop = watch(
+            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        );
+        hop.spec.band = None;
+        let hop_id = hop.id;
+        let mut wx = watch(
+            vec![nfm("wx", 162.55)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        wx.spec.band = None;
+        fleet.restore_watch(hop);
+        fleet.restore_watch(wx);
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![
+                caps("rx-1", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-2", &[], 24_000_000, 1_766_000_000, 0),
+            ]),
+            tx,
+        );
+        assert_eq!(continuous_pct(&fleet, hop_id), 100.0);
+        assert_eq!(receivers_of(&fleet, hop_id).len(), 2);
     }
 }
