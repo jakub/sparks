@@ -96,6 +96,14 @@ async fn save_with_family(
         .await
 }
 
+/// Node replay marks the packets it decodes from a recording, whatever receiver id it was given.
+fn is_corpus_replay_packet(decoded: Option<&Value>) -> bool {
+    decoded
+        .and_then(|d| d.get("source"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "corpus_replay")
+}
+
 fn is_corpus_replay_receiver(receiver_id: Option<&str>) -> bool {
     receiver_id.is_some_and(|id| id.to_ascii_lowercase().contains("corpus"))
 }
@@ -1226,8 +1234,14 @@ impl Ingestor {
         } else {
             kind
         };
+        let decoded = serde_json::from_str::<Value>(&p.payload_json).ok();
+        let source = if is_corpus_replay_packet(decoded.as_ref()) {
+            SourceClass::Replay
+        } else {
+            self.source_of(Some(&p.receiver_id))
+        };
         if matches!(kind.as_str(), "ft8" | "ft4" | "wspr")
-            && self.source_of(Some(&p.receiver_id)) == SourceClass::Physical
+            && source == SourceClass::Physical
             && p.freq_hz > 0
         {
             self.state
@@ -1285,7 +1299,6 @@ impl Ingestor {
         obs.receiver_id = receiver_id;
         obs.site_tag = opt_str(&p.site_tag);
         obs.watch_id = opt_uuid(&p.watch_id);
-        let source = self.source_of(obs.receiver_id.as_deref());
         obs.source = source.as_str().into();
         obs.untrusted_rf_text = match &weak_signal {
             Some(ws) => ws.untrusted.as_ref().map(|u| u.text.clone()),
@@ -1296,7 +1309,7 @@ impl Ingestor {
             }),
         };
         obs.payload = payload;
-        self.state.storage.insert_observation(&obs).await?;
+        let inserted = self.state.storage.insert_observation(&obs).await?;
         let sighting_id = self
             .state
             .storage
@@ -1310,11 +1323,13 @@ impl Ingestor {
             self.mark_directory_verified(source, freq_hz as i64, snr, obs.site_tag.as_deref())
                 .await;
         }
-        let decoded = serde_json::from_str::<Value>(&p.payload_json).ok();
         if let Some(label) =
             crate::cascade::decoder_identity(&obs.kind, &p.decoder, decoded.as_ref())
             && freq_hz > 0
         {
+            if !inserted && self.state.storage.emission_link_exists(id).await? {
+                return self.apply_recorded_judgment(id).await;
+            }
             self.label_decoded_emission(&obs, source, label).await?;
         }
         Ok(())

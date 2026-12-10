@@ -15,7 +15,9 @@ use sparks_core::mcp::{RpcRequest, handle_rpc};
 use sparks_core::orbit::{OrbitConfig, OrbitDetector, WebhookDispatcher};
 use sparks_core::scheduler::FleetState;
 use sparks_core::state::{AppState, CoreConfig};
-use sparks_core::storage::{BlobStore, Storage};
+use sparks_core::storage::{
+    BlobStore, EmitterRef, JudgmentInput, NewObservation, SourceClass, Storage,
+};
 use sparks_proto::pb::node_control_client::NodeControlClient;
 use sparks_proto::{BandPolicy, pb};
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -465,3 +467,119 @@ async fn a_recurring_unknown_found_while_searching_cues_a_free_receiver_once() {
 
     db.drop_db().await;
 }
+
+fn event_id(item: &pb::TelemetryItem) -> Uuid {
+    match &item.item {
+        Some(pb::telemetry_item::Item::RfHit(h)) => h.event_id.parse().unwrap(),
+        Some(pb::telemetry_item::Item::DecodedPacket(p)) => p.event_id.parse().unwrap(),
+        other => panic!("no event id in {other:?}"),
+    }
+}
+
+fn replayed(mut item: pb::TelemetryItem) -> pb::TelemetryItem {
+    match &mut item.item {
+        Some(pb::telemetry_item::Item::RfHit(h)) => h.replay = true,
+        Some(pb::telemetry_item::Item::DecodedPacket(p)) => {
+            let mut payload: Value = serde_json::from_str(&p.payload_json).unwrap();
+            payload["source"] = json!("corpus_replay");
+            p.payload_json = payload.to_string();
+        }
+        other => panic!("not replayable: {other:?}"),
+    }
+    item
+}
+
+/// Records an operator judgment naming `observation_ids` as `name`, the way `record_judgment`
+/// does: the judgment rows first, then the emissions they are linked to.
+async fn judge(state: &AppState, observation_ids: &[Uuid], name: &str) {
+    state
+        .storage
+        .record_judgment(&JudgmentInput {
+            observation_ids: observation_ids.to_vec(),
+            emitter: EmitterRef::New {
+                name: name.into(),
+                kind: "device".into(),
+                site_tag: None,
+                notes: String::new(),
+            },
+            origin: "human".into(),
+            confidence: 0.9,
+            rationale: "heard it key up".into(),
+            supersedes_judgment_id: None,
+        })
+        .await
+        .unwrap();
+    sparks_core::ingest::judge_linked_emissions(state, observation_ids, name)
+        .await
+        .unwrap();
+}
+
+async fn stored(storage: &Storage, id: Uuid) -> sparks_core::emissions::EmissionRecord {
+    storage
+        .load_emissions(2_048)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.id == id)
+        .expect("the emission is saved")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corpus_replay_packet_never_names_a_physical_emission() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let _commands = connect(&state.fleet, &["rx-ism"], 433_920_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 10_000;
+
+    ingest
+        .process_item(replayed(rf_hit("rx-ism", 433_940_000, t0, "OOK/ASK")))
+        .await
+        .unwrap();
+    ingest
+        .process_item(replayed(rtl433_packet("rx-ism", 433_940_000, t0 + 300)))
+        .await
+        .unwrap();
+
+    let rows = db.storage.load_emissions(100).await.unwrap();
+    assert!(
+        rows.iter().all(|e| e.source != SourceClass::Physical),
+        "{rows:?}"
+    );
+    let replay = rows
+        .iter()
+        .find(|e| e.source == SourceClass::Replay)
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the packet names the replayed hit's emission"
+    );
+    assert_eq!(replay.identity_label, "rtl_433 Generic-Remote");
+
+    db.drop_db().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redelivered_packet_counts_once_after_it_leaves_the_ledger_list() {
+    let Some(db) = fresh_db().await else { return };
+    let state = app_state(&db.storage);
+    let _commands = connect(&state.fleet, &["rx-ism"], 433_920_000);
+    let ingest = Ingestor::new(state.clone());
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+
+    let packets: Vec<pb::TelemetryItem> = (0..130)
+        .map(|k| rtl433_packet("rx-ism", 433_940_000, t0 + k * 100))
+        .collect();
+    for p in &packets {
+        ingest.process_item(p.clone()).await.unwrap();
+    }
+    ingest.process_item(packets[0].clone()).await.unwrap();
+
+    let live = emission_at(&state, 433_940_000);
+    assert_eq!(live.hit_count, 130);
+    assert_eq!(stored(&db.storage, live.id).await.hit_count, 130);
+
+    db.drop_db().await;
+}
+
