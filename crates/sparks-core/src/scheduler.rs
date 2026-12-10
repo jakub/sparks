@@ -2552,7 +2552,7 @@ struct ReceiverEntry {
     /// When the periodic merit pass last moved a watch onto or off this receiver.
     last_reoptimized: Option<Instant>,
     /// Survey cells that clipped only at their top gain steps, so the node fell back to a lower
-    /// gain. `caps.survey_overload_cells` keeps the cells that overloaded at every step.
+    /// gain. `caps.survey_overload_cells` keeps the overload cells the survey measured no merit for.
     survey_gain_capped_cells: Vec<pb::FreqRangeValue>,
     last_error: Option<String>,
 }

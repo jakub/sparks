@@ -1965,22 +1965,30 @@ fn health_resource(state: &AppState) -> Value {
                 })
                 .cloned()
                 .collect();
-            let fallback_bands = |cells: &[FreqRangeView]| {
-                cells
-                    .iter()
-                    .map(|c| {
-                        json!({
-                            "band": plan
-                                .band_for_freq(c.start_hz.saturating_add(c.end_hz) / 2)
-                                .map(|b| b.tag)
-                                .unwrap_or(""),
-                            "start_hz": c.start_hz,
-                            "end_hz": c.end_hz,
-                            "fallback_gain_db": c.value_db,
-                        })
+            // The gain ladder never checks its lowest step, so no survey shows a cell overloaded at
+            // every step. Each overload cell runs at its fallback gain; one with no measured merit
+            // had no clean step pair above it.
+            let mut gain_capped_bands: Vec<(&FreqRangeView, bool)> = gain_capped
+                .iter()
+                .map(|c| (c, true))
+                .chain(r.survey_overload_cells.iter().map(|c| (c, false)))
+                .collect();
+            gain_capped_bands.sort_by_key(|(c, _)| (c.start_hz, c.end_hz));
+            let gain_capped_bands: Vec<Value> = gain_capped_bands
+                .into_iter()
+                .map(|(c, merit_measured)| {
+                    json!({
+                        "band": plan
+                            .band_for_freq(c.start_hz.saturating_add(c.end_hz) / 2)
+                            .map(|b| b.tag)
+                            .unwrap_or(""),
+                        "start_hz": c.start_hz,
+                        "end_hz": c.end_hz,
+                        "fallback_gain_db": c.value_db,
+                        "merit_measured": merit_measured,
                     })
-                    .collect::<Vec<_>>()
-            };
+                })
+                .collect();
             json!({
                 "receiver_id": r.receiver_id,
                 "site_tag": r.site_tag,
@@ -1997,8 +2005,7 @@ fn health_resource(state: &AppState) -> Value {
                 "surveyed_bands": r.freq_merit_table.len(),
                 "top_merit_bands": top_merit_bands,
                 "deaf_bands": deaf_bands,
-                "overloaded_bands": fallback_bands(&r.survey_overload_cells),
-                "gain_capped_bands": fallback_bands(&gain_capped),
+                "gain_capped_bands": gain_capped_bands,
                 "clip_alarm": r.clip_alarm,
                 "last_error": r.last_error,
                 "status": r.status.as_ref().map(|s| json!({
@@ -6654,7 +6661,7 @@ pub(crate) mod tests {
         let deaf = |state: &AppState| health_resource(state)["receivers"][0]["deaf_bands"].clone();
         assert_eq!(deaf(&state).as_array().map(Vec::len), Some(1));
 
-        // A later survey finds FM overloaded at every gain step and reports no FM merit.
+        // A later survey clips FM above its lowest gain step and so measures no FM merit.
         v4.survey_revision = 2;
         v4.freq_merit_table = Vec::new();
         v4.survey_overload_cells = vec![pb::FreqRangeValue {
@@ -6666,12 +6673,21 @@ pub(crate) mod tests {
         state.fleet.refresh_node(&snap, conn_id);
         let health = health_resource(&state);
         let rx = &health["receivers"][0];
+        assert_eq!(rx["deaf_bands"], json!([]), "{rx}");
+        // The lowest step may have read cleanly, so health never calls the cell overloaded at
+        // every step: the node runs it at the fallback gain and its merit is unknown.
+        assert_eq!(rx.get("overloaded_bands"), None, "{rx}");
         assert_eq!(
-            rx["overloaded_bands"].as_array().map(Vec::len),
-            Some(1),
+            rx["gain_capped_bands"],
+            json!([{
+                "band": "fm",
+                "start_hz": 87_500_000,
+                "end_hz": 108_000_000,
+                "fallback_gain_db": 12.5,
+                "merit_measured": false,
+            }]),
             "{rx}"
         );
-        assert_eq!(rx["deaf_bands"], json!([]), "{rx}");
     }
 
     #[tokio::test]
@@ -6710,17 +6726,24 @@ pub(crate) mod tests {
         let rx = &health["receivers"][0];
         assert_eq!(
             rx["gain_capped_bands"],
-            json!([{
-                "band": "fm",
-                "start_hz": 87_500_000,
-                "end_hz": 108_000_000,
-                "fallback_gain_db": 28.0,
-            }]),
+            json!([
+                {
+                    "band": "fm",
+                    "start_hz": 87_500_000,
+                    "end_hz": 108_000_000,
+                    "fallback_gain_db": 28.0,
+                    "merit_measured": true,
+                },
+                {
+                    "band": "noaa",
+                    "start_hz": 162_000_000,
+                    "end_hz": 163_000_000,
+                    "fallback_gain_db": 0.0,
+                    "merit_measured": false,
+                },
+            ]),
             "{rx}"
         );
-        let overloaded = rx["overloaded_bands"].as_array().unwrap();
-        assert_eq!(overloaded.len(), 1, "{rx}");
-        assert_eq!(overloaded[0]["start_hz"], 162_000_000);
         assert_eq!(rx["deaf_bands"], json!([]), "{rx}");
     }
 }
