@@ -2034,15 +2034,6 @@ fn unknowns_resource(state: &AppState) -> Value {
         .into_iter()
         .filter(|u| u.source == crate::storage::SourceClass::Physical)
         .take(100)
-        .map(|u| {
-            let snippet = u
-                .emission_ids
-                .first()
-                .map(|id| format!("sparks://emissions/{id}/sigmf"));
-            let mut row = json!(u);
-            row["sigmf_snippet_uri"] = json!(snippet);
-            row
-        })
         .collect();
     json!({
         "count": unknowns.len(),
