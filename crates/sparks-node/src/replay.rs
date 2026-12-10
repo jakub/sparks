@@ -206,7 +206,42 @@ fn psd_item(
     pb::telemetry_item::Item::PsdTile(tile)
 }
 
-/// Runs one recording through the same DSP and decoder pipeline a live receiver uses.
+/// The detector's own rule: bursts separated by less than this much silence are one event.
+const BURST_JOIN_GAP_MS: i64 = sparks_dsp::psd::EVENT_MIN_OFF_MS as i64;
+
+fn burst_end_ms(hit: &pb::RfHitEvent) -> i64 {
+    hit.ts_unix_ms + i64::from(hit.duration_ms)
+}
+
+/// Whether `next`, from the following tile, carries on the burst `prev` cut off at its tile's end.
+fn continues_burst(prev: &pb::RfHitEvent, next: &pb::RfHitEvent) -> bool {
+    let reach = u64::from(prev.bw_hz.max(next.bw_hz) / 2).max(2_500);
+    next.is_burst
+        && next.ts_unix_ms - burst_end_ms(prev) < BURST_JOIN_GAP_MS
+        && prev.freq_hz.abs_diff(next.freq_hz) <= reach
+}
+
+/// One burst from its two halves on either side of a tile boundary.
+fn join_bursts(prev: pb::RfHitEvent, next: pb::RfHitEvent) -> pb::RfHitEvent {
+    let end = burst_end_ms(&prev).max(burst_end_ms(&next));
+    let (modulation_hint, confidence) = if next.confidence > prev.confidence {
+        (next.modulation_hint, next.confidence)
+    } else {
+        (prev.modulation_hint.clone(), prev.confidence)
+    };
+    pb::RfHitEvent {
+        duration_ms: u32::try_from(end - prev.ts_unix_ms).unwrap_or(u32::MAX),
+        bw_hz: prev.bw_hz.max(next.bw_hz),
+        peak_power_dbfs: prev.peak_power_dbfs.max(next.peak_power_dbfs),
+        snr_db: prev.snr_db.max(next.snr_db),
+        modulation_hint,
+        confidence,
+        ..prev
+    }
+}
+
+/// Runs one recording through the same DSP and decoder pipeline a live receiver uses. A burst
+/// the 5 s tiling cuts in two is reported once.
 pub fn replay_capture(
     entry: &CaptureEntry,
     cu8: &[u8],
@@ -229,6 +264,7 @@ pub fn replay_capture(
     let mut out = Vec::new();
 
     let mut summaries = Vec::new();
+    let mut open: Vec<pb::RfHitEvent> = Vec::new();
     for (tile_idx, tile_iq) in iq.chunks(second * PSD_TILE_SECS).enumerate() {
         let mut builder = PsdTileBuilder::new(rate, center, entry.gain_db);
         builder.push_cu8(tile_iq);
@@ -243,14 +279,28 @@ pub fn replay_capture(
             start_unix_ms: wall(start_k),
             birdies: &[],
         };
-        out.extend(
-            rf_hit_events(&summary, tile_iq, &source)
-                .into_iter()
-                .map(pb::telemetry_item::Item::RfHit),
-        );
+        let tile_end_ms = wall(start_k) + (tile_iq.len() / 2) as i64 * 1_000 / i64::from(rate);
+        let mut hits = rf_hit_events(&summary, tile_iq, &source);
+        for prev in open.drain(..) {
+            match hits.iter().position(|h| continues_burst(&prev, h)) {
+                Some(pos) => {
+                    let next = hits.remove(pos);
+                    hits.push(join_bursts(prev, next));
+                }
+                None => out.push(pb::telemetry_item::Item::RfHit(prev)),
+            }
+        }
+        for hit in hits {
+            if hit.is_burst && burst_end_ms(&hit) + BURST_JOIN_GAP_MS >= tile_end_ms {
+                open.push(hit);
+            } else {
+                out.push(pb::telemetry_item::Item::RfHit(hit));
+            }
+        }
         summaries.push(summary.clone());
         out.push(psd_item(summary, entry, ctx, &band, wall(end_k)));
     }
+    out.extend(open.into_iter().map(pb::telemetry_item::Item::RfHit));
 
     let decoder_ctx = DecoderContext {
         receiver_id: ctx.receiver_id.clone(),
@@ -741,6 +791,36 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_burst_across_a_tile_boundary_is_one_hit() {
+        let rate = 960_000u32;
+        let center = 162_475_000u64;
+        let quiet = |seed, secs: f64| {
+            VirtualIq::new(rate, seed)
+                .noise_floor_dbfs(-50.0)
+                .next_cu8((f64::from(rate) * secs) as usize)
+        };
+        let mut cu8 = quiet(1, 4.9);
+        cu8.extend(
+            VirtualIq::new(rate, 2)
+                .noise_floor_dbfs(-50.0)
+                .tone(244_500.0, -28.0)
+                .next_cu8((f64::from(rate) * 0.2) as usize),
+        );
+        cu8.extend(quiet(3, 1.9));
+        let mut e = entry(center, "boundary.cu8");
+        e.sample_rate_hz = rate;
+        let items = replay_capture(&e, &cu8, &ctx());
+        let hits: Vec<_> = rf_hits(&items)
+            .into_iter()
+            .filter(|h| h.freq_hz.abs_diff(center + 244_500) <= 2_000)
+            .collect();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let start = hits[0].ts_unix_ms - e.captured_unix_ms;
+        assert!((start - 4_900).abs() <= 60, "starts at {start} ms");
+        assert!(hits[0].duration_ms.abs_diff(200) <= 60, "{hits:?}");
     }
 
     #[test]
