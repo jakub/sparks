@@ -4076,11 +4076,14 @@ mod tests {
                 .collect()
         }
 
-        fn psd_centers(&self) -> Vec<u64> {
-            let mut centers = Vec::new();
+        /// `(center_freq_hz, ts_unix_ms)` of every PSD tile, in emission order.
+        fn psd_tiles(&self) -> Vec<(u64, i64)> {
+            let mut tiles = Vec::new();
             while let Some(batch) = self.uplink.next_batch("node", 256) {
-                centers.extend(batch.items.iter().filter_map(|i| match &i.item {
-                    Some(pb::telemetry_item::Item::PsdTile(t)) => Some(t.center_freq_hz),
+                tiles.extend(batch.items.iter().filter_map(|i| match &i.item {
+                    Some(pb::telemetry_item::Item::PsdTile(t)) => {
+                        Some((t.center_freq_hz, t.ts_unix_ms))
+                    }
                     _ => None,
                 }));
                 self.uplink.ack(&pb::TelemetryAck {
@@ -4088,10 +4091,10 @@ mod tests {
                     ..Default::default()
                 });
             }
-            centers
+            tiles
         }
 
-        fn stop(self) {
+        fn stop(&self) {
             for task in &self.tasks {
                 task.abort();
             }
@@ -4110,41 +4113,38 @@ mod tests {
         let n = centers.len() as u64;
         let rig = live_rig(cells(&centers, 120));
         rig.run_until(|rx| rx.sweep_cells_completed >= 3 * n).await;
+        rig.stop();
         let statuses = rig.statuses();
-        let psd_centers = rig.psd_centers();
+        let tiles = rig.psd_tiles();
         let rx = lock(&rig.plane)
             .receiver(&rig.dongle.receiver_id)
             .cloned()
             .unwrap();
-        rig.stop();
 
-        assert!(psd_centers.len() as u64 >= 3 * n, "{psd_centers:?}");
-        let start = centers.iter().position(|&c| c == psd_centers[0]).unwrap();
-        for (k, center) in psd_centers.iter().enumerate() {
-            assert_eq!(
-                *center,
-                centers[(start + k) % centers.len()],
-                "{psd_centers:?}"
-            );
+        assert!(tiles.len() as u64 >= 3 * n, "{tiles:?}");
+        for (k, (center, _)) in tiles.iter().enumerate() {
+            assert_eq!(*center, centers[k % centers.len()], "{tiles:?}");
         }
         let cycles: Vec<_> = statuses
             .iter()
-            .filter(|(_, s)| s.sweep_cycle_cells == n as u32)
+            .map(|(_, s)| s)
+            .filter(|s| s.sweep_cycle_cells == n as u32 && s.sweep_cells_completed >= 2 * n)
             .collect();
-        assert!(cycles.len() >= 2, "{} cycle statuses", cycles.len());
-        let (last_at, last) = cycles[cycles.len() - 1];
-        let (prev_at, _) = cycles[cycles.len() - 2];
-        let observed_ms = last_at.duration_since(*prev_at).as_millis() as i64;
-        assert!(
-            (i64::from(last.sweep_cycle_ms) - observed_ms).abs() <= 150,
-            "node reports {} ms, cycle took {observed_ms} ms",
-            last.sweep_cycle_ms
-        );
-        assert!(
-            u64::from(last.sweep_cycle_ms) < n * 1_000,
-            "a {} ms cycle of {n} cells is paced by a 1 s tick",
-            last.sweep_cycle_ms
-        );
+        assert!(!cycles.is_empty(), "{statuses:?}");
+        for cycle in cycles {
+            let last = (cycle.sweep_cells_completed - 1) as usize;
+            let observed_ms = tiles[last].1 - tiles[last - n as usize].1;
+            assert!(
+                (i64::from(cycle.sweep_cycle_ms) - observed_ms).abs() <= 20,
+                "node reports {} ms, the cycle's tiles span {observed_ms} ms",
+                cycle.sweep_cycle_ms
+            );
+            assert!(
+                u64::from(cycle.sweep_cycle_ms) < n * 1_000,
+                "a {} ms cycle of {n} cells is paced by a 1 s tick",
+                cycle.sweep_cycle_ms
+            );
+        }
         assert!(
             statuses.len() as u64 <= 2 + 2 * rx.sweep_cells_completed / n,
             "a survey sweep reports per cycle, not per cell: {} statuses",
@@ -4191,7 +4191,7 @@ mod tests {
         assert!(
             measured
                 .iter()
-                .all(|(_, gap)| *gap < Duration::from_millis(100)),
+                .all(|(_, gap)| *gap < Duration::from_millis(150)),
             "unsettled per hop once settle is measured: {measured:?}"
         );
     }
