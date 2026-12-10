@@ -581,15 +581,18 @@ impl PsdTileBuilder {
         let mut run: Option<SliceRun> = None;
         let mut gap = 0usize;
         for i in edge..(n - edge) {
+            // The DC notch neither adds to a run nor breaks it, so a signal centred on the tuned
+            // frequency stays one run.
+            if is_dc_bin_freq(
+                bin_freq_hz(self.center_freq_hz, i, n, self.sample_rate_hz),
+                self.center_freq_hz,
+                self.sample_rate_hz,
+                n,
+            ) {
+                continue;
+            }
             let snr = slice_db[i] - floor[i];
-            let occupied = snr >= extend_db
-                && !is_dc_bin_freq(
-                    bin_freq_hz(self.center_freq_hz, i, n, self.sample_rate_hz),
-                    self.center_freq_hz,
-                    self.sample_rate_hz,
-                    n,
-                );
-            if occupied {
+            if snr >= extend_db {
                 let excess = (db_to_power(slice_db[i]) - db_to_power(floor[i])).max(0.0);
                 let r = run.get_or_insert(SliceRun {
                     slice_idx,
@@ -729,14 +732,6 @@ impl PsdTileBuilder {
                 PSD_FFT_LEN,
                 self.sample_rate_hz,
             );
-            if is_dc_bin_freq(
-                freq_hz,
-                self.center_freq_hz,
-                self.sample_rate_hz,
-                PSD_FFT_LEN,
-            ) {
-                continue;
-            }
             let on = e.on_slices.len();
             let duty_cycle = on as f32 / total_slices as f32;
             let steady = duty_cycle >= STEADY_MIN_DUTY;
@@ -1304,5 +1299,23 @@ mod tests {
         assert_eq!(known_clock_harmonic(161_997_500), Some(54_000_000));
         assert_eq!(known_clock_harmonic(162_550_000), None);
         assert_eq!(known_clock_harmonic(146_520_000), None);
+    }
+
+    #[test]
+    fn a_signal_centred_on_the_dc_notch_is_one_event() {
+        let rate = 2_400_000u32;
+        let center = 98_700_000u64;
+        let cu8 = VirtualIq::new(rate, 25)
+            .noise_floor_dbfs(-50.0)
+            .nfm(
+                0.0,
+                -25.0,
+                40_000.0,
+                crate::virtual_iq::AudioSource::VoiceLike,
+            )
+            .next_cu8(rate as usize * 2);
+        let hits = compute_psd_tile(&cu8, rate, center, 0.0).rf_hits;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].bw_hz >= 40_000, "{:?}", hits[0]);
     }
 }
