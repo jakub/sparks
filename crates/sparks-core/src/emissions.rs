@@ -28,16 +28,18 @@ const FAMILY_MIN_SPACING_HZ: f64 = 50_000.0;
 const FAMILY_MAX_SPACING_HZ: f64 = 5_000_000.0;
 const FAMILY_MAX_HARMONIC: i64 = 16;
 const FAMILY_MIN_TEETH: usize = 3;
-const FAMILY_MIN_HITS: u64 = 2;
+/// Bursts each tooth needs before its timing counts as evidence. A steady hit carries only its
+/// capture window's start time, which every signal in that window shares.
+const FAMILY_MIN_BURSTS: usize = 2;
 const FAMILY_MAX_BW_RATIO: f32 = 2.5;
 const FAMILY_MAX_POWER_SPREAD_DB: f32 = 15.0;
-/// Teeth of one source switch together: this share of each tooth's hits must land within
-/// [`FAMILY_COTIME_MS`] of another tooth's hit.
+/// Teeth of one source switch together: this share of each tooth's bursts must start within
+/// [`FAMILY_COTIME_MS`] of another tooth's burst.
 const FAMILY_MIN_COTIMED: f32 = 0.5;
 const FAMILY_COTIME_MS: i64 = 100;
 
 const MAX_EMISSIONS: usize = 2_048;
-const MAX_HIT_TIMES: usize = 64;
+const MAX_BURST_TIMES: usize = 64;
 const MAX_OBSERVATION_IDS: usize = 128;
 
 pub const IDENTITY_SOURCE_JUDGMENT: &str = "judgment";
@@ -94,8 +96,6 @@ pub struct EmissionRecord {
     /// Emissions merged into this one, whose persisted rows this record replaces.
     #[serde(skip)]
     pub absorbed_ids: Vec<Uuid>,
-    #[serde(skip)]
-    pub(crate) hit_times_ms: VecDeque<i64>,
     #[serde(skip)]
     pub(crate) burst_times_ms: VecDeque<i64>,
     /// Per modulation hint: summed confidence and hit count. The hint with the most summed
@@ -364,7 +364,7 @@ fn sigmf_for(e: &EmissionRecord) -> Value {
 
 fn push_capped(times: &mut VecDeque<i64>, ts_ms: i64) {
     times.push_back(ts_ms);
-    while times.len() > MAX_HIT_TIMES {
+    while times.len() > MAX_BURST_TIMES {
         times.pop_front();
     }
 }
@@ -391,7 +391,7 @@ fn is_iboc_sideband(
         && host.peak_power_dbfs >= side_power_dbfs + FM_SIDEBAND_MIN_DROP_DB
 }
 
-/// Share of `own` hit times that fall within [`FAMILY_COTIME_MS`] of any time in `others`.
+/// Share of `own` burst times that fall within [`FAMILY_COTIME_MS`] of any time in `others`.
 fn cotimed_share(own: &VecDeque<i64>, others: &[&VecDeque<i64>]) -> f32 {
     if own.is_empty() {
         return 0.0;
@@ -576,7 +576,6 @@ impl EmissionStore {
         if input.bw_hz > existing.bw_hz {
             existing.bw_hz = input.bw_hz;
         }
-        push_capped(&mut existing.hit_times_ms, ts_ms);
         if input.is_burst {
             push_capped(&mut existing.burst_times_ms, ts_ms);
             if let Some(interval) = median_interval_s(&existing.burst_times_ms) {
@@ -586,10 +585,8 @@ impl EmissionStore {
     }
 
     fn insert(&mut self, input: EmissionInput, band: String, ts_ms: i64) -> usize {
-        let mut hit_times_ms = VecDeque::with_capacity(16);
-        hit_times_ms.push_back(ts_ms);
         let burst_times_ms = if input.is_burst {
-            hit_times_ms.clone()
+            VecDeque::from([ts_ms])
         } else {
             VecDeque::new()
         };
@@ -625,7 +622,6 @@ impl EmissionStore {
             last_seen_at: input.ts,
             revision: 0,
             absorbed_ids: Vec::new(),
-            hit_times_ms,
             burst_times_ms,
             hint_votes: Vec::new(),
         });
@@ -660,19 +656,19 @@ impl EmissionStore {
         let (lo, hi) = (a.bw_hz.min(b.bw_hz).max(1), a.bw_hz.max(b.bw_hz));
         a.site_tag == b.site_tag
             && !is_fm_broadcast(&b.band)
-            && b.hit_count >= FAMILY_MIN_HITS
+            && b.burst_times_ms.len() >= FAMILY_MIN_BURSTS
             && !b.judged()
             && hi as f32 / lo as f32 <= FAMILY_MAX_BW_RATIO
             && (a.peak_power_dbfs - b.peak_power_dbfs).abs() <= FAMILY_MAX_POWER_SPREAD_DB
     }
 
-    /// Finds equally spaced, alike, co-timed emissions around `idx` and marks them one
-    /// interference family. Members lose any identity a frequency prior gave them.
+    /// Finds equally spaced, alike emissions around `idx` whose bursts start together and marks
+    /// them one interference family. Members lose any identity a frequency prior gave them.
     fn detect_family(&mut self, idx: usize) {
         let anchor = &self.emissions[idx];
         if anchor.is_family_member()
             || anchor.judged()
-            || anchor.hit_count < FAMILY_MIN_HITS
+            || anchor.burst_times_ms.len() < FAMILY_MIN_BURSTS
             || is_fm_broadcast(&anchor.band)
         {
             return;
@@ -719,9 +715,9 @@ impl EmissionStore {
             let others: Vec<&VecDeque<i64>> = teeth
                 .iter()
                 .filter(|&&(j, _)| j != i)
-                .map(|&(j, _)| &self.emissions[j].hit_times_ms)
+                .map(|&(j, _)| &self.emissions[j].burst_times_ms)
                 .collect();
-            cotimed_share(&self.emissions[i].hit_times_ms, &others) >= FAMILY_MIN_COTIMED
+            cotimed_share(&self.emissions[i].burst_times_ms, &others) >= FAMILY_MIN_COTIMED
         });
         if !cotimed {
             return;
@@ -1262,6 +1258,29 @@ mod tests {
         assert!(rows.iter().all(|e| !e.is_family_member()
             && e.status == EmissionStatus::Identified
             && e.identity_label.starts_with("repeater")));
+    }
+
+    #[test]
+    fn steady_carriers_sharing_a_capture_window_are_not_a_family() {
+        let mut store = EmissionStore::default();
+        let tones = [146_050_000u64, 146_162_500, 146_275_000];
+        for window in 0..2i64 {
+            for (k, &f) in tones.iter().enumerate() {
+                let mut h = hit(f, "rx-1", -40.0, at(base(), window * 5_000));
+                h.bw_hz = 1_200;
+                h.modulation_hint = "CW/Carrier".into();
+                h.is_burst = false;
+                h.burst_duration_ms = Some(5_000.0);
+                h.identity_label = Some(format!("station {k}"));
+                h.identity_source = Some("ham_directory".into());
+                store.record(h);
+            }
+        }
+        let rows = store.list(10);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|e| !e.is_family_member()
+            && e.status == EmissionStatus::Identified
+            && e.identity_label.starts_with("station")));
     }
 
     #[test]

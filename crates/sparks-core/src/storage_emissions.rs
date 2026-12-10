@@ -10,7 +10,6 @@ use crate::emissions::{EmissionRecord, EmissionStatus};
 use crate::storage::{Result, Storage};
 
 const RESTORED_OBSERVATION_IDS: usize = 128;
-const RESTORED_HIT_TIMES: usize = 64;
 
 #[derive(FromRow)]
 struct EmissionRow {
@@ -42,7 +41,6 @@ struct EmissionRow {
 struct LinkRow {
     emission_id: Uuid,
     observation_id: Uuid,
-    observation_ts: DateTime<Utc>,
 }
 
 fn status_str(status: EmissionStatus) -> &'static str {
@@ -159,7 +157,7 @@ impl Storage {
         .await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let links: Vec<LinkRow> = sqlx::query_as(
-            "SELECT emission_id, observation_id, observation_ts FROM emission_observations \
+            "SELECT emission_id, observation_id FROM emission_observations \
              WHERE emission_id = ANY($1) ORDER BY observation_ts, observation_id",
         )
         .bind(&ids)
@@ -196,13 +194,6 @@ impl Storage {
                     .rev()
                     .map(|l| l.observation_id)
                     .collect();
-                let hit_times_ms: VecDeque<i64> = links
-                    .iter()
-                    .rev()
-                    .take(RESTORED_HIT_TIMES)
-                    .rev()
-                    .map(|l| l.observation_ts.timestamp_millis())
-                    .collect();
                 EmissionRecord {
                     id: r.id,
                     site_tag: r.site_tag,
@@ -235,7 +226,6 @@ impl Storage {
                     last_seen_at: r.last_seen_at,
                     revision: 0,
                     absorbed_ids: Vec::new(),
-                    hit_times_ms,
                     burst_times_ms: VecDeque::new(),
                     hint_votes: Vec::new(),
                 }
