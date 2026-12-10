@@ -32,7 +32,7 @@ services:
   sparks-core:
     restart: unless-stopped
     environment:
-      SPARKS_BOOTSTRAP_PROFILE: "${SPARKS_BOOTSTRAP_PROFILE:-phoenix}"
+      SPARKS_BOOTSTRAP_PROFILE: "${SPARKS_BOOTSTRAP_PROFILE:-none}"
       SPARKS_HOP_DWELL_SECS: "${SPARKS_HOP_DWELL_SECS:-25}"
 
   sparks-node:

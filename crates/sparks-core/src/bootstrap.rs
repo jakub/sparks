@@ -445,4 +445,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_hardware_deployments_seed_no_phoenix_profile() {
+        for (name, compose) in [
+            (
+                "docker-compose.hw.yml",
+                include_str!("../../../docker-compose.hw.yml"),
+            ),
+            (
+                "deploy/pi-node/docker-compose.pi.yml",
+                include_str!("../../../deploy/pi-node/docker-compose.pi.yml"),
+            ),
+        ] {
+            for line in compose.lines().map(str::trim) {
+                assert!(
+                    !line.contains("--bootstrap-profile"),
+                    "{name} seeds a bootstrap profile: {line}"
+                );
+                if line.starts_with("SPARKS_BOOTSTRAP_PROFILE:") {
+                    assert_eq!(
+                        line, "SPARKS_BOOTSTRAP_PROFILE: \"${SPARKS_BOOTSTRAP_PROFILE:-none}\"",
+                        "{name} seeds a bootstrap profile by default"
+                    );
+                }
+            }
+        }
+    }
 }
