@@ -451,6 +451,8 @@ pub struct ReceiverView {
     /// Currently tuned `(center_freq_hz, sample_rate_hz)` when continuously assigned to one
     /// window without an active hold/cover, allowing compatible watches to share this receiver.
     pub active_window: Option<(u64, u32)>,
+    /// The node holds this receiver on a transmission; its watch keeps it until the hold ends.
+    pub on_hold: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1013,11 +1015,15 @@ fn fair_share(
                 let incumbent = views
                     .iter()
                     .any(|v| v.busy.as_ref().is_some_and(|b| b.watch_id == w.id));
+                let holding = pool
+                    .iter()
+                    .any(|v| v.on_hold && v.busy.as_ref().is_some_and(|b| b.watch_id == w.id));
                 pool.iter()
                     .map(|v| {
-                        serves(v, &w.spec, policy).then(|| {
+                        let mine = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
+                        let pinned = if v.on_hold { !mine } else { holding };
+                        (!pinned && serves(v, &w.spec, policy)).then(|| {
                             let merit = f64::from(antenna_merit_for_freqs(&v.caps, &freqs, &bands));
-                            let held = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
                             match_weight
                                 + if incumbent { incumbent_weight } else { 0.0 }
                                 + merit.clamp(-50.0, 50.0)
@@ -1026,7 +1032,7 @@ fn fair_share(
                                 } else {
                                     0.0
                                 }
-                                + if held { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 }
+                                + if mine { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 }
                         })
                     })
                     .collect()
@@ -1303,10 +1309,10 @@ impl<'a> Planner<'a> {
     }
 
     fn is_preemptible(&self, ri: usize) -> bool {
-        self.receivers[ri]
-            .busy
-            .as_ref()
-            .is_some_and(|b| b.watch_id != self.req.watch_id && b.top_priority < self.req.priority)
+        !self.receivers[ri].on_hold
+            && self.receivers[ri].busy.as_ref().is_some_and(|b| {
+                b.watch_id != self.req.watch_id && b.top_priority < self.req.priority
+            })
     }
 
     fn subset(&self, allow: impl Fn(usize) -> bool) -> (Vec<Candidate>, u128) {
@@ -3186,6 +3192,7 @@ impl FleetState {
                         priority,
                         top_priority: r.top_priority().map_or(priority, |top| top.max(priority)),
                     }),
+                on_hold: r.hold_id.is_some(),
                 active_window: if r.cover.is_none() && r.hold_id.is_none() {
                     r.assignment
                         .as_ref()
@@ -3350,9 +3357,10 @@ impl FleetState {
                     targets: w.targets.clone(),
                 });
         }
-        // Never displace another watch unless the plan declared a preemption of a strictly
-        // lower-priority holder, a reclaim of this watch's fair-share receiver from an
-        // equal-priority holder, or a valid same-window multi-watch share.
+        // Never displace another watch from a receiver on an active hold, and otherwise only when
+        // the plan declared a preemption of a strictly lower-priority holder, a reclaim of this
+        // watch's fair-share receiver from an equal-priority holder, or a valid same-window
+        // multi-watch share.
         let fair = Self::fair_share_with(inner, &Self::views(inner), None, &self.policy);
         let blocked: Vec<String> = grouped
             .keys()
@@ -3364,10 +3372,11 @@ impl FleetState {
                             let reclaim = top == priority
                                 && fair.get(*rid).is_some_and(|&(owner, _)| owner == watch_id);
                             a.watch_id != watch_id
-                                && !((top < priority || reclaim)
-                                    && may_preempt
-                                        .get(*rid)
-                                        .is_some_and(|v| v.contains(&a.watch_id)))
+                                && (r.hold_id.is_some()
+                                    || !((top < priority || reclaim)
+                                        && may_preempt
+                                            .get(*rid)
+                                            .is_some_and(|v| v.contains(&a.watch_id))))
                         })
                     })
             })
@@ -4652,6 +4661,7 @@ mod tests {
                 top_priority: priority,
             }),
             active_window: None,
+            on_hold: false,
         }
     }
 
@@ -7363,5 +7373,81 @@ mod tests {
         );
         assert_eq!(continuous_pct(&fleet, hop_id), 100.0);
         assert_eq!(receivers_of(&fleet, hop_id).len(), 2);
+    }
+
+    #[test]
+    fn a_merit_upgrade_never_moves_a_watch_off_an_active_hold() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        fleet.connect_node(
+            &snapshot(vec![surveyed("rx-a", vec![cell(144.0, 148.0, 0.0)])]),
+            tx,
+        );
+        let w = watch(
+            vec![nfm("2m", 146.52)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Fail,
+        );
+        let id = w.id;
+        activate(&fleet, w);
+        assert_eq!(receivers_of(&fleet, id), ["rx-a"]);
+
+        let hold = pb::HoldStateChange {
+            receiver_id: "rx-a".into(),
+            receiver_generation: 3,
+            hold_id: "hold-1".into(),
+            active: true,
+            center_freq_hz: 146_520_000,
+            watch_id: id.to_string(),
+            timestamp_unix_ms: 0,
+        };
+        fleet.handle_hold_change("node-a", &hold);
+
+        let urgent = watch(
+            vec![nfm("2m-b", 146.94)],
+            "*",
+            Priority::P4,
+            ContentionPolicy::PreemptLower,
+        );
+        let urgent_id = urgent.id;
+        let (plan, out) = activate(&fleet, urgent);
+        assert!(
+            plan.windows.iter().all(|w| w.receiver_id != "rx-a"),
+            "{:?}",
+            plan.windows
+        );
+        assert!(
+            !payloads(&out)
+                .iter()
+                .any(|p| matches!(p, pb::control_command::Payload::ReleaseAllocation(_))),
+        );
+        assert_eq!(receivers_of(&fleet, id), ["rx-a"]);
+        fleet.deactivate_watch(urgent_id, WatchStatus::Stopped);
+
+        let (tx_b, _rx_b) = mpsc::channel(64);
+        let mut snap_b = snapshot(vec![surveyed("rx-b", vec![cell(144.0, 148.0, 8.0)])]);
+        snap_b.node_id = "node-b".into();
+        let (_, out) = fleet.connect_node(&snap_b, tx_b);
+        assert!(
+            !payloads(&out)
+                .iter()
+                .any(|p| matches!(p, pb::control_command::Payload::ReleaseAllocation(_))),
+            "{:?}",
+            payloads(&out)
+        );
+        assert_eq!(receivers_of(&fleet, id), ["rx-a"]);
+
+        let end = pb::HoldStateChange {
+            active: false,
+            ..hold
+        };
+        fleet.handle_hold_change("node-a", &end);
+        fleet.rebalance();
+        assert_eq!(
+            receivers_of(&fleet, id),
+            ["rx-b"],
+            "the upgrade waits for the hold to end"
+        );
     }
 }
