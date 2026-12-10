@@ -8,6 +8,11 @@ use sparks_dsp::{
     estimate_ppm_from_carrier, extract_channel_rf_features,
 };
 
+use chrono::{DateTime, Utc};
+use sparks_core::emissions::{EmissionInput, EmissionStore};
+use sparks_dsp::demod::classified_rf_hits;
+use sparks_proto::{BandPlan, ItuRegion, pb};
+
 use crate::report::{Outcome, Scorecard};
 
 #[derive(Debug, Deserialize)]
@@ -139,6 +144,147 @@ fn run_voice_squelch_secs(
     ))
 }
 
+const NOAA_BURST_CAPTURE: &str = "phx_noaa_162550_2400k.cu8";
+const FM_CAPTURE: &str = "phx_fm_98700_2400k.cu8";
+const BURST_EMITTER_HZ: u64 = 162_719_500;
+const BURST_EMITTER_TOLERANCE_HZ: u64 = 5_000;
+/// The node builds one PSD, and so one set of RF hits, per 5 s window.
+const REPLAY_TILE_SECS: usize = 5;
+/// US FM broadcast stations in one market sit at least two 200 kHz channels apart.
+const FM_STATION_SPACING_HZ: u64 = 200_000;
+/// Before Milestone 6 the detector cut this capture into 1,085 burst hits.
+const FM_MAX_HITS: usize = 100;
+
+/// Runs a capture through the node's RF hit path (one PSD per 5 s window, classified events,
+/// confirmed spurs dropped) and the core emissions ledger.
+fn replay_through_ledger(cu8: &[u8], mc: &ManifestCapture) -> (Vec<pb::RfHitEvent>, EmissionStore) {
+    let plan = BandPlan::for_region(ItuRegion::Region2);
+    let t0 = if mc.captured_unix_ms > 0 {
+        mc.captured_unix_ms
+    } else {
+        1_796_706_230_345
+    };
+    let tile_bytes = mc.sample_rate_hz as usize * 2 * REPLAY_TILE_SECS;
+    let mut hits = Vec::new();
+    let mut store = EmissionStore::default();
+    for (k, tile) in cu8[..cu8.len() & !1].chunks(tile_bytes).enumerate() {
+        let mut builder = PsdTileBuilder::new(mc.sample_rate_hz, mc.center_freq_hz, mc.gain_db);
+        builder.push_cu8(tile);
+        let summary = builder.finish();
+        let start_ms = t0 + (k * REPLAY_TILE_SECS * 1_000) as i64;
+        for (hit, hint, confidence) in classified_rf_hits(&summary, tile) {
+            let band = plan
+                .band_for_freq(hit.freq_hz)
+                .map(|b| b.tag.to_string())
+                .unwrap_or_default();
+            let event = pb::RfHitEvent {
+                ts_unix_ms: start_ms + i64::from(hit.start_offset_ms),
+                receiver_id: "phx-corpus-01".into(),
+                site_tag: "PHX".into(),
+                band: band.clone(),
+                freq_hz: hit.freq_hz,
+                bw_hz: hit.bw_hz,
+                peak_power_dbfs: hit.peak_power_dbfs,
+                snr_db: hit.snr_db,
+                duration_ms: hit.duration_ms,
+                modulation_hint: hint.as_str().to_owned(),
+                confidence,
+                is_burst: hit.is_burst,
+                ..Default::default()
+            };
+            let ts = DateTime::<Utc>::from_timestamp_millis(event.ts_unix_ms).unwrap_or_default();
+            store.record(EmissionInput::from_rf_hit(
+                &event,
+                sparks_proto::new_uuid_v7(),
+                band,
+                ts,
+            ));
+            hits.push(event);
+        }
+    }
+    (hits, store)
+}
+
+fn replay_162_719_check(cu8: &[u8], mc: &ManifestCapture) -> Result<Outcome> {
+    let (hits, store) = replay_through_ledger(cu8, mc);
+    let near = |f: u64| f.abs_diff(BURST_EMITTER_HZ) <= BURST_EMITTER_TOLERANCE_HZ;
+    let burst_hits = hits.iter().filter(|h| near(h.freq_hz)).count();
+    let clusters: Vec<_> = store
+        .unknown_clusters(usize::MAX)
+        .into_iter()
+        .filter(|c| near(c.center_freq_hz))
+        .collect();
+    ensure!(
+        burst_hits == 6,
+        "{burst_hits} RF hits near 162.719 MHz, expected 6"
+    );
+    ensure!(
+        clusters.len() == 1,
+        "{} unknown clusters near 162.719 MHz, expected 1",
+        clusters.len()
+    );
+    let median_s = clusters[0]
+        .median_interval_s
+        .ok_or_else(|| anyhow::anyhow!("162.719 MHz cluster has no recurrence interval"))?;
+    ensure!(
+        (median_s - 1.0).abs() <= 0.15,
+        "162.719 MHz median interval {median_s:.3}s outside 1.00±0.15s"
+    );
+    let hint = clusters[0].modulation_hint.clone();
+    Ok(Outcome::new(format!(
+        "{burst_hits} RF hits, 1 cluster @ {:.4} MHz, median interval {median_s:.3}s, hint {hint}",
+        clusters[0].center_freq_hz as f64 / 1e6
+    ))
+    .metric("rf_hits", burst_hits)
+    .metric("clusters", clusters.len())
+    .metric("median_interval_s", f64::from(median_s)))
+}
+
+fn replay_fm_check(cu8: &[u8], mc: &ManifestCapture, station_hz: u64) -> Result<Outcome> {
+    let (hits, store) = replay_through_ledger(cu8, mc);
+    let mut emissions = store.list(usize::MAX);
+    emissions.sort_by_key(|e| e.freq_hz);
+    let freqs: Vec<String> = emissions
+        .iter()
+        .map(|e| format!("{:.4}", e.freq_hz as f64 / 1e6))
+        .collect();
+    ensure!(
+        hits.len() <= FM_MAX_HITS,
+        "{} RF hits in a 6 s FM capture",
+        hits.len()
+    );
+    let at_station = emissions
+        .iter()
+        .filter(|e| e.freq_hz.abs_diff(station_hz) < FM_STATION_SPACING_HZ)
+        .count();
+    ensure!(
+        at_station == 1,
+        "{at_station} emissions within one channel of the labelled station {:.1} MHz: {}",
+        station_hz as f64 / 1e6,
+        freqs.join(", ")
+    );
+    let crowded = emissions
+        .windows(2)
+        .find(|w| w[1].freq_hz - w[0].freq_hz < FM_STATION_SPACING_HZ);
+    ensure!(
+        crowded.is_none(),
+        "two emissions closer than one FM channel: {}",
+        freqs.join(", ")
+    );
+    let hinted = emissions
+        .iter()
+        .filter(|e| e.modulation_hint != "unknown" && e.modulation_hint != "Unknown")
+        .count();
+    Ok(Outcome::new(format!(
+        "{} RF hits, {} emissions ({} MHz), {hinted} with a modulation hint",
+        hits.len(),
+        emissions.len(),
+        freqs.join(", ")
+    ))
+    .metric("rf_hits", hits.len())
+    .metric("emissions", emissions.len()))
+}
+
 pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
     let manifest_path = corpus_dir.join("manifest.json");
     let truth_path = corpus_dir.join("truth.json");
@@ -178,7 +324,8 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
     let mut steady_details = Vec::new();
     let mut ppm_details = Vec::new();
     let mut ppm_ok = true;
-    let mut recurring_162_719_interval: Option<(usize, f32)> = None;
+    let mut replay_162_719: Option<Result<Outcome>> = None;
+    let mut replay_fm: Option<Result<Outcome>> = None;
 
     for tc in &truth.captures {
         let Some(mc) = manifest.captures.iter().find(|c| c.file == tc.file) else {
@@ -234,9 +381,13 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
         let dc_in_peaks = peaks
             .iter()
             .any(|p| p.freq_hz.abs_diff(tc.dc_freq_hz) <= 5_000);
-        let dc_in_hits = active_hits
-            .iter()
-            .any(|h| h.freq_hz.abs_diff(tc.dc_freq_hz) <= 5_000);
+        // An event whose span reaches past the DC notch on both sides is a station tuned dead
+        // centre, not DC leakage.
+        let dc_notch_hz =
+            2 * sparks_dsp::dc_mask_half_hz(mc.sample_rate_hz, sparks_dsp::PSD_FFT_LEN);
+        let dc_in_hits = active_hits.iter().any(|h| {
+            h.freq_hz.abs_diff(tc.dc_freq_hz) <= 5_000 && u64::from(h.bw_hz) <= dc_notch_hz
+        });
         if dc_in_peaks || dc_in_hits {
             dc_reported_captures += 1;
         }
@@ -363,38 +514,13 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
             }
         }
 
-        // 6b. Recurring 162.719 MHz emitter clustering check on phx_noaa_162550_2400k.cu8.
-        if tc.file == "phx_noaa_162550_2400k.cu8" {
-            let chunk_bytes = (mc.sample_rate_hz as usize / 2) * 2; // 0.5 s slices
-            let mut burst_times_ms: Vec<i64> = Vec::new();
-            for (idx, slice) in cu8.chunks(chunk_bytes).enumerate() {
-                if slice.len() < sparks_dsp::PSD_FFT_LEN * 2 {
-                    continue;
-                }
-                let mut b = PsdTileBuilder::new(mc.sample_rate_hz, mc.center_freq_hz, mc.gain_db);
-                b.push_cu8(slice);
-                let s = b.finish();
-                if let Some(hit) = s
-                    .rf_hits
-                    .iter()
-                    .find(|h| !h.is_static_spur && h.freq_hz.abs_diff(162_719_500) <= 5_000)
-                {
-                    let t_ms = (idx as i64) * 500 + i64::from(hit.start_offset_ms);
-                    // Deduplicate a burst straddling a 500 ms boundary.
-                    if burst_times_ms.last().is_none_or(|&prev| t_ms - prev >= 400) {
-                        burst_times_ms.push(t_ms);
-                    }
-                }
-            }
-            if burst_times_ms.len() >= 3 {
-                let mut diffs: Vec<f32> = burst_times_ms
-                    .windows(2)
-                    .map(|w| (w[1] - w[0]) as f32 / 1000.0)
-                    .collect();
-                diffs.sort_by(f32::total_cmp);
-                let median_s = diffs[diffs.len() / 2];
-                recurring_162_719_interval = Some((burst_times_ms.len(), median_s));
-            }
+        // 6b. Node RF hit path and core emissions ledger, as `sparks-node replay` runs them.
+        if tc.file == NOAA_BURST_CAPTURE {
+            replay_162_719 = Some(replay_162_719_check(&cu8, mc));
+        }
+        if tc.file == FM_CAPTURE {
+            let kupd = tc.steady_signals.first().map_or(97_900_000, |s| s.freq_hz);
+            replay_fm = Some(replay_fm_check(&cu8, mc, kupd));
         }
 
         // 7. ADS-B unlocated global decode check.
@@ -540,21 +666,17 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
 
     sc.record(
         "corpus",
-        "corpus.recurring_emitter_162_719",
+        "corpus.replay_recurring_emitter_162_719",
         started,
-        (|| -> Result<Outcome> {
-            let (count, median_s) = recurring_162_719_interval
-                .ok_or_else(|| anyhow::anyhow!("162.719 MHz recurring bursts not observed"))?;
-            ensure!(
-                (median_s - 1.0).abs() <= 0.15,
-                "162.719 MHz median interval {median_s:.3}s outside 1.00±0.15s ({count} bursts)"
-            );
-            Ok(Outcome::new(format!(
-                "1 recurring emitter @ 162.719 MHz: {count} bursts, median interval {median_s:.3}s"
-            ))
-            .metric("burst_count", count as f64)
-            .metric("median_interval_s", f64::from(median_s)))
-        })(),
+        replay_162_719
+            .unwrap_or_else(|| Err(anyhow::anyhow!("{NOAA_BURST_CAPTURE} not in the corpus"))),
+    );
+
+    sc.record(
+        "corpus",
+        "corpus.replay_fm_one_emission_per_station",
+        started,
+        replay_fm.unwrap_or_else(|| Err(anyhow::anyhow!("{FM_CAPTURE} not in the corpus"))),
     );
 
     let mod_started = std::time::Instant::now();

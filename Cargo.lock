@@ -2177,6 +2177,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sparks-core",
  "sparks-dsp",
  "sparks-proto",
  "tokio",
