@@ -2966,6 +2966,7 @@ impl FleetState {
             .map(|r| r.receiver_id.clone())
             .collect();
         for id in ids {
+            out.extend(self.resend_stale_cover(inner, &id));
             out.extend(self.reconcile_receiver(inner, &id, force_reconcile));
         }
     }
@@ -9040,5 +9041,60 @@ mod tests {
             .find(|c| c.center_freq_hz == later)
             .unwrap();
         assert_eq!(cell.birdie_masks, vec![mask]);
+    }
+
+    #[test]
+    fn a_sweep_snapshot_after_a_cover_was_sent_resends_the_cover() {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![caps("rx-a", &[], 24_000_000, 1_766_000_000, 0)],
+        );
+        let w = any_band(watch(
+            vec![nfm("2m", 146.52), nfm("gmrs", 462.65)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        let id = w.id;
+        activate(&fleet, w);
+        let first = hold_on("rx-a", id, 146_520_000);
+        fleet.handle_hold_change("node-a", &first);
+        let mut float = caps("rx-b", &[], 24_000_000, 1_766_000_000, 0);
+        float.steps_locally = true;
+        let float_conn = connect_as(&fleet, "node-b", vec![float.clone()]);
+        let sweep = applied(&fleet.hop_tick(Instant::now() + RECONCILE_BACKOFF))
+            .into_iter()
+            .find(|a| a.receiver_id == "rx-b")
+            .expect("the idle float sweeps");
+        fleet.handle_hold_change(
+            "node-a",
+            &pb::HoldStateChange {
+                active: false,
+                ..first
+            },
+        );
+        let cover = applied(&fleet.handle_hold_change(
+            "node-a",
+            &pb::HoldStateChange {
+                hold_id: "hold-2".into(),
+                ..hold_on("rx-a", id, 146_520_000)
+            },
+        ));
+        assert_eq!(cover.len(), 1);
+        assert_eq!(cover[0].receiver_id, "rx-b");
+
+        // The node accepted the in-flight sweep and sent its immediate snapshot.
+        let mut snap = snapshot(vec![float]);
+        snap.node_id = "node-b".into();
+        snap.statuses[0].receiver_generation = 4;
+        snap.statuses[0].active_allocation_id = sweep.allocation_id.clone();
+        let out = fleet.refresh_node(&snap, float_conn);
+        let resent = applied(&out);
+        assert_eq!(resent.len(), 1, "{:?}", payloads(&out));
+        assert_eq!(resent[0].receiver_id, "rx-b");
+        assert_eq!(resent[0].hold_id, "hold-2");
+        assert_eq!(resent[0].receiver_generation, 4);
     }
 }
