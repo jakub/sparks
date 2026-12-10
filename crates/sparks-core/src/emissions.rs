@@ -39,6 +39,7 @@ const FAMILY_MAX_POWER_SPREAD_DB: f32 = 15.0;
 const FAMILY_MIN_COTIMED: f32 = 0.5;
 const FAMILY_COTIME_MS: i64 = 100;
 
+/// Emissions the ledger holds per source class.
 const MAX_EMISSIONS: usize = 2_048;
 const MAX_BURST_TIMES: usize = 64;
 const MAX_OBSERVATION_IDS: usize = 128;
@@ -822,19 +823,22 @@ impl EmissionStore {
             .expect("carrier is still stored")
     }
 
-    /// Drops the least recently seen emissions beyond [`MAX_EMISSIONS`], never `keep`: ingest
-    /// persists the emission it just recorded after this returns.
+    /// Drops the least recently seen emissions beyond [`MAX_EMISSIONS`] of each source class,
+    /// never `keep`: ingest persists the emission it just recorded after this returns. A
+    /// replayed recording's old timestamps never push out physical evidence.
     fn evict(&mut self, keep: Option<Uuid>) {
-        while self.emissions.len() > MAX_EMISSIONS {
-            let oldest = self
-                .emissions
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| Some(e.id) != keep)
-                .min_by_key(|(_, e)| e.last_seen_at)
-                .map(|(i, _)| i)
-                .expect("store is not empty");
-            self.emissions.remove(oldest);
+        for source in SourceClass::ALL {
+            while self.emissions.iter().filter(|e| e.source == source).count() > MAX_EMISSIONS {
+                let oldest = self
+                    .emissions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.source == source && Some(e.id) != keep)
+                    .min_by_key(|(_, e)| e.last_seen_at)
+                    .map(|(i, _)| i)
+                    .expect("class is over its cap");
+                self.emissions.remove(oldest);
+            }
         }
     }
 
@@ -1337,6 +1341,29 @@ mod tests {
 
         store.record(hit(301_000_000, "rx-1", -40.0, at(base(), 60_000)));
         assert!(store.list(usize::MAX).iter().all(|e| e.id != backfilled));
+    }
+
+    #[test]
+    fn an_older_replay_hit_never_evicts_physical_evidence() {
+        let mut store = EmissionStore::default();
+        for k in 0..MAX_EMISSIONS as u64 {
+            store.record(hit(
+                400_000_000 + k * 50_000,
+                "rx-1",
+                -40.0,
+                at(base(), 60_000),
+            ));
+        }
+        let mut replay = hit(300_000_000, "phx-archive-01", -40.0, base());
+        replay.source = SourceClass::Replay;
+        let replayed = store.record(replay);
+        let all = store.list(usize::MAX);
+        let physical = all
+            .iter()
+            .filter(|e| e.source == SourceClass::Physical)
+            .count();
+        assert_eq!(physical, MAX_EMISSIONS);
+        assert!(all.iter().any(|e| e.id == replayed));
     }
 
     #[test]
