@@ -2919,7 +2919,7 @@ mod tests {
         }
     }
 
-    fn descriptor(index: u32, serial: &str, board: BoardVariant) -> DeviceDescriptor {
+    pub(super) fn descriptor(index: u32, serial: &str, board: BoardVariant) -> DeviceDescriptor {
         DeviceDescriptor {
             index,
             manufacturer: String::new(),
@@ -5577,6 +5577,10 @@ mod trial_tests {
         let (tx, _) = channel();
         let dongle = Dongle {
             receiver_id: rx.caps.receiver_id.clone(),
+            identity: PhysicalId::of(
+                &super::tests::descriptor(0, "00000001", BoardVariant::Generic),
+                &[],
+            ),
             site_tag: "test".into(),
             lat: 0.0,
             lon: 0.0,
