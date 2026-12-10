@@ -40,6 +40,7 @@ struct EmissionRow {
     revision: i64,
     burst_times_ms: Vec<i64>,
     hint_votes: Json<Vec<(String, f32, u32)>>,
+    family_spacing_hz: Option<i64>,
 }
 
 #[derive(FromRow)]
@@ -56,71 +57,62 @@ fn status_str(status: EmissionStatus) -> &'static str {
     }
 }
 
-/// Tooth spacing of a restored family: the smallest gap between its members.
-fn family_spacing(freqs: &mut [u64]) -> Option<u64> {
-    freqs.sort_unstable();
-    freqs
-        .windows(2)
-        .map(|w| w[1] - w[0])
-        .filter(|&gap| gap > 0)
-        .min()
-}
-
 /// Writes `e`'s row unless the stored one is newer, and folds the emissions it absorbed into it.
 async fn upsert_emission(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     e: &EmissionRecord,
 ) -> Result<()> {
     sqlx::query(
-            "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
-             confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
-             snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at, source, revision, burst_times_ms, hint_votes) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20, $21, $22, $23, $24, $25, $26) \
-             ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
-             receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
-             band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
-             confidence = EXCLUDED.confidence, symbol_rate_sps = EXCLUDED.symbol_rate_sps, \
-             deviation_hz = EXCLUDED.deviation_hz, ctcss_hz = EXCLUDED.ctcss_hz, \
-             burst_duration_ms = EXCLUDED.burst_duration_ms, \
-             burst_interval_s = EXCLUDED.burst_interval_s, snr_db = EXCLUDED.snr_db, \
-             peak_power_dbfs = EXCLUDED.peak_power_dbfs, status = EXCLUDED.status, \
-             identity_label = EXCLUDED.identity_label, identity_source = EXCLUDED.identity_source, \
-             cluster_id = EXCLUDED.cluster_id, hit_count = EXCLUDED.hit_count, \
-             first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at, \
-             revision = EXCLUDED.revision, burst_times_ms = EXCLUDED.burst_times_ms, \
-             hint_votes = EXCLUDED.hint_votes \
-             WHERE emissions.revision < EXCLUDED.revision",
-        )
-        .bind(e.id)
-        .bind(&e.site_tag)
-        .bind(&e.receiver_id)
-        .bind(e.freq_hz as i64)
-        .bind(e.bw_hz as i32)
-        .bind(&e.band)
-        .bind(&e.modulation_hint)
-        .bind(e.confidence)
-        .bind(e.symbol_rate_sps)
-        .bind(e.deviation_hz)
-        .bind(e.ctcss_hz)
-        .bind(e.burst_duration_ms)
-        .bind(e.burst_interval_s)
-        .bind(e.snr_db.is_finite().then_some(e.snr_db))
-        .bind(e.peak_power_dbfs.is_finite().then_some(e.peak_power_dbfs))
-        .bind(status_str(e.status))
-        .bind(&e.identity_label)
-        .bind(&e.identity_source)
-        .bind(e.cluster_id)
-        .bind(e.hit_count as i64)
-        .bind(e.first_seen_at)
-        .bind(e.last_seen_at)
-        .bind(e.source.as_str())
-        .bind(i64::try_from(e.revision).unwrap_or(i64::MAX))
-        .bind(e.burst_times_ms.iter().copied().collect::<Vec<i64>>())
-        .bind(Json(&e.hint_votes))
-        .execute(&mut **tx)
-        .await?;
+        "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
+         confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
+         snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
+         first_seen_at, last_seen_at, source, revision, burst_times_ms, hint_votes, family_spacing_hz) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+         $19, $20, $21, $22, $23, $24, $25, $26, $27) \
+         ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
+         receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
+         band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
+         confidence = EXCLUDED.confidence, symbol_rate_sps = EXCLUDED.symbol_rate_sps, \
+         deviation_hz = EXCLUDED.deviation_hz, ctcss_hz = EXCLUDED.ctcss_hz, \
+         burst_duration_ms = EXCLUDED.burst_duration_ms, \
+         burst_interval_s = EXCLUDED.burst_interval_s, snr_db = EXCLUDED.snr_db, \
+         peak_power_dbfs = EXCLUDED.peak_power_dbfs, status = EXCLUDED.status, \
+         identity_label = EXCLUDED.identity_label, identity_source = EXCLUDED.identity_source, \
+         cluster_id = EXCLUDED.cluster_id, hit_count = EXCLUDED.hit_count, \
+         first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at, \
+         revision = EXCLUDED.revision, burst_times_ms = EXCLUDED.burst_times_ms, \
+         hint_votes = EXCLUDED.hint_votes, family_spacing_hz = EXCLUDED.family_spacing_hz \
+         WHERE emissions.revision < EXCLUDED.revision",
+    )
+    .bind(e.id)
+    .bind(&e.site_tag)
+    .bind(&e.receiver_id)
+    .bind(e.freq_hz as i64)
+    .bind(e.bw_hz as i32)
+    .bind(&e.band)
+    .bind(&e.modulation_hint)
+    .bind(e.confidence)
+    .bind(e.symbol_rate_sps)
+    .bind(e.deviation_hz)
+    .bind(e.ctcss_hz)
+    .bind(e.burst_duration_ms)
+    .bind(e.burst_interval_s)
+    .bind(e.snr_db.is_finite().then_some(e.snr_db))
+    .bind(e.peak_power_dbfs.is_finite().then_some(e.peak_power_dbfs))
+    .bind(status_str(e.status))
+    .bind(&e.identity_label)
+    .bind(&e.identity_source)
+    .bind(e.cluster_id)
+    .bind(e.hit_count as i64)
+    .bind(e.first_seen_at)
+    .bind(e.last_seen_at)
+    .bind(e.source.as_str())
+    .bind(i64::try_from(e.revision).unwrap_or(i64::MAX))
+    .bind(e.burst_times_ms.iter().copied().collect::<Vec<i64>>())
+    .bind(Json(&e.hint_votes))
+    .bind(e.family_spacing_hz.map(|s| s as i64))
+    .execute(&mut **tx)
+    .await?;
     if !e.absorbed_ids.is_empty() {
         sqlx::query(
             "INSERT INTO emission_absorptions (absorbed_id, into_id) \
@@ -252,7 +244,7 @@ impl Storage {
             "SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
              symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
              peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at, revision, burst_times_ms, hint_votes \
+             first_seen_at, last_seen_at, revision, burst_times_ms, hint_votes, family_spacing_hz \
              FROM emissions ORDER BY last_seen_at DESC LIMIT $1",
         )
         .bind(limit)
@@ -275,21 +267,6 @@ impl Storage {
                 .or_default()
                 .push((link.observation_id, link.observation_ts));
         }
-
-        let mut family_freqs: HashMap<Uuid, Vec<u64>> = HashMap::new();
-        for r in &rows {
-            if let Some(cluster) = r.cluster_id {
-                family_freqs
-                    .entry(cluster)
-                    .or_default()
-                    .push(r.freq_hz.max(0) as u64);
-            }
-        }
-        let spacings: HashMap<Uuid, u64> = family_freqs
-            .into_iter()
-            .filter(|(_, freqs)| freqs.len() > 1)
-            .filter_map(|(cluster, mut freqs)| family_spacing(&mut freqs).map(|s| (cluster, s)))
-            .collect();
 
         rows.into_iter()
             .map(|r| {
@@ -323,7 +300,7 @@ impl Storage {
                     },
                     identity_label: r.identity_label,
                     identity_source: r.identity_source,
-                    family_spacing_hz: r.cluster_id.and_then(|c| spacings.get(&c).copied()),
+                    family_spacing_hz: r.family_spacing_hz.map(|s| s.max(0) as u64),
                     cluster_id: r.cluster_id,
                     sigmf_meta: None,
                     observation_ids,
@@ -338,17 +315,5 @@ impl Storage {
                 })
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restored_family_spacing_is_the_smallest_tooth_gap() {
-        let mut freqs = vec![146_305_000, 145_385_000, 147_226_000, 145_847_000];
-        assert_eq!(family_spacing(&mut freqs), Some(458_000));
-        assert_eq!(family_spacing(&mut [146_520_000]), None);
     }
 }

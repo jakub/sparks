@@ -10272,3 +10272,135 @@ async fn a_delayed_sideband_save_never_recreates_a_sideband_its_station_absorbed
     assert_eq!(linked, expected);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tooth_restored_without_its_siblings_stays_a_family_member() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let teeth = [146_768_000u64, 145_847_000, 146_307_500];
+    let tooth = |ts: i64, k: usize| rf_hit_item(teeth[k], "2m", 25_000, -38.0, ts, true).1;
+    let send = |ingest: sparks_core::ingest::Ingestor, seq: u64, items: Vec<pb::TelemetryItem>| async move {
+        let n = items.len();
+        let ack = ingest
+            .process_batch(pb::TelemetryBatch {
+                node_id: "node-comb".into(),
+                batch_seq: seq,
+                items,
+            })
+            .await;
+        assert_eq!(ack.committed_event_ids.len(), n, "{ack:?}");
+    };
+    let items = (0..2i64)
+        .flat_map(|round| (0..3).map(move |k| (round, k)))
+        .map(|(round, k)| tooth(t0 + round * 210 + k as i64 * 3, k))
+        .collect();
+    send(env.ingest(), 1, items).await;
+    send(env.ingest(), 2, vec![tooth(t0 + 5_000, 0)]).await;
+
+    let page = env.storage.load_emissions(1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].freq_hz, teeth[0]);
+    assert!(page[0].is_family_member(), "{page:?}");
+
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted.fleet.restore_emissions(page);
+    send(
+        sparks_core::ingest::Ingestor::new(restarted),
+        3,
+        vec![tooth(t0 + 6_000, 0)],
+    )
+    .await;
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    let restored = rows.iter().find(|e| e.freq_hz == teeth[0]).unwrap();
+    assert!(
+        restored.identity_label.is_empty(),
+        "a family tooth took the repeater label: {restored:?}"
+    );
+    env.close().await;
+}
+
+/// A database migrated to just before `version`, for checking what that migration does to
+/// rows an older core wrote.
+async fn database_before_migration(version: i64) -> Option<EmissionDb> {
+    let (admin, pool, db) = fresh_database().await?;
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations = std::borrow::Cow::Owned(
+        migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version < version)
+            .cloned()
+            .collect(),
+    );
+    migrator.run(&pool).await.unwrap();
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    Some(EmissionDb {
+        admin,
+        pool,
+        db,
+        blob_dir,
+        storage,
+        state,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_keeps_the_spacing_of_families_stored_before_it() {
+    let Some(env) = database_before_migration(15).await else {
+        return;
+    };
+    let family = Uuid::now_v7();
+    for (freq, cluster) in [
+        (145_847_000i64, family),
+        (146_307_500, family),
+        (146_768_000, family),
+        (162_400_000, Uuid::now_v7()),
+    ] {
+        sqlx::query(
+            "INSERT INTO emissions (id, freq_hz, cluster_id, band) VALUES ($1, $2, $3, '2m')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(freq)
+        .bind(cluster)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    env.storage.migrate().await.unwrap();
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    let mut spacings: Vec<(u64, Option<u64>)> = rows
+        .iter()
+        .map(|e| (e.freq_hz, e.family_spacing_hz))
+        .collect();
+    spacings.sort_unstable();
+    assert_eq!(
+        spacings,
+        [
+            (145_847_000, Some(460_500)),
+            (146_307_500, Some(460_500)),
+            (146_768_000, Some(460_500)),
+            (162_400_000, None),
+        ]
+    );
+    env.close().await;
+}
