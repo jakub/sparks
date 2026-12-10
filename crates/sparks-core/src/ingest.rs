@@ -189,6 +189,8 @@ pub enum IngestError {
     Storage(#[from] StorageError),
     #[error("audio: {0}")]
     Audio(String),
+    #[error("retry: {0}")]
+    Retry(String),
 }
 
 impl IngestError {
@@ -1274,69 +1276,76 @@ impl Ingestor {
             "is_burst": h.is_burst,
         });
         let inserted = self.state.storage.insert_observation(&obs).await?;
-        if inserted && h.freq_hz > 0 {
+        if h.freq_hz == 0 {
+            return Ok(());
+        }
+        if inserted {
             self.state.fleet.record_detection(
                 h.freq_hz,
                 h.snr_db,
                 h.duration_ms.max(20) as f32,
                 obs.ts,
             );
-            // Resolve optional identity prior from the 4A ham directory before clustering.
-            let dir_prior = self
-                .state
-                .storage
-                .directory_channels_matching(None, Some(h.freq_hz as i64), 5_000)
-                .await
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .map(|r| {
-                    if !r.callsign.is_empty() {
-                        format!("{} ({})", r.callsign, r.label)
-                    } else {
-                        r.label
-                    }
-                });
-            let emission_id = self
-                .state
-                .fleet
-                .record_emission(crate::emissions::EmissionInput {
-                    identity_label: dir_prior,
-                    identity_source: Some("ham_directory".into()),
-                    ..crate::emissions::EmissionInput::from_rf_hit(
-                        &h,
-                        id,
-                        source,
-                        obs.band.clone(),
-                        obs.ts,
-                    )
-                });
-            self.persist_emission(emission_id, id, obs.ts).await;
+        } else if self.state.storage.emission_link_exists(id).await? {
+            return Ok(());
         }
-        Ok(())
+        // Resolve optional identity prior from the 4A ham directory before clustering.
+        let dir_prior = self
+            .state
+            .storage
+            .directory_channels_matching(None, Some(h.freq_hz as i64), 5_000)
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .map(|r| {
+                if !r.callsign.is_empty() {
+                    format!("{} ({})", r.callsign, r.label)
+                } else {
+                    r.label
+                }
+            });
+        let emission_id = self
+            .state
+            .fleet
+            .record_emission(crate::emissions::EmissionInput {
+                identity_label: dir_prior,
+                identity_source: Some("ham_directory".into()),
+                ..crate::emissions::EmissionInput::from_rf_hit(
+                    &h,
+                    id,
+                    source,
+                    obs.band.clone(),
+                    obs.ts,
+                )
+            });
+        self.persist_emission(emission_id, id, obs.ts).await
     }
 
-    /// Writes the emission an observation just landed in. A failure is logged, not returned:
-    /// the observation is already stored, and a retried batch would count the hit twice in the
-    /// in-memory ledger.
-    async fn persist_emission(&self, emission_id: Uuid, observation_id: Uuid, ts: DateTime<Utc>) {
-        let Some(record) = self
+    /// Saves the emission an observation landed in, with the link that marks the observation
+    /// done. On failure the hit stays unacknowledged: the retry finds no link and records the
+    /// observation again, which the ledger counts only once.
+    async fn persist_emission(
+        &self,
+        emission_id: Uuid,
+        observation_id: Uuid,
+        ts: DateTime<Utc>,
+    ) -> Result<(), IngestError> {
+        let record = self
             .state
             .fleet
             .emissions(RECENT_EMISSION_LOOKUP)
             .into_iter()
             .find(|e| e.id == emission_id)
-        else {
-            tracing::warn!(%emission_id, "emission changed again before it was persisted");
-            return;
-        };
-        if let Err(err) = self
-            .state
+            .ok_or_else(|| {
+                IngestError::Retry(format!(
+                    "emission {emission_id} left the ledger before it was saved"
+                ))
+            })?;
+        self.state
             .storage
             .save_emission(&record, Some((observation_id, ts)))
-            .await
-        {
-            tracing::warn!(%emission_id, "persist emission: {err}");
-        }
+            .await?;
+        Ok(())
     }
 
     async fn load_clip_audio(&self, obs: &ObservationRow) -> Option<ClipAudio> {

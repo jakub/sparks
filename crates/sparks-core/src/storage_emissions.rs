@@ -155,6 +155,17 @@ impl Storage {
         Ok(())
     }
 
+    /// Whether `observation_id` is linked to an emission, which ingest writes last.
+    pub async fn emission_link_exists(&self, observation_id: Uuid) -> Result<bool> {
+        let (exists,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM emission_observations WHERE observation_id = $1)",
+        )
+        .bind(observation_id)
+        .fetch_one(self.pool())
+        .await?;
+        Ok(exists)
+    }
+
     /// The `limit` most recently seen emissions with their latest observation links, ready for
     /// [`crate::emissions::EmissionStore::restore`].
     pub async fn load_emissions(&self, limit: i64) -> Result<Vec<EmissionRecord>> {

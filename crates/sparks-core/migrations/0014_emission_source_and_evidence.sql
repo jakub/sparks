@@ -14,3 +14,7 @@ ALTER TABLE emissions
 -- Restore reads each emission's newest links only.
 CREATE INDEX IF NOT EXISTS idx_emission_observations_recent
     ON emission_observations (emission_id, observation_ts DESC, observation_id DESC);
+
+-- Ingest checks an observation's link before it acknowledges a retried hit.
+CREATE INDEX IF NOT EXISTS idx_emission_observations_observation
+    ON emission_observations (observation_id);

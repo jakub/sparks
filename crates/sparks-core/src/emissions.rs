@@ -476,6 +476,28 @@ impl EmissionStore {
     /// calibration when multiple receivers at one site hear the same emitter.
     pub fn record(&mut self, input: EmissionInput) -> Uuid {
         let ts_ms = input.ts.timestamp_millis();
+        let region = ItuRegion::from_env();
+        let plan = BandPlan::for_region(region);
+        let band = if !input.band.is_empty() {
+            input.band.clone()
+        } else {
+            plan.band_for_freq(input.freq_hz)
+                .map(|b| b.tag.to_string())
+                .unwrap_or_default()
+        };
+        let carrier = input.modulation_hint == CARRIER_HINT;
+        let protocol = protocol_channel(input.freq_hz, region).filter(|_| !carrier);
+        let target = self.merge_target(&input, &band, protocol, region);
+        if let Some(idx) = target
+            && self.emissions[idx]
+                .observation_ids
+                .contains(&input.observation_id)
+        {
+            // A retried observation the ledger already holds: surface it for saving, count nothing.
+            self.bump(idx);
+            return self.emissions[idx].id;
+        }
+
         if input.source == SourceClass::Physical
             && input.receiver_settled
             && input.peak_power_dbfs.is_finite()
@@ -498,17 +520,6 @@ impl EmissionStore {
             );
         }
 
-        let region = ItuRegion::from_env();
-        let plan = BandPlan::for_region(region);
-        let band = if !input.band.is_empty() {
-            input.band.clone()
-        } else {
-            plan.band_for_freq(input.freq_hz)
-                .map(|b| b.tag.to_string())
-                .unwrap_or_default()
-        };
-        let carrier = input.modulation_hint == CARRIER_HINT;
-        let protocol = protocol_channel(input.freq_hz, region).filter(|_| !carrier);
         let prior: Option<(String, String)> = input
             .identity_label
             .clone()
@@ -526,7 +537,7 @@ impl EmissionStore {
                 protocol.map(|(label, _)| (label.to_string(), IDENTITY_SOURCE_PROTOCOL.into()))
             });
 
-        let idx = match self.merge_target(&input, &band, protocol, region) {
+        let idx = match target {
             Some(idx) => {
                 self.merge_into(idx, &input, ts_ms);
                 idx
@@ -1344,6 +1355,19 @@ mod tests {
             store.calibrations().is_empty(),
             "only physical receivers calibrate"
         );
+    }
+
+    #[test]
+    fn recording_an_observation_again_counts_it_once() {
+        let mut store = EmissionStore::default();
+        let first = hit(162_719_900, "rx-1", -45.0, base());
+        let id = store.record(first.clone());
+        store.record(hit(162_719_900, "rx-1", -45.0, at(base(), 1_000)));
+        let other = store.record(hit(146_520_000, "rx-1", -45.0, at(base(), 2_000)));
+        assert_eq!(store.list(1)[0].id, other);
+        assert_eq!(store.record(first), id);
+        let e = store.list(1).remove(0);
+        assert_eq!((e.id, e.hit_count, e.burst_times_ms.len()), (id, 2, 2));
     }
 
     #[test]

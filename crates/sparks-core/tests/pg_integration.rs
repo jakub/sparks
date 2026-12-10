@@ -9782,3 +9782,83 @@ async fn restore_reads_only_the_newest_observation_links() {
     assert_eq!(rows[0].hit_count, 300);
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rf_hit_is_acknowledged_only_once_its_emission_link_is_stored() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let hits: Vec<(Uuid, pb::TelemetryItem)> = (0..2)
+        .map(|k| rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + k * 1_000, true))
+        .collect();
+    let batch = |seq, item: &pb::TelemetryItem| pb::TelemetryBatch {
+        node_id: "node-link".into(),
+        batch_seq: seq,
+        items: vec![item.clone()],
+    };
+    let link_table = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+
+    // The observation commits but the emission write fails: the hit stays unacknowledged.
+    sqlx::raw_sql(&link_table(
+        "emission_observations",
+        "emission_observations_hidden",
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let ingest = env.ingest();
+    let failed = ingest.process_batch(batch(1, &hits[0].1)).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    assert!(failed.rejected_event_ids.is_empty(), "{failed:?}");
+    sqlx::raw_sql(&link_table(
+        "emission_observations_hidden",
+        "emission_observations",
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // The node retries the same item: the link is repaired and the hit counted once.
+    let retried = ingest.process_batch(batch(2, &hits[0].1)).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].hit_count, 1);
+    assert_eq!(rows[0].observation_ids, vec![hits[0].0]);
+
+    // Core stops between the observation and the emission write; a fresh core repairs it.
+    sqlx::raw_sql(&link_table(
+        "emission_observations",
+        "emission_observations_hidden",
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let failed = ingest.process_batch(batch(3, &hits[1].1)).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    sqlx::raw_sql(&link_table(
+        "emission_observations_hidden",
+        "emission_observations",
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted
+        .fleet
+        .restore_emissions(env.storage.load_emissions(10).await.unwrap());
+    let retried = sparks_core::ingest::Ingestor::new(restarted)
+        .process_batch(batch(4, &hits[1].1))
+        .await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].hit_count, 2);
+    assert_eq!(rows[0].observation_ids, vec![hits[0].0, hits[1].0]);
+    env.close().await;
+}
