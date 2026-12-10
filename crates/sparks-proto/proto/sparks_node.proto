@@ -287,6 +287,8 @@ message RfHitEvent {
   string modulation_hint = 13;
   float confidence = 14;
   bool is_burst = 15;
+  // Set by node replay of a recording: the hit is replayed evidence whatever its receiver id.
+  bool replay = 16;
 }
 
 message VoiceClipEvent {

@@ -10010,3 +10010,529 @@ async fn an_mcp_judgment_identifies_the_emission_and_outlives_later_priors() {
     assert_eq!(rows[0].identity_source, IDENTITY_SOURCE_JUDGMENT);
     env.close().await;
 }
+
+fn replayed(receiver_id: &str, item: pb::TelemetryItem) -> pb::TelemetryItem {
+    let Some(pb::telemetry_item::Item::RfHit(mut h)) = rf_hit_from(receiver_id, item).item else {
+        unreachable!()
+    };
+    h.replay = true;
+    pb::TelemetryItem {
+        item: Some(pb::telemetry_item::Item::RfHit(h)),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marked_replay_hit_never_joins_a_physical_emission_whatever_its_receiver_id() {
+    use sparks_core::storage::SourceClass;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (_, physical) = rf_hit_item(162_400_000, "noaa", 12_000, -45.0, t0, false);
+    let (replay_obs, replay) = rf_hit_item(162_400_000, "noaa", 12_000, -40.0, t0 + 1_000, false);
+    let ack = env
+        .ingest()
+        .process_batch(pb::TelemetryBatch {
+            node_id: "node-replay".into(),
+            batch_seq: 1,
+            items: vec![physical, replayed("phx-archive-01", replay)],
+        })
+        .await;
+    assert_eq!(ack.committed_event_ids.len(), 2, "{ack:?}");
+
+    let rows = env.storage.load_emissions(100).await.unwrap();
+    let physical: Vec<_> = rows
+        .iter()
+        .filter(|e| e.source == SourceClass::Physical)
+        .collect();
+    assert_eq!(physical.len(), 1, "{rows:?}");
+    assert_eq!(physical[0].hit_count, 1);
+    assert!(!physical[0].observation_ids.contains(&replay_obs));
+    let replay_rows: Vec<_> = rows
+        .iter()
+        .filter(|e| e.source == SourceClass::Replay)
+        .collect();
+    assert_eq!(replay_rows.len(), 1, "{rows:?}");
+    assert_eq!(replay_rows[0].observation_ids, vec![replay_obs]);
+    let (source,): (String,) = sqlx::query_as("SELECT source FROM observations WHERE id = $1")
+        .bind(replay_obs)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(source, "replay");
+    env.close().await;
+}
+
+async fn rename_table(pool: &PgPool, from: &str, to: &str) {
+    sqlx::raw_sql(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_after_restart_counts_an_observation_a_later_save_already_counted_once() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (a_obs, a) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0, true);
+    let (b_obs, b) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + 1_000, true);
+    let batch = |seq, item: &pb::TelemetryItem| pb::TelemetryBatch {
+        node_id: "node-link".into(),
+        batch_seq: seq,
+        items: vec![item.clone()],
+    };
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    let failed = ingest.process_batch(batch(1, &a)).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+    let saved = ingest.process_batch(batch(2, &b)).await;
+    assert_eq!(saved.committed_event_ids.len(), 1, "{saved:?}");
+
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted
+        .fleet
+        .restore_emissions(env.storage.load_emissions(10).await.unwrap());
+    let retried = sparks_core::ingest::Ingestor::new(restarted)
+        .process_batch(batch(3, &a))
+        .await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].hit_count, 2, "two observations, two hits");
+    let mut linked = rows[0].observation_ids.clone();
+    linked.sort();
+    let mut expected = vec![a_obs, b_obs];
+    expected.sort();
+    assert_eq!(linked, expected);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_family_hit_saves_every_tooth_after_other_traffic() {
+    use sparks_core::emissions::EmissionStatus;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let ingest = env.ingest();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let teeth = [146_768_000u64, 145_847_000, 146_307_500];
+    let tooth = |round: i64, k: usize| {
+        rf_hit_item(
+            teeth[k],
+            "2m",
+            25_000,
+            -38.0,
+            t0 + round * 210 + k as i64 * 3,
+            true,
+        )
+        .1
+    };
+    let mut seq = 0u64;
+    let mut send = |items: Vec<pb::TelemetryItem>| {
+        seq += 1;
+        let ingest = ingest.clone();
+        async move {
+            ingest
+                .process_batch(pb::TelemetryBatch {
+                    node_id: "node-comb".into(),
+                    batch_seq: seq,
+                    items,
+                })
+                .await
+        }
+    };
+    let ack = send(vec![
+        tooth(0, 0),
+        tooth(0, 1),
+        tooth(0, 2),
+        tooth(1, 0),
+        tooth(1, 1),
+    ])
+    .await;
+    assert_eq!(ack.committed_event_ids.len(), 5, "{ack:?}");
+
+    // The hit that forms the family fails before any tooth is saved.
+    let forming = tooth(1, 2);
+    rename_table(&env.pool, "emissions", "emissions_hidden").await;
+    let failed = send(vec![forming.clone()]).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(&env.pool, "emissions_hidden", "emissions").await;
+
+    let others: Vec<pb::TelemetryItem> = (0..70u64)
+        .map(|k| {
+            rf_hit_item(
+                430_000_000 + k * 100_000,
+                "70cm",
+                12_500,
+                -45.0,
+                t0 + 500,
+                true,
+            )
+            .1
+        })
+        .collect();
+    let ack = send(others).await;
+    assert_eq!(ack.committed_event_ids.len(), 70, "{ack:?}");
+
+    let retried = send(vec![forming]).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    let rows = env.storage.load_emissions(100).await.unwrap();
+    let family: Vec<_> = rows.iter().filter(|e| e.band == "2m").collect();
+    assert_eq!(family.len(), 3, "{family:?}");
+    let cluster = family[0].cluster_id;
+    assert!(
+        family.iter().all(|e| e.cluster_id == cluster
+            && e.is_family_member()
+            && e.status == EmissionStatus::Unknown
+            && e.identity_label.is_empty()),
+        "{family:?}"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_sideband_save_never_recreates_a_sideband_its_station_absorbed() {
+    use sparks_core::emissions::EmissionStore;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now() - chrono::Duration::minutes(1);
+    let fm = |freq_hz, bw_hz, power, ts| {
+        let mut h = ledger_hit(freq_hz, "rx-a", ts);
+        h.band = "fm".into();
+        h.bw_hz = bw_hz;
+        h.peak_power_dbfs = power;
+        h.is_burst = false;
+        h
+    };
+    let mut store = EmissionStore::default();
+    let side = fm(97_720_900, 27_000, -55.0, t0);
+    let station = fm(
+        97_902_500,
+        160_000,
+        -35.0,
+        t0 + chrono::Duration::seconds(1),
+    );
+    let (side_obs, station_obs) = (side.observation_id, station.observation_id);
+    let side_id = store.record(side);
+    let side_snapshot = store.list(1).remove(0);
+    let station_id = store.record(station);
+    let station_snapshot = store.list(1).remove(0);
+    assert_eq!(station_snapshot.absorbed_ids, vec![side_id]);
+
+    env.storage
+        .save_emission(
+            &station_snapshot,
+            Some((station_obs, station_snapshot.last_seen_at)),
+        )
+        .await
+        .unwrap();
+    env.storage
+        .save_emission(
+            &side_snapshot,
+            Some((side_obs, side_snapshot.first_seen_at)),
+        )
+        .await
+        .unwrap();
+
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].id, station_id);
+    assert_eq!(rows[0].hit_count, 2);
+    let mut linked = rows[0].observation_ids.clone();
+    linked.sort();
+    let mut expected = vec![side_obs, station_obs];
+    expected.sort();
+    assert_eq!(linked, expected);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tooth_restored_without_its_siblings_stays_a_family_member() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let teeth = [146_768_000u64, 145_847_000, 146_307_500];
+    let tooth = |ts: i64, k: usize| rf_hit_item(teeth[k], "2m", 25_000, -38.0, ts, true).1;
+    let send = |ingest: sparks_core::ingest::Ingestor, seq: u64, items: Vec<pb::TelemetryItem>| async move {
+        let n = items.len();
+        let ack = ingest
+            .process_batch(pb::TelemetryBatch {
+                node_id: "node-comb".into(),
+                batch_seq: seq,
+                items,
+            })
+            .await;
+        assert_eq!(ack.committed_event_ids.len(), n, "{ack:?}");
+    };
+    let items = (0..2i64)
+        .flat_map(|round| (0..3).map(move |k| (round, k)))
+        .map(|(round, k)| tooth(t0 + round * 210 + k as i64 * 3, k))
+        .collect();
+    send(env.ingest(), 1, items).await;
+    send(env.ingest(), 2, vec![tooth(t0 + 5_000, 0)]).await;
+
+    let page = env.storage.load_emissions(1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].freq_hz, teeth[0]);
+    assert!(page[0].is_family_member(), "{page:?}");
+
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted.fleet.restore_emissions(page);
+    send(
+        sparks_core::ingest::Ingestor::new(restarted),
+        3,
+        vec![tooth(t0 + 6_000, 0)],
+    )
+    .await;
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    let restored = rows.iter().find(|e| e.freq_hz == teeth[0]).unwrap();
+    assert!(
+        restored.identity_label.is_empty(),
+        "a family tooth took the repeater label: {restored:?}"
+    );
+    env.close().await;
+}
+
+/// A database migrated to just before `version`, for checking what that migration does to
+/// rows an older core wrote.
+async fn database_before_migration(version: i64) -> Option<EmissionDb> {
+    let (admin, pool, db) = fresh_database().await?;
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations = std::borrow::Cow::Owned(
+        migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version < version)
+            .cloned()
+            .collect(),
+    );
+    migrator.run(&pool).await.unwrap();
+    let blob_dir = std::env::temp_dir().join(format!("sparks-it-{}", Uuid::now_v7()));
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir));
+    let state = test_state(
+        &storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    Some(EmissionDb {
+        admin,
+        pool,
+        db,
+        blob_dir,
+        storage,
+        state,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_keeps_the_spacing_of_families_stored_before_it() {
+    let Some(env) = database_before_migration(15).await else {
+        return;
+    };
+    let family = Uuid::now_v7();
+    for (freq, cluster) in [
+        (145_847_000i64, family),
+        (146_307_500, family),
+        (146_768_000, family),
+        (162_400_000, Uuid::now_v7()),
+    ] {
+        sqlx::query(
+            "INSERT INTO emissions (id, freq_hz, cluster_id, band) VALUES ($1, $2, $3, '2m')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(freq)
+        .bind(cluster)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    }
+    env.storage.migrate().await.unwrap();
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    let mut spacings: Vec<(u64, Option<u64>)> = rows
+        .iter()
+        .map(|e| (e.freq_hz, e.family_spacing_hz))
+        .collect();
+    spacings.sort_unstable();
+    assert_eq!(
+        spacings,
+        [
+            (145_847_000, Some(460_500)),
+            (146_307_500, Some(460_500)),
+            (146_768_000, Some(460_500)),
+            (162_400_000, None),
+        ]
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_classes_emissions_with_only_replayed_evidence_as_replay() {
+    use sparks_core::storage::SourceClass;
+    let Some(env) = database_before_migration(15).await else {
+        return;
+    };
+    let now = Utc::now();
+    PartitionMaintainer::new(&env.storage, RetentionPolicy::default())
+        .ensure_partitions(now)
+        .await
+        .unwrap();
+    let observation = |receiver: &str, source: &str| {
+        let (pool, receiver, source) = (env.pool.clone(), receiver.to_owned(), source.to_owned());
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO observations (ts, id, kind, receiver_id, source) VALUES ($1, $2, 'rf_hit', $3, $4)",
+            )
+            .bind(now)
+            .bind(id)
+            .bind(receiver)
+            .bind(source)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let emission = |receiver: &str, freq: i64, links: Vec<Uuid>| {
+        let (pool, receiver) = (env.pool.clone(), receiver.to_owned());
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query("INSERT INTO emissions (id, receiver_id, freq_hz) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(receiver)
+                .bind(freq)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for obs in links {
+                sqlx::query(
+                    "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) VALUES ($1, $2, $3)",
+                )
+                .bind(id)
+                .bind(obs)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            id
+        }
+    };
+    let replayed = observation("phx-corpus-01", "replay").await;
+    let archived = observation("phx-archive-01", "replay").await;
+    let live = observation("phx-pi-vhf-01", "physical").await;
+    let replay_only = emission("phx-archive-01", 162_719_900, vec![replayed, archived]).await;
+    let mixed = emission("phx-corpus-01", 162_400_000, vec![replayed, live]).await;
+    let unlinked_corpus = emission("phx-corpus-01", 97_900_000, vec![]).await;
+    let physical = emission("phx-pi-vhf-01", 146_520_000, vec![live]).await;
+
+    env.storage.migrate().await.unwrap();
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    let source = |id| rows.iter().find(|e| e.id == id).unwrap().source;
+    assert_eq!(source(replay_only), SourceClass::Replay);
+    assert_eq!(source(unlinked_corpus), SourceClass::Replay);
+    assert_eq!(source(mixed), SourceClass::Physical);
+    assert_eq!(source(physical), SourceClass::Physical);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_judgment_made_while_a_hit_awaits_its_link_reaches_the_emission() {
+    use sparks_core::emissions::{EmissionStatus, IDENTITY_SOURCE_JUDGMENT};
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO directory_profiles (name, site_tag, description, updated_by) VALUES ('ham:phx_2m', 'PHX', '', 'it'); \
+         INSERT INTO directory_channels (profile_name, freq_hz, bw_hz, mode, label, updated_by) \
+         VALUES ('ham:phx_2m', 146768000, 25000, 'nfm', 'W7ARA Metrolink', 'it');",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (obs, hit) = rf_hit_item(146_768_000, "2m", 25_000, -38.0, t0, true);
+    let batch = |seq| pb::TelemetryBatch {
+        node_id: "node-judged".into(),
+        batch_seq: seq,
+        items: vec![hit.clone()],
+    };
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    let failed = ingest.process_batch(batch(1)).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+
+    let judged = tool(
+        &env.state,
+        "record_judgment",
+        json!({"observation_ids": [obs], "new_emitter": {"name": "Pi 5 SMPS comb", "kind": "rfi"},
+               "confidence": 0.9, "rationale": "the line moves with the Pi supply, not the repeater"}),
+    )
+    .await;
+    assert_eq!(judged["judgments"].as_array().unwrap().len(), 1);
+
+    let retried = ingest.process_batch(batch(2)).await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+    let is_judged = |e: &sparks_core::emissions::EmissionRecord| {
+        e.status == EmissionStatus::Identified
+            && e.identity_label == "Pi 5 SMPS comb"
+            && e.identity_source == IDENTITY_SOURCE_JUDGMENT
+    };
+    let live = env.state.fleet.emissions(1).remove(0);
+    assert!(is_judged(&live), "{live:?}");
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(is_judged(&rows[0]), "{rows:?}");
+    env.close().await;
+}

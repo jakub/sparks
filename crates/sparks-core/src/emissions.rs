@@ -39,6 +39,7 @@ const FAMILY_MAX_POWER_SPREAD_DB: f32 = 15.0;
 const FAMILY_MIN_COTIMED: f32 = 0.5;
 const FAMILY_COTIME_MS: i64 = 100;
 
+/// Emissions the ledger holds per source class.
 const MAX_EMISSIONS: usize = 2_048;
 const MAX_BURST_TIMES: usize = 64;
 const MAX_OBSERVATION_IDS: usize = 128;
@@ -99,6 +100,9 @@ pub struct EmissionRecord {
     /// Emissions merged into this one, whose persisted rows this record replaces.
     #[serde(skip)]
     pub absorbed_ids: Vec<Uuid>,
+    /// Timestamp of each entry in `observation_ids`, which its observation link carries.
+    #[serde(skip)]
+    pub(crate) observation_ts: Vec<DateTime<Utc>>,
     #[serde(skip)]
     pub(crate) burst_times_ms: VecDeque<i64>,
     /// Per modulation hint: summed confidence and hit count. The hint with the most summed
@@ -114,6 +118,26 @@ impl EmissionRecord {
 
     fn judged(&self) -> bool {
         self.identity_source == IDENTITY_SOURCE_JUDGMENT
+    }
+
+    /// The observations this record counts that it still lists, with their timestamps.
+    pub fn observations(&self) -> impl Iterator<Item = (Uuid, DateTime<Utc>)> + '_ {
+        self.observation_ids
+            .iter()
+            .copied()
+            .zip(self.observation_ts.iter().copied())
+    }
+
+    fn list_observation(&mut self, id: Uuid, ts: DateTime<Utc>) {
+        if self.observation_ids.contains(&id) {
+            return;
+        }
+        if self.observation_ids.len() >= MAX_OBSERVATION_IDS {
+            self.observation_ids.remove(0);
+            self.observation_ts.remove(0);
+        }
+        self.observation_ids.push(id);
+        self.observation_ts.push(ts);
     }
 
     fn vote_hint(&mut self, hint: &str, confidence: f32) {
@@ -420,6 +444,24 @@ impl EmissionStore {
         self.emissions[idx].revision = self.revision;
     }
 
+    /// Bumps every other tooth of `idx`'s interference family, then `idx` itself.
+    fn bump_family(&mut self, idx: usize) {
+        let anchor = &self.emissions[idx];
+        if anchor.is_family_member() {
+            let (id, cluster) = (anchor.id, anchor.cluster_id);
+            let siblings: Vec<usize> = (0..self.emissions.len())
+                .filter(|&i| {
+                    let e = &self.emissions[i];
+                    e.id != id && e.is_family_member() && e.cluster_id == cluster
+                })
+                .collect();
+            for i in siblings {
+                self.bump(i);
+            }
+        }
+        self.bump(idx);
+    }
+
     /// Index of the emission an input belongs to: one whose footprint holds it, else the
     /// emission already carrying the same protocol identity on the same protocol channel, else
     /// the broadcast carrier of an FM sideband.
@@ -493,8 +535,9 @@ impl EmissionStore {
                 .observation_ids
                 .contains(&input.observation_id)
         {
-            // A retried observation the ledger already holds: surface it for saving, count nothing.
-            self.bump(idx);
+            // A retried observation the ledger already holds: surface it, and every tooth of its
+            // family, for saving, and count nothing.
+            self.bump_family(idx);
             return self.emissions[idx].id;
         }
 
@@ -560,12 +603,7 @@ impl EmissionStore {
         existing.hit_count += 1;
         existing.last_seen_at = existing.last_seen_at.max(input.ts);
         existing.first_seen_at = existing.first_seen_at.min(input.ts);
-        if !existing.observation_ids.contains(&input.observation_id) {
-            if existing.observation_ids.len() >= MAX_OBSERVATION_IDS {
-                existing.observation_ids.remove(0);
-            }
-            existing.observation_ids.push(input.observation_id);
-        }
+        existing.list_observation(input.observation_id, input.ts);
         if input.snr_db.is_finite() {
             existing.snr_db = (existing.snr_db * n + input.snr_db) / (n + 1.0);
         }
@@ -637,6 +675,7 @@ impl EmissionStore {
             family_spacing_hz: None,
             sigmf_meta: None,
             observation_ids: vec![input.observation_id],
+            observation_ts: vec![input.ts],
             hit_count: 1,
             first_seen_at: input.ts,
             last_seen_at: input.ts,
@@ -806,11 +845,9 @@ impl EmissionStore {
             carrier.hit_count += side.hit_count;
             carrier.first_seen_at = carrier.first_seen_at.min(side.first_seen_at);
             carrier.last_seen_at = carrier.last_seen_at.max(side.last_seen_at);
-            for obs in side.observation_ids {
-                if carrier.observation_ids.len() < MAX_OBSERVATION_IDS
-                    && !carrier.observation_ids.contains(&obs)
-                {
-                    carrier.observation_ids.push(obs);
+            for (obs, ts) in side.observations() {
+                if carrier.observation_ids.len() < MAX_OBSERVATION_IDS {
+                    carrier.list_observation(obs, ts);
                 }
             }
             carrier.absorbed_ids.push(side.id);
@@ -822,19 +859,22 @@ impl EmissionStore {
             .expect("carrier is still stored")
     }
 
-    /// Drops the least recently seen emissions beyond [`MAX_EMISSIONS`], never `keep`: ingest
-    /// persists the emission it just recorded after this returns.
+    /// Drops the least recently seen emissions beyond [`MAX_EMISSIONS`] of each source class,
+    /// never `keep`: ingest persists the emission it just recorded after this returns. A
+    /// replayed recording's old timestamps never push out physical evidence.
     fn evict(&mut self, keep: Option<Uuid>) {
-        while self.emissions.len() > MAX_EMISSIONS {
-            let oldest = self
-                .emissions
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| Some(e.id) != keep)
-                .min_by_key(|(_, e)| e.last_seen_at)
-                .map(|(i, _)| i)
-                .expect("store is not empty");
-            self.emissions.remove(oldest);
+        for source in SourceClass::ALL {
+            while self.emissions.iter().filter(|e| e.source == source).count() > MAX_EMISSIONS {
+                let oldest = self
+                    .emissions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.source == source && Some(e.id) != keep)
+                    .min_by_key(|(_, e)| e.last_seen_at)
+                    .map(|(i, _)| i)
+                    .expect("class is over its cap");
+                self.emissions.remove(oldest);
+            }
         }
     }
 
@@ -1337,6 +1377,29 @@ mod tests {
 
         store.record(hit(301_000_000, "rx-1", -40.0, at(base(), 60_000)));
         assert!(store.list(usize::MAX).iter().all(|e| e.id != backfilled));
+    }
+
+    #[test]
+    fn an_older_replay_hit_never_evicts_physical_evidence() {
+        let mut store = EmissionStore::default();
+        for k in 0..MAX_EMISSIONS as u64 {
+            store.record(hit(
+                400_000_000 + k * 50_000,
+                "rx-1",
+                -40.0,
+                at(base(), 60_000),
+            ));
+        }
+        let mut replay = hit(300_000_000, "phx-archive-01", -40.0, base());
+        replay.source = SourceClass::Replay;
+        let replayed = store.record(replay);
+        let all = store.list(usize::MAX);
+        let physical = all
+            .iter()
+            .filter(|e| e.source == SourceClass::Physical)
+            .count();
+        assert_eq!(physical, MAX_EMISSIONS);
+        assert!(all.iter().any(|e| e.id == replayed));
     }
 
     #[test]

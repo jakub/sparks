@@ -26,8 +26,8 @@ const DIRECTORY_VERIFY_COOLDOWN: StdDuration = StdDuration::from_secs(60);
 const FLIGHT_TRIGGER_CHECK_COOLDOWN: StdDuration = StdDuration::from_secs(5);
 const MAX_VERIFY_CACHE_ENTRIES: usize = 4_096;
 /// The ledger lists most recently changed emissions first, so the one just recorded and every
-/// tooth of a family it just formed (at most 33) are near the top even when other ingest tasks
-/// record in between.
+/// tooth of a family it just formed or retried (at most 33) are near the top even when other
+/// ingest tasks record in between.
 const RECENT_EMISSION_LOOKUP: usize = 64;
 const DEFAULT_REFLEX_BW_HZ: u32 = 25_000;
 const MIN_REFLEX_BW_HZ: u32 = 10_000;
@@ -37,6 +37,37 @@ pub const ASR_RETRY_BACKOFF: [StdDuration; 2] =
 pub const ASR_BACKFILL_MAX_AGE: Duration = Duration::hours(24);
 const ASR_MAX_TOTAL_ATTEMPTS: i64 = 9;
 const ASR_BACKFILL_BATCH: i64 = 500;
+
+/// Identifies every emission linked to `observation_ids` by an operator or agent judgment, in
+/// the ledger and in Postgres. Returns the emissions it found.
+pub async fn judge_linked_emissions(
+    state: &AppState,
+    observation_ids: &[Uuid],
+    label: &str,
+) -> Result<Vec<Uuid>, StorageError> {
+    let emission_ids = state
+        .storage
+        .emissions_for_observations(observation_ids)
+        .await?;
+    for &emission_id in &emission_ids {
+        let snapshot = state
+            .fleet
+            .judge_emission(emission_id, label)
+            .then(|| {
+                state
+                    .fleet
+                    .emissions(RECENT_EMISSION_LOOKUP)
+                    .into_iter()
+                    .find(|e| e.id == emission_id)
+            })
+            .flatten();
+        match snapshot {
+            Some(e) => state.storage.save_emission(&e, None).await?,
+            None => state.storage.judge_emission_row(emission_id, label).await?,
+        }
+    }
+    Ok(emission_ids)
+}
 
 fn is_corpus_replay_receiver(receiver_id: Option<&str>) -> bool {
     receiver_id.is_some_and(|id| id.to_ascii_lowercase().contains("corpus"))
@@ -1260,7 +1291,11 @@ impl Ingestor {
         let id = event_uuid(&h.event_id)?;
         let mut obs = NewObservation::new(id, validate_event_ts(h.ts_unix_ms)?, "rf_hit");
         obs.receiver_id = opt_str(&h.receiver_id);
-        let source = self.source_of(obs.receiver_id.as_deref());
+        let source = if h.replay {
+            SourceClass::Replay
+        } else {
+            self.source_of(obs.receiver_id.as_deref())
+        };
         obs.source = source.as_str().into();
         obs.site_tag = opt_str(&h.site_tag);
         obs.watch_id = opt_uuid(&h.watch_id);
@@ -1288,7 +1323,7 @@ impl Ingestor {
                 obs.ts,
             );
         } else if self.state.storage.emission_link_exists(id).await? {
-            return Ok(());
+            return self.apply_recorded_judgment(id).await;
         }
         // Resolve optional identity prior from the 4A ham directory before clustering.
         let dir_prior = self
@@ -1319,7 +1354,19 @@ impl Ingestor {
                     obs.ts,
                 )
             });
-        self.persist_emission(emission_id, id, obs.ts).await
+        self.persist_emission(emission_id, id, obs.ts).await?;
+        self.apply_recorded_judgment(id).await
+    }
+
+    /// A judgment can be recorded while its observation still waits for the emission link that
+    /// `record_judgment` looks for. Reading judgments after the link commits means either this
+    /// read or the tool's link lookup sees the other's write.
+    async fn apply_recorded_judgment(&self, observation_id: Uuid) -> Result<(), IngestError> {
+        let judgments = self.state.storage.judgments_for(&[observation_id]).await?;
+        if let Some(latest) = judgments.get(&observation_id).and_then(|j| j.first()) {
+            judge_linked_emissions(&self.state, &[observation_id], &latest.emitter_name).await?;
+        }
+        Ok(())
     }
 
     /// Saves the emission an observation landed in, then the link that marks the observation
