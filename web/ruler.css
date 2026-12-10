@@ -66,10 +66,6 @@
 .sr-hatch-dim-line { fill: var(--canvas-dim); fill-opacity: 0.7; }
 .sr-now { fill: var(--wire-active); }
 .sr-cone { fill: var(--canvas-ink); fill-opacity: 0.045; stroke: var(--canvas-rule); stroke-width: 1; }
-.sr-budget { fill: var(--canvas-dim); fill-opacity: 0.55; }
-.sr-budget.hot { fill: var(--wire-active); fill-opacity: 0.9; }
-.sr-budget-num { fill: var(--canvas-ink); font-size: 10.5px; }
-.sr-scale-mission { fill: var(--canvas-dim); fill-opacity: 0.45; }
 
 .sr-seg.ctx { fill: var(--canvas-3); }
 .sr-ctxname { fill: var(--canvas-dim); font: italic 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
@@ -88,3 +84,9 @@
 .sr-tip:has(.sr-tip-st) { max-width: 400px; }
 .sr-tip-st span { color: var(--canvas-dim); }
 .sr-tip-st.lit b { color: var(--wire-active); }
+.sr-ro-track { fill: var(--canvas-rule); }
+.sr-ro-fill { fill: var(--wire-active); fill-opacity: 0.85; }
+.sr-readout.ctx .sr-ro-fill { fill: var(--canvas-dim); }
+.sr-ro-now { stroke: var(--canvas-ink); stroke-width: 1.5; }
+.sr-ro-text { fill: var(--canvas-ink); font-size: 9.5px; }
+.sr-readout.ctx .sr-ro-text { fill: var(--canvas-dim); }

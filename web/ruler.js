@@ -14,8 +14,7 @@ const HEARD_MS = 20_000;
 const OV_Y = 30;
 const OV_H = 22;
 const CONE_H = 40;
-const BUDGET_ROW = 20;
-const STEP_HZ = 5_000;
+const READOUT_H = 24;
 const LOG_TICKS = [1, 3, 10, 30, 100, 300, 1000];
 const DIAL_BANDS = [['HF', 0, 30e6], ['VHF', 30e6, 300e6], ['UHF', 300e6, 3e9]];
 
@@ -196,18 +195,6 @@ function fit(text, px, charPx) {
   return max > 2 ? text.slice(0, max - 1) + '…' : '';
 }
 
-function subtract(span, covers) {
-  const out = [];
-  let at = span.lo;
-  for (const c of [...covers].sort((a, b) => a.lo - b.lo)) {
-    if (c.hi <= at || c.lo >= span.hi) continue;
-    if (c.lo > at) out.push({ lo: at, hi: c.lo });
-    at = Math.max(at, c.hi);
-  }
-  if (at < span.hi) out.push({ lo: at, hi: span.hi });
-  return out;
-}
-
 function union(intervals) {
   const out = [];
   for (const v of intervals.filter(Boolean).map(i => ({ lo: i.lo, hi: i.hi })).sort((a, b) => a.lo - b.lo)) {
@@ -219,12 +206,6 @@ function union(intervals) {
 }
 
 const total = list => list.reduce((t, v) => t + v.hi - v.lo, 0);
-
-function overlap(a, b) {
-  let t = 0;
-  for (const x of a) for (const y of b) t += Math.max(0, Math.min(x.hi, y.hi) - Math.max(x.lo, y.lo));
-  return t;
-}
 
 function meritCells(receivers) {
   const cells = receivers.flatMap(r => r.freq_merit_table || []).filter(c => c.end_hz > c.start_hz);
@@ -239,6 +220,11 @@ function meritCells(receivers) {
   return out;
 }
 
+function inWin(center, half, notchHalf, ch) {
+  const d = Math.abs(ch.freq_hz - center);
+  return d <= half && (d > notchHalf || (ch.bw_hz || 0) >= half);
+}
+
 function hearingModel(receivers) {
   const hops = receivers
     .filter(r => r.connected && r.state !== 'faulted' && r.assignment && r.usable_bw_hz)
@@ -248,25 +234,14 @@ function hearingModel(receivers) {
       dwell: Number(r.assignment.dwell_fraction) || 0,
       centers: r.assignment.window_centers_hz || [],
     }));
-  return f => {
+  return ch => {
     let miss = 1;
     for (const h of hops) {
-      const p = h.centers.filter(c => Math.abs(f - c) <= h.half && Math.abs(f - c) > h.notch).length * h.dwell;
+      const p = h.centers.filter(c => inWin(c, h.half, h.notch, ch)).length * h.dwell;
       miss *= 1 - Math.min(1, p);
     }
     return 1 - miss;
   };
-}
-
-function timeAveraged(spans, pHeard) {
-  let heard = 0;
-  for (const span of spans) {
-    for (let f = span.lo; f < span.hi; f += STEP_HZ) {
-      const step = Math.min(STEP_HZ, span.hi - f);
-      heard += pHeard(f + step / 2) * step;
-    }
-  }
-  return heard;
 }
 
 function directoryStations(directory) {
@@ -296,11 +271,6 @@ function stationTipHtml(list) {
   return shown.join('') + (list.length > 10 ? `<div class="sr-tip-st">+${list.length - 10} more</div>` : '');
 }
 
-function fmtBudget(hz) {
-  const m = hz / 1e6;
-  return m >= 100 ? String(Math.round(m)) : m.toFixed(1);
-}
-
 const pct = (v, of) => (of > 0 ? ((v / of) * 100).toFixed(v / of < 0.01 ? 2 : 1) : '0');
 
 export function rulerBlockHtml() {
@@ -318,7 +288,7 @@ export function rulerBlockHtml() {
           `<span class="leg-item"><i class="sr-key heard"></i>Heard (20 s)</span>` +
           `<span class="leg-item"><i class="sr-key on"></i>Parked</span>` +
           `<span class="leg-item"><i class="sr-key shared"></i>Time-shared</span>` +
-          `<span class="leg-item"><i class="sr-key gap"></i>Mission, no window</span>` +
+          `<span class="leg-item"><i class="sr-key gap"></i>Target, no window</span>` +
           `<span class="leg-item"><i class="sr-key gap-ctx"></i>Station, no window</span>` +
           `<span class="leg-item"><i class="sr-key st"></i>Verified station</span>` +
           `<span class="leg-item"><i class="sr-key st open"></i>Unverified</span>` +
@@ -393,19 +363,45 @@ function render() {
   const pxIn = (s, f) => s.x + ((Math.min(s.hi, Math.max(s.lo, f)) - s.lo) / (s.hi - s.lo)) * s.w;
 
   const live = rx.filter(x => x.current);
-  const inWindow = f => live.some(x => Math.abs(f - x.current.center) <= (x.current.hi - x.current.lo) / 2 && Math.abs(f - x.current.center) > (Number(x.r.dc_notch_hz) || 0) / 2);
+  const covers = (w, ch, r) => inWin(w.center, (w.hi - w.lo) / 2, (Number(r.dc_notch_hz) || 0) / 2, ch);
+  const inWindow = ch => live.some(x => covers(x.current, ch, x.r));
   const pHeard = hearingModel(receivers);
-  const stationPts = stations.map(c => ({ c, lit: inWindow(c.freq_hz), seg: segOf(c.freq_hz) })).filter(p => p.seg);
+  const stationPts = stations.map(c => ({ c, lit: inWindow(c), seg: segOf(c.freq_hz) })).filter(p => p.seg);
   stationPts.forEach(p => { p.x = pxIn(p.seg, p.c.freq_hz); });
   const parked = rx.filter(x => x.parked && x.current).map(x => x.current);
   const timeShared = rx.flatMap(x => (x.parked ? [] : [x.current, ...x.ghosts]).filter(Boolean));
-  const gaps = missions.map(m => subtract(m.span, [...parked, ...timeShared]));
+  const coveringRx = ch => rx.filter(x => [x.current, ...x.ghosts].some(w => w && covers(w, ch, x.r)));
+  const uncovered = ch => coveringRx(ch).length === 0;
+  const missionTargets = missions.map(m => (m.ws.watch.spec.targets || []).filter(t => t.freq_hz > 0));
+  const gapped = missionTargets.filter(ts => ts.some(uncovered)).length;
+
+  const readouts = segs.map(s => {
+    const channels = s.mission
+      ? missions.flatMap((m, i) => (segOf((m.span.lo + m.span.hi) / 2) === s ? missionTargets[i] : []))
+      : stationPts.filter(p => p.seg === s).map(p => p.c);
+    const expected = channels.reduce((t, ch) => t + pHeard(ch), 0);
+    const now = channels.filter(inWindow).length;
+    const cov = [...new Set(channels.flatMap(coveringRx))];
+    const hopShares = cov.filter(x => !x.parked).map(x => Number(x.r.assignment?.dwell_fraction) || 0);
+    const mode = !cov.length ? 'none' : hopShares.length ? `hop ${Math.round(Math.min(...hopShares) * 100)}%` : 'parked';
+    return { total: channels.length, expected, now, mode };
+  });
+
+  const tunable = hasDial ? total(union(receivers.map(r => ({ lo: r.freq_min_hz, hi: r.freq_max_hz })))) : 0;
   const summary = host.closest('.sr-block')?.querySelector('.sr-summary');
   if (summary) {
     const hopping = rx.filter(x => x.ghosts.length > 1).length;
-    const gapped = gaps.filter(g => g.length).length;
-    const litCount = stationPts.filter(p => p.lit).length;
-    summary.textContent = `${rx.length} receivers · ${hopping} hopping · ${parked.length} parked · ${missions.length} missions · ${gapped} with gaps · ${litCount}/${stations.length} known stations in a window`;
+    const nowHz = live.reduce((t, x) => t + x.r.usable_bw_hz - (Number(x.r.dc_notch_hz) || 0), 0);
+    const stExp = stations.reduce((t, c) => t + pHeard(c), 0);
+    const allTargets = missionTargets.flat();
+    const tgExp = allTargets.reduce((t, c) => t + pHeard(c), 0);
+    summary.textContent = [
+      `${rx.length} receivers`,
+      `${Math.round(stExp)}/${stations.length} stations`,
+      `${Math.round(tgExp)}/${allTargets.length} mission targets`,
+      tunable ? `${(nowHz / 1e6).toFixed(1)} MHz of ${Math.round(tunable / 1e6)} tuned (${pct(nowHz, tunable)}%)` : null,
+      `${hopping} hopping · ${parked.length} parked · ${gapped} with uncovered targets`,
+    ].filter(Boolean).join(' · ');
   }
 
   const placed = [];
@@ -425,15 +421,13 @@ function render() {
   const rows = Math.max(1, ...placed.map(p => p.row + 1));
   const namesTop = hasDial ? OV_Y + OV_H + 40 + CONE_H + 2 : 10;
   const bracketY = namesTop + rows * NAME_ROW + 4;
-  const stationY = bracketY + 12;
+  const readoutY = bracketY + 12;
+  const stationY = readoutY + READOUT_H;
   const lanesTop = stationY + 16;
   const lanesBottom = lanesTop + rx.length * LANE_H;
   const covY = lanesBottom + 8;
   const axisY = covY + 22;
-  const budgetY = axisY + 60;
-  const stationBudgetY = budgetY + 6 * BUDGET_ROW + 10;
-  const scaleY = stationBudgetY + 2 * BUDGET_ROW + 22;
-  const H = hasDial ? scaleY + 34 : axisY + 44;
+  const H = axisY + 44;
 
   const parts = [];
   parts.push(
@@ -446,14 +440,6 @@ function render() {
   if (hasDial) {
     const dialUnion = union(receivers.map(r => ({ lo: r.freq_min_hz, hi: r.freq_max_hz })));
     const cells = meritCells(receivers);
-    const missionUnion = union(missions.map(m => m.span));
-    const nowWindows = union(live.map(x => x.current));
-    const tunable = total(dialUnion);
-    const knownGood = total(union(cells.filter(c => c.v >= 0)));
-    const missionHz = total(missionUnion);
-    const nowHz = live.reduce((t, x) => t + x.r.usable_bw_hz - (Number(x.r.dc_notch_hz) || 0), 0);
-    const insideHz = overlap(nowWindows, missionUnion);
-    const avgHz = timeAveraged(missionUnion, pHeard);
     const ovB = OV_Y + OV_H;
 
     parts.push(`<text class="sr-gutter-head" x="8" y="${OV_Y + 9}">Whole dial</text>`);
@@ -496,50 +482,6 @@ function render() {
       parts.push(`<text class="sr-freq" x="${s.x + s.w / 2}" y="${coneBottom - 4}" text-anchor="middle">${label}</text>`);
     }
 
-    const rowsB = [
-      ['tunable dial', tunable, `${pct(tunable, tunable)}%`, false],
-      ['antenna good', knownGood, `${pct(knownGood, tunable)}% · merit ≥ 0 dB`, false],
-      ['mission span', missionHz, `${pct(missionHz, tunable)}% · ${missions.length} missions`, false],
-      ['tuned now', nowHz, `${pct(nowHz, tunable)}% · ${live.length} windows − DC notch`, true],
-      ['…in missions', insideHz, `${pct(insideHz, tunable)}% · ${pct(insideHz, missionHz)}% of missions`, true],
-      ['…time-avg', avgHz, `${pct(avgHz, tunable)}% · ${pct(avgHz, missionHz)}% of missions`, false],
-    ];
-    const barMax = Math.max(120, plotW - 300);
-    const floor = Math.log10(0.1e6);
-    const lb = v => (v > 0 ? Math.max(2, ((Math.log10(Math.max(v, 0.1e6)) - floor) / (Math.log10(tunable) - floor)) * barMax) : 0);
-    parts.push(`<text class="sr-gutter-head" x="8" y="${budgetY - 8}">Hearing budget</text>`);
-    parts.push(`<text class="sr-lane-sub" x="${GUTTER}" y="${budgetY - 8}">MHz on a log bar · % of the tunable dial</text>`);
-    rowsB.forEach(([name, v, note, hot], i) => {
-      const y = budgetY + i * BUDGET_ROW;
-      parts.push(`<text class="sr-lane-sub" x="8" y="${y + 11}">${name}</text>`);
-      parts.push(`<rect class="sr-budget${hot ? ' hot' : ''}" x="${GUTTER}" y="${y + 2}" width="${lb(v)}" height="11"/>`);
-      parts.push(`<text class="sr-budget-num" x="${GUTTER + lb(v) + 6}" y="${y + 11}">${fmtBudget(v)} MHz</text>`);
-      parts.push(`<text class="sr-freq" x="${W - PAD_R}" y="${y + 11}" text-anchor="end">${esc(note)}</text>`);
-    });
-    const litNow = stationPts.filter(p => p.lit).length;
-    const expected = stations.reduce((t, c) => t + pHeard(c.freq_hz), 0);
-    const nStations = stations.length;
-    const sb = v => (nStations ? Math.max(v > 0 ? 2 : 0, (v / nStations) * barMax) : 0);
-    parts.push(`<line class="sr-lane-rule" x1="8" x2="${W - PAD_R}" y1="${stationBudgetY - 5}" y2="${stationBudgetY - 5}"/>`);
-    [
-      ['stations now', litNow, `${litNow} of ${nStations}`, `${pct(litNow, nStations)}% of known stations in a window`, true],
-      ['…time-avg', expected, `${expected.toFixed(1)} of ${nStations}`, `${pct(expected, nStations)}% expected over the hop cycle`, false],
-    ].forEach(([name, v, num, note, hot], i) => {
-      const y = stationBudgetY + i * BUDGET_ROW;
-      parts.push(`<text class="sr-lane-sub" x="8" y="${y + 11}">${name}</text>`);
-      parts.push(`<rect class="sr-budget${hot ? ' hot' : ''}" x="${GUTTER}" y="${y + 2}" width="${sb(v)}" height="11"/>`);
-      parts.push(`<text class="sr-budget-num" x="${GUTTER + sb(v) + 6}" y="${y + 11}">${num}</text>`);
-      parts.push(`<text class="sr-freq" x="${W - PAD_R}" y="${y + 11}" text-anchor="end">${esc(note)}</text>`);
-    });
-
-    const linX = f => GUTTER + (f / dialHi) * plotW;
-    parts.push(`<text class="sr-gutter-head" x="8" y="${scaleY + 10}">To scale</text>`);
-    parts.push(`<rect class="sr-env" x="${GUTTER}" y="${scaleY}" width="${plotW}" height="12"/>`);
-    for (const m of missionUnion) parts.push(`<rect class="sr-scale-mission" x="${linX(m.lo)}" y="${scaleY}" width="${linX(m.hi) - linX(m.lo)}" height="12"/>`);
-    for (const x of live) parts.push(`<rect class="sr-now" x="${linX(x.current.lo)}" y="${scaleY - 2}" width="${Math.max(1, linX(x.current.hi) - linX(x.current.lo))}" height="16"/>`);
-    parts.push(`<text class="sr-freq" x="${GUTTER}" y="${scaleY + 25}">0</text>`);
-    parts.push(`<text class="sr-freq" x="${W - PAD_R}" y="${scaleY + 25}" text-anchor="end">${Math.round(dialHi / 1e6)} MHz</text>`);
-    parts.push(`<text class="sr-freq" x="${GUTTER + plotW / 2}" y="${scaleY + 25}" text-anchor="middle">linear dial · grey missions · teal tuned now</text>`);
   }
 
   segs.forEach((s, i) => {
@@ -558,16 +500,17 @@ function render() {
 
   parts.push(`<text class="sr-gutter-head" x="8" y="${bracketY + 3}">Missions</text>`);
   placed.forEach(({ m, s, a, b, label, cx, row }, i) => {
-    const gappy = gaps[i].length > 0;
+    const missing = missionTargets[i].filter(uncovered).length;
+    const gappy = missing > 0;
     const rep = m.ws.plan?.report || {};
-    const uncovered = new Set(rep.uncovered_targets || []);
+    const planMissing = new Set(rep.uncovered_targets || []);
     const key = `ms:${m.ws.watch.id}`;
     tips.set(
       key,
       `<b>${esc(m.ws.watch.name)}</b><br>${mhz(m.span.lo)}–${mhz(m.span.hi)} MHz · ${(m.ws.watch.spec.targets || []).length} targets` +
         `<br>plan ${esc(m.ws.plan?.status || '—')} · continuous ${Math.round(rep.continuous_pct || 0)}% · duty ${Math.round((rep.scan_duty_cycle || 0) * 100)}%` +
-        (uncovered.size ? `<br>${uncovered.size} uncovered target${uncovered.size === 1 ? '' : 's'}` : '') +
-        (gappy ? '<br>part of the span has no window' : '')
+        (planMissing.size ? `<br>${planMissing.size} uncovered target${planMissing.size === 1 ? '' : 's'}` : '') +
+        (gappy ? `<br>${missing} target${missing === 1 ? '' : 's'} with no window` : '')
     );
     parts.push(`<g class="sr-mission${gappy ? ' gappy' : ''}" data-tip="${key}">`);
     parts.push(`<rect class="sr-hit" x="${a - 2}" y="${bracketY - 12}" width="${b - a + 4}" height="18"/>`);
@@ -575,9 +518,36 @@ function render() {
     parts.push(`<path class="sr-bracket" d="M${a},${bracketY + 5}V${bracketY}H${b}V${bracketY + 5}"/>`);
     (m.ws.watch.spec.targets || []).forEach((t, ti) => {
       const tx = pxIn(s, t.freq_hz);
-      const miss = uncovered.has(ti);
+      const miss = planMissing.has(ti);
       parts.push(`<line class="sr-target${miss ? ' miss' : ''}" x1="${tx}" x2="${tx}" y1="${bracketY + 1}" y2="${bracketY + (miss ? 10 : 6)}"/>`);
     });
+    parts.push(`</g>`);
+  });
+
+  parts.push(`<text class="sr-gutter-head" x="8" y="${readoutY + 14}">Heard</text>`);
+  segs.forEach((s, i) => {
+    const ro = readouts[i];
+    if (!ro.total) return;
+    const x0 = s.x + 3;
+    const bw = s.w - 6;
+    const exp = Math.round(ro.expected);
+    const short = `${exp}/${ro.total}`;
+    const full = s.mission ? `${short} heard · ${ro.mode}` : `${short} · no watch`;
+    const text = full.length * 5.8 <= s.w - 4 ? full : short;
+    const key = `ro:${i}`;
+    tips.set(
+      key,
+      `<b>${s.mission ? 'Mission targets' : esc(s.names.join(' · ') || 'Stations')}</b>` +
+        `<br>${full}` +
+        `<br>expected ${ro.expected.toFixed(1)} of ${ro.total} over the hop cycle · ${ro.now} in a window now`
+    );
+    parts.push(`<g class="sr-readout${s.mission ? '' : ' ctx'}" data-tip="${key}">`);
+    parts.push(`<rect class="sr-hit" x="${s.x}" y="${readoutY - 2}" width="${s.w}" height="${READOUT_H - 2}"/>`);
+    parts.push(`<rect class="sr-ro-track" x="${x0}" y="${readoutY}" width="${bw}" height="4"/>`);
+    parts.push(`<rect class="sr-ro-fill" x="${x0}" y="${readoutY}" width="${(ro.expected / ro.total) * bw}" height="4"/>`);
+    const nx = x0 + (ro.now / ro.total) * bw;
+    parts.push(`<line class="sr-ro-now" x1="${nx}" x2="${nx}" y1="${readoutY - 2}" y2="${readoutY + 6}"/>`);
+    parts.push(`<text class="sr-ro-text" x="${s.x + s.w / 2}" y="${readoutY + 16}" text-anchor="middle">${esc(text)}</text>`);
     parts.push(`</g>`);
   });
 
@@ -646,11 +616,8 @@ function render() {
   parts.push(`<g id="sr-heard"></g>`);
 
   parts.push(`<text class="sr-gutter-head" x="8" y="${covY + 10}">Coverage</text>`);
-  for (const span of union(stations)) {
+  for (const span of union([...stations, ...missions.map(m => m.span)])) {
     const s = segOf((span.lo + span.hi) / 2);
-    const a = pxIn(s, span.lo);
-    const b = Math.max(pxIn(s, span.hi), a + 1);
-    parts.push(`<rect class="sr-cov-gap ctx" x="${a}" y="${covY}" width="${b - a}" height="12"/>`);
     for (const [list, cls] of [[timeShared, 'sr-cov-hop'], [parked, 'sr-cov-on']]) {
       for (const w of list) {
         if (w.hi <= span.lo || w.lo >= span.hi) continue;
@@ -660,20 +627,16 @@ function render() {
       }
     }
   }
-  missions.forEach(m => {
-    const s = segOf((m.span.lo + m.span.hi) / 2);
-    const a = pxIn(s, m.span.lo);
-    const b = Math.max(pxIn(s, m.span.hi), a + 3);
-    parts.push(`<rect class="sr-cov-gap" x="${a}" y="${covY}" width="${b - a}" height="12"/>`);
-    for (const [list, cls] of [[timeShared, 'sr-cov-hop'], [parked, 'sr-cov-on']]) {
-      for (const w of list) {
-        if (w.hi <= m.span.lo || w.lo >= m.span.hi) continue;
-        const wa = pxIn(s, Math.max(w.lo, m.span.lo));
-        const wb = pxIn(s, Math.min(w.hi, m.span.hi));
-        parts.push(`<rect class="${cls}" x="${wa}" y="${covY}" width="${wb - wa}" height="12"/>`);
-      }
-    }
-  });
+  const hatch = (ch, cls) => {
+    const f = ch.freq_hz;
+    const s = segOf(f);
+    if (!s || !uncovered(ch)) return;
+    const half = Math.max((ch.bw_hz || 0) / 2, (1.5 * (s.hi - s.lo)) / s.w);
+    const a = pxIn(s, f - half);
+    parts.push(`<rect class="${cls}" x="${a}" y="${covY}" width="${pxIn(s, f + half) - a}" height="12"/>`);
+  };
+  stations.forEach(c => hatch(c, 'sr-cov-gap ctx'));
+  missionTargets.flat().forEach(t => hatch(t, 'sr-cov-gap'));
 
   parts.push(`<text class="sr-gutter-head" x="8" y="${axisY + 13}">MHz / band</text>`);
   segs.forEach(s => {
