@@ -10536,3 +10536,54 @@ async fn a_judgment_made_while_a_hit_awaits_its_link_reaches_the_emission() {
     assert!(is_judged(&rows[0]), "{rows:?}");
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_restores_each_source_class_up_to_its_own_cap() {
+    use sparks_core::emissions::EmissionStore;
+    use sparks_core::storage::SourceClass;
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let base = Utc::now() - chrono::Duration::hours(2);
+    sqlx::query(
+        "INSERT INTO emissions (id, source, site_tag, receiver_id, freq_hz, bw_hz, band, hit_count, \
+         first_seen_at, last_seen_at) \
+         SELECT gen_random_uuid(), 'physical', 'PHX', 'rx-a', 100000000 + i * 100000, 12000, 'vhf', 1, \
+                $1 + i * interval '1 second', $1 + i * interval '1 second' \
+           FROM generate_series(0, 2047) AS i",
+    )
+    .bind(base)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO emissions (id, source, site_tag, receiver_id, freq_hz, bw_hz, band, hit_count, \
+         first_seen_at, last_seen_at) \
+         VALUES (gen_random_uuid(), 'replay', 'PHX', 'rx-a', 400000000, 12000, 'uhf', 1, $1, $1)",
+    )
+    .bind(base + chrono::Duration::milliseconds(500))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (oldest,): (Uuid,) = sqlx::query_as("SELECT id FROM emissions WHERE freq_hz = 100000000")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+
+    let rows = env.storage.load_emissions(2048).await.unwrap();
+    let physical = rows
+        .iter()
+        .filter(|e| e.source == SourceClass::Physical)
+        .count();
+    assert_eq!(physical, 2048);
+    let mut store = EmissionStore::default();
+    store.restore(rows);
+    let mut hit = ledger_hit(100_000_000, "rx-a", Utc::now());
+    hit.is_burst = false;
+    assert_eq!(
+        store.record(hit),
+        oldest,
+        "the oldest physical emission was not restored"
+    );
+    env.close().await;
+}

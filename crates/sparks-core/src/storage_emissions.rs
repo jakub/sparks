@@ -237,16 +237,21 @@ impl Storage {
         Ok(exists)
     }
 
-    /// The `limit` most recently seen emissions with their latest observation links, ready for
-    /// [`crate::emissions::EmissionStore::restore`].
+    /// The `limit` most recently seen emissions of each source class with their latest
+    /// observation links, ready for [`crate::emissions::EmissionStore::restore`]. A newer replay
+    /// row never takes a physical one's place.
     pub async fn load_emissions(&self, limit: i64) -> Result<Vec<EmissionRecord>> {
         let rows: Vec<EmissionRow> = sqlx::query_as(
-            "SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, confidence, \
-             symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, snr_db, \
-             peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-             first_seen_at, last_seen_at, revision, burst_times_ms, hint_votes, family_spacing_hz \
-             FROM emissions ORDER BY last_seen_at DESC LIMIT $1",
+            "SELECT e.* FROM unnest($1::text[]) AS c(source) CROSS JOIN LATERAL \
+             (SELECT id, source, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
+             confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, \
+             burst_interval_s, snr_db, peak_power_dbfs, status, identity_label, identity_source, \
+             cluster_id, hit_count, first_seen_at, last_seen_at, revision, burst_times_ms, \
+             hint_votes, family_spacing_hz FROM emissions WHERE source = c.source \
+             ORDER BY last_seen_at DESC LIMIT $2) e \
+             ORDER BY e.last_seen_at DESC",
         )
+        .bind(SourceClass::ALL.map(SourceClass::as_str).to_vec())
         .bind(limit)
         .fetch_all(self.pool())
         .await?;
