@@ -7629,6 +7629,25 @@ mod tests {
             0,
             "a settled fleet resends nothing"
         );
+
+        let restarted = live_phx_fleet();
+        for w in live_phx_watches()
+            .into_iter()
+            .zip(&ids)
+            .map(|(mut w, &id)| {
+                w.id = id;
+                w.priority = if id == ids[3] {
+                    Priority::P2
+                } else {
+                    w.priority
+                };
+                w
+            })
+        {
+            restarted.restore_watch(w);
+        }
+        restarted.rebalance();
+        assert_eq!(held_by(&restarted, &ids), merit_best_phx());
     }
 
     #[test]
