@@ -4,19 +4,23 @@
 //! `FreqRangeValue` merit/gain tables and learned birdie masks.
 
 use serde::{Deserialize, Serialize};
+use sparks_dsp::survey::{
+    combine_ppm_estimates, estimate_ppm_from_pilot, find_fm_stations, noaa_ppm_estimates,
+};
 use sparks_dsp::{
     GainLadderPoint, GainLadderResult, PpmEstimate, analyze_gain_ladder,
-    confirm_spur_offset_retune, estimate_ppm_from_carrier, measure_gain_ladder_point,
+    confirm_spur_offset_retune, measure_gain_ladder_point,
 };
 use sparks_proto::{BandPolicy, pb};
 use tracing::{info, warn};
 
-use crate::config::RtlSettings;
+use crate::config::{MAX_PPM, RtlSettings};
 use crate::control::{
     HF_FRONTEND_DIRECT_SAMPLING_I, HF_FRONTEND_DIRECT_SAMPLING_Q, resolve_caps_tuning,
     resolve_hf_tuning,
 };
-use crate::rtlsdr::{BoardVariant, RtlSdr};
+use crate::hardware::SdrIo;
+use crate::rtlsdr::BoardVariant;
 
 /// One frequency cell scheduled for a first-attach site survey.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +50,11 @@ pub struct SurveyReport {
     pub freq_merit_table: Vec<pb::FreqRangeValue>,
     pub overload_cells: Vec<pb::FreqRangeValue>,
     pub learned_birdies: Vec<LearnedBirdie>,
+    /// The clock error the references agreed on, read with the correction then applied.
     pub ppm_estimate: Option<PpmEstimate>,
+    /// The librtlsdr correction the survey applied: positive for a fast crystal, so it is the
+    /// applied correction minus the error the references read.
+    pub ppm_correction: Option<i32>,
     /// Unique per survey run (completion time in Unix milliseconds); 0 until the run completes.
     pub revision: u64,
 }
@@ -95,9 +103,8 @@ impl SurveyReport {
         }
     }
 
-    /// Merges measured gain, merit, and PPM estimates onto a receiver's capability descriptor
-    /// without touching operator-authoritative fields (bias-T, pins, band policy).
-    #[allow(dead_code)]
+    /// Merges measured gain, merit, and the applied clock correction onto a receiver's capability
+    /// descriptor without touching operator-authoritative fields (bias-T, pins, band policy).
     pub fn apply_to_caps(&self, caps: &mut pb::ReceiverCapabilities) {
         if !self.receiver_id.is_empty() && caps.receiver_id != self.receiver_id {
             return;
@@ -112,11 +119,8 @@ impl SurveyReport {
             caps.survey_revision = self.revision;
             caps.survey_overload_cells = self.overload_cells.clone();
         }
-        if let Some(est) = self.ppm_estimate
-            && est.snr_db >= 10.0
-            && est.uncertainty_ppm <= 1.0
-        {
-            caps.ppm = est.ppm.round() as i32;
+        if let Some(ppm) = self.ppm_correction {
+            caps.ppm = ppm;
         }
     }
 }
@@ -242,22 +246,164 @@ pub fn plan_commissioning_probes(
     out
 }
 
-/// Runs a live fast startup commissioning survey on a physical RTL-SDR handle before handing it
-/// to the IQ reader thread: measures the 3-step gain-ladder floor slope & merit per band, picks
-/// optimal gain per frequency range, and attempts carrier PPM calibration against NOAA 162.550 MHz.
-pub fn run_live_rtl_survey(
-    sdr: &mut RtlSdr,
+/// NOAA reference capture center: 100–250 kHz below all seven channels, clear of the DC spike.
+const NOAA_REFERENCE_CENTER_HZ: u64 = 162_300_000;
+/// FM reference capture centers, each seeing about 2 MHz of the broadcast band.
+const FM_REFERENCE_CENTERS_HZ: [u64; 5] =
+    [89_000_000, 93_000_000, 97_000_000, 101_000_000, 105_000_000];
+/// Stations whose pilots are read per FM capture, and the pilots that end the FM search.
+const PILOTS_PER_CAPTURE: usize = 2;
+const PILOTS_WANTED: usize = 3;
+const NOAA_CAPTURE_MS: usize = 600;
+const PILOT_CAPTURE_MS: usize = 1_000;
+const REFERENCE_DEFAULT_GAIN_DB: f32 = 25.4;
+const READ_CHUNK_BYTES: usize = 262_144;
+
+/// Fills `buf` from the dongle; false as soon as a read fails or returns nothing, which ends the
+/// survey rather than letting a wedged dongle hold the reader thread.
+fn read_full<S: SdrIo>(sdr: &mut S, buf: &mut [u8]) -> bool {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let end = (filled + READ_CHUNK_BYTES).min(buf.len());
+        match sdr.read_sync(&mut buf[filled..end]) {
+            Ok(n) if n > 0 => filled += n,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Survey-time sample rate: the fastest the receiver supports.
+fn survey_rate(caps: &pb::ReceiverCapabilities) -> u32 {
+    caps.supported_sample_rates_hz
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(2_400_000)
+}
+
+/// The gain the ladder recommended for `freq_hz`, else a mid-scale default.
+fn reference_gain(report: &SurveyReport, freq_hz: u64) -> f32 {
+    report
+        .freq_gain_table
+        .iter()
+        .find(|c| (c.start_hz..=c.end_hz).contains(&freq_hz))
+        .map_or(REFERENCE_DEFAULT_GAIN_DB, |c| c.value_db)
+}
+
+/// Tunes to RF `center_hz` and captures `ms` of IQ after discarding a settle block. `None` when
+/// the receiver cannot tune there, the policy forbids it, or the dongle stops delivering.
+fn reference_capture<S: SdrIo>(
+    sdr: &mut S,
+    caps: &pb::ReceiverCapabilities,
+    settings: &RtlSettings,
+    board: BoardVariant,
+    policy: &BandPolicy,
+    (center_hz, gain_db, ms): (u64, f32, usize),
+) -> Option<Vec<u8>> {
+    let rate = survey_rate(caps);
+    if !(caps.freq_min_hz..=caps.freq_max_hz).contains(&center_hz)
+        || policy.check_span(center_hz, rate).is_err()
+    {
+        return None;
+    }
+    let (hw_freq, _, mode) = resolve_hf_tuning(
+        center_hz,
+        board,
+        settings.direct_sampling_mode,
+        settings.upconverter_offset_hz,
+    )
+    .ok()?;
+    let _ = sdr.reset_buffer();
+    if settings.direct_sampling_mode != 0 {
+        let ds = match mode {
+            HF_FRONTEND_DIRECT_SAMPLING_I => 1,
+            HF_FRONTEND_DIRECT_SAMPLING_Q => 2,
+            _ => 0,
+        };
+        sdr.set_direct_sampling(ds).ok()?;
+    }
+    sdr.set_center_freq(u32::try_from(hw_freq).ok()?).ok()?;
+    let _ = sdr.set_gain_manual((gain_db * 10.0).round() as i32);
+    let _ = sdr.reset_buffer();
+    let mut settle = vec![0u8; (rate as usize * 2 / 8) & !1];
+    let mut capture = vec![0u8; (rate as usize * 2 * ms / 1000) & !1];
+    (read_full(sdr, &mut settle) && read_full(sdr, &mut capture)).then_some(capture)
+}
+
+/// Reads the clock error against every NOAA channel and up to [`PILOTS_WANTED`] FM pilots.
+fn reference_estimates<S: SdrIo>(
+    sdr: &mut S,
+    caps: &pb::ReceiverCapabilities,
+    settings: &RtlSettings,
+    board: BoardVariant,
+    policy: &BandPolicy,
+    report: &SurveyReport,
+) -> Vec<PpmEstimate> {
+    let rate = survey_rate(caps);
+    let mut estimates = Vec::new();
+    let gain = reference_gain(report, NOAA_REFERENCE_CENTER_HZ);
+    if let Some(iq) = reference_capture(
+        sdr,
+        caps,
+        settings,
+        board,
+        policy,
+        (NOAA_REFERENCE_CENTER_HZ, gain, NOAA_CAPTURE_MS),
+    ) {
+        estimates.extend(noaa_ppm_estimates(&iq, rate, NOAA_REFERENCE_CENTER_HZ));
+    }
+    let mut pilots = 0;
+    for center in FM_REFERENCE_CENTERS_HZ {
+        if pilots >= PILOTS_WANTED {
+            break;
+        }
+        let gain = reference_gain(report, center);
+        let Some(iq) = reference_capture(
+            sdr,
+            caps,
+            settings,
+            board,
+            policy,
+            (center, gain, PILOT_CAPTURE_MS),
+        ) else {
+            continue;
+        };
+        for station in find_fm_stations(&iq, rate, center)
+            .into_iter()
+            .take(PILOTS_PER_CAPTURE)
+        {
+            if let Some(est) = estimate_ppm_from_pilot(&iq, rate, center, station) {
+                pilots += 1;
+                estimates.push(est);
+            }
+        }
+    }
+    for est in &estimates {
+        info!(
+            receiver_id = %caps.receiver_id,
+            reference_mhz = format_args!("{:.3}", est.nominal_freq_hz as f64 / 1e6),
+            measured_ppm = format_args!("{:+.2}", est.ppm),
+            uncertainty_ppm = format_args!("{:.2}", est.uncertainty_ppm),
+            snr_db = format_args!("{:.1}", est.snr_db),
+            "survey clock reference"
+        );
+    }
+    estimates
+}
+
+/// Runs a live fast commissioning survey on a freshly opened RTL-SDR: measures the 3-step
+/// gain-ladder floor slope and merit per band, picks the gain per frequency range, then reads the
+/// clock error against every NOAA channel and FM pilot it hears and applies the correction they
+/// agree on. A dongle that stops delivering samples ends the survey early.
+pub(crate) fn run_live_rtl_survey<S: SdrIo>(
+    sdr: &mut S,
     caps: &pb::ReceiverCapabilities,
     settings: &RtlSettings,
     board: BoardVariant,
     policy: &BandPolicy,
 ) -> SurveyReport {
-    let sample_rate_hz = caps
-        .supported_sample_rates_hz
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(2_400_000);
+    let sample_rate_hz = survey_rate(caps);
     let probes = plan_commissioning_probes(caps, policy, sample_rate_hz);
     let mut report = SurveyReport {
         receiver_id: caps.receiver_id.clone(),
@@ -335,19 +481,20 @@ pub fn run_live_rtl_survey(
                 0.0
             };
             let _ = sdr.reset_buffer();
-            if sdr.read_sync(&mut settle_buf).is_err() {
-                continue;
+            if !read_full(sdr, &mut settle_buf) || !read_full(sdr, &mut meas_buf) {
+                warn!(
+                    receiver_id = %caps.receiver_id,
+                    band = label,
+                    "dongle stopped delivering samples; survey abandoned"
+                );
+                return report;
             }
-            if let Ok(n) = sdr.read_sync(&mut meas_buf)
-                && n >= 16_384
-            {
-                points.push(measure_gain_ladder_point(
-                    &meas_buf[..n],
-                    sample_rate_hz,
-                    cell.center_hz,
-                    actual_gain_db,
-                ));
-            }
+            points.push(measure_gain_ladder_point(
+                &meas_buf,
+                sample_rate_hz,
+                cell.center_hz,
+                actual_gain_db,
+            ));
         }
         if points.is_empty() {
             continue;
@@ -376,72 +523,50 @@ pub fn run_live_rtl_survey(
             );
         }
         report.record_cell(cell, &result, points.len());
+    }
 
-        // Attempt NOAA 162.550 MHz carrier PPM calibration while already tuned to 162.450 MHz (+100 kHz offset).
-        if *label == "noaa" && report.ppm_estimate.is_none() {
-            if cell.has_tuner_gain {
-                let _ = sdr.set_gain_manual((result.recommended_gain_db * 10.0).round() as i32);
-            }
-            let _ = sdr.reset_buffer();
-            let _ = sdr.read_sync(&mut settle_buf);
-            // ~0.55 s at 2.4 MS/s -> ~26k baseband samples @ 48 kHz for 16384-pt Hann FFT.
-            let ppm_bytes =
-                ((sample_rate_hz as usize * 11 / 10).max(524_288) & !16_383).min(3_145_728);
-            let mut ppm_buf = vec![0u8; ppm_bytes];
-            let mut filled = 0usize;
-            while filled < ppm_buf.len() {
-                let end = (filled + 262_144).min(ppm_buf.len());
-                match sdr.read_sync(&mut ppm_buf[filled..end]) {
-                    Ok(n) if n > 0 => filled += n,
-                    _ => break,
-                }
-            }
-            if filled >= 262_144
-                && let Some(est) = estimate_ppm_from_carrier(
-                    &ppm_buf[..filled],
-                    sample_rate_hz,
-                    cell.center_hz,
-                    162_550_000,
-                    6_000.0,
-                )
-            {
-                info!(
-                    receiver_id = %caps.receiver_id,
-                    nominal_mhz = 162.550,
-                    measured_ppm = format_args!("{:+.2}", est.ppm),
-                    snr_db = format_args!("{:.1}", est.snr_db),
-                    uncertainty_ppm = format_args!("{:.2}", est.uncertainty_ppm),
-                    "survey PPM carrier estimate"
-                );
-                if est.snr_db >= 12.0 && est.uncertainty_ppm <= 1.0 {
-                    let ppm_int = est.ppm.round() as i32;
-                    if ppm_int != 0 && ppm_int.abs() <= 150 {
-                        // Reset USB FIFO before demod register writes after bulk reads (Blog V4 EP0).
-                        let _ = sdr.reset_buffer();
-                        match sdr.set_freq_correction(ppm_int) {
-                            Ok(()) => info!(
-                                receiver_id = %caps.receiver_id,
-                                ppm = ppm_int,
-                                "applied measured crystal PPM correction"
-                            ),
-                            Err(err) => warn!(
-                                receiver_id = %caps.receiver_id,
-                                ppm = ppm_int,
-                                "failed applying measured PPM: {err:#}"
-                            ),
-                        }
+    let estimates = reference_estimates(sdr, caps, settings, board, policy, &report);
+    match combine_ppm_estimates(&estimates) {
+        Some(est) => {
+            let correction = (f64::from(settings.ppm) - est.ppm).round() as i32;
+            if (-MAX_PPM..=MAX_PPM).contains(&correction) {
+                let _ = sdr.reset_buffer();
+                match sdr.set_freq_correction(correction) {
+                    Ok(()) => {
+                        info!(
+                            receiver_id = %caps.receiver_id,
+                            measured_ppm = format_args!("{:+.2}", est.ppm),
+                            references = estimates.len(),
+                            ppm = correction,
+                            "applied measured crystal correction"
+                        );
+                        report.ppm_correction = Some(correction);
                     }
-                    report.ppm_estimate = Some(est);
+                    Err(err) => warn!(
+                        receiver_id = %caps.receiver_id,
+                        ppm = correction,
+                        "failed applying measured crystal correction: {err:#}"
+                    ),
                 }
             }
+            report.ppm_estimate = Some(est);
         }
+        None if estimates.is_empty() => info!(
+            receiver_id = %caps.receiver_id,
+            "no clock reference heard; keeping the configured correction"
+        ),
+        None => warn!(
+            receiver_id = %caps.receiver_id,
+            readings = ?estimates.iter().map(|e| (e.nominal_freq_hz, e.ppm)).collect::<Vec<_>>(),
+            "clock references disagree without a majority; keeping the configured correction"
+        ),
     }
     report.revision = survey_revision_now();
     info!(
         receiver_id = %caps.receiver_id,
         revision = report.revision,
         cells = report.cells_swept,
-        ppm = ?report.ppm_estimate.map(|e| e.ppm),
+        ppm = ?report.ppm_correction,
         "live hardware commissioning survey complete"
     );
     report
@@ -721,10 +846,11 @@ mod tests {
                 snr_db: 28.0,
                 uncertainty_ppm: 0.2,
             }),
+            ppm_correction: Some(1),
             revision: 7,
         };
         report.apply_to_caps(&mut caps);
-        assert_eq!(caps.ppm, -1);
+        assert_eq!(caps.ppm, 1);
         assert_eq!(caps.freq_gain_table.len(), 1);
         assert_eq!(caps.freq_merit_table.len(), 1);
         assert_eq!(caps.survey_revision, 7);
