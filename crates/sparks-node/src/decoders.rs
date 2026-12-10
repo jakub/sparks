@@ -602,6 +602,8 @@ impl Rtl433Pipe {
 pub const TRIAL_PAD_MS: i64 = 150;
 /// The longest stretch of one burst a trial decode reads.
 pub const TRIAL_MAX_MS: i64 = 4_000;
+/// How far past its burst's edge `rtl_433`'s frequency estimate of the burst may land.
+const TRIAL_FREQ_SLACK_HZ: u64 = 5_000;
 const TRIAL_QUEUE_JOBS: usize = 8;
 const TRIAL_FINISH: Duration = Duration::from_secs(10);
 
@@ -615,8 +617,9 @@ pub struct TrialJob {
 }
 
 /// Runs one `rtl_433` per submitted burst on its own thread, off the producer's clock. A packet
-/// it decodes carries the burst's frequency, width and time, so core folds it into the emission
-/// the burst belongs to.
+/// it decodes at the burst's frequency carries the burst's frequency, width and time, so core
+/// folds it into the emission the burst belongs to; a neighbour decoded in the same channel keeps
+/// its own frequency.
 pub struct TrialDecoder {
     jobs: SyncSender<TrialJob>,
     packets: Mutex<Receiver<pb::DecodedPacketEvent>>,
@@ -668,12 +671,18 @@ fn run_trial(program: &str, job: TrialJob) -> Vec<pb::DecodedPacketEvent> {
     let mut pipe = pipe.lossless();
     pipe.feed(&job.cu8);
     let hit = job.hit;
+    let reach_hz = u64::from(hit.bw_hz / 2) + TRIAL_FREQ_SLACK_HZ;
     pipe.finish(TRIAL_FINISH, hit.ts_unix_ms)
         .into_iter()
-        .map(|p| pb::DecodedPacketEvent {
-            freq_hz: hit.freq_hz,
-            bw_hz: hit.bw_hz,
-            ..p
+        .map(|p| {
+            if p.freq_hz.abs_diff(hit.freq_hz) > reach_hz {
+                return p;
+            }
+            pb::DecodedPacketEvent {
+                freq_hz: hit.freq_hz,
+                bw_hz: hit.bw_hz,
+                ..p
+            }
         })
         .collect()
 }
@@ -2703,6 +2712,55 @@ cat > /dev/null"#,
             "-r cs16:- -s 250000 -f 433920000 -F json -M level"
         );
         std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+    }
+
+    /// rtl_433 hears the whole channel around a burst, so a neighbour can decode beside it. Only
+    /// a packet at the burst's own frequency takes the burst's frequency, width and time.
+    #[test]
+    fn a_trial_labels_only_the_packet_at_its_burst_with_the_burst() {
+        let script = fake_decoder(
+            "rtl_433-neighbour",
+            r#"cat > /dev/null
+echo '{"model":"Acurite-Tower","id":2914,"freq":433.962}'
+echo '{"model":"Generic-Remote","id":23100,"freq":433.921}'
+echo '{"model":"Bare-Sensor","id":7}'"#,
+        );
+        let hit = pb::RfHitEvent {
+            freq_hz: 433_920_000,
+            bw_hz: 12_000,
+            ts_unix_ms: 1_800_000_000_000,
+            duration_ms: 80,
+            is_burst: true,
+            ..Default::default()
+        };
+        let packets = run_trial(
+            script.to_str().unwrap(),
+            TrialJob {
+                ctx: ctx("ism433", hit.freq_hz),
+                hit: hit.clone(),
+                cu8: vec![127u8; 4_096],
+                sample_rate_hz: 2_400_000,
+                center_freq_hz: 433_920_000,
+            },
+        );
+        std::fs::remove_dir_all(script.parent().unwrap()).unwrap();
+        let by_model = |model: &str| {
+            packets
+                .iter()
+                .find(|p| p.payload_json.contains(model))
+                .unwrap_or_else(|| panic!("{model} missing: {packets:?}"))
+        };
+        let neighbour = by_model("Acurite-Tower");
+        assert_eq!(neighbour.freq_hz, 433_962_000);
+        assert_ne!(neighbour.bw_hz, hit.bw_hz);
+        for own in [by_model("Generic-Remote"), by_model("Bare-Sensor")] {
+            assert_eq!(
+                (own.freq_hz, own.bw_hz),
+                (hit.freq_hz, hit.bw_hz),
+                "{own:?}"
+            );
+            assert_eq!(own.ts_unix_ms, hit.ts_unix_ms);
+        }
     }
 
     fn cs16_samples(bytes: &[u8]) -> Vec<(f64, f64)> {
