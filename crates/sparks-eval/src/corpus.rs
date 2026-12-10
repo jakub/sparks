@@ -9,7 +9,7 @@ use sparks_dsp::{
 };
 
 use chrono::{DateTime, Utc};
-use sparks_core::emissions::{EmissionInput, EmissionStore};
+use sparks_core::emissions::{EmissionInput, EmissionRecord, EmissionStore};
 use sparks_core::storage::SourceClass;
 use sparks_dsp::demod::classified_rf_hits;
 use sparks_proto::{BandPlan, ItuRegion, pb};
@@ -242,29 +242,50 @@ fn replay_162_719_check(cu8: &[u8], mc: &ManifestCapture) -> Result<Outcome> {
     .metric("median_interval_s", f64::from(median_s)))
 }
 
-fn replay_fm_check(cu8: &[u8], mc: &ManifestCapture, station_hz: u64) -> Result<Outcome> {
+fn replay_fm_check(
+    cu8: &[u8],
+    mc: &ManifestCapture,
+    stations: &[ExpectedSignal],
+) -> Result<Outcome> {
     let (hits, store) = replay_through_ledger(cu8, mc);
-    let mut emissions = store.list(usize::MAX);
+    fm_emissions_verdict(hits.len(), store.list(usize::MAX), stations)
+}
+
+/// One emission per labelled station, on the station's frequency, with nothing else within one
+/// FM channel and every emission carrying a modulation hint.
+fn fm_emissions_verdict(
+    hits: usize,
+    mut emissions: Vec<EmissionRecord>,
+    stations: &[ExpectedSignal],
+) -> Result<Outcome> {
     emissions.sort_by_key(|e| e.freq_hz);
     let freqs: Vec<String> = emissions
         .iter()
         .map(|e| format!("{:.4}", e.freq_hz as f64 / 1e6))
         .collect();
-    ensure!(
-        hits.len() <= FM_MAX_HITS,
-        "{} RF hits in a 6 s FM capture",
-        hits.len()
-    );
-    let at_station = emissions
-        .iter()
-        .filter(|e| e.freq_hz.abs_diff(station_hz) < FM_STATION_SPACING_HZ)
-        .count();
-    ensure!(
-        at_station == 1,
-        "{at_station} emissions within one channel of the labelled station {:.1} MHz: {}",
-        station_hz as f64 / 1e6,
-        freqs.join(", ")
-    );
+    ensure!(hits <= FM_MAX_HITS, "{hits} RF hits in a 6 s FM capture");
+    ensure!(!stations.is_empty(), "no labelled FM station to check");
+    for station in stations {
+        let near: Vec<&EmissionRecord> = emissions
+            .iter()
+            .filter(|e| e.freq_hz.abs_diff(station.freq_hz) < FM_STATION_SPACING_HZ)
+            .collect();
+        ensure!(
+            near.len() == 1,
+            "{} emissions within one channel of {}: {}",
+            near.len(),
+            station.label,
+            freqs.join(", ")
+        );
+        ensure!(
+            near[0].freq_hz.abs_diff(station.freq_hz) <= station.tolerance_hz,
+            "{} heard at {:.4} MHz, more than {} Hz from {:.4} MHz",
+            station.label,
+            near[0].freq_hz as f64 / 1e6,
+            station.tolerance_hz,
+            station.freq_hz as f64 / 1e6
+        );
+    }
     let crowded = emissions
         .windows(2)
         .find(|w| w[1].freq_hz - w[0].freq_hz < FM_STATION_SPACING_HZ);
@@ -273,17 +294,23 @@ fn replay_fm_check(cu8: &[u8], mc: &ManifestCapture, station_hz: u64) -> Result<
         "two emissions closer than one FM channel: {}",
         freqs.join(", ")
     );
-    let hinted = emissions
+    let unhinted: Vec<&str> = emissions
         .iter()
-        .filter(|e| e.modulation_hint != "unknown" && e.modulation_hint != "Unknown")
-        .count();
+        .zip(&freqs)
+        .filter(|(e, _)| e.modulation_hint.eq_ignore_ascii_case("unknown"))
+        .map(|(_, f)| f.as_str())
+        .collect();
+    ensure!(
+        unhinted.is_empty(),
+        "emissions without a modulation hint: {}",
+        unhinted.join(", ")
+    );
     Ok(Outcome::new(format!(
-        "{} RF hits, {} emissions ({} MHz), {hinted} with a modulation hint",
-        hits.len(),
+        "{hits} RF hits, {} emissions ({} MHz), all with a modulation hint",
         emissions.len(),
         freqs.join(", ")
     ))
-    .metric("rf_hits", hits.len())
+    .metric("rf_hits", hits)
     .metric("emissions", emissions.len()))
 }
 
@@ -521,8 +548,7 @@ pub fn run(sc: &mut Scorecard, corpus_dir: &Path) {
             replay_162_719 = Some(replay_162_719_check(&cu8, mc));
         }
         if tc.file == FM_CAPTURE {
-            let kupd = tc.steady_signals.first().map_or(97_900_000, |s| s.freq_hz);
-            replay_fm = Some(replay_fm_check(&cu8, mc, kupd));
+            replay_fm = Some(replay_fm_check(&cu8, mc, &tc.steady_signals));
         }
 
         // 7. ADS-B unlocated global decode check.
@@ -865,4 +891,62 @@ fn run_modulation_50_eval() -> Result<Outcome> {
     .metric("captures", total_captures as f64)
     .metric("accuracy_pct", accuracy_pct)
     .metric("artifact_false_signals", artifacts_false_signals as f64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kupd() -> ExpectedSignal {
+        ExpectedSignal {
+            label: "KUPD 97.9 MHz FM".into(),
+            freq_hz: 97_900_000,
+            tolerance_hz: 25_000,
+            expected_modulation: "FM".into(),
+            expected_ppm: None,
+            ppm_tolerance: None,
+        }
+    }
+
+    fn ledger(detections: &[(u64, u32, f32)]) -> Vec<EmissionRecord> {
+        let mut store = EmissionStore::default();
+        for &(freq_hz, bw_hz, power) in detections {
+            let hit = pb::RfHitEvent {
+                ts_unix_ms: 1_796_706_237_521,
+                receiver_id: "phx-corpus-01".into(),
+                site_tag: "PHX".into(),
+                freq_hz,
+                bw_hz,
+                peak_power_dbfs: power,
+                snr_db: 20.0,
+                duration_ms: 5_000,
+                modulation_hint: "FM".into(),
+                confidence: 0.6,
+                ..Default::default()
+            };
+            let ts = DateTime::<Utc>::from_timestamp_millis(hit.ts_unix_ms).unwrap();
+            store.record(EmissionInput::from_rf_hit(
+                &hit,
+                sparks_proto::new_uuid_v7(),
+                SourceClass::Replay,
+                "fm".into(),
+                ts,
+            ));
+        }
+        store.list(usize::MAX)
+    }
+
+    #[test]
+    fn a_lone_off_frequency_sideband_does_not_pass_for_the_station() {
+        let sideband_only = ledger(&[(97_720_900, 27_000, -57.0)]);
+        assert!(fm_emissions_verdict(1, sideband_only, &[kupd()]).is_err());
+
+        let station = ledger(&[
+            (97_720_900, 27_000, -57.0),
+            (97_902_500, 161_000, -29.5),
+            (98_319_100, 24_000, -52.0),
+        ]);
+        let verdict = fm_emissions_verdict(3, station, &[kupd()]).unwrap();
+        assert_eq!(verdict.metrics["emissions"], 2);
+    }
 }
