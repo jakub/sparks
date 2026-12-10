@@ -10062,3 +10062,65 @@ async fn a_marked_replay_hit_never_joins_a_physical_emission_whatever_its_receiv
     assert_eq!(source, "replay");
     env.close().await;
 }
+
+async fn rename_table(pool: &PgPool, from: &str, to: &str) {
+    sqlx::raw_sql(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_after_restart_counts_an_observation_a_later_save_already_counted_once() {
+    let Some(env) = EmissionDb::open().await else {
+        return;
+    };
+    let t0 = Utc::now().timestamp_millis() - 60_000;
+    let (a_obs, a) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0, true);
+    let (b_obs, b) = rf_hit_item(162_719_900, "noaa", 1_758, -52.0, t0 + 1_000, true);
+    let batch = |seq, item: &pb::TelemetryItem| pb::TelemetryBatch {
+        node_id: "node-link".into(),
+        batch_seq: seq,
+        items: vec![item.clone()],
+    };
+    let ingest = env.ingest();
+    rename_table(
+        &env.pool,
+        "emission_observations",
+        "emission_observations_hidden",
+    )
+    .await;
+    let failed = ingest.process_batch(batch(1, &a)).await;
+    assert!(failed.committed_event_ids.is_empty(), "{failed:?}");
+    rename_table(
+        &env.pool,
+        "emission_observations_hidden",
+        "emission_observations",
+    )
+    .await;
+    let saved = ingest.process_batch(batch(2, &b)).await;
+    assert_eq!(saved.committed_event_ids.len(), 1, "{saved:?}");
+
+    let restarted = test_state(
+        &env.storage,
+        WebhookDispatcher::from_json(None).unwrap(),
+        AsrClient::new(None),
+    );
+    restarted
+        .fleet
+        .restore_emissions(env.storage.load_emissions(10).await.unwrap());
+    let retried = sparks_core::ingest::Ingestor::new(restarted)
+        .process_batch(batch(3, &a))
+        .await;
+    assert_eq!(retried.committed_event_ids.len(), 1, "{retried:?}");
+
+    let rows = env.storage.load_emissions(10).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].hit_count, 2, "two observations, two hits");
+    let mut linked = rows[0].observation_ids.clone();
+    linked.sort();
+    let mut expected = vec![a_obs, b_obs];
+    expected.sort();
+    assert_eq!(linked, expected);
+    env.close().await;
+}

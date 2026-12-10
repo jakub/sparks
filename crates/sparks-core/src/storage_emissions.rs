@@ -46,6 +46,7 @@ struct EmissionRow {
 struct LinkRow {
     emission_id: Uuid,
     observation_id: Uuid,
+    observation_ts: DateTime<Utc>,
 }
 
 fn status_str(status: EmissionStatus) -> &'static str {
@@ -66,9 +67,11 @@ fn family_spacing(freqs: &mut [u64]) -> Option<u64> {
 }
 
 impl Storage {
-    /// Upserts one emission, links `observation` to it, and folds any emissions it absorbed
-    /// into it: their observation links move over and their rows are deleted. The row changes
-    /// only when `e` is newer than it by revision, so concurrent saves never roll it back.
+    /// Upserts one emission, links `observation` and every observation `e` counts and still
+    /// lists, and folds any emissions it absorbed into it: their observation links move over
+    /// and their rows are deleted. The row changes only when `e` is newer than it by revision,
+    /// so concurrent saves never roll it back. Linking what the snapshot counts means a hit a
+    /// later save already counted is never counted again when it is retried.
     pub async fn save_emission(
         &self,
         e: &EmissionRecord,
@@ -140,17 +143,18 @@ impl Storage {
                 .execute(&mut *tx)
                 .await?;
         }
-        if let Some((observation_id, ts)) = observation {
-            sqlx::query(
-                "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
-                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-            )
-            .bind(e.id)
-            .bind(observation_id)
-            .bind(ts)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let (ids, ts): (Vec<Uuid>, Vec<DateTime<Utc>>) =
+            e.observations().chain(observation).unzip();
+        sqlx::query(
+            "INSERT INTO emission_observations (emission_id, observation_id, observation_ts) \
+             SELECT $1, o, t FROM unnest($2::uuid[], $3::timestamptz[]) AS l(o, t) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(e.id)
+        .bind(&ids)
+        .bind(&ts)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -207,20 +211,20 @@ impl Storage {
         .await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let links: Vec<LinkRow> = sqlx::query_as(
-            "SELECT l.emission_id, l.observation_id FROM unnest($1::uuid[]) AS e(id) \
-             CROSS JOIN LATERAL (SELECT emission_id, observation_id FROM emission_observations \
+            "SELECT l.emission_id, l.observation_id, l.observation_ts FROM unnest($1::uuid[]) AS e(id) \
+             CROSS JOIN LATERAL (SELECT emission_id, observation_id, observation_ts FROM emission_observations \
              WHERE emission_id = e.id ORDER BY observation_ts DESC, observation_id DESC LIMIT $2) l",
         )
         .bind(&ids)
         .bind(RESTORED_OBSERVATION_IDS as i64)
         .fetch_all(self.pool())
         .await?;
-        let mut by_emission: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        let mut by_emission: HashMap<Uuid, Vec<(Uuid, DateTime<Utc>)>> = HashMap::new();
         for link in links {
             by_emission
                 .entry(link.emission_id)
                 .or_default()
-                .push(link.observation_id);
+                .push((link.observation_id, link.observation_ts));
         }
 
         let mut family_freqs: HashMap<Uuid, Vec<u64>> = HashMap::new();
@@ -243,8 +247,9 @@ impl Storage {
                 let source = SourceClass::parse(&r.source).ok_or_else(|| {
                     StorageError::Invalid(format!("emission {} has source '{}'", r.id, r.source))
                 })?;
-                let mut observation_ids = by_emission.remove(&r.id).unwrap_or_default();
-                observation_ids.reverse();
+                let mut linked = by_emission.remove(&r.id).unwrap_or_default();
+                linked.reverse();
+                let (observation_ids, observation_ts) = linked.into_iter().unzip();
                 Ok(EmissionRecord {
                     id: r.id,
                     source,
@@ -273,6 +278,7 @@ impl Storage {
                     cluster_id: r.cluster_id,
                     sigmf_meta: None,
                     observation_ids,
+                    observation_ts,
                     hit_count: r.hit_count.max(0) as u64,
                     first_seen_at: r.first_seen_at,
                     last_seen_at: r.last_seen_at,

@@ -100,6 +100,9 @@ pub struct EmissionRecord {
     /// Emissions merged into this one, whose persisted rows this record replaces.
     #[serde(skip)]
     pub absorbed_ids: Vec<Uuid>,
+    /// Timestamp of each entry in `observation_ids`, which its observation link carries.
+    #[serde(skip)]
+    pub(crate) observation_ts: Vec<DateTime<Utc>>,
     #[serde(skip)]
     pub(crate) burst_times_ms: VecDeque<i64>,
     /// Per modulation hint: summed confidence and hit count. The hint with the most summed
@@ -115,6 +118,26 @@ impl EmissionRecord {
 
     fn judged(&self) -> bool {
         self.identity_source == IDENTITY_SOURCE_JUDGMENT
+    }
+
+    /// The observations this record counts that it still lists, with their timestamps.
+    pub fn observations(&self) -> impl Iterator<Item = (Uuid, DateTime<Utc>)> + '_ {
+        self.observation_ids
+            .iter()
+            .copied()
+            .zip(self.observation_ts.iter().copied())
+    }
+
+    fn list_observation(&mut self, id: Uuid, ts: DateTime<Utc>) {
+        if self.observation_ids.contains(&id) {
+            return;
+        }
+        if self.observation_ids.len() >= MAX_OBSERVATION_IDS {
+            self.observation_ids.remove(0);
+            self.observation_ts.remove(0);
+        }
+        self.observation_ids.push(id);
+        self.observation_ts.push(ts);
     }
 
     fn vote_hint(&mut self, hint: &str, confidence: f32) {
@@ -561,12 +584,7 @@ impl EmissionStore {
         existing.hit_count += 1;
         existing.last_seen_at = existing.last_seen_at.max(input.ts);
         existing.first_seen_at = existing.first_seen_at.min(input.ts);
-        if !existing.observation_ids.contains(&input.observation_id) {
-            if existing.observation_ids.len() >= MAX_OBSERVATION_IDS {
-                existing.observation_ids.remove(0);
-            }
-            existing.observation_ids.push(input.observation_id);
-        }
+        existing.list_observation(input.observation_id, input.ts);
         if input.snr_db.is_finite() {
             existing.snr_db = (existing.snr_db * n + input.snr_db) / (n + 1.0);
         }
@@ -638,6 +656,7 @@ impl EmissionStore {
             family_spacing_hz: None,
             sigmf_meta: None,
             observation_ids: vec![input.observation_id],
+            observation_ts: vec![input.ts],
             hit_count: 1,
             first_seen_at: input.ts,
             last_seen_at: input.ts,
@@ -807,11 +826,9 @@ impl EmissionStore {
             carrier.hit_count += side.hit_count;
             carrier.first_seen_at = carrier.first_seen_at.min(side.first_seen_at);
             carrier.last_seen_at = carrier.last_seen_at.max(side.last_seen_at);
-            for obs in side.observation_ids {
-                if carrier.observation_ids.len() < MAX_OBSERVATION_IDS
-                    && !carrier.observation_ids.contains(&obs)
-                {
-                    carrier.observation_ids.push(obs);
+            for (obs, ts) in side.observations() {
+                if carrier.observation_ids.len() < MAX_OBSERVATION_IDS {
+                    carrier.list_observation(obs, ts);
                 }
             }
             carrier.absorbed_ids.push(side.id);
