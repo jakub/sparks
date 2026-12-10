@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow, bail};
 use sparks_dsp::{
     CtcssDetection, DrainWindow, EpochQualityStats, IqChunk, PsdSummary, PsdTileBuilder,
-    TuneEpochRing, TuneParams, compute_adc_quality,
+    TuneEpochHeader, TuneEpochRing, TuneParams, compute_adc_quality,
 };
 use sparks_proto::{BandPolicy, pb};
 use tokio::sync::Notify;
@@ -2196,9 +2196,20 @@ impl Dongle {
         } else {
             tuning.center_freq_hz
         };
-        let window = lock(&self.ring)
-            .rewind_covering(t0, t1, target_freq)
+        let ring = lock(&self.ring);
+        let (from, to, epoch_id) = if request.snippet {
+            let (from, to, epoch_id) = snippet_window(&ring, (t0, t1), target_freq)?;
+            (from, to, Some(epoch_id))
+        } else {
+            (t0, t1, None)
+        };
+        let window = ring
+            .rewind_covering(from, to, target_freq)
             .context("rewind IQ ring")?;
+        drop(ring);
+        if epoch_id.is_some_and(|id| id != window.epoch_id) {
+            bail!("ring rewound another epoch than the one that heard the snippet");
+        }
         if window.samples_cu8.is_empty() {
             bail!("ring holds no IQ for the requested window");
         }
@@ -2206,14 +2217,54 @@ impl Dongle {
             sample_rate_hz: window.sample_rate_hz,
             center_freq_hz: window.center_freq_hz,
             gain_db: window.gain_db,
-            start_unix_ms: window.start_unix_ms.map_or(t0, |t| t as i64),
+            start_unix_ms: window.start_unix_ms.map_or(from, |t| t as i64),
             partial_coverage: clipped
+                || (from, to) != (t0, t1)
                 || window.partial_coverage
                 || window.epoch_gap
                 || window.overrun,
             samples_cu8: window.samples_cu8,
         })
     }
+}
+
+/// The part of a snippet window `(t0, t1)` inside the epoch that heard its hit, with that
+/// epoch's id. Core pads a snippet around its hit, so the window's middle lies inside the hit: the
+/// epoch holding it is the hit's own, and it must cover `freq_hz`.
+fn snippet_window(
+    ring: &TuneEpochRing,
+    (t0, t1): (i64, i64),
+    freq_hz: u64,
+) -> anyhow::Result<(i64, i64, u64)> {
+    let middle = t0 + (t1 - t0) / 2;
+    let epochs: Vec<&TuneEpochHeader> = ring.epochs().collect();
+    let end_ms = |i: usize| {
+        epochs.get(i + 1).map_or_else(
+            || {
+                let h = epochs[i];
+                let samples = h.end_seq - h.start_seq;
+                h.start_unix_ms + (samples * 1_000 / u64::from(h.sample_rate_hz.max(1))) as i64
+            },
+            |next| next.start_unix_ms,
+        )
+    };
+    let (index, epoch) = epochs
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(i, h)| h.start_unix_ms <= middle && middle < end_ms(i))
+        .with_context(|| format!("ring holds no IQ from the snippet's hit at {middle}"))?;
+    if epoch.center_freq_hz.abs_diff(freq_hz) > u64::from(epoch.sample_rate_hz / 2) {
+        bail!(
+            "the epoch that heard the snippet's hit was tuned to {} Hz, away from {freq_hz} Hz",
+            epoch.center_freq_hz
+        );
+    }
+    Ok((
+        t0.max(epoch.start_unix_ms),
+        t1.min(end_ms(index)),
+        epoch.epoch_id,
+    ))
 }
 
 impl Drop for Dongle {
@@ -3871,6 +3922,64 @@ mod tests {
         assert!(
             lock(&d.taps).key.is_none(),
             "no taps planned on a stale-rate epoch"
+        );
+    }
+
+    /// A burst heard at 1060-1100 ms in one epoch, then a hop at 1110 ms to another window that
+    /// also covers its frequency. The padded snippet 960-1200 ms must come from the burst's own
+    /// epoch, not from the later one whose first sample follows the burst.
+    #[test]
+    fn a_snippet_comes_from_the_epoch_that_heard_its_burst() {
+        const RATE: u32 = 240_000;
+        const BASE: i64 = 1_800_000_000_000;
+        let rx = crate::control::tests::state();
+        let d = test_dongle(&rx);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+        let fill = |ring: &mut TuneEpochRing, center_hz: u64, from_ms: i64, to_ms: i64| {
+            ring.begin_epoch(
+                TuneParams {
+                    center_freq_hz: center_hz,
+                    sample_rate_hz: RATE,
+                    gain_db: 30.0,
+                },
+                BASE + from_ms,
+                0,
+            )
+            .unwrap();
+            for t in (from_ms..to_ms).step_by(10) {
+                let chunk = vec![128u8; RATE as usize / 100 * 2];
+                ring.push_samples(&chunk, BASE + t).unwrap();
+            }
+        };
+        let snippet = |t0: i64, t1: i64| pb::CaptureRequest {
+            capture_id: "snip".into(),
+            receiver_id: d.receiver_id.clone(),
+            freq_hz: 146_500_000,
+            bw_hz: 12_500,
+            t0_unix_ms: BASE + t0,
+            t1_unix_ms: BASE + t1,
+            include_iq: true,
+            snippet: true,
+            ..Default::default()
+        };
+        {
+            let mut ring = lock(&d.ring);
+            fill(&mut ring, 146_400_000, 0, 1_110);
+            fill(&mut ring, 146_450_000, 1_110, 1_600);
+        }
+        let iq = d.capture(&plane, &snippet(960, 1_200)).unwrap();
+        assert_eq!(iq.center_freq_hz, 146_400_000, "IQ from after the burst");
+        assert_eq!(iq.start_unix_ms, BASE + 960);
+        assert!(iq.partial_coverage, "the window runs past its epoch");
+
+        {
+            let mut ring = lock(&d.ring);
+            fill(&mut ring, 146_400_000, 2_000, 3_070);
+            fill(&mut ring, 162_400_000, 3_070, 3_600);
+        }
+        assert!(
+            d.capture(&plane, &snippet(2_960, 3_200)).is_err(),
+            "the epoch holding the burst's middle does not cover it"
         );
     }
 
