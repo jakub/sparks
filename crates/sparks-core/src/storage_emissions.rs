@@ -7,7 +7,7 @@ use sqlx::FromRow;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::emissions::{EmissionRecord, EmissionStatus, IDENTITY_SOURCE_JUDGMENT};
+use crate::emissions::{EmissionRecord, EmissionStatus, IDENTITY_SOURCE_JUDGMENT, SaveState};
 use crate::storage::{Result, SourceClass, Storage, StorageError};
 
 const RESTORED_OBSERVATION_IDS: usize = 128;
@@ -41,6 +41,9 @@ struct EmissionRow {
     burst_times_ms: Vec<i64>,
     hint_votes: Json<Vec<(String, f32, u32)>>,
     family_spacing_hz: Option<i64>,
+    power_samples: i64,
+    snr_samples: i64,
+    duration_samples: i64,
 }
 
 #[derive(FromRow)]
@@ -66,9 +69,10 @@ async fn upsert_emission(
         "INSERT INTO emissions (id, site_tag, receiver_id, freq_hz, bw_hz, band, modulation_hint, \
          confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, burst_interval_s, \
          snr_db, peak_power_dbfs, status, identity_label, identity_source, cluster_id, hit_count, \
-         first_seen_at, last_seen_at, source, revision, burst_times_ms, hint_votes, family_spacing_hz) \
+         first_seen_at, last_seen_at, source, revision, burst_times_ms, hint_votes, family_spacing_hz, \
+         power_samples, snr_samples, duration_samples) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-         $19, $20, $21, $22, $23, $24, $25, $26, $27) \
+         $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30) \
          ON CONFLICT (id) DO UPDATE SET site_tag = EXCLUDED.site_tag, \
          receiver_id = EXCLUDED.receiver_id, freq_hz = EXCLUDED.freq_hz, bw_hz = EXCLUDED.bw_hz, \
          band = EXCLUDED.band, modulation_hint = EXCLUDED.modulation_hint, \
@@ -81,7 +85,9 @@ async fn upsert_emission(
          cluster_id = EXCLUDED.cluster_id, hit_count = EXCLUDED.hit_count, \
          first_seen_at = EXCLUDED.first_seen_at, last_seen_at = EXCLUDED.last_seen_at, \
          revision = EXCLUDED.revision, burst_times_ms = EXCLUDED.burst_times_ms, \
-         hint_votes = EXCLUDED.hint_votes, family_spacing_hz = EXCLUDED.family_spacing_hz \
+         hint_votes = EXCLUDED.hint_votes, family_spacing_hz = EXCLUDED.family_spacing_hz, \
+         power_samples = EXCLUDED.power_samples, snr_samples = EXCLUDED.snr_samples, \
+         duration_samples = EXCLUDED.duration_samples \
          WHERE emissions.revision < EXCLUDED.revision",
     )
     .bind(e.id)
@@ -111,6 +117,9 @@ async fn upsert_emission(
     .bind(e.burst_times_ms.iter().copied().collect::<Vec<i64>>())
     .bind(Json(&e.hint_votes))
     .bind(e.family_spacing_hz.map(|s| s as i64))
+    .bind(i64::try_from(e.power_samples).unwrap_or(i64::MAX))
+    .bind(i64::try_from(e.snr_samples).unwrap_or(i64::MAX))
+    .bind(i64::try_from(e.duration_samples).unwrap_or(i64::MAX))
     .execute(&mut **tx)
     .await?;
     if !e.absorbed_ids.is_empty() {
@@ -275,6 +284,21 @@ impl Storage {
         .await?)
     }
 
+    /// The label of the newest judgment on any observation linked to `emission_id`.
+    pub async fn newest_judgment_for_emission(&self, emission_id: Uuid) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT m.name FROM emission_observations l \
+             JOIN identity_judgments j ON j.observation_id = l.observation_id \
+             JOIN emitters m ON m.id = j.emitter_id \
+             WHERE l.emission_id = $1 \
+             ORDER BY j.created_at DESC, j.id DESC LIMIT 1",
+        )
+        .bind(emission_id)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.map(|(name,)| name))
+    }
+
     /// Whether `observation_id` is linked to an emission, which ingest writes last.
     pub async fn emission_link_exists(&self, observation_id: Uuid) -> Result<bool> {
         let (exists,): (bool,) = sqlx::query_as(
@@ -296,7 +320,8 @@ impl Storage {
              confidence, symbol_rate_sps, deviation_hz, ctcss_hz, burst_duration_ms, \
              burst_interval_s, snr_db, peak_power_dbfs, status, identity_label, identity_source, \
              cluster_id, hit_count, first_seen_at, last_seen_at, revision, burst_times_ms, \
-             hint_votes, family_spacing_hz FROM emissions WHERE source = c.source \
+             hint_votes, family_spacing_hz, power_samples, snr_samples, duration_samples \
+             FROM emissions WHERE source = c.source \
              ORDER BY last_seen_at DESC LIMIT $2) e \
              ORDER BY e.last_seen_at DESC",
         )
@@ -347,6 +372,9 @@ impl Storage {
                     burst_interval_s: r.burst_interval_s,
                     snr_db: r.snr_db.unwrap_or(f32::NAN),
                     peak_power_dbfs: r.peak_power_dbfs.unwrap_or(f32::NAN),
+                    power_samples: r.power_samples.max(0) as u64,
+                    snr_samples: r.snr_samples.max(0) as u64,
+                    duration_samples: r.duration_samples.max(0) as u64,
                     status: if r.status == "identified" {
                         EmissionStatus::Identified
                     } else {
@@ -356,11 +384,11 @@ impl Storage {
                     identity_source: r.identity_source,
                     family_spacing_hz: r.family_spacing_hz.map(|s| s.max(0) as u64),
                     cluster_id: r.cluster_id,
-                    sigmf_meta: None,
                     observation_ids,
                     observation_ts,
                     unsaved: Vec::new(),
-                    saved: Default::default(),
+                    saved: SaveState::committed(r.revision.max(0) as u64),
+                    linked: VecDeque::new(),
                     hit_count: r.hit_count.max(0) as u64,
                     first_seen_at: r.first_seen_at,
                     last_seen_at: r.last_seen_at,

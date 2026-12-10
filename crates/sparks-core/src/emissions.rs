@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use sparks_proto::{BandPlan, ItuRegion, pb};
 use uuid::Uuid;
 
@@ -84,6 +83,14 @@ pub struct EmissionRecord {
     pub burst_interval_s: Option<f32>,
     pub snr_db: f32,
     pub peak_power_dbfs: f32,
+    /// Hits that measured the peak power, SNR and burst duration their means average. A decoded
+    /// packet carries none of them.
+    #[serde(skip)]
+    pub(crate) power_samples: u64,
+    #[serde(skip)]
+    pub(crate) snr_samples: u64,
+    #[serde(skip)]
+    pub(crate) duration_samples: u64,
     pub status: EmissionStatus,
     pub identity_label: String,
     pub identity_source: String,
@@ -91,7 +98,6 @@ pub struct EmissionRecord {
     pub cluster_id: Option<Uuid>,
     /// Tooth spacing of the interference family this emission belongs to.
     pub family_spacing_hz: Option<u64>,
-    pub sigmf_meta: Option<Value>,
     pub observation_ids: Vec<Uuid>,
     pub hit_count: u64,
     pub first_seen_at: DateTime<Utc>,
@@ -110,16 +116,37 @@ pub struct EmissionRecord {
     /// many hits arrive while saves fail.
     #[serde(skip)]
     pub(crate) unsaved: Vec<(Uuid, DateTime<Utc>)>,
-    /// Ids a committed save of any copy of this record linked. Clones share it, so a save of a
-    /// snapshot reaches the ledger's record, which drops them from `unsaved` on its next hit.
+    /// What committed saves of any copy of this record wrote. Clones share it, so a save of a
+    /// snapshot reaches the ledger's record, which drops their ids from `unsaved` on its next hit.
     #[serde(skip)]
-    pub(crate) saved: Arc<Mutex<HashSet<Uuid>>>,
+    pub(crate) saved: Arc<Mutex<SaveState>>,
+    /// Ids a committed save linked that the record no longer lists or holds unsaved, newest
+    /// last: a retry that checked for its link before that save committed still counts once.
+    #[serde(skip)]
+    pub(crate) linked: VecDeque<Uuid>,
     #[serde(skip)]
     pub(crate) burst_times_ms: VecDeque<i64>,
     /// Per modulation hint: summed confidence and hit count. The hint with the most summed
     /// confidence wins, so one confident outlier cannot relabel an emission.
     #[serde(skip)]
     pub(crate) hint_votes: Vec<(String, f32, u32)>,
+}
+
+/// The links committed saves wrote and the newest revision they saved.
+#[derive(Debug, Default)]
+pub(crate) struct SaveState {
+    linked: HashSet<Uuid>,
+    revision: u64,
+}
+
+impl SaveState {
+    /// The state of a record Postgres holds at `revision`.
+    pub(crate) fn committed(revision: u64) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            linked: HashSet::new(),
+            revision,
+        }))
+    }
 }
 
 impl EmissionRecord {
@@ -145,23 +172,44 @@ impl EmissionRecord {
         self.observations().chain(self.unsaved.iter().copied())
     }
 
-    /// Records that a save of this snapshot committed its links.
+    /// Records that a save of this snapshot committed its links and its revision.
     pub fn mark_saved(&self) {
-        self.saved
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(self.unsaved.iter().map(|&(id, _)| id));
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        saved.linked.extend(self.unsaved.iter().map(|&(id, _)| id));
+        saved.revision = saved.revision.max(self.revision);
+    }
+
+    /// Whether the record changed since its newest committed save.
+    fn dirty(&self) -> bool {
+        self.revision
+            > self
+                .saved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revision
     }
 
     fn prune_saved(&mut self) {
-        let saved = std::mem::take(&mut *self.saved.lock().unwrap_or_else(|e| e.into_inner()));
-        if !saved.is_empty() {
-            self.unsaved.retain(|(id, _)| !saved.contains(id));
+        let saved =
+            std::mem::take(&mut self.saved.lock().unwrap_or_else(|e| e.into_inner()).linked);
+        if saved.is_empty() {
+            return;
+        }
+        self.unsaved.retain(|(id, _)| !saved.contains(id));
+        for id in saved {
+            if !self.observation_ids.contains(&id) && !self.linked.contains(&id) {
+                if self.linked.len() >= MAX_OBSERVATION_IDS {
+                    self.linked.pop_front();
+                }
+                self.linked.push_back(id);
+            }
         }
     }
 
     fn counts(&self, id: Uuid) -> bool {
-        self.observation_ids.contains(&id) || self.unsaved.iter().any(|&(u, _)| u == id)
+        self.observation_ids.contains(&id)
+            || self.unsaved.iter().any(|&(u, _)| u == id)
+            || self.linked.contains(&id)
     }
 
     fn count_observation(&mut self, id: Uuid, ts: DateTime<Utc>) {
@@ -289,7 +337,8 @@ pub struct UnknownCluster {
     pub emission_ids: Vec<Uuid>,
     /// Tooth spacing when the cluster is an interference family of equally spaced teeth.
     pub family_spacing_hz: Option<u64>,
-    pub sigmf_meta: Value,
+    /// The MCP resource holding the SigMF snippet of the cluster's first emission.
+    pub snippet_uri: String,
     pub last_seen_at: DateTime<Utc>,
 }
 
@@ -313,44 +362,6 @@ struct RecentSighting {
     rel_power_db: f32,
     gain_normalized: bool,
     ts_ms: i64,
-}
-
-/// Builds a SigMF-compliant metadata object (`core:datatype`, `core:frequency`, `core:datetime`,
-/// plus a SPARKS annotation) for an unidentified emission snippet.
-pub fn build_sigmf_meta(
-    freq_hz: u64,
-    bw_hz: u32,
-    sample_rate_hz: u32,
-    ts: DateTime<Utc>,
-    receiver_id: &str,
-    modulation_hint: &str,
-    burst_interval_s: Option<f32>,
-) -> Value {
-    json!({
-        "global": {
-            "core:datatype": "cu8",
-            "core:sample_rate": sample_rate_hz,
-            "core:version": "1.2.0",
-            "core:recorder": "sparks",
-            "core:hw": receiver_id,
-        },
-        "captures": [
-            {
-                "core:sample_start": 0,
-                "core:frequency": freq_hz,
-                "core:datetime": ts.to_rfc3339(),
-            }
-        ],
-        "annotations": [
-            {
-                "core:sample_start": 0,
-                "core:freq_lower_edge": freq_hz.saturating_sub(u64::from(bw_hz) / 2),
-                "core:freq_upper_edge": freq_hz.saturating_add(u64::from(bw_hz) / 2),
-                "core:label": if modulation_hint.is_empty() { "unknown" } else { modulation_hint },
-                "sparks:burst_interval_s": burst_interval_s,
-            }
-        ]
-    })
 }
 
 fn median_interval_s(times_ms: &VecDeque<i64>) -> Option<f32> {
@@ -422,26 +433,17 @@ fn protocol_channel(freq_hz: u64, region: ItuRegion) -> Option<(&'static str, u6
         .map(|c| ("NOAA Weather Radio", c))
 }
 
-fn sigmf_for(e: &EmissionRecord) -> Value {
-    build_sigmf_meta(
-        e.freq_hz,
-        e.bw_hz,
-        2_400_000,
-        e.last_seen_at,
-        &e.receiver_id,
-        &e.modulation_hint,
-        e.burst_interval_s,
-    )
-}
-
-/// `mean` of `n` samples with `sample` folded in. A decoded packet carries no level, so either
-/// side may be missing.
-fn running_mean(mean: f32, n: f32, sample: f32) -> f32 {
-    match (mean.is_finite(), sample.is_finite()) {
-        (true, true) => (mean * n + sample) / (n + 1.0),
-        (false, true) => sample,
-        _ => mean,
+/// Folds `sample` into `mean` of `n` measured samples. A missing sample leaves both alone.
+fn running_mean(mean: &mut f32, n: &mut u64, sample: f32) {
+    if !sample.is_finite() {
+        return;
     }
+    *mean = if mean.is_finite() && *n > 0 {
+        (*mean * *n as f32 + sample) / (*n + 1) as f32
+    } else {
+        sample
+    };
+    *n += 1;
 }
 
 fn push_capped(times: &mut VecDeque<i64>, ts_ms: i64) {
@@ -644,7 +646,7 @@ impl EmissionStore {
         self.detect_family(idx);
         let idx = self.absorb_fm_sidebands(idx);
         self.apply_band_plan(idx, &plan);
-        self.refresh_sigmf(idx);
+        self.assign_cluster(idx);
         self.bump_family(idx);
         let id = self.emissions[idx].id;
         self.evict(Some(id));
@@ -653,21 +655,24 @@ impl EmissionStore {
 
     fn merge_into(&mut self, idx: usize, input: &EmissionInput, ts_ms: i64) {
         let existing = &mut self.emissions[idx];
-        let n = existing.hit_count as f32;
         existing.hit_count += 1;
         existing.last_seen_at = existing.last_seen_at.max(input.ts);
         existing.first_seen_at = existing.first_seen_at.min(input.ts);
         existing.count_observation(input.observation_id, input.ts);
-        existing.snr_db = running_mean(existing.snr_db, n, input.snr_db);
-        existing.peak_power_dbfs = running_mean(existing.peak_power_dbfs, n, input.peak_power_dbfs);
-        if let Some(dur) = input
-            .burst_duration_ms
-            .filter(|d| d.is_finite() && *d > 0.0)
-        {
-            existing.burst_duration_ms = Some(match existing.burst_duration_ms {
-                Some(prev) => (prev * n + dur) / (n + 1.0),
-                None => dur,
-            });
+        running_mean(
+            &mut existing.snr_db,
+            &mut existing.snr_samples,
+            input.snr_db,
+        );
+        running_mean(
+            &mut existing.peak_power_dbfs,
+            &mut existing.power_samples,
+            input.peak_power_dbfs,
+        );
+        if let Some(dur) = input.burst_duration_ms.filter(|d| *d > 0.0) {
+            let mut mean = existing.burst_duration_ms.unwrap_or(f32::NAN);
+            running_mean(&mut mean, &mut existing.duration_samples, dur);
+            existing.burst_duration_ms = mean.is_finite().then_some(mean);
         }
         if let Some(ctcss) = input.ctcss_hz {
             existing.ctcss_hz = Some(ctcss);
@@ -713,20 +718,29 @@ impl EmissionStore {
             symbol_rate_sps: input.symbol_rate_sps,
             deviation_hz: input.deviation_hz,
             ctcss_hz: input.ctcss_hz,
-            burst_duration_ms: input.burst_duration_ms,
+            burst_duration_ms: input
+                .burst_duration_ms
+                .filter(|d| d.is_finite() && *d > 0.0),
             burst_interval_s: None,
             snr_db: input.snr_db,
             peak_power_dbfs: input.peak_power_dbfs,
+            power_samples: u64::from(input.peak_power_dbfs.is_finite()),
+            snr_samples: u64::from(input.snr_db.is_finite()),
+            duration_samples: u64::from(
+                input
+                    .burst_duration_ms
+                    .is_some_and(|d| d.is_finite() && d > 0.0),
+            ),
             status: EmissionStatus::Unknown,
             identity_label: String::new(),
             identity_source: String::new(),
             cluster_id: None,
             family_spacing_hz: None,
-            sigmf_meta: None,
             observation_ids: vec![input.observation_id],
             observation_ts: vec![input.ts],
             unsaved: vec![(input.observation_id, input.ts)],
             saved: Arc::default(),
+            linked: VecDeque::new(),
             hit_count: 1,
             first_seen_at: input.ts,
             last_seen_at: input.ts,
@@ -780,13 +794,10 @@ impl EmissionStore {
         }
     }
 
-    fn refresh_sigmf(&mut self, idx: usize) {
+    fn assign_cluster(&mut self, idx: usize) {
         let e = &mut self.emissions[idx];
-        if e.status == EmissionStatus::Unknown {
-            if e.cluster_id.is_none() {
-                e.cluster_id = Some(sparks_proto::new_uuid_v7());
-            }
-            e.sigmf_meta = Some(sigmf_for(e));
+        if e.status == EmissionStatus::Unknown && e.cluster_id.is_none() {
+            e.cluster_id = Some(sparks_proto::new_uuid_v7());
         }
     }
 
@@ -931,6 +942,10 @@ impl EmissionStore {
                 }
             }
             carrier.unsaved.extend(side.unsaved);
+            carrier.linked.extend(side.linked);
+            while carrier.linked.len() > MAX_OBSERVATION_IDS {
+                carrier.linked.pop_front();
+            }
             carrier.absorbed_ids.push(side.id);
             carrier.absorbed_ids.extend(side.absorbed_ids);
         }
@@ -941,8 +956,10 @@ impl EmissionStore {
     }
 
     /// Drops the least recently seen emissions beyond [`MAX_EMISSIONS`] of each source class,
-    /// never `keep`: ingest persists the emission it just recorded after this returns. A
-    /// replayed recording's old timestamps never push out physical evidence.
+    /// never `keep`: ingest persists the emission it just recorded after this returns. Saved
+    /// emissions go first and an unsaved family tooth last, because a family is saved whole from
+    /// the ledger and a tooth it no longer holds would keep its stale row. A replayed recording's
+    /// old timestamps never push out physical evidence.
     fn evict(&mut self, keep: Option<Uuid>) {
         for source in SourceClass::ALL {
             while self.emissions.iter().filter(|e| e.source == source).count() > MAX_EMISSIONS {
@@ -951,7 +968,10 @@ impl EmissionStore {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| e.source == source && Some(e.id) != keep)
-                    .min_by_key(|(_, e)| e.last_seen_at)
+                    .min_by_key(|(_, e)| {
+                        let dirty = e.dirty();
+                        (dirty && e.is_family_member(), dirty, e.last_seen_at)
+                    })
                     .map(|(i, _)| i)
                     .expect("class is over its cap");
                 self.emissions.remove(oldest);
@@ -1115,7 +1135,7 @@ impl EmissionStore {
                 mean_duration_ms: e.burst_duration_ms,
                 emission_ids: vec![e.id],
                 family_spacing_hz: e.family_spacing_hz,
-                sigmf_meta: e.sigmf_meta.clone().unwrap_or_else(|| sigmf_for(e)),
+                snippet_uri: format!("sparks://emissions/{}/sigmf", e.id),
                 last_seen_at: e.last_seen_at,
             });
         }
@@ -1210,7 +1230,6 @@ mod tests {
             (interval - 1.0).abs() < 0.05,
             "expected ~1.0s interval, got {interval}"
         );
-        assert_eq!(clusters[0].sigmf_meta["global"]["core:datatype"], "cu8");
 
         // record_judgment write path identifies the cluster and removes it from unknowns.
         assert!(store.apply_judgment(clusters[0].emission_ids[0], "Telemetry beacon"));
@@ -1543,6 +1562,92 @@ mod tests {
         assert_eq!(saved.hit_count, 131);
         assert!(!saved.links().any(|(id, _)| id == first));
         assert_eq!(saved.links().count(), MAX_OBSERVATION_IDS + 1);
+    }
+
+    #[test]
+    fn a_retry_counts_once_after_a_concurrent_save_linked_it() {
+        let mut store = EmissionStore::default();
+        let hits: Vec<EmissionInput> = (0..130)
+            .map(|k| hit(162_719_900, "rx-1", -45.0, at(base(), k * 1_000)))
+            .collect();
+        for h in &hits {
+            store.record(h.clone());
+        }
+        // Another receiver's hit saves the emission, linking every counted hit, the first too.
+        store.list(1)[0].mark_saved();
+        store.record(hits[0].clone());
+        assert_eq!(store.list(1)[0].hit_count, 130);
+
+        store.list(1)[0].mark_saved();
+        store.record(hit(162_719_900, "rx-2", -45.0, at(base(), 200_000)));
+        store.record(hits[0].clone());
+        assert_eq!(store.list(1)[0].hit_count, 131);
+    }
+
+    #[test]
+    fn an_unsaved_family_tooth_outlasts_newer_emissions_in_a_full_ledger() {
+        let mut store = EmissionStore::default();
+        let teeth = &COMB_HZ[..3];
+        for pulse in 0..2 {
+            for (k, &f) in teeth.iter().enumerate() {
+                store.record(comb_tooth(f, at(base(), pulse * 210 + k as i64 * 3)));
+            }
+        }
+        let family: Vec<Uuid> = store
+            .list(usize::MAX)
+            .iter()
+            .filter(|e| e.is_family_member())
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(family.len(), 3);
+        for k in 0..(MAX_EMISSIONS - 2) as u64 {
+            store.record(hit(
+                400_000_000 + k * 50_000,
+                "rx-1",
+                -40.0,
+                at(base(), 60_000),
+            ));
+        }
+        let held = store.list(usize::MAX);
+        assert_eq!(held.len(), MAX_EMISSIONS);
+        assert!(family.iter().all(|id| held.iter().any(|e| e.id == *id)));
+    }
+
+    #[test]
+    fn unmeasured_decoder_packets_never_dilute_measured_power() {
+        let mut store = EmissionStore::default();
+        store.record(hit(433_920_000, "rx-1", -60.0, base()));
+        for k in 1..=3 {
+            let mut packet = hit(433_920_000, "rx-1", f32::NAN, at(base(), k * 100));
+            packet.snr_db = f32::NAN;
+            packet.burst_duration_ms = None;
+            store.record(packet);
+        }
+        let mut loud = hit(433_920_000, "rx-1", -20.0, at(base(), 1_000));
+        loud.snr_db = 36.5;
+        loud.burst_duration_ms = Some(360.0);
+        store.record(loud);
+        let e = store.list(1).remove(0);
+        assert_eq!(e.hit_count, 5);
+        assert!(
+            (e.peak_power_dbfs + 40.0).abs() < 1e-3,
+            "{}",
+            e.peak_power_dbfs
+        );
+        assert!((e.snr_db - 26.5).abs() < 1e-3, "{}", e.snr_db);
+        assert_eq!(e.burst_duration_ms, Some(240.0));
+    }
+
+    #[test]
+    fn an_unknown_cluster_points_at_its_snippet_instead_of_inventing_sigmf() {
+        let mut store = EmissionStore::default();
+        let id = store.record(hit(162_719_900, "rx-1", -45.0, base()));
+        let cluster = serde_json::to_value(&store.unknown_clusters(1)[0]).unwrap();
+        assert!(cluster.get("sigmf_meta").is_none(), "{cluster}");
+        assert_eq!(
+            cluster["snippet_uri"],
+            format!("sparks://emissions/{id}/sigmf")
+        );
     }
 
     #[test]

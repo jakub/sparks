@@ -39,6 +39,9 @@ pub const ASR_BACKFILL_MAX_AGE: Duration = Duration::hours(24);
 const ASR_MAX_TOTAL_ATTEMPTS: i64 = 9;
 const ASR_BACKFILL_BATCH: i64 = 500;
 
+/// Times [`settle_judgment`] rereads the newest judgment after saving one.
+const JUDGMENT_SETTLE_ROUNDS: usize = 3;
+
 /// Identifies every emission linked to `observation_ids` by an operator or agent judgment, in
 /// the ledger and in Postgres. Returns the emissions it found.
 pub async fn judge_linked_emissions(
@@ -51,9 +54,32 @@ pub async fn judge_linked_emissions(
         .emissions_for_observations(observation_ids)
         .await?;
     for &emission_id in &emission_ids {
-        judge_emission(state, emission_id, label).await?;
+        settle_judgment(state, emission_id, label).await?;
     }
     Ok(emission_ids)
+}
+
+/// Applies `label` to the emission, then the newest judgment recorded on any of its observations
+/// until the two agree. A caller can hold a label a newer judgment replaced after it was read;
+/// whichever caller saves last rereads after its save, so the newest judgment is what stays.
+async fn settle_judgment(
+    state: &AppState,
+    emission_id: Uuid,
+    label: &str,
+) -> Result<(), StorageError> {
+    let mut label = label.to_string();
+    for _ in 0..JUDGMENT_SETTLE_ROUNDS {
+        judge_emission(state, emission_id, &label).await?;
+        match state
+            .storage
+            .newest_judgment_for_emission(emission_id)
+            .await?
+        {
+            Some(newest) if newest != label => label = newest,
+            _ => return Ok(()),
+        }
+    }
+    Ok(())
 }
 
 async fn judge_emission(
@@ -94,6 +120,14 @@ async fn save_with_family(
         .storage
         .save_family(record, &siblings, observation)
         .await
+}
+
+/// Node replay marks the packets it decodes from a recording, whatever receiver id it was given.
+fn is_corpus_replay_packet(decoded: Option<&Value>) -> bool {
+    decoded
+        .and_then(|d| d.get("source"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "corpus_replay")
 }
 
 fn is_corpus_replay_receiver(receiver_id: Option<&str>) -> bool {
@@ -430,6 +464,7 @@ pub struct Ingestor {
     verify_last: VerifyCache,
     flight_trigger_last: FlightTriggerCache,
     cue_last: CueCache,
+    cue_dwell: StdDuration,
 }
 
 impl Ingestor {
@@ -439,6 +474,7 @@ impl Ingestor {
             verify_last: Arc::new(Mutex::new(HashMap::new())),
             flight_trigger_last: Arc::new(Mutex::new(HashMap::new())),
             cue_last: Arc::new(Mutex::new(HashMap::new())),
+            cue_dwell: crate::cascade::CUE_DWELL,
         }
     }
 
@@ -579,8 +615,8 @@ impl Ingestor {
         row.band = band_or_infer(&tile.band, tile.center_freq_hz);
         let src = self.source_of(Some(&tile.receiver_id));
         row.source = src.as_str().into();
-        self.state.storage.insert_spectrum_tile(&row).await?;
         dispatch(self.state.fleet.expire_cues(Utc::now())).await;
+        self.state.storage.insert_spectrum_tile(&row).await?;
         if src == SourceClass::Physical {
             let floor_source = if !tile.floor_db_x10.is_empty() {
                 &tile.floor_db_x10
@@ -1226,8 +1262,14 @@ impl Ingestor {
         } else {
             kind
         };
+        let decoded = serde_json::from_str::<Value>(&p.payload_json).ok();
+        let source = if is_corpus_replay_packet(decoded.as_ref()) {
+            SourceClass::Replay
+        } else {
+            self.source_of(Some(&p.receiver_id))
+        };
         if matches!(kind.as_str(), "ft8" | "ft4" | "wspr")
-            && self.source_of(Some(&p.receiver_id)) == SourceClass::Physical
+            && source == SourceClass::Physical
             && p.freq_hz > 0
         {
             self.state
@@ -1285,7 +1327,6 @@ impl Ingestor {
         obs.receiver_id = receiver_id;
         obs.site_tag = opt_str(&p.site_tag);
         obs.watch_id = opt_uuid(&p.watch_id);
-        let source = self.source_of(obs.receiver_id.as_deref());
         obs.source = source.as_str().into();
         obs.untrusted_rf_text = match &weak_signal {
             Some(ws) => ws.untrusted.as_ref().map(|u| u.text.clone()),
@@ -1296,7 +1337,7 @@ impl Ingestor {
             }),
         };
         obs.payload = payload;
-        self.state.storage.insert_observation(&obs).await?;
+        let inserted = self.state.storage.insert_observation(&obs).await?;
         let sighting_id = self
             .state
             .storage
@@ -1310,12 +1351,15 @@ impl Ingestor {
             self.mark_directory_verified(source, freq_hz as i64, snr, obs.site_tag.as_deref())
                 .await;
         }
-        let decoded = serde_json::from_str::<Value>(&p.payload_json).ok();
         if let Some(label) =
             crate::cascade::decoder_identity(&obs.kind, &p.decoder, decoded.as_ref())
             && freq_hz > 0
         {
+            if !inserted && self.state.storage.emission_link_exists(id).await? {
+                return self.apply_recorded_judgment(id).await;
+            }
             self.label_decoded_emission(&obs, source, label).await?;
+            self.apply_recorded_judgment(id).await?;
         }
         Ok(())
     }
@@ -1407,7 +1451,13 @@ impl Ingestor {
                 obs.ts,
             );
         } else if self.state.storage.emission_link_exists(id).await? {
-            return self.apply_recorded_judgment(id).await;
+            self.apply_recorded_judgment(id).await?;
+            if source != SourceClass::Replay {
+                for emission_id in self.state.storage.emissions_for_observations(&[id]).await? {
+                    self.keep_snippet(&h, emission_id, &obs.band).await?;
+                }
+            }
+            return Ok(());
         }
         // Resolve optional identity prior from the 4A ham directory before clustering.
         let dir_prior = self
@@ -1448,7 +1498,9 @@ impl Ingestor {
     }
 
     /// Cues the best free receiver onto `h`'s emission when the detection matches the cue rule
-    /// and the emission was not cued within [`crate::cascade::CUE_COOLDOWN`].
+    /// and the emission was not cued within [`crate::cascade::CUE_COOLDOWN`]. Only a cue that
+    /// started counts toward the cooldown. A timer ends the cue after its dwell, since spectrum
+    /// tiles, which also end overdue cues, can stop arriving while the node stays connected.
     async fn cue_on_rule_match(&self, h: &pb::RfHitEvent, emission_id: Uuid) {
         let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
         let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
@@ -1457,65 +1509,64 @@ impl Ingestor {
         if !crate::cascade::matches_cue_rule(record, h) {
             return;
         }
-        let now = Instant::now();
-        {
+        let site = (!h.site_tag.is_empty()).then_some(h.site_tag.as_str());
+        let started = Utc::now();
+        let cued = {
+            let now = Instant::now();
             let mut last = self.cue_last.lock().unwrap_or_else(|e| e.into_inner());
             last.retain(|_, at| now.duration_since(*at) < crate::cascade::CUE_COOLDOWN);
             if last.contains_key(&emission_id) {
                 return;
             }
-            last.insert(emission_id, now);
-        }
-        let site = (!h.site_tag.is_empty()).then_some(h.site_tag.as_str());
-        if let Some((receiver_id, outbound)) = self.state.fleet.cue_rule_match(
-            record.freq_hz,
-            record.bw_hz,
-            site,
-            crate::cascade::CUE_DWELL,
-            Utc::now(),
-        ) {
-            tracing::info!(%receiver_id, %emission_id, freq_hz = record.freq_hz, "cued a free receiver onto an unknown emission");
-            self.state.notify_fleet_changed("cue");
-            dispatch(vec![outbound]).await;
-        }
+            let cued = self.state.fleet.cue_rule_match(
+                record.freq_hz,
+                record.bw_hz,
+                site,
+                self.cue_dwell,
+                started,
+            );
+            if cued.is_some() {
+                last.insert(emission_id, now);
+            }
+            cued
+        };
+        let Some((receiver_id, outbound)) = cued else {
+            return;
+        };
+        tracing::info!(%receiver_id, %emission_id, freq_hz = record.freq_hz, "cued a free receiver onto an unknown emission");
+        self.state.notify_fleet_changed("cue");
+        dispatch(vec![outbound]).await;
+        let fleet = self.state.fleet.clone();
+        let dwell = self.cue_dwell;
+        tokio::spawn(async move {
+            tokio::time::sleep(dwell).await;
+            let ended = chrono::Duration::from_std(dwell).map_or(started, |d| started + d);
+            dispatch(fleet.expire_cues(ended.max(Utc::now()))).await;
+        });
     }
 
     /// Asks the receiver that heard `h` for a SigMF snippet of it when its emission is still
-    /// unknown and has no snippet, and links the capture to the emission. A replayed recording
-    /// has no ring to rewind.
+    /// unknown and needs one, and sends the command. A command the node cannot take fails the
+    /// capture at once, so it never reads as pending. A replayed recording has no ring to rewind.
     async fn keep_snippet(
         &self,
         h: &pb::RfHitEvent,
         emission_id: Uuid,
         band: &str,
     ) -> Result<(), IngestError> {
-        let recent = self.state.fleet.emissions(RECENT_EMISSION_LOOKUP);
-        let Some(record) = recent.iter().find(|e| e.id == emission_id) else {
-            return Ok(());
-        };
-        if record.status != crate::emissions::EmissionStatus::Unknown
-            || !crate::snippets::wants_snippet(&self.state, emission_id).await?
-        {
-            return Ok(());
-        }
-        let Some((grant, outbound)) = self
-            .state
-            .fleet
-            .request_capture(crate::snippets::snippet_request(h), band)
+        let Some((capture_id, outbound)) =
+            crate::snippets::claim_snippet(&self.state, emission_id, h, band).await?
         else {
             return Ok(());
         };
-        if let Err(err) = self.state.persist_capture_grant(&grant).await {
-            tracing::warn!(capture_id = %grant.capture_id, error = %err, "snippet capture not dispatched: grant not persisted");
-            return Ok(());
+        if let Err(err) = outbound.tx.try_send(outbound.command) {
+            tracing::warn!(node_id = %outbound.node_id, %capture_id, error = %err, "snippet command not delivered");
+            self.state.fleet.cancel_capture(&capture_id.to_string());
+            self.state
+                .storage
+                .fail_capture_request(capture_id, &format!("command not delivered: {err}"))
+                .await?;
         }
-        let capture_id = Uuid::parse_str(&grant.capture_id)
-            .map_err(|_| IngestError::Invalid("capture id is not a UUID".into()))?;
-        self.state
-            .storage
-            .save_emission(record, Some((capture_id, grant.t0)))
-            .await?;
-        dispatch(vec![outbound]).await;
         Ok(())
     }
 
@@ -1534,7 +1585,7 @@ impl Ingestor {
             .newest_judgments_sharing_emission(observation_id)
             .await?;
         for (emission_id, label) in newest {
-            judge_emission(&self.state, emission_id, &label).await?;
+            settle_judgment(&self.state, emission_id, &label).await?;
         }
         Ok(())
     }
@@ -1971,6 +2022,140 @@ mod tests {
         assert_eq!(c(Some("sim-corpus")), SourceClass::Replay);
         assert_eq!(c(None), SourceClass::Physical);
         assert_eq!(c(Some("  ")), SourceClass::Physical);
+    }
+
+    fn cue_state() -> (AppState, tokio::sync::mpsc::Receiver<pb::ControlCommand>) {
+        let state = crate::mcp::tests::test_state(None);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let receivers = ["rx-search", "rx-free"];
+        state.fleet.connect_node(
+            &pb::ReceiverSnapshot {
+                node_id: "node-1".into(),
+                site_tag: "phx".into(),
+                receivers: receivers
+                    .iter()
+                    .map(|id| pb::ReceiverCapabilities {
+                        receiver_id: (*id).into(),
+                        node_id: "node-1".into(),
+                        site_tag: "phx".into(),
+                        freq_min_hz: 24_000_000,
+                        freq_max_hz: 1_766_000_000,
+                        usable_bw_hz: 2_000_000,
+                        supported_sample_rates_hz: vec![2_400_000],
+                        ..Default::default()
+                    })
+                    .collect(),
+                statuses: receivers
+                    .iter()
+                    .map(|id| pb::ReceiverStatus {
+                        receiver_id: (*id).into(),
+                        receiver_generation: 1,
+                        center_freq_hz: 162_500_000,
+                        sample_rate_hz: 2_400_000,
+                        settled: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            tx,
+        );
+        (state, rx)
+    }
+
+    /// The cue holds and hold revocations sent so far.
+    fn cue_commands(rx: &mut tokio::sync::mpsc::Receiver<pb::ControlCommand>) -> (usize, usize) {
+        use pb::control_command::Payload;
+        let (mut cued, mut revoked) = (0, 0);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd.payload {
+                Some(Payload::ApplyAllocation(a))
+                    if a.allocation
+                        .as_ref()
+                        .is_some_and(|a| a.hold_id.starts_with("cue-")) =>
+                {
+                    cued += 1
+                }
+                Some(Payload::RevokeHoldCover(r)) if r.hold_id.starts_with("cue-") => revoked += 1,
+                _ => {}
+            }
+        }
+        (cued, revoked)
+    }
+
+    #[tokio::test]
+    async fn a_cue_ends_after_its_dwell_when_no_spectrum_arrives() {
+        let (state, mut commands) = cue_state();
+        let mut ingestor = Ingestor::new(state.clone());
+        ingestor.cue_dwell = StdDuration::from_millis(300);
+        let hit = pb::RfHitEvent {
+            receiver_id: "rx-search".into(),
+            site_tag: "phx".into(),
+            freq_hz: 162_719_000,
+            bw_hz: 4_688,
+            peak_power_dbfs: -38.0,
+            snr_db: 21.0,
+            duration_ms: 360,
+            modulation_hint: "CW/Carrier".into(),
+            confidence: 0.6,
+            is_burst: true,
+            ..Default::default()
+        };
+        let mut emission = Uuid::nil();
+        for _ in 0..2 {
+            emission = state
+                .fleet
+                .record_emission(crate::emissions::EmissionInput::from_rf_hit(
+                    &hit,
+                    Uuid::now_v7(),
+                    SourceClass::Physical,
+                    String::new(),
+                    Utc::now(),
+                ));
+        }
+        ingestor.cue_on_rule_match(&hit, emission).await;
+        assert_eq!(cue_commands(&mut commands), (1, 0));
+
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+        assert_eq!(cue_commands(&mut commands), (0, 0), "the dwell is not over");
+        tokio::time::sleep(StdDuration::from_millis(1_000)).await;
+        assert_eq!(cue_commands(&mut commands), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_spectrum_outage_still_ends_an_overdue_cue() {
+        let (state, mut commands) = cue_state();
+        let ingestor = Ingestor::new(state.clone());
+        let now = Utc::now();
+        assert!(
+            state
+                .fleet
+                .cue_rule_match(
+                    162_719_000,
+                    4_688,
+                    Some("phx"),
+                    StdDuration::ZERO,
+                    now - Duration::minutes(1)
+                )
+                .is_some()
+        );
+        assert_eq!(cue_commands(&mut commands), (0, 0), "the cue was not sent");
+
+        let tile = pb::PsdTile {
+            event_id: Uuid::now_v7().to_string(),
+            ts_unix_ms: now.timestamp_millis(),
+            receiver_id: "rx-search".into(),
+            site_tag: "phx".into(),
+            center_freq_hz: 162_500_000,
+            p50_db_x10: vec![-900],
+            p95_db_x10: vec![-850],
+            max_db_x10: vec![-800],
+            occ_pct: vec![0],
+            ..Default::default()
+        };
+        let stored = ingestor.psd(tile).await;
+        assert!(stored.is_err(), "spectrum storage is down");
+        assert_eq!(cue_commands(&mut commands), (0, 1));
     }
 
     #[test]

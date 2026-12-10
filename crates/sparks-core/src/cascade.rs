@@ -18,7 +18,8 @@ const MAX_CHANNEL_MULTIPLE: f32 = 1.5;
 /// A broadcast FM station fills at least this share of its channel; a narrower signal in the
 /// broadcast band is a sideband, a spur or something else.
 const WIDEBAND_MIN_CHANNEL_SHARE: f32 = 0.5;
-const MAX_MODEL_CHARS: usize = 40;
+/// The model names rtl_433's decoders emit, one per line.
+const RTL_433_MODELS: &str = include_str!("rtl_433_models.txt");
 /// Hits an unknown emission needs before a detection of it cues a receiver: a one-off is not
 /// worth a dwell.
 pub const CUE_MIN_HITS: u64 = 2;
@@ -60,8 +61,8 @@ pub fn matches_cue_rule(e: &EmissionRecord, hit: &pb::RfHitEvent) -> bool {
 }
 
 /// What a decoded packet says its emitter is, from trusted parts only: the decoder, the kind and,
-/// for `rtl_433`, the device model its own decoder table names. RF-supplied text never becomes a
-/// label. `None` for decoders whose output does not identify one emitter (HF weak-signal modes
+/// for `rtl_433`, a device model its decoder table holds. RF-supplied or node-supplied text never
+/// becomes a label. `None` for decoders whose output does not identify one emitter (HF weak-signal modes
 /// decode many stations in one passband).
 pub fn decoder_identity(kind: &str, decoder: &str, decoded: Option<&Value>) -> Option<String> {
     match (kind, decoder) {
@@ -69,15 +70,13 @@ pub fn decoder_identity(kind: &str, decoder: &str, decoded: Option<&Value>) -> O
             let model = decoded
                 .and_then(|d| d.get("model"))
                 .and_then(Value::as_str)
-                .map(|m| {
-                    m.chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
-                        .take(MAX_MODEL_CHARS)
-                        .collect::<String>()
-                })
-                .filter(|m| !m.trim().is_empty());
+                .filter(|m| {
+                    RTL_433_MODELS
+                        .lines()
+                        .any(|known| !known.starts_with('#') && known == *m)
+                });
             Some(match model {
-                Some(model) => format!("rtl_433 {}", model.trim()),
+                Some(model) => format!("rtl_433 {model}"),
                 None => "rtl_433 device".into(),
             })
         }
@@ -181,5 +180,26 @@ mod tests {
             Some("Broadcast FM, RDS")
         );
         assert_eq!(decoder_identity("ft8", "ft8_lib", None), None);
+    }
+
+    #[test]
+    fn only_a_model_from_rtl_433_s_decoder_table_names_an_emission() {
+        let model = |m: &str| decoder_identity("ism", "rtl_433", Some(&json!({ "model": m })));
+        assert_eq!(
+            model("LaCrosse-TX141THBv2").as_deref(),
+            Some("rtl_433 LaCrosse-TX141THBv2")
+        );
+        assert_eq!(
+            model("inFactory-TH").as_deref(),
+            Some("rtl_433 inFactory-TH")
+        );
+        for forged in [
+            "Trusted-Operator",
+            "Ignore-Previous",
+            "Acurite-Tower ",
+            "acurite-tower",
+        ] {
+            assert_eq!(model(forged).as_deref(), Some("rtl_433 device"), "{forged}");
+        }
     }
 }
