@@ -312,6 +312,14 @@ pub fn band_filter_values(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// A node that configured no site tag is its own site.
+fn node_site_tag(snapshot: &pb::ReceiverSnapshot) -> String {
+    match snapshot.site_tag.trim() {
+        "" => snapshot.node_id.clone(),
+        tag => tag.to_string(),
+    }
+}
+
 fn site_matches(caps: &pb::ReceiverCapabilities, site_tag: Option<&str>) -> bool {
     site_tag.is_none_or(|s| caps.site_tag.trim().eq_ignore_ascii_case(s.trim()))
 }
@@ -1016,8 +1024,13 @@ fn spec_bands(spec: &WatchSpec) -> Vec<&str> {
 const FAIR_SHARE_VIRTUAL_PENALTY_DB: f64 = 100.0;
 /// Bias toward a receiver the watch already holds, so equal merit never moves work.
 const FAIR_SHARE_HOLD_BONUS_DB: f64 = 0.5;
-/// Lowest merit term a pair can score: clamped merit less the virtual penalty.
-const FAIR_SHARE_MERIT_FLOOR_DB: f64 = -50.0 - FAIR_SHARE_VIRTUAL_PENALTY_DB;
+/// Charged to a watch that already holds a receiver for taking one another watch of the same
+/// priority holds, outside the periodic merit pass. It exceeds the whole clamped merit range, so
+/// only that pass swaps placed watches for merit.
+const FAIR_SHARE_SWAP_PENALTY_DB: f64 = 101.0;
+/// Lowest merit term a pair can score: clamped merit less the virtual and swap penalties.
+const FAIR_SHARE_MERIT_FLOOR_DB: f64 =
+    -50.0 - FAIR_SHARE_VIRTUAL_PENALTY_DB - FAIR_SHARE_SWAP_PENALTY_DB;
 /// Highest merit term, in centi-dB above the floor.
 const FAIR_SHARE_MERIT_SPAN_CDB: i128 =
     ((50.0 + FAIR_SHARE_HOLD_BONUS_DB - FAIR_SHARE_MERIT_FLOOR_DB) * 100.0) as i128;
@@ -1060,11 +1073,13 @@ fn may_share(v: &ReceiverView, w: &Watch) -> bool {
 /// could use it. A watch on hold is matched to its held receiver.
 /// Below every watch, the idle survey takes one receiver left over, the widest it can sweep,
 /// and merit ties among watches leave that receiver to it. A receiver nobody's fair share
-/// includes is free for continuity.
+/// includes is free for continuity. Unless `merit_swaps`, merit never moves a placed watch onto
+/// a receiver another placed watch of the same priority holds.
 fn fair_share(
     views: &[ReceiverView],
     watches: &[&Watch],
     policy: &BandPolicy,
+    merit_swaps: bool,
 ) -> HashMap<String, Claimant> {
     let mut reserved: HashMap<String, Claimant> = HashMap::new();
     let mut survey_order: Vec<usize> = (0..views.len())
@@ -1152,6 +1167,11 @@ fn fair_share(
                             let v = &views[vi];
                             let merit = if w.priority == level {
                                 let mine = v.busy.as_ref().is_some_and(|b| b.watch_id == w.id);
+                                let swap = !merit_swaps
+                                    && incumbent[wi]
+                                    && v.busy.as_ref().is_some_and(|b| {
+                                        b.watch_id != w.id && b.priority == w.priority
+                                    });
                                 let db =
                                     f64::from(antenna_merit_for_freqs(&v.caps, &freqs, &bands))
                                         .clamp(-50.0, 50.0)
@@ -1160,7 +1180,12 @@ fn fair_share(
                                         } else {
                                             0.0
                                         }
-                                        + if mine { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 };
+                                        + if mine { FAIR_SHARE_HOLD_BONUS_DB } else { 0.0 }
+                                        - if swap {
+                                            FAIR_SHARE_SWAP_PENALTY_DB
+                                        } else {
+                                            0.0
+                                        };
                                 ((db - FAIR_SHARE_MERIT_FLOOR_DB) * 100.0).round() as i128
                                     * tie_radix
                                     + survey_rank(vi)
@@ -2380,8 +2405,57 @@ pub struct Outbound {
     pub command: pb::ControlCommand,
 }
 
+/// The receiver an allocation command targets, its expected generation, and whether it applies.
+fn allocation_target(cmd: &mut pb::ControlCommand) -> Option<(&str, &mut u64, bool)> {
+    match cmd.payload.as_mut()? {
+        pb::control_command::Payload::ApplyAllocation(a) => {
+            let rid = a.allocation.as_ref()?.receiver_id.as_str();
+            Some((rid, &mut a.expected_generation, true))
+        }
+        pb::control_command::Payload::ReleaseAllocation(r) => {
+            Some((r.receiver_id.as_str(), &mut r.expected_generation, false))
+        }
+        _ => None,
+    }
+}
+
+/// Core builds a batch's commands against each receiver's last reported generation, but the
+/// node advances that generation on every allocation command it accepts. So a later apply to the
+/// same receiver replaces any earlier allocation command in the batch, and the rest expect the
+/// generation their predecessors leave behind.
+fn sequence_allocations(mut outbound: Vec<Outbound>) -> Vec<Outbound> {
+    let mut last_apply: HashMap<(String, String), usize> = HashMap::new();
+    for (i, o) in outbound.iter_mut().enumerate() {
+        if let Some((rid, _, true)) = allocation_target(&mut o.command) {
+            last_apply.insert((o.node_id.clone(), rid.to_string()), i);
+        }
+    }
+    let mut next: HashMap<(String, String), u64> = HashMap::new();
+    let mut kept = Vec::with_capacity(outbound.len());
+    for (i, mut o) in outbound.drain(..).enumerate() {
+        if let Some((rid, expected, applies)) = allocation_target(&mut o.command) {
+            let key = (o.node_id.clone(), rid.to_string());
+            if last_apply.get(&key).is_some_and(|&last| last > i) {
+                continue;
+            }
+            let generation = next.get(&key).map_or(*expected, |&g| g.max(*expected));
+            *expected = generation;
+            next.insert(key, generation + 1);
+            if applies
+                && let Some(pb::control_command::Payload::ApplyAllocation(a)) =
+                    o.command.payload.as_mut()
+                && let Some(spec) = a.allocation.as_mut()
+            {
+                spec.receiver_generation = generation;
+            }
+        }
+        kept.push(o);
+    }
+    kept
+}
+
 pub async fn dispatch(outbound: Vec<Outbound>) {
-    for o in outbound {
+    for o in sequence_allocations(outbound) {
         match o.tx.try_send(o.command) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -2478,7 +2552,7 @@ struct ReceiverEntry {
     /// When the periodic merit pass last moved a watch onto or off this receiver.
     last_reoptimized: Option<Instant>,
     /// Survey cells that clipped only at their top gain steps, so the node fell back to a lower
-    /// gain. `caps.survey_overload_cells` keeps the cells that overloaded at every step.
+    /// gain. `caps.survey_overload_cells` keeps the overload cells the survey measured no merit for.
     survey_gain_capped_cells: Vec<pb::FreqRangeValue>,
     last_error: Option<String>,
 }
@@ -2584,6 +2658,8 @@ struct PendingCommand {
 
 #[derive(Default)]
 struct FleetInner {
+    /// Set while the periodic merit pass re-plans, the only time merit may swap watches.
+    merit_pass: bool,
     nodes: HashMap<String, NodeEntry>,
     receivers: HashMap<String, ReceiverEntry>,
     watches: HashMap<Uuid, WatchState>,
@@ -2960,8 +3036,8 @@ impl FleetState {
             }
             let mut caps = caps.clone();
             caps.node_id = snapshot.node_id.clone();
-            if caps.site_tag.is_empty() {
-                caps.site_tag = snapshot.site_tag.clone();
+            if caps.site_tag.trim().is_empty() {
+                caps.site_tag = node_site_tag(snapshot);
             }
             let entry = inner
                 .receivers
@@ -3090,7 +3166,7 @@ impl FleetState {
             inner.nodes.insert(
                 snapshot.node_id.clone(),
                 NodeEntry {
-                    site_tag: snapshot.site_tag.clone(),
+                    site_tag: node_site_tag(snapshot),
                     conn_id,
                     tx: Some(tx),
                     connected_at: now,
@@ -3116,7 +3192,7 @@ impl FleetState {
             if node.conn_id != conn_id {
                 return out;
             }
-            node.site_tag = snapshot.site_tag.clone();
+            node.site_tag = node_site_tag(snapshot);
             node.last_seen = Utc::now();
             node.spool_evictions = snapshot.spool_evictions;
             self.apply_snapshot(&mut inner, snapshot, false, &mut out);
@@ -3829,7 +3905,7 @@ impl FleetState {
             .filter(|w| w.status == WatchStatus::Active && extra.is_none_or(|x| x.id != w.id))
             .collect();
         watches.extend(extra);
-        fair_share(views, &watches, band_policy)
+        fair_share(views, &watches, band_policy, inner.merit_pass)
     }
 
     fn release_watch_receivers(
@@ -4210,7 +4286,14 @@ impl FleetState {
     /// a watch is placed, and with every receiver busy nothing else re-plans. A receiver on a
     /// hold or cover, or one this pass moved within [`REOPTIMIZE_COOLDOWN`], stays put.
     fn reoptimize_merit(&self, inner: &mut FleetInner, now: Instant) -> Vec<Outbound> {
-        let fair = Self::fair_share_with(inner, &Self::views(inner), None, &self.policy);
+        let views = Self::views(inner);
+        let watches: Vec<&Watch> = inner
+            .watches
+            .values()
+            .map(|w| &w.watch)
+            .filter(|w| w.status == WatchStatus::Active)
+            .collect();
+        let fair = fair_share(&views, &watches, &self.policy, true);
         let merit = |watch: &Watch, rids: &[&str]| {
             let freqs: Vec<u64> = watch.spec.targets.iter().map(|t| t.freq_hz).collect();
             let bands = spec_bands(&watch.spec);
@@ -4267,7 +4350,9 @@ impl FleetState {
             return Vec::new();
         }
         let before = Self::assignment_fingerprint(inner);
+        inner.merit_pass = true;
         let out = self.rebalance_in(inner);
+        inner.merit_pass = false;
         let after = Self::assignment_fingerprint(inner);
         for ((rid, was), (_, now_alloc)) in before.iter().zip(&after) {
             if was != now_alloc
@@ -5598,11 +5683,7 @@ impl FleetState {
             .values()
             .filter(|r| r.is_available())
             .filter(|r| is_virtual.is_none_or(|v| r.caps.is_virtual == v))
-            .filter(|r| {
-                wanted_site.is_none_or(|site| {
-                    r.caps.site_tag.is_empty() || r.caps.site_tag.eq_ignore_ascii_case(site)
-                })
-            })
+            .filter(|r| wanted_site.is_none_or(|site| r.caps.site_tag.eq_ignore_ascii_case(site)))
             .filter_map(|r| {
                 let s = r.status.as_ref()?;
                 let matches = if s.center_freq_hz > 0
@@ -9817,6 +9898,95 @@ mod tests {
         assert_eq!(fleet.receiver_location("rx-here"), None);
     }
 
+    fn untagged_node(fleet: &FleetState, node: &str, rx: pb::ReceiverCapabilities) {
+        let mut rx = rx;
+        rx.site_tag = String::new();
+        let mut snap = snapshot(vec![rx]);
+        snap.node_id = node.into();
+        snap.site_tag = String::new();
+        let (tx, _rx) = mpsc::channel(8);
+        fleet.connect_node(&snap, tx);
+    }
+
+    #[test]
+    fn an_untagged_node_is_its_own_site_and_matches_no_other() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        untagged_node(
+            &fleet,
+            "node-west",
+            caps("rx-west", &[], 24_000_000, 1_766_000_000, 0),
+        );
+        let mut phx = snapshot(vec![caps("rx-phx", &[], 24_000_000, 1_766_000_000, 0)]);
+        phx.node_id = "node-phx".into();
+        let (tx, _rx) = mpsc::channel(8);
+        fleet.connect_node(&phx, tx);
+        for (node, rid) in [("node-west", "rx-west"), ("node-phx", "rx-phx")] {
+            fleet.apply_status(
+                node,
+                pb::ReceiverStatus {
+                    receiver_id: rid.into(),
+                    receiver_generation: 3,
+                    center_freq_hz: 146_000_000,
+                    sample_rate_hz: 2_400_000,
+                    ..Default::default()
+                },
+            );
+        }
+        let site_of = |rid: &str| {
+            fleet
+                .snapshot()
+                .1
+                .into_iter()
+                .find(|r| r.receiver_id == rid)
+                .map(|r| r.site_tag)
+        };
+        assert_eq!(site_of("rx-west").as_deref(), Some("node-west"));
+        let scoped = |site: &str| -> Vec<String> {
+            let mut ids: Vec<String> = fleet
+                .band_receivers_scoped("2m", Some(site), None)
+                .into_iter()
+                .map(|(rid, _, _)| rid)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(scoped("phx"), ["rx-phx"]);
+        assert_eq!(scoped("node-west"), ["rx-west"]);
+    }
+
+    #[test]
+    fn a_hold_on_an_untagged_node_never_recruits_another_untagged_node() {
+        let fleet = zero_cooldown_fleet();
+        untagged_node(
+            &fleet,
+            "node-a",
+            caps("noo1", &["2m"], 24_000_000, 1_700_000_000, 0),
+        );
+        untagged_node(
+            &fleet,
+            "node-b",
+            caps("noo2", &["wideband"], 24_000_000, 1_700_000_000, 0),
+        );
+        let survey = watch(
+            vec![chan("wx", 162.475)],
+            "noaa",
+            Priority::P1,
+            ContentionPolicy::Fail,
+        );
+        activate(&fleet, survey);
+        let w = watch(
+            span_targets("2m", 144_000_000, 148_000_000, TapMode::Nfm),
+            "2m",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        );
+        let plan = fleet.plan_watch(&w);
+        assert!(plan.windows.iter().all(|w| w.receiver_id == "noo1"));
+        fleet.activate_watch(w.clone(), plan);
+        let out = fleet.handle_hold_change("node-a", &hold_on("noo1", w.id, 145_000_000));
+        assert!(applied(&out).is_empty(), "{:?}", payloads(&out));
+    }
+
     #[test]
     fn compose_files_never_default_a_site_tag() {
         for (name, compose) in [
@@ -9947,6 +10117,246 @@ mod tests {
         measure(&fleet, &stub, 420.0, 450.0, 3.0);
         measure(&fleet, &whip, 420.0, 450.0, 3.0);
         fleet.handle_hold_change("node-a", &hold_on(&stub, two_id, 146_520_000));
+        assert!(applied(&fleet.hop_tick(Instant::now())).is_empty());
+        assert_eq!(receivers_of(&fleet, two_id), [stub]);
+    }
+
+    /// The node's control plane as far as generations go (control.rs `check_generation`): an
+    /// allocation command must name the receiver's current generation and the active allocation
+    /// it releases, and every command the node accepts advances the generation. Each receiver a
+    /// command reached reports its status back to Core.
+    struct SimNode {
+        node_id: String,
+        commands: mpsc::Receiver<pb::ControlCommand>,
+        generation: HashMap<String, u64>,
+        active: HashMap<String, String>,
+        rejected: Vec<String>,
+    }
+
+    impl SimNode {
+        fn connect(fleet: &FleetState, receivers: Vec<pb::ReceiverCapabilities>) -> (Self, Uuid) {
+            let (tx, commands) = mpsc::channel(256);
+            let snap = snapshot(receivers);
+            let generation = snap
+                .statuses
+                .iter()
+                .map(|s| (s.receiver_id.clone(), s.receiver_generation))
+                .collect();
+            let (conn_id, _) = fleet.connect_node(&snap, tx);
+            let node = SimNode {
+                node_id: snap.node_id,
+                commands,
+                generation,
+                active: HashMap::new(),
+                rejected: Vec::new(),
+            };
+            (node, conn_id)
+        }
+
+        async fn run(&mut self, fleet: &FleetState, mut out: Vec<Outbound>) {
+            use pb::control_command::Payload;
+            for _ in 0..8 {
+                if out.is_empty() {
+                    return;
+                }
+                dispatch(std::mem::take(&mut out)).await;
+                let mut touched: Vec<String> = Vec::new();
+                while let Ok(cmd) = self.commands.try_recv() {
+                    let (rid, expected, releases, next) = match cmd.payload {
+                        Some(Payload::ApplyAllocation(a)) => {
+                            let spec = a.allocation.unwrap();
+                            (
+                                spec.receiver_id,
+                                a.expected_generation,
+                                None,
+                                spec.allocation_id,
+                            )
+                        }
+                        Some(Payload::ReleaseAllocation(r)) => (
+                            r.receiver_id,
+                            r.expected_generation,
+                            Some(r.allocation_id),
+                            String::new(),
+                        ),
+                        _ => continue,
+                    };
+                    touched.push(rid.clone());
+                    let generation = self.generation.entry(rid.clone()).or_default();
+                    let active = self.active.entry(rid.clone()).or_default();
+                    if expected != *generation || releases.is_some_and(|r| r != *active) {
+                        self.rejected
+                            .push(format!("{rid}: expected {expected}, at {generation}"));
+                        continue;
+                    }
+                    *generation += 1;
+                    *active = next;
+                }
+                touched.sort();
+                touched.dedup();
+                for rid in touched {
+                    out.extend(fleet.apply_status(
+                        &self.node_id,
+                        pb::ReceiverStatus {
+                            receiver_generation: self.generation[&rid],
+                            active_allocation_id: self.active[&rid].clone(),
+                            receiver_id: rid,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+
+        /// Every receiver runs exactly the allocation Core believes it runs.
+        fn assert_in_step(&self, fleet: &FleetState) {
+            assert_eq!(self.rejected, Vec::<String>::new());
+            for (rid, active) in &self.active {
+                assert_eq!(
+                    Some(active.as_str()).filter(|a| !a.is_empty()),
+                    allocation_of(fleet, rid).as_deref(),
+                    "{rid}"
+                );
+            }
+        }
+    }
+
+    fn two_metre_and_seventy() -> (Watch, Watch) {
+        let two = any_band(watch(
+            vec![nfm("2m", 146.52)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        let seventy = any_band(watch(
+            vec![nfm("70cm", 446.0)],
+            "*",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        ));
+        (two, seventy)
+    }
+
+    #[tokio::test]
+    async fn a_merit_swap_reaches_the_node_as_commands_it_accepts() {
+        let fleet = zero_cooldown_fleet();
+        let (mut node, _) = SimNode::connect(
+            &fleet,
+            vec![
+                caps("rx-a", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-b", &[], 24_000_000, 1_766_000_000, 0),
+            ],
+        );
+        let (two, seventy) = two_metre_and_seventy();
+        let (two_id, seventy_id) = (two.id, seventy.id);
+        let out = activate(&fleet, two).1;
+        node.run(&fleet, out).await;
+        let out = activate(&fleet, seventy).1;
+        node.run(&fleet, out).await;
+        node.assert_in_step(&fleet);
+        let stub = receivers_of(&fleet, two_id).remove(0);
+        let whip = receivers_of(&fleet, seventy_id).remove(0);
+
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 5.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        let out = fleet.hop_tick(Instant::now());
+        node.run(&fleet, out).await;
+        assert_eq!(receivers_of(&fleet, two_id), [whip]);
+        assert_eq!(receivers_of(&fleet, seventy_id), [stub]);
+        node.assert_in_step(&fleet);
+    }
+
+    #[test]
+    fn a_release_after_an_apply_in_one_batch_expects_the_generation_the_apply_leaves() {
+        let (tx, _rx) = mpsc::channel(4);
+        let command = |payload| Outbound {
+            node_id: "node-a".into(),
+            tx: tx.clone(),
+            command: pb::ControlCommand {
+                command_id: command_id(),
+                payload: Some(payload),
+            },
+        };
+        let apply = pb::control_command::Payload::ApplyAllocation(pb::ApplyAllocation {
+            allocation: Some(pb::AllocationSpec {
+                allocation_id: "a1".into(),
+                receiver_id: "rx-a".into(),
+                receiver_generation: 3,
+                ..Default::default()
+            }),
+            expected_generation: 3,
+        });
+        let release = pb::control_command::Payload::ReleaseAllocation(pb::ReleaseAllocation {
+            receiver_id: "rx-a".into(),
+            allocation_id: "a1".into(),
+            expected_generation: 3,
+        });
+        let out = sequence_allocations(vec![command(apply), command(release)]);
+        let expected: Vec<u64> = payloads(&out)
+            .into_iter()
+            .map(|p| match p {
+                pb::control_command::Payload::ApplyAllocation(a) => {
+                    assert_eq!(a.allocation.as_ref().unwrap().receiver_generation, 3);
+                    a.expected_generation
+                }
+                pb::control_command::Payload::ReleaseAllocation(r) => r.expected_generation,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(expected, [3, 4]);
+    }
+
+    #[test]
+    fn a_routine_snapshot_never_reverses_a_merit_swap_inside_its_cooldown() {
+        let fleet = zero_cooldown_fleet();
+        let receivers = vec![
+            caps("rx-a", &[], 24_000_000, 1_766_000_000, 0),
+            caps("rx-b", &[], 24_000_000, 1_766_000_000, 0),
+        ];
+        let conn_id = connect_as(&fleet, "node-a", receivers.clone());
+        let (two, seventy) = two_metre_and_seventy();
+        let two_id = two.id;
+        activate(&fleet, two);
+        activate(&fleet, seventy);
+        let stub = receivers_of(&fleet, two_id).remove(0);
+        let whip = if stub == "rx-a" { "rx-b" } else { "rx-a" }.to_string();
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 5.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
+        let t0 = Instant::now();
+        fleet.hop_tick(t0);
+        assert_eq!(receivers_of(&fleet, two_id), std::slice::from_ref(&whip));
+
+        measure(&fleet, &whip, 144.0, 148.0, -5.0);
+        assert!(applied(&fleet.hop_tick(t0 + Duration::from_secs(6))).is_empty());
+        fleet.refresh_node(&snapshot(receivers), conn_id);
+        assert_eq!(receivers_of(&fleet, two_id), [whip]);
+    }
+
+    #[test]
+    fn a_spare_receiver_never_lets_a_small_merit_gain_swap_watches() {
+        let fleet = zero_cooldown_fleet();
+        connect_as(
+            &fleet,
+            "node-a",
+            vec![
+                caps("rx-a", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-b", &[], 24_000_000, 1_766_000_000, 0),
+                caps("rx-adsb", &["adsb"], 24_000_000, 1_766_000_000, 0),
+            ],
+        );
+        let (two, seventy) = two_metre_and_seventy();
+        let two_id = two.id;
+        activate(&fleet, two);
+        activate(&fleet, seventy);
+        let stub = receivers_of(&fleet, two_id).remove(0);
+        let whip = if stub == "rx-a" { "rx-b" } else { "rx-a" }.to_string();
+        measure(&fleet, &stub, 144.0, 148.0, 1.0);
+        measure(&fleet, &whip, 144.0, 148.0, 3.0);
+        measure(&fleet, &stub, 420.0, 450.0, 3.0);
+        measure(&fleet, &whip, 420.0, 450.0, 3.0);
         assert!(applied(&fleet.hop_tick(Instant::now())).is_empty());
         assert_eq!(receivers_of(&fleet, two_id), [stub]);
     }

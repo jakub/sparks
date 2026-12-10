@@ -58,7 +58,9 @@ enum Command {
         mode: Mode,
         #[arg(long, default_value = "node-phx-01", env = "SPARKS_NODE_ID")]
         node_id: String,
-        #[arg(long, default_value = "PHX", env = "SPARKS_SITE_TAG")]
+        /// Receivers sharing a site tag are taken to share a site. Unset or empty, the node is
+        /// its own site and tags with its node id.
+        #[arg(long, default_value = "", env = "SPARKS_SITE_TAG")]
         site_tag: String,
         #[arg(
             long,
@@ -141,6 +143,13 @@ fn longitude(raw: &str) -> Result<f64, String> {
     coordinate(raw, DEFAULT_SITE_LON, 180.0)
 }
 
+fn run_site_tag(node_id: &str, site_tag: &str) -> String {
+    match site_tag.trim() {
+        "" => node_id.to_string(),
+        tag => tag.to_string(),
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     Virtual,
@@ -175,6 +184,7 @@ fn main() -> anyhow::Result<()> {
             receiver_config,
             site,
         } => {
+            let site_tag = run_site_tag(&node_id, &site_tag);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -287,5 +297,29 @@ mod tests {
         );
         assert!(site(&["--lat", "91"]).is_err());
         assert!(site(&["--lon", "east"]).is_err());
+    }
+
+    fn run_site(args: &[&str]) -> String {
+        let argv = [
+            "sparks-node",
+            "run",
+            "--mode=hardware",
+            "--node-id=node-west",
+        ]
+        .into_iter()
+        .chain(args.iter().copied());
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Run {
+                node_id, site_tag, ..
+            } => run_site_tag(&node_id, &site_tag),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_node_with_no_site_tag_is_its_own_site() {
+        assert_eq!(run_site(&[]), "node-west");
+        assert_eq!(run_site(&["--site-tag", " "]), "node-west");
+        assert_eq!(run_site(&["--site-tag", "PHX"]), "PHX");
     }
 }
