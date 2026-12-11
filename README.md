@@ -85,7 +85,7 @@ Tagged SemVer releases (`vX.Y.Z`) publish multi-arch (`linux/amd64`, `linux/arm6
 
 ```bash
 helm upgrade --install sparks oci://ghcr.io/jakub/charts/sparks \
-  --version 0.1.2 \
+  --version 0.1.3 \
   --namespace sparks --create-namespace \
   --set database.existingSecret=sparks-db-app \
   --set auth.existingSecret=sparks-auth
