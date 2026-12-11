@@ -55,14 +55,14 @@ app.kubernetes.io/component: asr
 
 {{- define "sparks.coreImage" -}}
 {{- if not .Values.core.image.tag -}}
-{{- fail "core.image.tag is required (set an explicit release tag such as 0.1.1)" -}}
+{{- fail "core.image.tag is required (set an explicit release tag such as 0.1.2)" -}}
 {{- end -}}
 {{- printf "%s:%s" .Values.core.image.repository .Values.core.image.tag -}}
 {{- end -}}
 
 {{- define "sparks.asrImage" -}}
 {{- if not .Values.asr.image.tag -}}
-{{- fail "asr.image.tag is required when asr.enabled=true (set an explicit release tag such as 0.1.1)" -}}
+{{- fail "asr.image.tag is required when asr.enabled=true (set an explicit release tag such as 0.1.2)" -}}
 {{- end -}}
 {{- printf "%s:%s" .Values.asr.image.repository .Values.asr.image.tag -}}
 {{- end -}}

@@ -86,12 +86,12 @@ jobs:
         run: |
           set -euo pipefail
           helm lint chart/sparks --strict \
-            --set core.image.tag=0.1.1 \
-            --set asr.image.tag=0.1.1 \
+            --set core.image.tag=0.1.2 \
+            --set asr.image.tag=0.1.2 \
             --set database.existingSecret=sparks-db-app \
             --set auth.existingSecret=sparks-auth
           helm template sparks chart/sparks \
-            --set core.image.tag=0.1.1 \
+            --set core.image.tag=0.1.2 \
             --set database.existingSecret=sparks-db-app \
             --set auth.allowUnauthenticatedMcp=true \
             --set auth.allowUnauthenticatedNodes=true \

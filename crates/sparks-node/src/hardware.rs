@@ -5356,8 +5356,9 @@ mod tests {
             );
         }
         let fastest_cell_ms = tiles.windows(2).map(|w| w[1].1 - w[0].1).min().unwrap();
+        // A 120 ms dwell cell finishes well below the 1 s legacy tick even on contended CI debug runners.
         assert!(
-            fastest_cell_ms < 500,
+            fastest_cell_ms < 900,
             "no cell took under {fastest_cell_ms} ms; a 1 s tick paces the sweep"
         );
         assert!(

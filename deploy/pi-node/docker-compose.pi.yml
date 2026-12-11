@@ -18,7 +18,7 @@ services:
   sparks-node:
     logging: *logging
     mem_limit: 1g
-    image: "${SPARKS_NODE_IMAGE:-ghcr.io/jakub/sparks-node:0.1.1}"
+    image: "${SPARKS_NODE_IMAGE:-ghcr.io/jakub/sparks-node:0.1.2}"
     restart: unless-stopped
     group_add:
       - "${RTLSDR_GID:?Run ./setup-pi.sh and export RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3)}"

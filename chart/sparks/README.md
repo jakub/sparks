@@ -14,7 +14,7 @@ Physical RTL-SDR edge nodes (`sparks-node`) stay outside the cluster on your wor
 
 ```bash
 helm upgrade --install sparks oci://ghcr.io/jakub/charts/sparks \
-  --version 0.1.1 \
+  --version 0.1.2 \
   --namespace sparks --create-namespace \
   --set database.existingSecret=sparks-db-app \
   --set auth.existingSecret=sparks-auth \

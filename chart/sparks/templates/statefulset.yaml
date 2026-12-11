@@ -32,6 +32,7 @@ spec:
     spec:
       serviceAccountName: {{ include "sparks.serviceAccountName" . }}
       automountServiceAccountToken: false
+      enableServiceLinks: {{ .Values.enableServiceLinks }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

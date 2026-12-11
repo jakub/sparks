@@ -252,6 +252,9 @@ asr:
   affinity: {}
 
 # -- Pod scheduling & security for sparks-core
+# Disable Kubernetes service-link env injection (e.g. SPARKS_ASR_PORT=tcp://...)
+# across both sparks-core and sparks-asr pods to prevent env var collisions.
+enableServiceLinks: false
 podAnnotations: {}
 podLabels: {}
 nodeSelector: {}

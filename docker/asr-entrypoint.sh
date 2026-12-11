@@ -12,8 +12,30 @@ VAD_THRESHOLD="${SPARKS_VAD_THRESHOLD:-0.45}"
 VAD_PAD_MS="${SPARKS_VAD_PAD_MS:-300}"
 
 HOST="${SPARKS_ASR_HOST:-0.0.0.0}"
-PORT="${SPARKS_ASR_PORT:-8081}"
 THREADS="${SPARKS_ASR_THREADS:-4}"
+WHISPER_BIN="${SPARKS_ASR_WHISPER_BIN:-/app/whisper-server}"
+
+# Prefer SPARKS_ASR_LISTEN_PORT so Kubernetes service links (which inject
+# SPARKS_ASR_PORT=tcp://<clusterIP>:8081 whenever a Service named sparks-asr exists
+# with enableServiceLinks=true) can never break startup.
+if [[ -n "${SPARKS_ASR_LISTEN_PORT:-}" ]]; then
+  PORT="$SPARKS_ASR_LISTEN_PORT"
+elif [[ -n "${SPARKS_ASR_PORT:-}" ]]; then
+  if [[ "$SPARKS_ASR_PORT" == *"://"* ]]; then
+    echo "Ignoring Kubernetes service-link SPARKS_ASR_PORT='${SPARKS_ASR_PORT}'; using default listen port 8081 (set SPARKS_ASR_LISTEN_PORT to override)" >&2
+    PORT="8081"
+  else
+    PORT="$SPARKS_ASR_PORT"
+  fi
+else
+  PORT="8081"
+fi
+
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+  echo "Invalid ASR listen port '${PORT}': expected an integer between 1 and 65535 (set SPARKS_ASR_LISTEN_PORT)" >&2
+  exit 1
+fi
+PORT="$((10#$PORT))"
 
 mkdir -p "$MODEL_DIR"
 
@@ -61,7 +83,7 @@ if [ "$VAD_ENABLED" = "true" ]; then
     vad_digest=29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf
   fi
   verify_model "${MODEL_DIR}/${VAD_FILE}" "$VAD_URL" "$vad_digest"
-  help_out=$(/app/whisper-server --help 2>&1 || true)
+  help_out=$("$WHISPER_BIN" --help 2>&1 || true)
   if grep -q -- "--vad-model" <<<"$help_out"; then
     ARGS+=(--vad --vad-model "${MODEL_DIR}/${VAD_FILE}" --vad-threshold "$VAD_THRESHOLD" --vad-speech-pad-ms "$VAD_PAD_MS")
   else
@@ -69,4 +91,4 @@ if [ "$VAD_ENABLED" = "true" ]; then
   fi
 fi
 
-exec /app/whisper-server "${ARGS[@]}"
+exec "$WHISPER_BIN" "${ARGS[@]}"

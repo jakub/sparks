@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for Sparks release scripts and Helm chart packaging."""
 
+import hashlib
+import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -107,6 +110,12 @@ class ChartPackagingTests(unittest.TestCase):
             self.assertIn("externalTrafficPolicy: Local", rendered)
             self.assertIn("reloader.stakater.com/auto", rendered)
             self.assertNotIn("appProtocol: kubernetes.io/h2c", rendered)
+            # Both sparks-core StatefulSet and sparks-asr Deployment must disable K8s service links
+            self.assertEqual(
+                rendered.count("enableServiceLinks: false"),
+                2,
+                "expected enableServiceLinks: false on both core StatefulSet and asr Deployment",
+            )
 
             # Plaintext h2c + GRPCRoute path still renders cleanly when grpcTls.mode=none
             rendered_h2c = subprocess.check_output(
@@ -175,6 +184,71 @@ class ChartPackagingTests(unittest.TestCase):
             # Source chart must remain untouched with empty tags
             src_values = (REPO_ROOT / "chart" / "sparks" / "values.yaml").read_text()
             self.assertEqual(src_values.count('    tag: ""\n'), 2)
+
+
+class AsrEntrypointTests(unittest.TestCase):
+    def _run_entrypoint(self, extra_env):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            model_bytes = b"dummy-whisper-model"
+            model_file = tmp_path / "dummy.bin"
+            model_file.write_bytes(model_bytes)
+            model_sha = hashlib.sha256(model_bytes).hexdigest()
+
+            stub = tmp_path / "whisper-server"
+            stub.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n")
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "SPARKS_ASR_MODEL_DIR": str(tmp_path),
+                "SPARKS_ASR_MODEL": model_file.name,
+                "SPARKS_ASR_MODEL_SHA256": model_sha,
+                "SPARKS_VAD_ENABLED": "false",
+                "SPARKS_ASR_WHISPER_BIN": str(stub),
+            }
+            env.update(extra_env)
+            return subprocess.run(
+                ["bash", str(REPO_ROOT / "docker" / "asr-entrypoint.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+
+    def test_ignores_kubernetes_service_link_port_and_uses_default(self):
+        res = self._run_entrypoint({"SPARKS_ASR_PORT": "tcp://10.43.12.34:8081"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Ignoring Kubernetes service-link SPARKS_ASR_PORT", res.stderr)
+        args = res.stdout.splitlines()
+        self.assertEqual(args[args.index("--port") + 1], "8081")
+
+    def test_listen_port_overrides_service_link_port(self):
+        res = self._run_entrypoint(
+            {
+                "SPARKS_ASR_PORT": "tcp://10.43.12.34:8081",
+                "SPARKS_ASR_LISTEN_PORT": "9090",
+            }
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = res.stdout.splitlines()
+        self.assertEqual(args[args.index("--port") + 1], "9090")
+
+    def test_numeric_legacy_sparks_asr_port_still_works(self):
+        res = self._run_entrypoint({"SPARKS_ASR_PORT": "8085"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = res.stdout.splitlines()
+        self.assertEqual(args[args.index("--port") + 1], "8085")
+
+    def test_invalid_ports_fail_fast(self):
+        for env in (
+            {"SPARKS_ASR_LISTEN_PORT": "notaport"},
+            {"SPARKS_ASR_LISTEN_PORT": "0"},
+            {"SPARKS_ASR_LISTEN_PORT": "65536"},
+            {"SPARKS_ASR_PORT": "http-alt"},
+        ):
+            res = self._run_entrypoint(env)
+            self.assertNotEqual(res.returncode, 0, f"expected failure for {env}")
+            self.assertIn("Invalid ASR listen port", res.stderr)
 
 
 if __name__ == "__main__":
