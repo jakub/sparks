@@ -25,13 +25,17 @@ hmac.workspace = true
 hound.workspace = true
 png.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 sparks-proto.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tokio-util = { version = "0.7.20", features = ["io"] }
 tonic.workspace = true
@@ -41,4 +45,5 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rcgen = "0.13"
 tokio-stream = { workspace = true, features = ["net"] }

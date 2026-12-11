@@ -70,11 +70,55 @@ class ChartPackagingTests(unittest.TestCase):
                     "--set",
                     "auth.existingSecret=sparks-auth",
                     "--set",
+                    "core.annotations.reloader\\.stakater\\.com/auto=true",
+                    "--set",
+                    "asr.annotations.reloader\\.stakater\\.com/auto=true",
+                    "--set",
+                    "config.retainBlobDays=45",
+                    "--set",
+                    "grpcService.type=LoadBalancer",
+                    "--set",
+                    "grpcService.externalTrafficPolicy=Local",
+                    "--set",
+                    "grpcTls.mode=certManager",
+                    "--set",
+                    "grpcTls.certManager.issuerRef.name=letsencrypt-prod",
+                    "--set",
+                    "grpcTls.certManager.dnsNames[0]=sparks-grpc.example.com",
+                    "--set",
                     "httpRoute.enabled=true",
                     "--set",
                     "httpRoute.parentRef.name=traefik",
                     "--set",
                     "httpRoute.hostnames[0]=sparks.example.com",
+                ],
+                text=True,
+            )
+            self.assertIn("ghcr.io/jakub/sparks-core:0.2.0-rc.1", rendered)
+            self.assertIn("ghcr.io/jakub/sparks-asr:0.2.0-rc.1", rendered)
+            self.assertIn("https://sparks.example.com", rendered)
+            self.assertIn("kind: HTTPRoute", rendered)
+            self.assertIn("kind: Certificate", rendered)
+            self.assertIn("sparks-grpc-tls", rendered)
+            self.assertIn("SPARKS_GRPC_TLS_CERT", rendered)
+            self.assertIn("SPARKS_RETAIN_BLOB_DAYS", rendered)
+            self.assertIn('"45"', rendered)
+            self.assertIn("SPARKS_ALLOW_UNAUTHENTICATED_NODES", rendered)
+            self.assertIn("externalTrafficPolicy: Local", rendered)
+            self.assertIn("reloader.stakater.com/auto", rendered)
+            self.assertNotIn("appProtocol: kubernetes.io/h2c", rendered)
+
+            # Plaintext h2c + GRPCRoute path still renders cleanly when grpcTls.mode=none
+            rendered_h2c = subprocess.check_output(
+                [
+                    "helm",
+                    "template",
+                    "sparks",
+                    str(tgz),
+                    "--set",
+                    "database.existingSecret=sparks-db-app",
+                    "--set",
+                    "auth.existingSecret=sparks-auth",
                     "--set",
                     "grpcRoute.enabled=true",
                     "--set",
@@ -84,11 +128,49 @@ class ChartPackagingTests(unittest.TestCase):
                 ],
                 text=True,
             )
-            self.assertIn("ghcr.io/jakub/sparks-core:0.2.0-rc.1", rendered)
-            self.assertIn("ghcr.io/jakub/sparks-asr:0.2.0-rc.1", rendered)
-            self.assertIn("https://sparks.example.com", rendered)
-            self.assertIn("kind: HTTPRoute", rendered)
-            self.assertIn("kind: GRPCRoute", rendered)
+            self.assertIn("kind: GRPCRoute", rendered_h2c)
+            self.assertIn("appProtocol: kubernetes.io/h2c", rendered_h2c)
+            self.assertNotIn("kind: Certificate", rendered_h2c)
+
+            # Fail-closed guardrails: missing node token without opt-in must fail template render
+            res = subprocess.run(
+                [
+                    "helm",
+                    "template",
+                    "sparks",
+                    str(tgz),
+                    "--set",
+                    "database.existingSecret=sparks-db-app",
+                    "--set",
+                    "auth.existingSecret=sparks-auth",
+                    "--set",
+                    "auth.nodeTokenKey=",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, "missing node auth should fail closed")
+            self.assertIn("allowUnauthenticatedNodes", res.stderr)
+
+            # Invalid grpcTls config must fail template render
+            bad_tls = subprocess.run(
+                [
+                    "helm",
+                    "template",
+                    "sparks",
+                    str(tgz),
+                    "--set",
+                    "database.existingSecret=sparks-db-app",
+                    "--set",
+                    "auth.existingSecret=sparks-auth",
+                    "--set",
+                    "grpcTls.mode=certManager",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_tls.returncode, 0, "incomplete certManager TLS should fail")
+            self.assertIn("issuerRef.name", bad_tls.stderr)
 
             # Source chart must remain untouched with empty tags
             src_values = (REPO_ROOT / "chart" / "sparks" / "values.yaml").read_text()

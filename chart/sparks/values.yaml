@@ -16,13 +16,28 @@ serviceAccount:
   name: ""
   annotations: {}
 
-# -- sparks-core container image
+# -- sparks-core container image and StatefulSet settings
 core:
+  # StatefulSet metadata annotations (e.g. reloader.stakater.com/auto: "true").
+  annotations: {}
   image:
     repository: ghcr.io/jakub/sparks-core
     # Required for source checkouts. Release packaging stamps the matching release tag.
     tag: ""
     pullPolicy: IfNotPresent
+  probes:
+    startup:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 24
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      periodSeconds: 15
+      timeoutSeconds: 3
+      failureThreshold: 3
   resources:
     requests:
       cpu: 100m
@@ -45,6 +60,9 @@ config:
   hopDwellSecs: 25
   retainSpectrumDays: 30
   retainObservationDays: 365
+  # On-disk audio/spectrogram/IQ blob retention (days, >= 1). Blobs older than this are pruned
+  # while keeping Postgres observation rows, transcripts, sightings, and held evidence intact.
+  retainBlobDays: 30
   retainAdsbDays: 14
   asrWorkers: 2
   # Optional JSON array of airport traffic-pattern exclusion polygons.
@@ -62,8 +80,8 @@ database:
   passwordSecretKey: ""
 
 # -- Authentication Secrets (MCP bearer token and remote edge-node gRPC token)
-# Sparks fails closed on non-loopback HTTP binds unless SPARKS_MCP_TOKEN is set
-# or allowUnauthenticatedMcp is explicitly true (for a private tailnet/cluster).
+# Sparks fails closed on non-loopback HTTP and gRPC binds unless tokens are provided or
+# allowUnauthenticatedMcp / allowUnauthenticatedNodes are explicitly true on a trusted private network.
 auth:
   # Existing Secret holding bearer tokens (never rendered into a ConfigMap).
   existingSecret: ""
@@ -73,6 +91,8 @@ auth:
   nodeTokenKey: "SPARKS_NODE_TOKEN"
   # Explicitly opt in to serving /mcp without a bearer token (trusted tailnet only).
   allowUnauthenticatedMcp: false
+  # Explicitly opt in to serving gRPC NodeControl without a bearer token (trusted private LAN only).
+  allowUnauthenticatedNodes: false
 
 # -- Outbound allowlisted webhooks (optional)
 webhooks:
@@ -108,15 +128,36 @@ service:
   annotations: {}
 
 # -- Dedicated gRPC Service for remote sparks-node connections (port 50051)
-# Expose via Tailscale Operator annotations, MetalLB LoadBalancer, or GRPCRoute.
+# Recommended TLS path: expose as LoadBalancer (Cilium L2 / MetalLB) with grpcTls.mode=certManager
+# or grpcTls.mode=secret, so long-lived client-streaming gRPC avoids reverse-proxy idle timeouts.
 grpcService:
   enabled: true
   type: ClusterIP
   port: 50051
+  # Optional Service externalTrafficPolicy (e.g. "Local" on LoadBalancer to preserve source IPs).
+  externalTrafficPolicy: ""
   annotations: {}
   # Example (Tailscale Kubernetes Operator):
   #   tailscale.com/expose: "true"
   #   tailscale.com/hostname: "sparks-grpc"
+
+# -- Native rustls TLS on sparks-core gRPC (:50051) with periodic hot-reload
+grpcTls:
+  # "none" (plaintext h2c), "secret" (existing TLS Secret), or "certManager" (creates a Certificate).
+  mode: "none"
+  # Existing TLS Secret name (tls.crt + tls.key) when mode="secret", or optional override for certManager.
+  secretName: ""
+  # How often sparks-core checks the mounted cert/key files for rotation (seconds, >= 5).
+  reloadIntervalSecs: 300
+  # cert-manager Certificate settings when mode="certManager".
+  certManager:
+    issuerRef:
+      name: ""
+      kind: ClusterIssuer
+      group: cert-manager.io
+    dnsNames: []
+    duration: ""
+    renewBefore: ""
 
 # -- Gateway API HTTPRoute for HTTP/SSE/WebSocket/MCP (disabled by default)
 httpRoute:
@@ -159,6 +200,8 @@ ingress:
 # -- Optional in-cluster whisper.cpp + Silero VAD ASR service
 asr:
   enabled: true
+  # Deployment metadata annotations (e.g. reloader.stakater.com/auto: "true").
+  annotations: {}
   # If asr.enabled=false, optionally point sparks-core at an external ASR URL.
   externalUrl: ""
   image:
@@ -166,6 +209,19 @@ asr:
     # Required when asr.enabled=true on source checkouts. Release packaging stamps the tag.
     tag: ""
     pullPolicy: IfNotPresent
+  probes:
+    startup:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 40
+    readiness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
   service:
     port: 8081
   config:

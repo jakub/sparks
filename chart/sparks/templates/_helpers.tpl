@@ -55,14 +55,14 @@ app.kubernetes.io/component: asr
 
 {{- define "sparks.coreImage" -}}
 {{- if not .Values.core.image.tag -}}
-{{- fail "core.image.tag is required (set an explicit release tag such as 0.1.0)" -}}
+{{- fail "core.image.tag is required (set an explicit release tag such as 0.1.1)" -}}
 {{- end -}}
 {{- printf "%s:%s" .Values.core.image.repository .Values.core.image.tag -}}
 {{- end -}}
 
 {{- define "sparks.asrImage" -}}
 {{- if not .Values.asr.image.tag -}}
-{{- fail "asr.image.tag is required when asr.enabled=true (set an explicit release tag such as 0.1.0)" -}}
+{{- fail "asr.image.tag is required when asr.enabled=true (set an explicit release tag such as 0.1.1)" -}}
 {{- end -}}
 {{- printf "%s:%s" .Values.asr.image.repository .Values.asr.image.tag -}}
 {{- end -}}
@@ -79,6 +79,14 @@ http://127.0.0.1:{{ .Values.service.port }}
 {{- end -}}
 {{- end -}}
 
+{{- define "sparks.grpcTlsSecretName" -}}
+{{- if eq .Values.grpcTls.mode "certManager" -}}
+{{- default (printf "%s-grpc-tls" (include "sparks.fullname" .)) .Values.grpcTls.secretName -}}
+{{- else if eq .Values.grpcTls.mode "secret" -}}
+{{- .Values.grpcTls.secretName -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "sparks.validate" -}}
 {{- if not .Values.database.existingSecret -}}
 {{- fail "database.existingSecret is required (e.g. your CloudNativePG <cluster>-app Secret)" -}}
@@ -89,5 +97,24 @@ http://127.0.0.1:{{ .Values.service.port }}
 {{- $hasMcpToken := and .Values.auth.existingSecret .Values.auth.mcpTokenKey -}}
 {{- if and (not $hasMcpToken) (not .Values.auth.allowUnauthenticatedMcp) -}}
 {{- fail "set auth.existingSecret (with mcpTokenKey) or explicitly set auth.allowUnauthenticatedMcp=true for a trusted private network" -}}
+{{- end -}}
+{{- $hasNodeToken := and .Values.auth.existingSecret .Values.auth.nodeTokenKey -}}
+{{- if and (not $hasNodeToken) (not .Values.auth.allowUnauthenticatedNodes) -}}
+{{- fail "set auth.existingSecret (with nodeTokenKey) or explicitly set auth.allowUnauthenticatedNodes=true for a trusted private network" -}}
+{{- end -}}
+{{- $tlsMode := .Values.grpcTls.mode | default "none" -}}
+{{- if not (has $tlsMode (list "none" "secret" "certManager")) -}}
+{{- fail (printf "grpcTls.mode must be one of none, secret, or certManager (got %q)" $tlsMode) -}}
+{{- end -}}
+{{- if and (eq $tlsMode "secret") (not .Values.grpcTls.secretName) -}}
+{{- fail "grpcTls.secretName is required when grpcTls.mode=secret" -}}
+{{- end -}}
+{{- if eq $tlsMode "certManager" -}}
+{{- if not .Values.grpcTls.certManager.issuerRef.name -}}
+{{- fail "grpcTls.certManager.issuerRef.name is required when grpcTls.mode=certManager" -}}
+{{- end -}}
+{{- if eq (len .Values.grpcTls.certManager.dnsNames) 0 -}}
+{{- fail "grpcTls.certManager.dnsNames must contain at least one hostname when grpcTls.mode=certManager" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}

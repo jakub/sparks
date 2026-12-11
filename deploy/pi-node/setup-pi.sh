@@ -18,7 +18,10 @@ blacklist rtl2830
 blacklist rtl2832_sdr
 EOF
 
-cat >/etc/udev/rules.d/20-rtlsdr.rules <<'EOF'
+# Priority 99 ensures this runs after Debian's /usr/lib/udev/rules.d/60-librtlsdr0.rules,
+# which otherwise resets GROUP back to plugdev on boot.
+rm -f /etc/udev/rules.d/20-rtlsdr.rules
+cat >/etc/udev/rules.d/99-rtlsdr.rules <<'EOF'
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2832", GROUP="rtlsdr", MODE="0660"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2838", GROUP="rtlsdr", MODE="0660"
 EOF

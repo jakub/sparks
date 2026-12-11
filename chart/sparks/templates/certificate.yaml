@@ -1,0 +1,24 @@
+{{- if eq .Values.grpcTls.mode "certManager" }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "sparks.fullname" . }}-grpc-tls
+  labels:
+    {{- include "sparks.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "sparks.grpcTlsSecretName" . | quote }}
+  issuerRef:
+    name: {{ .Values.grpcTls.certManager.issuerRef.name | quote }}
+    kind: {{ .Values.grpcTls.certManager.issuerRef.kind | default "ClusterIssuer" | quote }}
+    {{- if .Values.grpcTls.certManager.issuerRef.group }}
+    group: {{ .Values.grpcTls.certManager.issuerRef.group | quote }}
+    {{- end }}
+  dnsNames:
+    {{- toYaml .Values.grpcTls.certManager.dnsNames | nindent 4 }}
+  {{- if .Values.grpcTls.certManager.duration }}
+  duration: {{ .Values.grpcTls.certManager.duration | quote }}
+  {{- end }}
+  {{- if .Values.grpcTls.certManager.renewBefore }}
+  renewBefore: {{ .Values.grpcTls.certManager.renewBefore | quote }}
+  {{- end }}
+{{- end }}

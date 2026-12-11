@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
 
-# Inside Docker Compose, sparks-core listens on 0.0.0.0:8080 while the host port
-# binding defaults to 127.0.0.1. Auto-allow unauthenticated /mcp only when the host
-# bind is loopback; non-loopback binds require SPARKS_MCP_TOKEN or an explicit
-# SPARKS_ALLOW_UNAUTHENTICATED_MCP=true opt-in.
+# Inside Docker Compose, sparks-core listens on 0.0.0.0 while the host port
+# bindings default to 127.0.0.1. Auto-allow unauthenticated /mcp and gRPC only
+# when the corresponding host bind is loopback; non-loopback binds (or direct
+# container runs without SPARKS_HOST_*_BIND) fail closed unless a bearer token
+# or explicit SPARKS_ALLOW_UNAUTHENTICATED_*=true opt-in is set.
 if [ -z "${SPARKS_ALLOW_UNAUTHENTICATED_MCP:-}" ]; then
     case "${SPARKS_HOST_HTTP_BIND:-}" in
         127.0.0.1|::1|"[::1]"|localhost)
@@ -16,11 +17,13 @@ if [ -z "${SPARKS_ALLOW_UNAUTHENTICATED_MCP:-}" ]; then
     esac
 fi
 
-if [ -z "${SPARKS_NODE_TOKEN:-}" ]; then
-    case "${SPARKS_HOST_GRPC_BIND:-127.0.0.1}" in
-        127.0.0.1|::1|"[::1]"|localhost) ;;
+if [ -z "${SPARKS_ALLOW_UNAUTHENTICATED_NODES:-}" ]; then
+    case "${SPARKS_HOST_GRPC_BIND:-}" in
+        127.0.0.1|::1|"[::1]"|localhost)
+            export SPARKS_ALLOW_UNAUTHENTICATED_NODES=true
+            ;;
         *)
-            echo "WARNING: SPARKS_GRPC_BIND (${SPARKS_HOST_GRPC_BIND}) is non-loopback without SPARKS_NODE_TOKEN" >&2
+            export SPARKS_ALLOW_UNAUTHENTICATED_NODES=false
             ;;
     esac
 fi

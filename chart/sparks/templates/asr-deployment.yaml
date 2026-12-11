@@ -5,6 +5,10 @@ metadata:
   name: {{ include "sparks.fullname" . }}-asr
   labels:
     {{- include "sparks.asrLabels" . | nindent 4 }}
+  {{- with .Values.asr.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   replicas: 1
   strategy:
@@ -68,23 +72,23 @@ spec:
             httpGet:
               path: /health
               port: http
-            periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 40
+            periodSeconds: {{ .Values.asr.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.asr.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.asr.probes.startup.failureThreshold }}
           readinessProbe:
             httpGet:
               path: /health
               port: http
-            periodSeconds: 10
-            timeoutSeconds: 3
-            failureThreshold: 3
+            periodSeconds: {{ .Values.asr.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.asr.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.asr.probes.readiness.failureThreshold }}
           livenessProbe:
             httpGet:
               path: /health
               port: http
-            periodSeconds: 20
-            timeoutSeconds: 3
-            failureThreshold: 3
+            periodSeconds: {{ .Values.asr.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.asr.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.asr.probes.liveness.failureThreshold }}
           resources:
             {{- toYaml .Values.asr.resources | nindent 12 }}
           volumeMounts:

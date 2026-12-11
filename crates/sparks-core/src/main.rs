@@ -56,6 +56,13 @@ struct Args {
     retain_spectrum_days: u32,
     #[arg(long, env = "SPARKS_RETAIN_OBSERVATION_DAYS", default_value_t = 365)]
     retain_observation_days: u32,
+    #[arg(
+        long,
+        env = "SPARKS_RETAIN_BLOB_DAYS",
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    retain_blob_days: u32,
     #[arg(long, env = "SPARKS_RETAIN_ADSB_DAYS", default_value_t = 14)]
     retain_adsb_days: u32,
     #[arg(long, env = "SPARKS_BOOTSTRAP_PROFILE", default_value = "none")]
@@ -69,6 +76,27 @@ struct Args {
         default_value_t = false
     )]
     allow_unauthenticated_mcp: bool,
+    /// Serve gRPC NodeControl without a bearer token on a non-loopback address (trusted LAN/dev only).
+    #[arg(
+        long,
+        env = "SPARKS_ALLOW_UNAUTHENTICATED_NODES",
+        default_value_t = false
+    )]
+    allow_unauthenticated_nodes: bool,
+    /// PEM certificate chain for native TLS on the gRPC NodeControl listener (requires --grpc-tls-key).
+    #[arg(long, env = "SPARKS_GRPC_TLS_CERT")]
+    grpc_tls_cert: Option<PathBuf>,
+    /// PEM private key for native TLS on the gRPC NodeControl listener (requires --grpc-tls-cert).
+    #[arg(long, env = "SPARKS_GRPC_TLS_KEY")]
+    grpc_tls_key: Option<PathBuf>,
+    /// Interval in seconds to check gRPC TLS certificate/key files for rotation.
+    #[arg(
+        long,
+        env = "SPARKS_GRPC_TLS_RELOAD_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(5..)
+    )]
+    grpc_tls_reload_secs: u64,
     #[arg(long, env = "SPARKS_ASR_WORKERS", default_value_t = 2)]
     asr_workers: usize,
 }
@@ -92,6 +120,21 @@ async fn main() -> anyhow::Result<()> {
             "MCP is served WITHOUT authentication on a non-loopback address (--allow-unauthenticated-mcp)"
         );
     }
+    if sparks_core::grpc::check_node_exposure(
+        args.grpc_addr,
+        args.node_token.as_deref(),
+        args.allow_unauthenticated_nodes,
+    )? {
+        tracing::warn!(
+            grpc_addr = %args.grpc_addr,
+            "gRPC NodeControl is served WITHOUT authentication on a non-loopback address (--allow-unauthenticated-nodes)"
+        );
+    }
+    let grpc_tls = sparks_core::grpc_tls::parse_tls_args(
+        args.grpc_tls_cert,
+        args.grpc_tls_key,
+        args.grpc_tls_reload_secs,
+    )?;
 
     let pool = PgPoolOptions::new()
         .max_connections(16)
@@ -105,6 +148,7 @@ async fn main() -> anyhow::Result<()> {
     let retention = RetentionPolicy {
         spectrum_days: args.retain_spectrum_days,
         observation_days: args.retain_observation_days,
+        blob_days: args.retain_blob_days,
         adsb_days: args.retain_adsb_days,
     };
     let storage = Storage::new(pool, BlobStore::new(&args.blob_dir)).with_retention(retention);
@@ -124,6 +168,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         created = report.created.len(),
         detached = report.detached.len(),
+        blobs_pruned = report.blobs_pruned,
         sightings_closed = report.sightings.closed,
         sightings_pruned = report.sightings.pruned,
         intervals_pruned = report.intervals_pruned,
@@ -211,6 +256,8 @@ async fn main() -> anyhow::Result<()> {
         asr = state.asr.enabled(),
         mcp_auth = state.config.mcp_token.is_some(),
         node_auth = state.config.node_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        grpc_tls = grpc_tls.is_some(),
+        retain_blob_days = args.retain_blob_days,
         "sparks-core state ready"
     );
 
@@ -243,18 +290,36 @@ async fn main() -> anyhow::Result<()> {
         shutdown_state.signal_shutdown();
     });
     let mut grpc_shutdown = state.shutdown_rx();
-    let grpc_task = tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .http2_keepalive_interval(Some(Duration::from_secs(20)))
-            .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .add_service(grpc)
-            .serve_with_shutdown(grpc_addr, async move {
-                let _ = grpc_shutdown.wait_for(|&stopped| stopped).await;
-            })
-            .await
-    });
-    tracing::info!(%grpc_addr, "gRPC NodeControl listening");
+    let grpc_tls_enabled = grpc_tls.is_some();
+    let grpc_task = if let Some(tls_cfg) = grpc_tls {
+        let (_, incoming) =
+            sparks_core::grpc_tls::bind_tls_incoming(grpc_addr, tls_cfg, state.shutdown_rx())
+                .await
+                .context("starting gRPC TLS listener")?;
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .http2_keepalive_interval(Some(Duration::from_secs(20)))
+                .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+                .add_service(grpc)
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = grpc_shutdown.wait_for(|&stopped| stopped).await;
+                })
+                .await
+        })
+    } else {
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .http2_keepalive_interval(Some(Duration::from_secs(20)))
+                .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+                .tcp_keepalive(Some(Duration::from_secs(30)))
+                .add_service(grpc)
+                .serve_with_shutdown(grpc_addr, async move {
+                    let _ = grpc_shutdown.wait_for(|&stopped| stopped).await;
+                })
+                .await
+        })
+    };
+    tracing::info!(%grpc_addr, tls = grpc_tls_enabled, "gRPC NodeControl listening");
 
     let listener = tokio::net::TcpListener::bind(args.http_addr)
         .await

@@ -1681,6 +1681,7 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
     let tight_storage = storage.clone().with_retention(RetentionPolicy {
         spectrum_days: 7,
         observation_days: 30,
+        blob_days: 30,
         adsb_days: 5,
     });
     let rejected_tight = tight_storage
@@ -1714,6 +1715,7 @@ async fn audit_baseline_diff_and_bootstrap_idempotency() {
         RetentionPolicy {
             spectrum_days: 14,
             observation_days: 90,
+            blob_days: 90,
             adsb_days: 30,
         },
     );
@@ -3238,6 +3240,7 @@ async fn retention_holds_storage_reads_and_watch_races_against_postgres() {
         RetentionPolicy {
             spectrum_days: 30,
             observation_days: 90,
+            blob_days: 90,
             adsb_days: 14,
         },
     );
@@ -4503,6 +4506,7 @@ async fn migration_0004_upgrades_legacy_rows_against_postgres() {
         RetentionPolicy {
             spectrum_days: 14,
             observation_days: 1,
+            blob_days: 1,
             adsb_days: 30,
         },
     )
@@ -4616,6 +4620,7 @@ async fn wave3_review_regressions_against_postgres() {
         RetentionPolicy {
             spectrum_days: 14,
             observation_days: 90,
+            blob_days: 90,
             adsb_days: 30,
         },
     );
@@ -5212,6 +5217,7 @@ async fn residual_phase1_2_polish_holds_tracks_judgments_and_backfill() {
     let retention = RetentionPolicy {
         spectrum_days: 7,
         observation_days: 7,
+        blob_days: 7,
         adsb_days: 7,
     };
     let storage = Storage::new(pool.clone(), blobs);
@@ -5614,6 +5620,7 @@ async fn phase3_receiver_intervals_coverage_maps_and_directory_geo_against_postg
     let retention = RetentionPolicy {
         spectrum_days: 7,
         observation_days: 30,
+        blob_days: 30,
         adsb_days: 7,
     };
     let maintainer = PartitionMaintainer::new(&storage, retention);
@@ -11233,4 +11240,151 @@ async fn only_physical_hits_feed_the_sweep_activity_map() {
     assert_eq!(ack.committed_event_ids.len(), 1, "{ack:?}");
     assert_eq!(env.state.fleet.activity_summary(10).total_detections, 1);
     env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blob_retention_prunes_old_blobs_while_keeping_observations_and_holds() {
+    use sparks_core::storage::NewObservation;
+    let Some((admin, pool, db)) = fresh_database().await else {
+        return;
+    };
+    let blob_dir = std::env::temp_dir().join(format!("sparks-blobret-{}", Uuid::now_v7()));
+    let policy = RetentionPolicy {
+        spectrum_days: 30,
+        observation_days: 365,
+        blob_days: 30,
+        adsb_days: 14,
+    };
+    let storage = Storage::new(pool.clone(), BlobStore::new(&blob_dir)).with_retention(policy);
+    storage.migrate().await.unwrap();
+    let maintainer = PartitionMaintainer::new(&storage, policy);
+    let now = Utc::now();
+    let old_ts = now - chrono::Duration::days(45);
+    let recent_ts = now - chrono::Duration::days(5);
+    maintainer.ensure_partitions(old_ts).await.unwrap();
+    maintainer.ensure_partitions(recent_ts).await.unwrap();
+    maintainer.ensure_partitions(now).await.unwrap();
+
+    // 1. Expired non-held observation (45d old > 30d blob_days, < 365d observation_days):
+    //    blobs must be deleted and evidence_keys cleared, while row + transcript remain.
+    let mut old_voice = NewObservation::new(Uuid::now_v7(), old_ts, "voice");
+    old_voice.band = "airband".into();
+    old_voice.freq_hz = Some(118_700_000);
+    old_voice.untrusted_rf_text = Some("cleared for takeoff runway two six".into());
+    let old_wav = BlobStore::observation_key(old_voice.id, old_voice.ts, "audio.wav").unwrap();
+    let old_png =
+        BlobStore::observation_key(old_voice.id, old_voice.ts, "spectrogram.png").unwrap();
+    storage.blobs().put(&old_wav, b"old-wav").await.unwrap();
+    storage.blobs().put(&old_png, b"old-png").await.unwrap();
+    old_voice
+        .evidence_keys
+        .insert("audio.wav".into(), old_wav.clone());
+    old_voice
+        .evidence_keys
+        .insert("spectrogram.png".into(), old_png.clone());
+    storage.insert_observation(&old_voice).await.unwrap();
+
+    // 2. Old evidence_hold observation (45d old): blobs and evidence_keys must survive.
+    let mut held_voice = NewObservation::new(Uuid::now_v7(), old_ts, "voice");
+    held_voice.band = "airband".into();
+    held_voice.policy_class = "evidence_hold".into();
+    let held_wav = BlobStore::observation_key(held_voice.id, held_voice.ts, "audio.wav").unwrap();
+    storage.blobs().put(&held_wav, b"held-wav").await.unwrap();
+    held_voice
+        .evidence_keys
+        .insert("audio.wav".into(), held_wav.clone());
+    storage.insert_observation(&held_voice).await.unwrap();
+
+    // 3. Old observation with unexpired retain_until: blobs must survive.
+    let mut retained_voice = NewObservation::new(Uuid::now_v7(), old_ts, "voice");
+    retained_voice.band = "airband".into();
+    retained_voice.retain_until = Some(now + chrono::Duration::days(10));
+    let retained_wav =
+        BlobStore::observation_key(retained_voice.id, retained_voice.ts, "audio.wav").unwrap();
+    storage
+        .blobs()
+        .put(&retained_wav, b"retained-wav")
+        .await
+        .unwrap();
+    retained_voice
+        .evidence_keys
+        .insert("audio.wav".into(), retained_wav.clone());
+    storage.insert_observation(&retained_voice).await.unwrap();
+
+    // 4. Recent non-held observation (5d old < 30d blob_days): blobs must survive.
+    let mut recent_voice = NewObservation::new(Uuid::now_v7(), recent_ts, "voice");
+    recent_voice.band = "airband".into();
+    let recent_wav =
+        BlobStore::observation_key(recent_voice.id, recent_voice.ts, "audio.wav").unwrap();
+    storage
+        .blobs()
+        .put(&recent_wav, b"recent-wav")
+        .await
+        .unwrap();
+    recent_voice
+        .evidence_keys
+        .insert("audio.wav".into(), recent_wav.clone());
+    storage.insert_observation(&recent_voice).await.unwrap();
+
+    let report = maintainer.run_once(now).await.unwrap();
+    assert_eq!(
+        report.blobs_pruned, 2,
+        "expected 2 blobs pruned: {report:?}"
+    );
+
+    // Expired non-held blobs are gone from disk, empty obs dir cleaned, row + transcript intact.
+    assert!(storage.blobs().read(&old_wav).await.is_err());
+    assert!(storage.blobs().read(&old_png).await.is_err());
+    let old_obs_dir = storage
+        .blobs()
+        .resolve(&old_wav)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(
+        !old_obs_dir.exists(),
+        "empty observation blob directory should be removed"
+    );
+    let old_row = storage
+        .get_observation(old_voice.ts, old_voice.id)
+        .await
+        .unwrap()
+        .expect("observation row must remain after blob pruning");
+    assert_eq!(
+        old_row.untrusted_rf_text.as_deref(),
+        Some("cleared for takeoff runway two six")
+    );
+    assert_eq!(old_row.evidence_keys, json!({}));
+
+    // Held, retain_until, and recent blobs all survive intact.
+    assert_eq!(storage.blobs().read(&held_wav).await.unwrap(), b"held-wav");
+    assert_eq!(
+        storage.blobs().read(&retained_wav).await.unwrap(),
+        b"retained-wav"
+    );
+    assert_eq!(
+        storage.blobs().read(&recent_wav).await.unwrap(),
+        b"recent-wav"
+    );
+    assert_eq!(
+        storage
+            .get_observation(held_voice.ts, held_voice.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .evidence_keys["audio.wav"],
+        held_wav
+    );
+
+    // Re-running maintenance is idempotent.
+    let second = maintainer.run_once(now).await.unwrap();
+    assert_eq!(second.blobs_pruned, 0);
+
+    pool.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {db} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&blob_dir);
 }

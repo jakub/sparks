@@ -13,7 +13,7 @@ RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3) \
   docker compose -f docker-compose.yml -f docker-compose.hw.yml up -d
 ```
 
-> **Note:** Always set `SPARKS_NODE_TOKEN` whenever binding `50051` off `127.0.0.1`. Direct Core connections use plaintext HTTP/2 on the wire (run over Tailscale / WireGuard or a trusted LAN). When connecting through a TLS-terminating Kubernetes Gateway (`GRPCRoute`), set `SPARKS_CORE_URL="https://<grpc-host>"` (and optionally `SPARKS_CA_CERT=/path/to/ca.pem` for a private CA).
+> **Note:** `sparks-core` fails closed off loopback unless `SPARKS_NODE_TOKEN` is set (or `SPARKS_ALLOW_UNAUTHENTICATED_NODES=true` is explicitly passed on a trusted LAN). For native TLS on `:50051` (recommended outside Tailscale/WireGuard, e.g. Kubernetes `grpcTls.mode=certManager`), point edge nodes at `SPARKS_CORE_URL="https://<grpc-host>:50051"` — `sparks-node` trusts system and WebPKI roots (including Let's Encrypt) automatically, and accepts an optional `SPARKS_CA_CERT=/path/to/ca.pem` for private CAs.
 
 ## 2. One-Time Raspberry Pi USB Setup
 
@@ -35,14 +35,18 @@ When the Pi connects, `sparks-core` automatically migrates higher-merit workload
 
 ## 4. Launch the Pi Node
 
+`docker-compose.pi.yml` pulls the prebuilt multi-arch (`arm64`/`amd64`) `ghcr.io/jakub/sparks-node` image by default — no Rust build is needed on the Pi:
+
 ```bash
 export RTLSDR_GID=$(getent group rtlsdr | cut -d: -f3)
-export SPARKS_CORE_URL="http://<core-lan-or-tailscale-ip>:50051"
+export SPARKS_CORE_URL="https://<grpc-host>:50051" # or http://<core-tailscale-ip>:50051
 export SPARKS_NODE_TOKEN="<same-token-as-core>"
 export SPARKS_NODE_ID="node-phx-roof-pi"
 
-docker compose -f docker-compose.pi.yml up -d --build
+docker compose -f docker-compose.pi.yml up -d
 ```
+
+To build from a local source checkout instead, build `docker/Dockerfile.node` into `sparks-node:local` and export `SPARKS_NODE_IMAGE=sparks-node:local`.
 
 Verify in the web dashboard (`Missions & Fleet` → **Edge nodes** and **Dongle routing**): `node-phx-roof-pi` and `phx-roof-01` will appear automatically and begin receiving live leases.
 

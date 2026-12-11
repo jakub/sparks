@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod cascade;
 pub mod emissions;
 pub mod grpc;
+pub mod grpc_tls;
 pub mod ham;
 pub mod http_api;
 pub mod ingest;

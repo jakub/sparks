@@ -70,6 +70,8 @@ pub fn build_endpoint(core_url: &str, ca_cert: Option<&Path>) -> anyhow::Result<
         .keep_alive_while_idle(true)
         .tcp_keepalive(Some(Duration::from_secs(30)));
 
+    let ca_cert = ca_cert
+        .filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()));
     let wants_tls = core_url
         .trim_start()
         .get(..8)
@@ -1473,6 +1475,8 @@ mod session_tests {
     #[test]
     fn build_endpoint_supports_http_https_and_custom_ca() {
         assert!(build_endpoint("http://127.0.0.1:50051", None).is_ok());
+        assert!(build_endpoint("http://127.0.0.1:50051", Some(Path::new(""))).is_ok());
+        assert!(build_endpoint("https://sparks-grpc.example.com:50051", None).is_ok());
         assert!(build_endpoint("https://sparks-grpc.example.com:443", None).is_ok());
         let missing = Path::new("/nonexistent/sparks-test-ca.pem");
         assert!(build_endpoint("https://sparks-grpc.example.com", Some(missing)).is_err());

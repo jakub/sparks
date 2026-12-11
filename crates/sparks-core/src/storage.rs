@@ -5401,6 +5401,7 @@ pub struct PartitionedTable {
 pub struct RetentionPolicy {
     pub spectrum_days: u32,
     pub observation_days: u32,
+    pub blob_days: u32,
     pub adsb_days: u32,
 }
 
@@ -5409,6 +5410,7 @@ impl Default for RetentionPolicy {
         Self {
             spectrum_days: 30,
             observation_days: 365,
+            blob_days: 30,
             adsb_days: 14,
         }
     }
@@ -5457,6 +5459,7 @@ pub fn partition_expired(
 pub struct MaintenanceReport {
     pub created: Vec<String>,
     pub detached: Vec<String>,
+    pub blobs_pruned: u64,
     pub sightings: SightingHousekeeping,
     pub intervals_pruned: u64,
 }
@@ -5486,6 +5489,7 @@ pub struct PartitionMaintainer {
     blobs: BlobStore,
     tables: Vec<PartitionedTable>,
     observation_days: u32,
+    blob_days: u32,
     interval_days: u32,
 }
 
@@ -5512,6 +5516,7 @@ impl PartitionMaintainer {
                 },
             ],
             observation_days: retention.observation_days,
+            blob_days: retention.blob_days.max(1),
             interval_days: retention.spectrum_days,
         }
     }
@@ -5870,9 +5875,111 @@ impl PartitionMaintainer {
         Ok(detached)
     }
 
+    /// Deletes non-held observation blobs (audio WAV, spectrograms, IQ/SigMF snippets) older
+    /// than `blob_days` from disk and clears their `evidence_keys`, leaving observation metadata,
+    /// transcripts, sightings, and judgments intact in Postgres. Held rows (`evidence_hold` or
+    /// unexpired `retain_until`) keep their blobs.
+    pub async fn prune_expired_blobs(&self, now: DateTime<Utc>) -> Result<u64> {
+        if self.blob_days >= self.observation_days {
+            return Ok(0);
+        }
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(RETENTION_LOCK_KEY)
+            .execute(&mut *conn)
+            .await?;
+        let result = self.prune_expired_blobs_locked(now).await;
+        if sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(RETENTION_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .is_err()
+        {
+            conn.detach();
+        }
+        result
+    }
+
+    async fn prune_expired_blobs_locked(&self, now: DateTime<Utc>) -> Result<u64> {
+        const BATCH: i64 = 500;
+        let cutoff = now - chrono::Duration::days(i64::from(self.blob_days));
+        let obs_root = self.blobs.root().join("obs");
+        let query = format!(
+            "SELECT ts, id, evidence_keys FROM observations \
+             WHERE ts < $2 AND evidence_keys <> '{{}}'::jsonb AND NOT ({HELD_PREDICATE}) \
+             ORDER BY ts ASC, id ASC LIMIT {BATCH}"
+        );
+        let mut pruned_total: u64 = 0;
+        loop {
+            let rows: Vec<(DateTime<Utc>, Uuid, Value)> = sqlx::query_as(&query)
+                .bind(now)
+                .bind(cutoff)
+                .fetch_all(&self.pool)
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut batch_progress = false;
+            for (ts, id, keys_val) in rows {
+                let mut remaining = serde_json::Map::new();
+                let mut removed_any = false;
+                if let Some(obj) = keys_val.as_object() {
+                    for (name, val) in obj {
+                        let Some(key) = val.as_str() else {
+                            continue;
+                        };
+                        match self.blobs.remove_key(key).await {
+                            Ok(()) => {
+                                removed_any = true;
+                                pruned_total += 1;
+                                if let Ok(path) = self.blobs.resolve(key)
+                                    && let Some(parent) = path.parent()
+                                    && parent != self.blobs.root()
+                                    && parent != obs_root
+                                {
+                                    let _ = tokio::fs::remove_dir(parent).await;
+                                    if let Some(day_dir) = parent.parent()
+                                        && day_dir != self.blobs.root()
+                                        && day_dir != obs_root
+                                    {
+                                        let _ = tokio::fs::remove_dir(day_dir).await;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    observation_id = %id,
+                                    blob_key = %key,
+                                    "failed to remove expired observation blob: {err}"
+                                );
+                                remaining.insert(name.clone(), val.clone());
+                            }
+                        }
+                    }
+                }
+                if removed_any || remaining.is_empty() {
+                    batch_progress = true;
+                    sqlx::query(
+                        "UPDATE observations SET evidence_keys = $3 WHERE ts = $1 AND id = $2",
+                    )
+                    .bind(ts)
+                    .bind(id)
+                    .bind(Value::Object(remaining))
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+            if !batch_progress {
+                break;
+            }
+        }
+        Ok(pruned_total)
+    }
+
     pub async fn run_once(&self, now: DateTime<Utc>) -> Result<MaintenanceReport> {
         let created = self.ensure_partitions(now).await?;
         let detached = self.detach_expired(now).await?;
+        let blobs_pruned = self.prune_expired_blobs(now).await?;
         let sightings = self.housekeep_sightings(now).await?;
         let intervals_pruned = self.prune_receiver_intervals(now).await?;
         let _ = sqlx::query(
@@ -5885,6 +5992,7 @@ impl PartitionMaintainer {
         Ok(MaintenanceReport {
             created,
             detached,
+            blobs_pruned,
             sightings,
             intervals_pruned,
         })
@@ -5897,8 +6005,17 @@ impl PartitionMaintainer {
             loop {
                 ticker.tick().await;
                 match self.run_once(Utc::now()).await {
-                    Ok(report) if !report.created.is_empty() || !report.detached.is_empty() => {
-                        tracing::info!(created = ?report.created, detached = ?report.detached, "partition maintenance");
+                    Ok(report)
+                        if !report.created.is_empty()
+                            || !report.detached.is_empty()
+                            || report.blobs_pruned > 0 =>
+                    {
+                        tracing::info!(
+                            created = ?report.created,
+                            detached = ?report.detached,
+                            blobs_pruned = report.blobs_pruned,
+                            "partition maintenance"
+                        );
                     }
                     Ok(_) => {}
                     Err(err) => tracing::warn!(error = %err, "partition maintenance failed"),

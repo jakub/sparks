@@ -5,6 +5,10 @@ metadata:
   name: {{ include "sparks.fullname" . }}
   labels:
     {{- include "sparks.labels" . | nindent 4 }}
+  {{- with .Values.core.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   serviceName: {{ include "sparks.fullname" . }}
   replicas: 1
@@ -83,6 +87,8 @@ spec:
               value: {{ .Values.config.retainSpectrumDays | quote }}
             - name: SPARKS_RETAIN_OBSERVATION_DAYS
               value: {{ .Values.config.retainObservationDays | quote }}
+            - name: SPARKS_RETAIN_BLOB_DAYS
+              value: {{ .Values.config.retainBlobDays | quote }}
             - name: SPARKS_RETAIN_ADSB_DAYS
               value: {{ .Values.config.retainAdsbDays | quote }}
             - name: SPARKS_ASR_WORKERS
@@ -100,6 +106,8 @@ spec:
             {{- end }}
             - name: SPARKS_ALLOW_UNAUTHENTICATED_MCP
               value: {{ ternary "true" "false" .Values.auth.allowUnauthenticatedMcp | quote }}
+            - name: SPARKS_ALLOW_UNAUTHENTICATED_NODES
+              value: {{ ternary "true" "false" .Values.auth.allowUnauthenticatedNodes | quote }}
             {{- if and .Values.auth.existingSecret .Values.auth.mcpTokenKey }}
             - name: SPARKS_MCP_TOKEN
               valueFrom:
@@ -114,7 +122,15 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret | quote }}
                   key: {{ .Values.auth.nodeTokenKey | quote }}
-                  optional: true
+                  optional: {{ .Values.auth.allowUnauthenticatedNodes }}
+            {{- end }}
+            {{- if ne (.Values.grpcTls.mode | default "none") "none" }}
+            - name: SPARKS_GRPC_TLS_CERT
+              value: "/etc/sparks/grpc-tls/tls.crt"
+            - name: SPARKS_GRPC_TLS_KEY
+              value: "/etc/sparks/grpc-tls/tls.key"
+            - name: SPARKS_GRPC_TLS_RELOAD_SECS
+              value: {{ .Values.grpcTls.reloadIntervalSecs | default 300 | quote }}
             {{- end }}
             {{- if and .Values.webhooks.existingSecret .Values.webhooks.targetsKey }}
             - name: SPARKS_WEBHOOK_TARGETS
@@ -137,23 +153,23 @@ spec:
             httpGet:
               path: /readyz
               port: http
-            periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 24
+            periodSeconds: {{ .Values.core.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.core.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.core.probes.startup.failureThreshold }}
           readinessProbe:
             httpGet:
               path: /readyz
               port: http
-            periodSeconds: 10
-            timeoutSeconds: 3
-            failureThreshold: 3
+            periodSeconds: {{ .Values.core.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.core.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.core.probes.readiness.failureThreshold }}
           livenessProbe:
             httpGet:
               path: /livez
               port: http
-            periodSeconds: 15
-            timeoutSeconds: 3
-            failureThreshold: 3
+            periodSeconds: {{ .Values.core.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.core.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.core.probes.liveness.failureThreshold }}
           resources:
             {{- toYaml .Values.core.resources | nindent 12 }}
           volumeMounts:
@@ -166,6 +182,11 @@ spec:
               {{- end }}
             - name: tmp
               mountPath: /tmp
+            {{- if ne (.Values.grpcTls.mode | default "none") "none" }}
+            - name: grpc-tls
+              mountPath: /etc/sparks/grpc-tls
+              readOnly: true
+            {{- end }}
       volumes:
         {{- if .Values.persistence.existingClaim }}
         - name: blobs
@@ -181,6 +202,11 @@ spec:
           {{- end }}
         - name: tmp
           emptyDir: {}
+        {{- if ne (.Values.grpcTls.mode | default "none") "none" }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ include "sparks.grpcTlsSecretName" . | quote }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

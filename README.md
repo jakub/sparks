@@ -85,13 +85,13 @@ Tagged SemVer releases (`vX.Y.Z`) publish multi-arch (`linux/amd64`, `linux/arm6
 
 ```bash
 helm upgrade --install sparks oci://ghcr.io/jakub/charts/sparks \
-  --version 0.1.0 \
+  --version 0.1.1 \
   --namespace sparks --create-namespace \
   --set database.existingSecret=sparks-db-app \
   --set auth.existingSecret=sparks-auth
 ```
 
-Physical RTL-SDR edge nodes stay outside the cluster and dial outbound into `grpcService` (`50051`) or a TLS-terminated `GRPCRoute`.
+Physical RTL-SDR edge nodes stay outside the cluster and dial outbound into `grpcService` (`50051`) with native hot-reloading rustls TLS (`grpcTls.mode=certManager` or `secret`) or over Tailscale/WireGuard.
 
 ## Optional Offline Datasets
 
@@ -109,8 +109,8 @@ Physical RTL-SDR edge nodes stay outside the cluster and dial outbound into `grp
 Copy [`.env.example`](.env.example) to `.env` before customizing passwords, tokens, or network bindings:
 
 - **Loopback by default:** `docker-compose.yml` binds HTTP (`8080`), ASR (`8081`), and gRPC (`50051`) to `127.0.0.1`.
-- **Fail-closed MCP auth:** If you change `SPARKS_HTTP_BIND` off loopback (e.g. to a Tailscale IP), `sparks-core` refuses to start unless `SPARKS_MCP_TOKEN` is set (or `SPARKS_ALLOW_UNAUTHENTICATED_MCP=true` is explicitly opted in for a trusted LAN).
-- **Encrypted transport for remote nodes:** Core↔Node gRPC (`50051`) uses plaintext HTTP/2 with optional `SPARKS_NODE_TOKEN` bearer auth. Always run remote edge nodes over Tailscale, WireGuard, or a trusted private LAN, bind `SPARKS_GRPC_BIND` to that interface, and set `SPARKS_NODE_TOKEN`.
+- **Fail-closed MCP & node auth:** If you bind `SPARKS_HTTP_BIND` or `SPARKS_GRPC_BIND` off loopback (or run in Kubernetes), `sparks-core` refuses to start unless `SPARKS_MCP_TOKEN` and `SPARKS_NODE_TOKEN` are set (or `SPARKS_ALLOW_UNAUTHENTICATED_MCP=true` / `SPARKS_ALLOW_UNAUTHENTICATED_NODES=true` are explicitly opted in for a trusted private network).
+- **Encrypted transport for remote nodes:** Enable native hot-reloading rustls TLS on `:50051` (`SPARKS_GRPC_TLS_CERT` + `SPARKS_GRPC_TLS_KEY`, or `grpcTls.mode=certManager`/`secret` in Helm) and point edge nodes at `https://<grpc-host>:50051`, or run plaintext gRPC exclusively inside Tailscale/WireGuard.
 
 See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability reporting instructions.
 
@@ -145,7 +145,7 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability rep
 ## Verified Tests & Benchmarks
 
 - **Workspace Test Suite:**
-  - `cargo test --workspace`: **797 unit tests passing** across all 5 crates (`sparks-core`: 334, `sparks-node`: 264 + 1 optional `ft8_lib` test, `sparks-dsp`: 144, `sparks-eval`: 50, `sparks-proto`: 5) plus **61 PostgreSQL 17 integration tests** (`pg_integration`: 46, `capability_pg`: 15) when `SPARKS_TEST_DATABASE_URL` is set.
+  - `cargo test --workspace`: **801 unit tests passing** across all 5 crates (`sparks-core`: 338, `sparks-node`: 264 + 1 optional `ft8_lib` test, `sparks-dsp`: 144, `sparks-eval`: 50, `sparks-proto`: 5) plus **62 PostgreSQL 17 integration tests** (`pg_integration`: 47, `capability_pg`: 15) when `SPARKS_TEST_DATABASE_URL` is set.
   - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check`: clean.
 - **DSP & Hardware Highlights** (measured on RTL-SDR Blog V4 R828D and the containerized Docker Compose stack):
   - **Overlap-save FFT channelizer:** `0.996–0.9997` baseband correlation vs. `NcoFirChannelizer` oracle across off-bin channels at `2.4 MS/s`, `95.9 dB` adjacent-channel rejection, `5.7e-7 rad` worst phase error, `49×` real-time for 8 simultaneous channels on 1 core.

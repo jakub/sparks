@@ -12,7 +12,7 @@ Core security boundaries:
 - **Network exposure:**
   - By default, `docker-compose.yml` binds HTTP (`8080`) and gRPC (`50051`) to `127.0.0.1`.
   - If you bind `SPARKS_HTTP_BIND` off loopback, set `SPARKS_MCP_TOKEN` (`Authorization: Bearer <token>`). `sparks-core` refuses to serve `/mcp` unauthenticated on a non-loopback address unless `SPARKS_ALLOW_UNAUTHENTICATED_MCP=true` is explicitly set.
-  - Core↔Node gRPC (`50051`) uses plaintext HTTP/2 with optional `SPARKS_NODE_TOKEN` bearer authentication. Always bind `SPARKS_GRPC_BIND` to a Tailscale/WireGuard interface (or trusted LAN) and set `SPARKS_NODE_TOKEN` when connecting remote edge nodes.
+  - Core↔Node gRPC (`50051`) also fails closed off loopback: set `SPARKS_NODE_TOKEN` (`Authorization: Bearer <token>`) unless `SPARKS_ALLOW_UNAUTHENTICATED_NODES=true` is explicitly set on a trusted LAN. Enable native rustls TLS (`SPARKS_GRPC_TLS_CERT` + `SPARKS_GRPC_TLS_KEY`, or `grpcTls.mode=certManager`/`secret` in the Helm chart) with `https://` on edge nodes, or run over Tailscale/WireGuard.
 
 ## Reporting a Vulnerability
 

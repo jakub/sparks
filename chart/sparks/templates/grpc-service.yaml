@@ -11,9 +11,14 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.grpcService.type }}
+  {{- if .Values.grpcService.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ .Values.grpcService.externalTrafficPolicy }}
+  {{- end }}
   ports:
     - name: grpc
+      {{- if eq (.Values.grpcTls.mode | default "none") "none" }}
       appProtocol: kubernetes.io/h2c
+      {{- end }}
       port: {{ .Values.grpcService.port }}
       targetPort: grpc
       protocol: TCP

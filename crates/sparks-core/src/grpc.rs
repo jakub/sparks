@@ -123,6 +123,28 @@ fn capture_observation_ts(
         .unwrap_or(granted)
 }
 
+/// Refuses to expose an unauthenticated gRPC NodeControl endpoint beyond loopback unless
+/// explicitly allowed.
+pub fn check_node_exposure(
+    grpc_addr: std::net::SocketAddr,
+    node_token: Option<&str>,
+    allow_unauthenticated: bool,
+) -> anyhow::Result<bool> {
+    let has_token = node_token.is_some_and(|t| !t.trim().is_empty());
+    if has_token || grpc_addr.ip().is_loopback() {
+        return Ok(false);
+    }
+    if !allow_unauthenticated {
+        anyhow::bail!(
+            "refusing to serve gRPC NodeControl on {grpc_addr} without authentication: set \
+             SPARKS_NODE_TOKEN (edge nodes send `Authorization: Bearer <token>`), bind \
+             SPARKS_GRPC_ADDR to loopback, or pass --allow-unauthenticated-nodes / \
+             SPARKS_ALLOW_UNAUTHENTICATED_NODES=true on a trusted LAN"
+        );
+    }
+    Ok(true)
+}
+
 fn check_node_token(
     expected: Option<&str>,
     metadata: &tonic::metadata::MetadataMap,
@@ -563,6 +585,17 @@ mod tests {
             MetadataValue::from_static("Bearer roof-pi-secret"),
         );
         assert!(check_node_token(Some("roof-pi-secret"), &good).is_ok());
+    }
+
+    #[test]
+    fn node_exposure_fails_closed_off_loopback() {
+        let lo: std::net::SocketAddr = "127.0.0.1:50051".parse().unwrap();
+        let lan: std::net::SocketAddr = "0.0.0.0:50051".parse().unwrap();
+        assert!(!check_node_exposure(lo, None, false).unwrap());
+        assert!(!check_node_exposure(lan, Some("secret"), false).unwrap());
+        assert!(check_node_exposure(lan, None, false).is_err());
+        assert!(check_node_exposure(lan, Some("   "), false).is_err());
+        assert!(check_node_exposure(lan, None, true).unwrap());
     }
 
     struct NodeConn {
