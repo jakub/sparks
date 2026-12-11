@@ -87,7 +87,7 @@ pub trait ReceiverControl: Send {
 }
 
 #[inline]
-fn cu8_level(byte: u8) -> f32 {
+pub(crate) fn cu8_level(byte: u8) -> f32 {
     (f32::from(byte) - 127.5) / 127.5
 }
 

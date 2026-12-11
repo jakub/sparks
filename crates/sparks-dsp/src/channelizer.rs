@@ -310,34 +310,56 @@ impl OverlapSaveChannelizer {
     }
 
     pub fn process_cu8(&mut self, cu8: &[u8]) -> Vec<Vec<Complex32>> {
+        if self.rational_fallback.is_some() {
+            let mut bytes = cu8;
+            let mut samples = Vec::with_capacity(cu8.len() / 2 + 1);
+            if let (Some(i), Some((&q, rest))) = (self.pending_byte, bytes.split_first()) {
+                samples.extend(cu8_to_complex(&[i, q]));
+                self.pending_byte = None;
+                bytes = rest;
+            }
+            samples.extend(cu8_to_complex(bytes));
+            if bytes.len() % 2 == 1 {
+                self.pending_byte = bytes.last().copied();
+            }
+            return self.process_complex(&samples);
+        }
         let mut bytes = cu8;
-        let mut samples = Vec::with_capacity(cu8.len() / 2 + 1);
-        if let (Some(i), Some((&q, rest))) = (self.pending_byte, bytes.split_first()) {
-            samples.extend(cu8_to_complex(&[i, q]));
-            self.pending_byte = None;
-            bytes = rest;
-        }
-        samples.extend(cu8_to_complex(bytes));
-        if bytes.len() % 2 == 1 {
-            self.pending_byte = bytes.last().copied();
-        }
-        self.process_complex(&samples)
-    }
-
-    pub fn process_complex(&mut self, input: &[Complex32]) -> Vec<Vec<Complex32>> {
-        if let Some(fallback) = &mut self.rational_fallback {
-            return fallback.iter_mut().map(|ch| ch.process(input)).collect();
-        }
-        self.buf.extend_from_slice(input);
-        let blocks = match self.buf.len().checked_sub(self.fft_len) {
-            Some(extra) => extra / self.step + 1,
-            None => 0,
-        };
+        let expected_samples = bytes.len() / 2 + usize::from(self.pending_byte.is_some());
+        let total_blocks = (self.buf.len() + expected_samples)
+            .checked_sub(self.fft_len)
+            .map_or(0, |extra| extra / self.step + 1);
         let mut out: Vec<Vec<Complex32>> = self
             .channels
             .iter()
-            .map(|_| Vec::with_capacity(blocks * STEP_BB))
+            .map(|_| Vec::with_capacity(total_blocks * STEP_BB))
             .collect();
+        if let (Some(i), Some((&q, rest))) = (self.pending_byte, bytes.split_first()) {
+            self.buf
+                .push(Complex32::new(crate::cu8_level(i), crate::cu8_level(q)));
+            self.pending_byte = None;
+            bytes = rest;
+        }
+        // Convert cu8 in L2-cache-friendly chunks directly into `self.buf` to avoid allocating a
+        // full multi-megabyte Complex32 staging vector per tick.
+        const CHUNK_BYTES: usize = 65_536 * 2;
+        for chunk in bytes.chunks(CHUNK_BYTES) {
+            let pairs = chunk.as_chunks::<2>().0;
+            self.buf.reserve(pairs.len());
+            self.buf.extend(
+                pairs
+                    .iter()
+                    .map(|iq| Complex32::new(crate::cu8_level(iq[0]), crate::cu8_level(iq[1]))),
+            );
+            self.drain_blocks(&mut out);
+        }
+        if bytes.len() % 2 == 1 {
+            self.pending_byte = bytes.last().copied();
+        }
+        out
+    }
+
+    fn drain_blocks(&mut self, out: &mut [Vec<Complex32>]) {
         let mut start = 0;
         while self.buf.len() - start >= self.fft_len {
             self.spectrum
@@ -363,6 +385,23 @@ impl OverlapSaveChannelizer {
             start += self.step;
         }
         self.buf.drain(..start);
+    }
+
+    pub fn process_complex(&mut self, input: &[Complex32]) -> Vec<Vec<Complex32>> {
+        if let Some(fallback) = &mut self.rational_fallback {
+            return fallback.iter_mut().map(|ch| ch.process(input)).collect();
+        }
+        self.buf.extend_from_slice(input);
+        let blocks = match self.buf.len().checked_sub(self.fft_len) {
+            Some(extra) => extra / self.step + 1,
+            None => 0,
+        };
+        let mut out: Vec<Vec<Complex32>> = self
+            .channels
+            .iter()
+            .map(|_| Vec::with_capacity(blocks * STEP_BB))
+            .collect();
+        self.drain_blocks(&mut out);
         out
     }
 }

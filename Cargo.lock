@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "sparks-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "sparks-dsp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "sparks-eval"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "sparks-node"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "sparks-proto"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "prost",
