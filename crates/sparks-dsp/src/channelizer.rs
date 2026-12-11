@@ -14,7 +14,9 @@ const OVERLAP_BB: usize = 20;
 const STEP_BB: usize = FRAME_BB - OVERLAP_BB;
 const STOPBAND_DB: f64 = 80.0;
 /// Bins of the channel response below this magnitude are skipped in the fold.
-const SPARSE_BIN_FLOOR: f32 = 1e-6;
+/// Matches the 80 dB Kaiser stopband floor (-80 dB = 1e-4) so stopband sidelobes
+/// (~-91 dB) are not folded into every channel (~61 vs ~2,232 bins at 2.4 MS/s).
+const SPARSE_BIN_FLOOR: f32 = 1e-4;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelSpec {
@@ -607,6 +609,33 @@ mod tests {
                     "{name} at {rate} S/s: blocker only {rejection_db:.1} dB down"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sparse_fold_skips_stopband_sidelobes_for_19_channel_bank() {
+        let specs: Vec<ChannelSpec> = (0..19)
+            .map(|i| {
+                ChannelSpec::new(
+                    format!("ch{i}"),
+                    -900_000.0 + i as f64 * 100_000.0,
+                    25_000.0,
+                )
+            })
+            .collect();
+        let ch = OverlapSaveChannelizer::new(RATE, specs).unwrap();
+        assert_eq!(ch.channels.len(), 19);
+        for (i, state) in ch.channels.iter().enumerate() {
+            assert!(
+                state.bins.len() <= 100,
+                "channel {i} kept {} sparse bins (expected ~61, not >2000 stopband bins)",
+                state.bins.len()
+            );
+            assert!(
+                state.bins.len() >= 30,
+                "channel {i} kept too few bins ({})",
+                state.bins.len()
+            );
         }
     }
 }

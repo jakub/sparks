@@ -773,9 +773,8 @@ impl ControlPlane {
         validate_allocation(&policy, &rx.caps, spec)?;
 
         let mut hold_changes = Vec::new();
-        if !rx.hold_id.is_empty() && rx.hold_id != spec.hold_id {
-            hold_changes.push(rx.hold_change(&rx.hold_id.clone(), false));
-        }
+        let released = (!rx.hold_id.is_empty() && rx.hold_id != spec.hold_id)
+            .then(|| (rx.clone(), rx.hold_id.clone()));
         let tuning = Tuning {
             center_freq_hz: spec.center_freq_hz,
             sample_rate_hz: spec.sample_rate_hz,
@@ -794,6 +793,11 @@ impl ControlPlane {
         rx.sweep_cells_completed = 0;
         rx.hold_id = spec.hold_id.clone();
         rx.generation += 1;
+        if let Some((before, released_hold)) = released {
+            let mut change = before.hold_change(&released_hold, false);
+            change.receiver_generation = rx.generation;
+            hold_changes.push(change);
+        }
         if !rx.hold_id.is_empty() {
             hold_changes.push(rx.hold_change(&rx.hold_id.clone(), true));
         }
@@ -1902,5 +1906,50 @@ pub mod tests {
                 .iter()
                 .any(|r| r.receiver_id == "rx-hotplug-1")
         );
+    }
+
+    #[test]
+    fn apply_replacing_hold_stamps_new_generation_on_released_hold_change() {
+        let mut p = ControlPlane::new("n", "PHX", vec![state()]);
+        let cover = pb::AllocationSpec {
+            allocation_id: "cover-1".into(),
+            receiver_id: RX.into(),
+            center_freq_hz: 120_675_000,
+            sample_rate_hz: 2_400_000,
+            fixed_gain_db: 38.6,
+            band: "airband".into(),
+            hold_id: "hold-air-1".into(),
+            ..Default::default()
+        };
+        let applied_cover = p
+            .apply(&pb::ApplyAllocation {
+                allocation: Some(cover),
+                expected_generation: 1,
+            })
+            .unwrap();
+        assert_eq!(applied_cover.generation, 2);
+
+        let restore = pb::AllocationSpec {
+            allocation_id: "uhf-1".into(),
+            receiver_id: RX.into(),
+            center_freq_hz: 449_312_500,
+            sample_rate_hz: 2_400_000,
+            fixed_gain_db: 25.4,
+            band: "70cm".into(),
+            hold_id: String::new(),
+            ..Default::default()
+        };
+        let applied_restore = p
+            .apply(&pb::ApplyAllocation {
+                allocation: Some(restore),
+                expected_generation: 2,
+            })
+            .unwrap();
+        assert_eq!(applied_restore.generation, 3);
+        assert_eq!(applied_restore.hold_changes.len(), 1);
+        let released = &applied_restore.hold_changes[0];
+        assert!(!released.active);
+        assert_eq!(released.hold_id, "hold-air-1");
+        assert_eq!(released.receiver_generation, 3);
     }
 }

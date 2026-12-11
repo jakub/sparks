@@ -174,7 +174,7 @@ pub const FLOOR_OUTLIER_THRESHOLD_DB: f32 = 8.0;
 const FLOOR_PEER_MAX_AGE_SECS: i64 = 600;
 
 /// Active health findings expire automatically if not re-confirmed within this window.
-const FINDING_TTL_SECS: i64 = 900;
+pub const FINDING_TTL_SECS: i64 = 900;
 
 type SiteFloorMap = HashMap<(String, u64), HashMap<String, (f32, DateTime<Utc>)>>;
 type StreamFoldKey = (String, u64, u64, String);

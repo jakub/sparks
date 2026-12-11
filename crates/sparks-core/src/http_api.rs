@@ -590,7 +590,7 @@ async fn emission_snippet_data(
 
 async fn power_calibrations(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
-        "calibrations": state.fleet.power_calibrations(),
+        "calibrations": state.fleet.active_power_calibrations(),
     }))
 }
 

@@ -514,17 +514,17 @@ async fn dispatch<D: Driver>(
         )))
         .await
         .context("send command result")?;
-    for change in executed.hold_changes {
-        event_tx
-            .send(event(pb::node_event::Payload::HoldChange(change)))
-            .await
-            .context("send hold change")?;
-    }
     if accepted {
         event_tx
             .send(snapshot_event(driver.as_ref(), uplink))
             .await
             .context("send snapshot")?;
+    }
+    for change in executed.hold_changes {
+        event_tx
+            .send(event(pb::node_event::Payload::HoldChange(change)))
+            .await
+            .context("send hold change")?;
     }
     Ok(())
 }
@@ -1493,5 +1493,98 @@ mod session_tests {
         let res = build_endpoint("https://sparks-grpc.example.com", Some(&tmp));
         let _ = std::fs::remove_file(&tmp);
         assert!(res.is_ok(), "custom CA PEM should parse cleanly: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn handle_command_sends_snapshot_before_hold_changes() {
+        use crate::control::tests::{RX, state};
+        use crate::control::{ControlPlane, Driver, Tuning};
+
+        struct PlaneOnly(Mutex<ControlPlane>);
+        impl Driver for PlaneOnly {
+            fn plane(&self) -> &Mutex<ControlPlane> {
+                &self.0
+            }
+            fn realize(&self, _: &str, _: &Tuning) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn capture(
+                &self,
+                _: &pb::CaptureRequest,
+            ) -> anyhow::Result<crate::capture::CapturedIq> {
+                anyhow::bail!("unused")
+            }
+            fn start(self: &Arc<Self>, _: Uplink) {}
+        }
+
+        let mut plane = ControlPlane::new("node-order", "PHX", vec![state()]);
+        plane
+            .apply(&pb::ApplyAllocation {
+                allocation: Some(pb::AllocationSpec {
+                    allocation_id: "cover-1".into(),
+                    receiver_id: RX.into(),
+                    center_freq_hz: 120_675_000,
+                    sample_rate_hz: 2_400_000,
+                    fixed_gain_db: 38.6,
+                    band: "airband".into(),
+                    hold_id: "hold-1".into(),
+                    ..Default::default()
+                }),
+                expected_generation: 1,
+            })
+            .unwrap();
+        let driver = Arc::new(PlaneOnly(Mutex::new(plane)));
+        let uplink = Uplink::new();
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let client = NodeControlClient::new(
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:50051").connect_lazy(),
+        );
+        let mut captures = super::Captures::default();
+        let mut live = super::LiveSessions::new("node-order");
+        let cmd = pb::ControlCommand {
+            command_id: "revoke-1".into(),
+            payload: Some(pb::control_command::Payload::RevokeHoldCover(
+                pb::RevokeHoldCover {
+                    receiver_id: RX.into(),
+                    hold_id: "hold-1".into(),
+                },
+            )),
+        };
+
+        super::dispatch(
+            &driver,
+            &uplink,
+            &client,
+            None,
+            &event_tx,
+            "PHX",
+            &mut captures,
+            &mut live,
+            cmd,
+        )
+        .await
+        .unwrap();
+
+        let mut kinds = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev.payload {
+                Some(pb::node_event::Payload::CommandResult(r)) => {
+                    assert!(r.accepted);
+                    assert_eq!(r.receiver_generation, 3);
+                    kinds.push("result");
+                }
+                Some(pb::node_event::Payload::Snapshot(s)) => {
+                    assert_eq!(s.statuses[0].receiver_generation, 3);
+                    kinds.push("snapshot");
+                }
+                Some(pb::node_event::Payload::HoldChange(h)) => {
+                    assert!(!h.active);
+                    assert_eq!(h.receiver_generation, 3);
+                    kinds.push("hold");
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(kinds, ["result", "snapshot", "hold"]);
     }
 }

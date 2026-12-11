@@ -1180,6 +1180,15 @@ impl EmissionStore {
     pub fn drift_findings(&self) -> Vec<HealthFinding> {
         self.drift_findings.values().cloned().collect()
     }
+
+    /// Active `power_drift` findings within [`crate::merit::FINDING_TTL_SECS`] of `now`.
+    pub fn active_drift_findings(&self, now: DateTime<Utc>) -> Vec<HealthFinding> {
+        self.drift_findings
+            .values()
+            .filter(|f| (now - f.detected_at).num_seconds() <= crate::merit::FINDING_TTL_SECS)
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(test)]

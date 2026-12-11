@@ -379,14 +379,83 @@ fn fixed_gain_for(caps: &pb::ReceiverCapabilities, band: &str) -> f32 {
     gains[gains.len() / 2]
 }
 
+/// HF/VHF frontend boundary (Hz): direct sampling / Blog V4 upconverter sits below 28.8 MHz while
+/// the R820T2/R828D tuner handles VHF/UHF above it, so gain lookups never bridge across it.
+const HF_VHF_GAIN_BOUNDARY_HZ: u64 = 28_800_000;
+
 pub fn fixed_gain_for_freq(caps: &pb::ReceiverCapabilities, freq_hz: u64, band: &str) -> f32 {
-    if freq_hz > 0
-        && let Some(entry) =
+    if freq_hz > 0 {
+        if let Some(entry) =
             sparks_proto::BandPlan::lookup_freq_range(&caps.freq_gain_table, freq_hz)
-    {
-        return entry.value_db;
+            && entry.value_db.is_finite()
+        {
+            return entry.value_db;
+        }
+        if let Some(gain) = nearest_or_interpolated_gain(&caps.freq_gain_table, freq_hz) {
+            return gain;
+        }
     }
     fixed_gain_for(caps, band)
+}
+
+fn nearest_or_interpolated_gain(table: &[pb::FreqRangeValue], freq_hz: u64) -> Option<f32> {
+    let is_hf = freq_hz < HF_VHF_GAIN_BOUNDARY_HZ;
+    let mut lower: Option<(u64, f32)> = None;
+    let mut upper: Option<(u64, f32)> = None;
+    for e in table {
+        if !e.value_db.is_finite() || e.end_hz < e.start_hz {
+            continue;
+        }
+        let e_hf = e.end_hz < HF_VHF_GAIN_BOUNDARY_HZ;
+        let e_vhf = e.start_hz >= HF_VHF_GAIN_BOUNDARY_HZ;
+        if (is_hf && !e_hf) || (!is_hf && !e_vhf) {
+            continue;
+        }
+        if e.end_hz <= freq_hz {
+            let gap = freq_hz - e.end_hz;
+            if lower.is_none_or(|(best_gap, _)| gap < best_gap) {
+                lower = Some((gap, e.value_db));
+            }
+        } else if e.start_hz >= freq_hz {
+            let gap = e.start_hz - freq_hz;
+            if upper.is_none_or(|(best_gap, _)| gap < best_gap) {
+                upper = Some((gap, e.value_db));
+            }
+        }
+    }
+    match (lower, upper) {
+        (Some((lo_gap, lo_db)), Some((hi_gap, hi_db))) => {
+            let lo_edge = freq_hz - lo_gap;
+            let hi_edge = freq_hz + hi_gap;
+            if lo_edge > 0 && hi_edge <= lo_edge.saturating_mul(3) {
+                let span = (lo_gap + hi_gap) as f64;
+                let t = if span > 0.0 {
+                    lo_gap as f64 / span
+                } else {
+                    0.0
+                };
+                return Some((f64::from(lo_db) * (1.0 - t) + f64::from(hi_db) * t) as f32);
+            }
+            let (best_db, best_edge) = if lo_gap <= hi_gap {
+                (lo_db, lo_edge)
+            } else {
+                (hi_db, hi_edge)
+            };
+            (best_edge > 0
+                && freq_hz <= best_edge.saturating_mul(2)
+                && best_edge <= freq_hz.saturating_mul(2))
+            .then_some(best_db)
+        }
+        (Some((gap, db)), None) => {
+            let edge = freq_hz - gap;
+            (edge > 0 && freq_hz <= edge.saturating_mul(2)).then_some(db)
+        }
+        (None, Some((gap, db))) => {
+            let edge = freq_hz + gap;
+            (edge <= freq_hz.saturating_mul(2)).then_some(db)
+        }
+        (None, None) => None,
+    }
 }
 
 pub fn band_for_freq_in_region(freq_hz: u64, region: sparks_proto::ItuRegion) -> Option<NamedBand> {
@@ -1642,17 +1711,35 @@ impl<'a> Planner<'a> {
         let span_mid = min_lo + (max_hi - min_lo) / 2;
         let sub = g.sub_width();
         let nudge = g.notch.max(10_000) + 25_000;
-        let candidates = [
-            // 1. Symmetric center of the full usable span (ideal for multi-channel clusters & notch-tolerant modes).
-            span_mid - g.width / 2,
-            // 2. Center of upper half-window (ideal for narrow single-channel targets avoiding DC notch).
-            span_mid - g.width + sub / 2,
-            // 3. Center of lower half-window (fallback if upper hits blocked band or freq_min).
-            span_mid - sub / 2,
-            // 4. Small nudges around symmetric center when a middle target in a cluster lands on DC.
-            span_mid - g.width / 2 - nudge,
-            span_mid - g.width / 2 + nudge,
-        ];
+        let candidates = if mask.count_ones() > 1 {
+            [
+                // 1. Symmetric center of the full usable span.
+                span_mid - g.width / 2,
+                // 2. Small nudges around symmetric center when a middle target lands on DC,
+                //    keeping multi-channel clusters centered in their band and gain cell.
+                span_mid - g.width / 2 - nudge,
+                span_mid - g.width / 2 + nudge,
+                span_mid - g.width / 2 - 2 * nudge,
+                span_mid - g.width / 2 + 2 * nudge,
+                // 3. Half-window shifts if small nudges also collide with DC or policy.
+                span_mid - g.width + sub / 2,
+                span_mid - sub / 2,
+            ]
+        } else {
+            [
+                // 1. Symmetric center (succeeds for notch-tolerant modes).
+                span_mid - g.width / 2,
+                // 2. Center of upper half-window (ideal for narrow single-channel targets avoiding DC notch).
+                span_mid - g.width + sub / 2,
+                // 3. Center of lower half-window (fallback if upper hits blocked band or freq_min).
+                span_mid - sub / 2,
+                // 4. Small nudges as final fallback.
+                span_mid - g.width / 2 - nudge,
+                span_mid - g.width / 2 + nudge,
+                span_mid - g.width / 2 - 2 * nudge,
+                span_mid - g.width / 2 + 2 * nudge,
+            ]
+        };
         for cand in candidates {
             if self.span_allowed(ri, g, cand) && (self.mask_for(ri, g, cand) & mask == mask) {
                 return cand;
@@ -3124,6 +3211,7 @@ impl FleetState {
                     faulted_ids.insert(status.receiver_id.clone());
                 }
                 r.status = Some(status.clone());
+                Self::sync_local_window(r, status);
                 Self::observe_sweep_progress(r, &mut inner.activity);
             }
         }
@@ -3528,6 +3616,19 @@ impl FleetState {
         self.apply_command(inner, receiver_id, alloc)
     }
 
+    fn sync_local_window(r: &mut ReceiverEntry, status: &pb::ReceiverStatus) {
+        if r.caps.steps_locally
+            && let Some(a) = r.assignment.as_mut()
+            && a.allocation_id == status.active_allocation_id
+            && let Some(idx) = a
+                .windows
+                .iter()
+                .position(|w| w.center_freq_hz == status.center_freq_hz)
+        {
+            a.current = idx;
+        }
+    }
+
     fn reconcile_receiver(
         &self,
         inner: &mut FleetInner,
@@ -3538,7 +3639,23 @@ impl FleetState {
         let Some(r) = inner.receivers.get(receiver_id) else {
             return Vec::new();
         };
-        if !r.is_available() || r.cover.is_some() || r.hold_id.is_some() {
+        let active = r
+            .status
+            .as_ref()
+            .map(|s| s.active_allocation_id.clone())
+            .unwrap_or_default();
+        // A cover that finished revoking while its initial ApplyAllocation was still in flight
+        // can leave the node holding an obsolete cover hold_id. Allow reconciliation to overwrite
+        // it with the receiver's own assignment (a self-hold has active == a.allocation_id, and
+        // a cue has r.assignment.is_none()).
+        let orphaned_cover_hold = r.hold_id.as_deref().is_some_and(|hid| {
+            r.cover.is_none()
+                && !inner.covers.contains_key(hid)
+                && r.assignment
+                    .as_ref()
+                    .is_some_and(|a| a.allocation_id != active)
+        });
+        if !r.is_available() || r.cover.is_some() || (r.hold_id.is_some() && !orphaned_cover_hold) {
             return Vec::new();
         }
         if !force
@@ -3547,11 +3664,6 @@ impl FleetState {
         {
             return Vec::new();
         }
-        let active = r
-            .status
-            .as_ref()
-            .map(|s| s.active_allocation_id.clone())
-            .unwrap_or_default();
         let out = match (&r.assignment, &r.free_sweep) {
             (Some(a), _) if a.allocation_id != active => self.current_apply(inner, receiver_id),
             (None, Some(f)) if f.allocation_id == active => None,
@@ -3636,6 +3748,7 @@ impl FleetState {
                     orphaned_hold = Some(hold);
                 }
             }
+            Self::sync_local_window(r, &status);
             r.status = Some(status);
             Self::observe_sweep_progress(r, &mut inner.activity);
             if failed {
@@ -3708,6 +3821,12 @@ impl FleetState {
                 && r.node_id == node_id
             {
                 r.last_error = None;
+                if result.receiver_generation > 0
+                    && let Some(s) = r.status.as_mut()
+                    && s.receiver_generation < result.receiver_generation
+                {
+                    s.receiver_generation = result.receiver_generation;
+                }
             }
             return capture;
         }
@@ -4733,10 +4852,15 @@ impl FleetState {
         if hc.active {
             self.start_cover(&mut inner, hc)
         } else {
-            if let Some(r) = inner.receivers.get_mut(&hc.receiver_id)
-                && r.hold_id.as_deref() == Some(hc.hold_id.as_str())
-            {
-                r.hold_id = None;
+            if let Some(r) = inner.receivers.get_mut(&hc.receiver_id) {
+                if r.hold_id.as_deref() == Some(hc.hold_id.as_str()) {
+                    r.hold_id = None;
+                }
+                if let Some(s) = r.status.as_mut()
+                    && s.receiver_generation < hc.receiver_generation
+                {
+                    s.receiver_generation = hc.receiver_generation;
+                }
             }
             let mut out = self.revoke_cover(&mut inner, &hc.hold_id);
             out.extend(self.reconcile_receiver(&mut inner, &hc.receiver_id, false));
@@ -4921,16 +5045,48 @@ impl FleetState {
         let now = Instant::now();
         let mut out = Vec::new();
         for fid in floats {
-            let Some(f) = inner.receivers.get_mut(&fid) else {
-                continue;
+            let direct_restore = {
+                let Some(f) = inner.receivers.get_mut(&fid) else {
+                    continue;
+                };
+                let Some(cover_alloc_id) = f
+                    .cover
+                    .as_ref()
+                    .filter(|c| c.hold_id == hold_id)
+                    .map(|c| c.allocation_id.clone())
+                else {
+                    continue;
+                };
+                f.cover = None;
+                f.last_change = Some(now);
+                let confirmed_running_cover = f
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.active_allocation_id == cover_alloc_id);
+                if f.assignment.is_some() && confirmed_running_cover {
+                    if f.hold_id.as_deref() == Some(hold_id) {
+                        f.hold_id = None;
+                    }
+                    if f.caps.steps_locally
+                        && let Some(a) = f.assignment.as_mut()
+                        && a.windows.len() > 1
+                    {
+                        a.current = (a.current + 1) % a.windows.len();
+                    }
+                    f.last_reconcile = Some(now);
+                    true
+                } else {
+                    f.last_reconcile = None;
+                    false
+                }
             };
-            if f.cover.as_ref().is_none_or(|c| c.hold_id != hold_id) {
+            if direct_restore {
+                out.extend(self.current_apply(inner, &fid));
                 continue;
             }
-            f.cover = None;
-            f.last_change = Some(now);
-            f.last_reconcile = None;
-            let node_id = f.node_id.clone();
+            let Some(node_id) = inner.receivers.get(&fid).map(|f| f.node_id.clone()) else {
+                continue;
+            };
             if let Some(tx) = Self::node_tx(inner, &node_id) {
                 let cmd_id = command_id();
                 inner.record_command(&cmd_id, &fid, true);
@@ -5062,7 +5218,7 @@ impl FleetState {
     }
 
     pub fn power_drift_findings(&self) -> Vec<crate::merit::HealthFinding> {
-        self.read().emissions.drift_findings()
+        self.read().emissions.active_drift_findings(Utc::now())
     }
 
     pub fn restore_power_offsets(&self, cals: Vec<crate::emissions::PowerCalibration>) {
@@ -5079,11 +5235,15 @@ impl FleetState {
     }
 
     /// Returns all active automated receiver health findings (floor outliers, antenna changes,
-    /// and cross-receiver power drift).
+    /// and cross-receiver power drift). Findings for retired/renamed receiver IDs are suppressed
+    /// once fleet receivers are connected.
     pub fn health_findings(&self) -> Vec<crate::merit::HealthFinding> {
         let inner = self.read();
         let mut out = inner.merit.findings();
-        out.extend(inner.emissions.drift_findings());
+        out.extend(inner.emissions.active_drift_findings(Utc::now()));
+        if !inner.receivers.is_empty() {
+            out.retain(|f| inner.receivers.contains_key(&f.receiver_id));
+        }
         out.sort_by(|a, b| a.receiver_id.cmp(&b.receiver_id).then(a.kind.cmp(&b.kind)));
         out
     }
@@ -5120,9 +5280,23 @@ impl FleetState {
         self.read().emissions.unknown_clusters(limit)
     }
 
-    /// Returns learned cross-receiver relative power calibrations.
+    /// Returns all learned cross-receiver relative power calibrations (for persistence).
     pub fn power_calibrations(&self) -> Vec<crate::emissions::PowerCalibration> {
         self.read().emissions.calibrations()
+    }
+
+    /// Returns learned cross-receiver power calibrations for receivers currently known to the
+    /// fleet (falling back to all stored calibrations before any node connects).
+    pub fn active_power_calibrations(&self) -> Vec<crate::emissions::PowerCalibration> {
+        let inner = self.read();
+        let mut cals = inner.emissions.calibrations();
+        if !inner.receivers.is_empty() {
+            cals.retain(|c| {
+                inner.receivers.contains_key(&c.receiver_a)
+                    && inner.receivers.contains_key(&c.receiver_b)
+            });
+        }
+        cals
     }
 
     /// Returns the learned 12-sector ADS-B range pattern for `receiver_id`, if any.
@@ -5387,13 +5561,15 @@ impl FleetState {
                 } else {
                     "idle"
                 };
+                let (lat, lon) = Self::receiver_location_in(&inner, &r.caps.receiver_id)
+                    .unwrap_or((r.caps.lat, r.caps.lon));
                 ReceiverInfo {
                     receiver_id: r.caps.receiver_id.clone(),
                     node_id: r.node_id.clone(),
                     serial: r.caps.serial.clone(),
                     site_tag: r.caps.site_tag.clone(),
-                    lat: r.caps.lat,
-                    lon: r.caps.lon,
+                    lat,
+                    lon,
                     tuner_model: r.caps.tuner_model.clone(),
                     ppm: r.caps.ppm,
                     antenna_desc: r.caps.antenna_desc.clone(),
@@ -5515,8 +5691,7 @@ impl FleetState {
             .unwrap_or_default()
     }
 
-    pub fn receiver_location(&self, receiver_id: &str) -> Option<(f64, f64)> {
-        let inner = self.read();
+    fn receiver_location_in(inner: &FleetInner, receiver_id: &str) -> Option<(f64, f64)> {
         let r = inner.receivers.get(receiver_id)?;
         let located =
             |c: &pb::ReceiverCapabilities| (c.lat != 0.0 || c.lon != 0.0).then_some((c.lat, c.lon));
@@ -5537,6 +5712,11 @@ impl FleetState {
             peers.sort_by(|a, b| a.0.cmp(b.0));
             peers.into_iter().find_map(|(_, p)| located(&p.caps))
         })
+    }
+
+    pub fn receiver_location(&self, receiver_id: &str) -> Option<(f64, f64)> {
+        let inner = self.read();
+        Self::receiver_location_in(&inner, receiver_id)
     }
 
     /// Unknown or disconnected receivers fall back to the `-sim-` / `virtual` naming convention so
@@ -10359,5 +10539,387 @@ mod tests {
         measure(&fleet, &whip, 420.0, 450.0, 3.0);
         assert!(applied(&fleet.hop_tick(Instant::now())).is_empty());
         assert_eq!(receivers_of(&fleet, two_id), [stub]);
+    }
+
+    #[test]
+    fn gmrs_cluster_centers_inside_gmrs_band_avoiding_dc_notch() {
+        let rx = caps(
+            "phx-office-pi4-v4-01",
+            &["70cm", "gmrs"],
+            24_000_000,
+            1_766_000_000,
+            10_000,
+        );
+        let views = vec![view(rx, None)];
+        let policy = BandPolicy::default_rx_only();
+        let gmrs = vec![
+            Target {
+                label: "GMRS 15R".into(),
+                freq_hz: 462_550_000,
+                bw_hz: 12_500,
+                mode: TapMode::Nfm,
+                dynamic_energy: false,
+            },
+            Target {
+                label: "GMRS Ch 1".into(),
+                freq_hz: 462_562_500,
+                bw_hz: 12_500,
+                mode: TapMode::Nfm,
+                dynamic_energy: false,
+            },
+            Target {
+                label: "GMRS 19R".into(),
+                freq_hz: 462_650_000,
+                bw_hz: 25_000,
+                mode: TapMode::Nfm,
+                dynamic_energy: false,
+            },
+            Target {
+                label: "GMRS 20R".into(),
+                freq_hz: 462_675_000,
+                bw_hz: 25_000,
+                mode: TapMode::Nfm,
+                dynamic_energy: false,
+            },
+            Target {
+                label: "GMRS 22R".into(),
+                freq_hz: 462_725_000,
+                bw_hz: 25_000,
+                mode: TapMode::Nfm,
+                dynamic_energy: false,
+            },
+        ];
+        let plan = plan_coverage(
+            &req(&gmrs, None, Priority::P2, ContentionPolicy::Hop),
+            &views,
+            &policy,
+        );
+        assert_eq!(plan.windows.len(), 1);
+        let center = plan.windows[0].center_freq_hz;
+        assert!(
+            (462_500_000..=462_750_000).contains(&center),
+            "GMRS cluster should stay centered inside GMRS band, got {center} Hz"
+        );
+        for t in &gmrs {
+            let offset = center.abs_diff(t.freq_hz);
+            assert!(
+                offset >= 5_000 + u64::from(t.bw_hz / 2),
+                "target {} ({} Hz) collides with DC notch around {center} Hz",
+                t.label,
+                t.freq_hz
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_gain_for_freq_interpolates_gaps_without_crossing_hf_boundary() {
+        let mut c = caps(
+            "phx-v4",
+            &["airband", "70cm"],
+            500_000,
+            1_766_000_000,
+            10_000,
+        );
+        c.fixed_gain_table.insert("airband".into(), 29.7);
+        let cell = |start_hz, end_hz, value_db| pb::FreqRangeValue {
+            start_hz,
+            end_hz,
+            value_db,
+            uncertainty_db: 0.0,
+            sample_count: 3,
+        };
+        c.freq_gain_table = vec![
+            cell(7_000_000, 7_300_000, 25.4),
+            cell(14_000_000, 14_350_000, 25.4),
+            cell(144_000_000, 148_000_000, 38.6),
+            cell(162_400_000, 162_550_000, 38.6),
+            cell(314_000_000, 316_000_000, 25.4),
+            cell(420_000_000, 450_000_000, 25.4),
+            cell(462_500_000, 467_750_000, 25.4),
+        ];
+        // Gap between 450 MHz (25.4 dB) and 462.5 MHz (25.4 dB) uses measured 25.4 dB, not 29.7 fallback.
+        assert!((fixed_gain_for_freq(&c, 462_138_125, "") - 25.4).abs() < 1e-3);
+        // Gap between 162.55 MHz (38.6 dB) and 314 MHz (25.4 dB) interpolates smoothly.
+        let mid_vhf = fixed_gain_for_freq(&c, 238_275_000, "");
+        assert!(
+            (mid_vhf - 32.0).abs() < 0.2,
+            "expected ~32.0 dB, got {mid_vhf}"
+        );
+        // Gap inside HF (10 MHz between 7.3 and 14 MHz) uses HF cells.
+        assert!((fixed_gain_for_freq(&c, 10_000_000, "hf") - 25.4).abs() < 1e-3);
+        // 30 MHz (above 28.8 MHz boundary) must not bridge across HF to 14 MHz (25.4 dB) or >1 octave to 144 MHz.
+        assert_eq!(fixed_gain_for_freq(&c, 30_000_000, "airband"), 29.7);
+
+        // SAW-filtered ADS-B stick with only 1090 MHz measured must not extrapolate down to 146 MHz.
+        let mut adsb = caps("phx-fa", &["adsb"], 24_000_000, 1_766_000_000, 10_000);
+        adsb.fixed_gain_table.insert("2m".into(), 32.8);
+        adsb.freq_gain_table = vec![cell(1_089_000_000, 1_091_000_000, 25.4)];
+        assert_eq!(fixed_gain_for_freq(&adsb, 146_520_000, "2m"), 32.8);
+    }
+
+    #[test]
+    fn revoke_cover_directly_restores_confirmed_assigned_float_and_tracks_legacy_hold_gen() {
+        let fleet = zero_cooldown_fleet();
+        let (tx, _rx) = mpsc::channel(64);
+        let mut air_rx = caps("rx-air", &["airband"], 24_000_000, 1_766_000_000, 10_000);
+        air_rx.steps_locally = true;
+        air_rx.antenna_band_gain_db.insert("airband".into(), 6.0);
+        let mut uhf_rx = caps("rx-uhf", &[], 24_000_000, 1_766_000_000, 10_000);
+        uhf_rx.steps_locally = true;
+        fleet.connect_node(&snapshot(vec![air_rx, uhf_rx]), tx);
+
+        // Activate P2 UHF on rx-uhf first so P3 airband hops its 2 windows on rx-air alone
+        // and borrows rx-uhf only for squelch-hold covers.
+        let uhf = any_band(watch(
+            vec![nfm("u1", 442.65), nfm("u2", 449.3125), nfm("u3", 462.65)],
+            "*",
+            Priority::P2,
+            ContentionPolicy::Hop,
+        ));
+        let (_, uhf_out) = activate(&fleet, uhf);
+        let uhf_alloc = applied(&uhf_out)
+            .into_iter()
+            .find(|a| a.receiver_id == "rx-uhf")
+            .unwrap();
+        let first_uhf_center = uhf_alloc.center_freq_hz;
+
+        let air = watch(
+            vec![chan("TWR1", 118.1), chan("TWR2", 121.9)],
+            "airband",
+            Priority::P3,
+            ContentionPolicy::Hop,
+        );
+        let air_id = air.id;
+        let (_, air_out) = activate(&fleet, air);
+        let air_alloc = applied(&air_out)
+            .into_iter()
+            .find(|a| a.receiver_id == "rx-air")
+            .unwrap();
+
+        fleet.apply_status(
+            "node-a",
+            pb::ReceiverStatus {
+                receiver_id: "rx-air".into(),
+                receiver_generation: 4,
+                active_allocation_id: air_alloc.allocation_id.clone(),
+                center_freq_hz: air_alloc.center_freq_hz,
+                settled: true,
+                ..Default::default()
+            },
+        );
+        fleet.apply_status(
+            "node-a",
+            pb::ReceiverStatus {
+                receiver_id: "rx-uhf".into(),
+                receiver_generation: 4,
+                active_allocation_id: uhf_alloc.allocation_id.clone(),
+                center_freq_hz: first_uhf_center,
+                settled: true,
+                ..Default::default()
+            },
+        );
+
+        // Airband opens squelch -> rx-uhf covers the other airband window.
+        let hold = pb::HoldStateChange {
+            receiver_id: "rx-air".into(),
+            receiver_generation: 4,
+            hold_id: "hold-air-1".into(),
+            active: true,
+            center_freq_hz: air_alloc.center_freq_hz,
+            watch_id: air_id.to_string(),
+            timestamp_unix_ms: 0,
+        };
+        let cover_out = fleet.handle_hold_change("node-a", &hold);
+        let cover_alloc = applied(&cover_out)
+            .into_iter()
+            .find(|a| a.receiver_id == "rx-uhf")
+            .expect("rx-uhf assigned cover");
+        assert_eq!(cover_alloc.hold_id, "hold-air-1");
+        assert_eq!(cover_alloc.receiver_generation, 4);
+
+        // Confirm rx-uhf applied cover at gen 5.
+        fleet.apply_status(
+            "node-a",
+            pb::ReceiverStatus {
+                receiver_id: "rx-uhf".into(),
+                receiver_generation: 5,
+                active_allocation_id: cover_alloc.allocation_id.clone(),
+                hold_id: "hold-air-1".into(),
+                center_freq_hz: cover_alloc.center_freq_hz,
+                settled: true,
+                ..Default::default()
+            },
+        );
+
+        // Hold ends -> Core directly restores rx-uhf via ApplyAllocation (no RevokeHoldCover / 162.475 MHz detour)
+        // at exact generation 5 and rotates to the next UHF window.
+        let end = pb::HoldStateChange {
+            active: false,
+            ..hold.clone()
+        };
+        let end_out = fleet.handle_hold_change("node-a", &end);
+        assert!(
+            payloads(&end_out)
+                .iter()
+                .all(|p| !matches!(p, pb::control_command::Payload::RevokeHoldCover(_))),
+            "confirmed assigned float should restore directly without RevokeHoldCover: {:?}",
+            payloads(&end_out)
+        );
+        let restored = applied(&end_out)
+            .into_iter()
+            .find(|a| a.receiver_id == "rx-uhf")
+            .expect("rx-uhf directly restored");
+        assert_eq!(restored.allocation_id, uhf_alloc.allocation_id);
+        assert_eq!(restored.receiver_generation, 5);
+        assert!(restored.hold_id.is_empty());
+        assert_ne!(restored.center_freq_hz, first_uhf_center);
+
+        // Legacy ordering guard: when a cover is revoked via RevokeHoldCover (e.g. while still
+        // in flight), an older v0.1.2 node sends HoldChange(active=false, gen=7) BEFORE
+        // Snapshot(gen=7). Core must advance generation from HoldChange and reconcile at gen 7,
+        // never stale gen 5.
+        let hold2 = pb::HoldStateChange {
+            hold_id: "hold-air-2".into(),
+            ..hold
+        };
+        let cover2_out = fleet.handle_hold_change("node-a", &hold2);
+        assert!(
+            applied(&cover2_out)
+                .iter()
+                .any(|a| a.receiver_id == "rx-uhf" && a.hold_id == "hold-air-2")
+        );
+        // End hold2 before rx-uhf confirms cover2 -> RevokeHoldCover path clears last_reconcile.
+        let revoke2_out = fleet.handle_hold_change(
+            "node-a",
+            &pb::HoldStateChange {
+                active: false,
+                ..hold2
+            },
+        );
+        assert!(payloads(&revoke2_out).iter().any(|p| matches!(
+            p,
+            pb::control_command::Payload::RevokeHoldCover(r)
+                if r.receiver_id == "rx-uhf" && r.hold_id == "hold-air-2"
+        )));
+        let legacy_reconcile = fleet.handle_hold_change(
+            "node-a",
+            &pb::HoldStateChange {
+                receiver_id: "rx-uhf".into(),
+                receiver_generation: 7,
+                hold_id: "hold-air-2".into(),
+                active: false,
+                ..Default::default()
+            },
+        );
+        let reconciled = applied(&legacy_reconcile)
+            .into_iter()
+            .find(|a| a.receiver_id == "rx-uhf")
+            .expect("reconciles using updated generation from HoldChange");
+        assert_eq!(reconciled.receiver_generation, 7);
+    }
+
+    #[test]
+    fn health_findings_and_calibrations_expire_stale_drift_and_hide_renamed_receivers() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let now = Utc::now();
+        let stale = crate::merit::HealthFinding {
+            receiver_id: "phx-office-pi4-v4-01".into(),
+            site_tag: "PHX".into(),
+            kind: "power_drift".into(),
+            severity: "warning".into(),
+            freq_hz: Some(162_550_000),
+            delta_db: -8.1,
+            summary: "stale".into(),
+            detected_at: now - chrono::Duration::seconds(crate::merit::FINDING_TTL_SECS + 60),
+        };
+        let retired = crate::merit::HealthFinding {
+            receiver_id: "phx-v4-01".into(),
+            detected_at: now,
+            ..stale.clone()
+        };
+        let active = crate::merit::HealthFinding {
+            receiver_id: "phx-office-pi4-vhf-01".into(),
+            detected_at: now,
+            ..stale.clone()
+        };
+        fleet.restore_drift_findings(vec![stale, retired, active]);
+        fleet.restore_power_offsets(vec![
+            crate::emissions::PowerCalibration {
+                site_tag: "PHX".into(),
+                receiver_a: "phx-pi-uhf-01".into(),
+                receiver_b: "phx-v4-01".into(),
+                offset_db: -28.2,
+                sample_count: 100,
+                updated_at: now,
+            },
+            crate::emissions::PowerCalibration {
+                site_tag: "PHX".into(),
+                receiver_a: "phx-office-pi4-v4-01".into(),
+                receiver_b: "phx-office-pi4-vhf-01".into(),
+                offset_db: -4.5,
+                sample_count: 10,
+                updated_at: now,
+            },
+        ]);
+
+        // Before any receiver connects: stale finding is expired; fresh findings remain.
+        assert_eq!(fleet.power_drift_findings().len(), 2);
+
+        // Once current receivers connect, retired pre-rename IDs are filtered out of health views.
+        let (tx, _rx) = mpsc::channel(16);
+        fleet.connect_node(
+            &snapshot(vec![
+                caps(
+                    "phx-office-pi4-v4-01",
+                    &["70cm"],
+                    24_000_000,
+                    1_766_000_000,
+                    0,
+                ),
+                caps(
+                    "phx-office-pi4-vhf-01",
+                    &["2m"],
+                    24_000_000,
+                    1_766_000_000,
+                    0,
+                ),
+            ]),
+            tx,
+        );
+        let findings = fleet.health_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].receiver_id, "phx-office-pi4-vhf-01");
+        let cals = fleet.active_power_calibrations();
+        assert_eq!(cals.len(), 1);
+        assert_eq!(cals[0].receiver_a, "phx-office-pi4-v4-01");
+        assert_eq!(cals[0].receiver_b, "phx-office-pi4-vhf-01");
+    }
+
+    #[test]
+    fn snapshot_inherits_site_location_from_same_site_peer() {
+        let fleet = FleetState::new(BandPolicy::default_rx_only());
+        let (tx, _rx) = mpsc::channel(16);
+        let mut voice = caps("rx-voice", &["2m"], 24_000_000, 1_766_000_000, 0);
+        voice.site_tag = "PHX".into();
+        let mut adsb = caps("rx-adsb", &["adsb"], 24_000_000, 1_766_000_000, 0);
+        adsb.site_tag = "PHX".into();
+        let mut away = caps("rx-away", &["2m"], 24_000_000, 1_766_000_000, 0);
+        away.site_tag = "DEN".into();
+        fleet.connect_node(&snapshot(vec![voice, adsb, away]), tx);
+
+        for (icao, lat, lon) in &aircraft_around((33.63, -112.17), 30) {
+            fleet.observe_adsb_position("rx-adsb", icao, *lat, *lon);
+        }
+        let (_, receivers) = fleet.snapshot();
+        let by_id = |id: &str| receivers.iter().find(|r| r.receiver_id == id).unwrap();
+        let adsb_info = by_id("rx-adsb");
+        let voice_info = by_id("rx-voice");
+        let away_info = by_id("rx-away");
+        assert_ne!((adsb_info.lat, adsb_info.lon), (0.0, 0.0));
+        assert_eq!(
+            (voice_info.lat, voice_info.lon),
+            (adsb_info.lat, adsb_info.lon)
+        );
+        assert_eq!((away_info.lat, away_info.lon), (0.0, 0.0));
     }
 }

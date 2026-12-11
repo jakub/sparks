@@ -696,7 +696,7 @@ impl NfmQuieting {
         };
         self.prev = Some(s);
         let prod = s * prev.conj();
-        let dphi = f64::from(prod.im).atan2(f64::from(prod.re));
+        let dphi = f64::from(prod.im.atan2(prod.re));
         if !self.primed {
             // Prime delay line at constant `dphi` so an off-center carrier starts with zero HPF
             // transient (DC gain of the HPF is identically zero).

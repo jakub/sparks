@@ -2024,7 +2024,7 @@ fn health_resource(state: &AppState) -> Value {
         })
         .collect();
     let findings = state.fleet.health_findings();
-    let calibrations = state.fleet.power_calibrations();
+    let calibrations = state.fleet.active_power_calibrations();
     json!({
         "region": plan.region.as_str(),
         "finding_count": findings.len(),

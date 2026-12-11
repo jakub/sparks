@@ -1725,8 +1725,27 @@ impl Dongle {
             }
             return;
         }
-        let window =
-            lock(&self.ring).drain_from(epoch, taps.cursor_seq, state.tuning.center_freq_hz);
+        const MAX_TAP_DRAIN_SECS: u64 = 10;
+        let window = {
+            let ring = lock(&self.ring);
+            if let Some(h) = ring.epochs().find(|h| h.epoch_id == epoch) {
+                let max_samples = u64::from(h.sample_rate_hz).saturating_mul(MAX_TAP_DRAIN_SECS);
+                let floor = h.end_seq.saturating_sub(max_samples);
+                let cursor = taps.cursor_seq.unwrap_or(h.start_seq);
+                if cursor < floor && floor > h.start_seq {
+                    let skipped_ms =
+                        (floor - cursor).saturating_mul(1000) / u64::from(h.sample_rate_hz.max(1));
+                    warn!(
+                        receiver_id = %self.receiver_id,
+                        epoch_id = epoch,
+                        skipped_ms,
+                        "tap processing fell behind live IQ; skipping stale backlog"
+                    );
+                    taps.cursor_seq = Some(floor);
+                }
+            }
+            ring.drain_from(epoch, taps.cursor_seq, state.tuning.center_freq_hz)
+        };
         if let Ok(window) = window {
             taps.cursor_seq = Some(window.next_seq);
             if window.samples_cu8.is_empty() {
@@ -2138,19 +2157,49 @@ impl Dongle {
     }
 
     async fn produce(self: Arc<Self>, plane: Arc<Mutex<ControlPlane>>, uplink: Uplink) {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
         info!(
             receiver_id = self.receiver_id,
             board = ?self.info.board,
             tuner = ?self.info.tuner,
             "hardware producer started"
         );
+        // Settle and USB-fault edges only touch `plane`, `ring` headers, and `sweep`, so report
+        // them on a dedicated task instead of queuing behind multi-second PSD/tap DSP ticks.
+        let sweep_wake = Arc::new(Notify::new());
+        let _edge_guard = AbortOnDrop(tokio::spawn({
+            let worker = self.clone();
+            let plane = plane.clone();
+            let uplink = uplink.clone();
+            let wake = sweep_wake.clone();
+            async move {
+                loop {
+                    worker.live.edge.notified().await;
+                    let prev_deadline = lock(&worker.sweep).deadline;
+                    let emissions = worker.run_job(&plane, Job::Edge);
+                    for emission in emissions {
+                        if let Emission::Status(status) = emission {
+                            uplink.send_event(pb::node_event::Payload::Status(status));
+                        }
+                    }
+                    if lock(&worker.sweep).deadline != prev_deadline {
+                        wake.notify_one();
+                    }
+                }
+            }
+        }));
         let mut ticker = interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             let deadline = lock(&self.sweep).deadline;
             let job = tokio::select! {
                 biased;
-                () = self.live.edge.notified() => Job::Edge,
+                () = sweep_wake.notified() => continue,
                 () = sleep_until(deadline) => Job::Step,
                 _ = ticker.tick() => Job::Tick,
             };
@@ -6127,6 +6176,123 @@ mod tests {
         assert_eq!(freqs.len(), 1, "{freqs:?}");
         assert!(freqs[0].abs_diff(center - 310_000) <= 600);
         assert_eq!(rf_hit_events(&summary, &cu8, &source(&[])).len(), 2);
+    }
+
+    #[test]
+    fn drain_samples_skips_stale_backlog_when_far_behind() {
+        let mut rx = crate::control::tests::state();
+        let rate = 240_000u32;
+        rx.tuning = Tuning {
+            center_freq_hz: 146_520_000,
+            sample_rate_hz: rate,
+            gain_db: 29.7,
+        };
+        rx.allocation = Some(pb::AllocationSpec {
+            allocation_id: "a1".into(),
+            receiver_id: rx.caps.receiver_id.clone(),
+            center_freq_hz: 146_520_000,
+            sample_rate_hz: rate,
+            fixed_gain_db: 29.7,
+            band: "2m".into(),
+            taps: vec![pb::TapSpec {
+                tap_id: "t1".into(),
+                watch_id: "w1".into(),
+                freq_hz: 146_520_000,
+                bw_hz: 12_500,
+                mode: pb::DemodMode::Nfm as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let d = test_dongle(&rx);
+        let t0 = now_unix_ms() - 20_000;
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rate,
+                    gain_db: rx.tuning.gain_db,
+                },
+                t0,
+                0,
+            )
+            .unwrap();
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        let plane = Mutex::new(ControlPlane::new("node", "test", vec![rx]));
+
+        let quiet = vec![128u8; rate as usize / 10 * 2];
+        lock(&d.ring).push_samples(&quiet, t0).unwrap();
+        let _ = d.tick(&plane);
+        let after_prime = lock(&d.taps).cursor_seq.unwrap();
+
+        let backlog = vec![128u8; rate as usize * 15 * 2];
+        lock(&d.ring).push_samples(&backlog, t0 + 100).unwrap();
+        let end_seq = lock(&d.ring)
+            .epochs()
+            .find(|h| h.epoch_id == epoch.epoch_id)
+            .unwrap()
+            .end_seq;
+        assert!(end_seq - after_prime >= u64::from(rate) * 15);
+
+        let state = lock(&plane).receiver(&d.receiver_id).unwrap().clone();
+        let mut out = Vec::new();
+        let mut taps = lock(&d.taps);
+        d.drain_samples(&mut taps, &state, &mut out);
+        assert_eq!(taps.cursor_seq, Some(end_seq));
+    }
+
+    #[tokio::test]
+    async fn produce_reports_settle_edge_immediately_while_taps_lock_is_busy() {
+        let mut rx = crate::control::tests::state();
+        rx.settled = false;
+        let d = Arc::new(test_dongle(&rx));
+        let epoch = lock(&d.ring)
+            .begin_epoch(
+                TuneParams {
+                    center_freq_hz: rx.tuning.center_freq_hz,
+                    sample_rate_hz: rx.tuning.sample_rate_hz,
+                    gain_db: rx.tuning.gain_db,
+                },
+                now_unix_ms(),
+                0,
+            )
+            .unwrap();
+        let plane = Arc::new(Mutex::new(ControlPlane::new("node", "test", vec![rx])));
+        let uplink = Uplink::new();
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(16);
+        uplink.attach(event_tx);
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = std::thread::spawn({
+            let d = d.clone();
+            move || {
+                let _busy_taps = lock(&d.taps);
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let producer = tokio::spawn(d.clone().produce(plane.clone(), uplink.clone()));
+        tokio::task::yield_now().await;
+
+        d.live.epoch_id.store(epoch.epoch_id, Ordering::Release);
+        d.live.settled.store(true, Ordering::Release);
+        d.live.edge.notify_one();
+
+        let status = tokio::time::timeout(Duration::from_millis(500), events.recv())
+            .await
+            .expect("settle edge must not wait on busy taps DSP")
+            .expect("status event emitted");
+        assert!(matches!(
+            status.payload,
+            Some(pb::node_event::Payload::Status(s)) if s.settled && s.tune_epoch_id == epoch.epoch_id
+        ));
+        producer.abort();
+        let _ = release_tx.send(());
+        let _ = blocker.join();
     }
 }
 
